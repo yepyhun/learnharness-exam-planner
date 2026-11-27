@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { ExamPlannerStore, renameWithRetrySync, validateBackupPayload } from "../src/store.ts";
+import { BACKUP_FORMAT, MAX_BACKUP_BYTES, type ExamPlannerState } from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "exam-planner-store-"): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows retry, korrupció vs version>1, backup validáció", () => {
+	it("atomikusan ment, karbantartja a .bak másolatot, és nem hagy maga után .tmp fájlt", () => {
+		const dir = makeTempDir();
+		const store = new ExamPlannerStore(dir);
+		const initial = store.load();
+		assert.equal(initial.state.version, 1);
+		assert.equal(initial.state.revision, 0);
+		assert.equal(initial.recoveryWarning, null);
+
+		const next: ExamPlannerState = {
+			version: 1,
+			revision: 1,
+			courses: [
+				{
+					id: "c1",
+					name: "Lineáris algebra",
+					color: "#3b82f6",
+					examDate: "2026-06-20",
+					bufferDays: 3,
+					dailyTarget: 4,
+					createdAt: "2026-05-01T00:00:00.000Z",
+					updatedAt: "2026-05-01T00:00:00.000Z",
+				},
+			],
+			topics: [],
+		};
+		store.save(next);
+		const files = fs.readdirSync(dir).sort();
+		assert.deepEqual(files, ["exam-planner.json", "exam-planner.json.bak"]);
+
+		const reloaded = store.load();
+		assert.deepEqual(reloaded.state, next);
+		assert.equal(reloaded.recoveryWarning, null);
+	});
+
+	it("korrupt főfájl esetén visszaáll a last-known-good .bak másolatból és megőrzi a .corrupt-* fájlt", () => {
+		const dir = makeTempDir();
+		const store = new ExamPlannerStore(dir);
+		const goodState: ExamPlannerState = {
+			version: 1,
+			revision: 3,
+			courses: [
+				{
+					id: "c-good",
+					name: "Valószínűségszámítás",
+					color: "#22c55e",
+					examDate: "2026-06-22",
+					bufferDays: 2,
+					dailyTarget: 3,
+					createdAt: "2026-05-01T00:00:00.000Z",
+					updatedAt: "2026-05-01T00:00:00.000Z",
+				},
+			],
+			topics: [],
+		};
+		store.save(goodState);
+
+		// A főfájl megsérül, de a .bak sértetlen
+		fs.writeFileSync(path.join(dir, "exam-planner.json"), "{corrupted-primary", "utf8");
+
+		const recovered = store.load();
+		assert.deepEqual(recovered.state, goodState);
+		assert.ok(recovered.recoveryWarning);
+		assert.match(recovered.recoveryWarning.corruptBackupFile, /^exam-planner\.corrupt-.*\.json$/);
+		assert.match(recovered.recoveryWarning.reason, /\.bak/i);
+
+		// A főfájl is helyreállt a lemezen
+		const reloadedAgain = store.load();
+		assert.deepEqual(reloadedAgain.state, goodState);
+		assert.equal(reloadedAgain.recoveryWarning, null);
+	});
+
+	it("renameWithRetrySync újrapróbálja az átmeneti EPERM/EBUSY/EACCES hibákat, majd sikeres lesz", () => {
+		let attempts = 0;
+		renameWithRetrySync("a.tmp", "a.json", {
+			renameFn: () => {
+				attempts += 1;
+				if (attempts < 3) {
+					const err = new Error("busy") as NodeJS.ErrnoException;
+					err.code = attempts === 1 ? "EBUSY" : "EPERM";
+					throw err;
+				}
+			},
+			maxRetries: 4,
+			baseDelayMs: 1,
+		});
+		assert.equal(attempts, 3);
+
+		// Nem-retryable hibát (ENOENT) azonnal továbbdob 1 próbálkozás után
+		let enoentAttempts = 0;
+		assert.throws(() => {
+			renameWithRetrySync("missing.tmp", "a.json", {
+				renameFn: () => {
+					enoentAttempts += 1;
+					const err = new Error("missing") as NodeJS.ErrnoException;
+					err.code = "ENOENT";
+					throw err;
+				},
+				maxRetries: 4,
+				baseDelayMs: 1,
+			});
+		});
+		assert.equal(enoentAttempts, 1);
+	});
+
+	it("elutasítja a symlink / junction alapú dataDirectory-t és state fájlt", () => {
+		const parent = makeTempDir();
+		const realDir = path.join(parent, "real");
+		const linkDir = path.join(parent, "link");
+		fs.mkdirSync(realDir);
+		fs.symlinkSync(realDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+
+		const store = new ExamPlannerStore(linkDir);
+		assert.throws(() => store.load(), /symlink/i);
+		assert.throws(() => store.save({ version: 1, revision: 1, courses: [], topics: [] }), /symlink/i);
+	});
+
+	it("korrupt JSON esetén (.bak nélkül) .corrupt-*.json mentést készít, friss v1-et ad és recoveryWarning-ot állít", () => {
+		const dir = makeTempDir();
+		const statePath = path.join(dir, "exam-planner.json");
+		fs.writeFileSync(statePath, "{broken-json", "utf8");
+
+		const store = new ExamPlannerStore(dir);
+		const loaded = store.load();
+		assert.equal(loaded.state.version, 1);
+		assert.equal(loaded.state.revision, 0);
+		assert.deepEqual(loaded.state.courses, []);
+		assert.ok(loaded.recoveryWarning);
+		assert.match(loaded.recoveryWarning.corruptBackupFile, /^exam-planner\.corrupt-.*\.json$/);
+
+		const backupContent = fs.readFileSync(path.join(dir, loaded.recoveryWarning.corruptBackupFile), "utf8");
+		assert.equal(backupContent, "{broken-json");
+	});
+
+	it("version > 1 esetén fail-closed hibát dob, 0 írás és 0 átnevezés történik", () => {
+		const dir = makeTempDir();
+		const statePath = path.join(dir, "exam-planner.json");
+		const futureRaw = JSON.stringify({ version: 2, revision: 9, courses: [], topics: [] });
+		fs.writeFileSync(statePath, futureRaw, "utf8");
+
+		const store = new ExamPlannerStore(dir);
+		assert.throws(() => store.load(), /verzió|version/i);
+
+		const files = fs.readdirSync(dir);
+		assert.deepEqual(files, ["exam-planner.json"]);
+		assert.equal(fs.readFileSync(statePath, "utf8"), futureRaw);
+	});
+
+	it("validateBackupPayload elutasítja a túlméretes, __proto__, árva, duplikált és hibás mezőjű payloadokat", () => {
+		const validCourse = {
+			id: "c1",
+			name: "Algoritmusok",
+			color: "#22c55e",
+			examDate: "2026-06-18",
+			bufferDays: 3,
+			dailyTarget: 3,
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-05-01T00:00:00.000Z",
+		};
+		const validTopic = {
+			id: "t1",
+			courseId: "c1",
+			order: 0,
+			title: "Gráfbejárások és legrövidebb utak",
+			status: "not_started",
+			confidence: 2,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: [],
+			linkedNodeIds: [],
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-05-01T00:00:00.000Z",
+		};
+
+		const okJson = JSON.stringify({
+			format: BACKUP_FORMAT,
+			version: 1,
+			exportedAt: "2026-05-10T10:00:00.000Z",
+			courses: [validCourse],
+			topics: [validTopic],
+		});
+		const validated = validateBackupPayload(okJson);
+		assert.equal(validated.courses.length, 1);
+		assert.equal(validated.topics.length, 1);
+
+		const huge = "x".repeat(MAX_BACKUP_BYTES + 10);
+		assert.throws(() => validateBackupPayload(huge), /2 MiB|méret|nagy/i);
+
+		const protoJson = `{"format":"${BACKUP_FORMAT}","version":1,"exportedAt":"2026-05-10T10:00:00.000Z","__proto__":{"polluted":true},"courses":[],"topics":[]}`;
+		assert.throws(() => validateBackupPayload(protoJson), /tiltott|kulcs|__proto__/i);
+
+		const nestedConstructor = `{"format":"${BACKUP_FORMAT}","version":1,"exportedAt":"2026-05-10T10:00:00.000Z","courses":[{"id":"c1","name":"X","color":"#112233","examDate":"2026-06-10","bufferDays":2,"dailyTarget":2,"createdAt":"2026-05-01T00:00:00.000Z","updatedAt":"2026-05-01T00:00:00.000Z","constructor":{}}],"topics":[]}`;
+		assert.throws(() => validateBackupPayload(nestedConstructor), /tiltott|kulcs|constructor/i);
+
+		assert.throws(
+			() =>
+				validateBackupPayload(
+					JSON.stringify({
+						format: BACKUP_FORMAT,
+						version: 1,
+						exportedAt: "2026-05-10T10:00:00.000Z",
+						courses: [{ ...validCourse, color: "red" }],
+						topics: [],
+					}),
+				),
+			/szín|hex/i,
+		);
+
+		assert.throws(
+			() =>
+				validateBackupPayload(
+					JSON.stringify({
+						format: BACKUP_FORMAT,
+						version: 1,
+						exportedAt: "2026-05-10T10:00:00.000Z",
+						courses: [{ ...validCourse, examDate: "2026-02-31" }],
+						topics: [],
+					}),
+				),
+			/dátum|examDate/i,
+		);
+
+		assert.throws(
+			() =>
+				validateBackupPayload(
+					JSON.stringify({
+						format: BACKUP_FORMAT,
+						version: 1,
+						exportedAt: "2026-05-10T10:00:00.000Z",
+						courses: [validCourse, { ...validCourse, name: "Másik" }],
+						topics: [],
+					}),
+				),
+			/duplikált/i,
+		);
+
+		assert.throws(
+			() =>
+				validateBackupPayload(
+					JSON.stringify({
+						format: BACKUP_FORMAT,
+						version: 1,
+						exportedAt: "2026-05-10T10:00:00.000Z",
+						courses: [validCourse],
+						topics: [{ ...validTopic, courseId: "missing-course" }],
+					}),
+				),
+			/árva|courseId/i,
+		);
+
+		const tooManyCourses = Array.from({ length: 101 }, (_, i) => ({ ...validCourse, id: `c-${i}` }));
+		assert.throws(
+			() =>
+				validateBackupPayload(
+					JSON.stringify({
+						format: BACKUP_FORMAT,
+						version: 1,
+						exportedAt: "2026-05-10T10:00:00.000Z",
+						courses: tooManyCourses,
+						topics: [],
+					}),
+				),
+			/100|plafon|túl sok/i,
+		);
+	});
+});

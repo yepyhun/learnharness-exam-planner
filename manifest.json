@@ -1,0 +1,12 @@
+{
+	"apiVersion": 1,
+	"id": "exam-planner",
+	"name": "Vizsgatervező",
+	"version": "1.0.0",
+	"minAppVersion": "0.7.0",
+	"description": "Tantárgy- és vizsgaidőpont-ütemterv, tételhaladás-követés, napi fókusz és LearnHarness tanulási kapcsolatok.",
+	"author": "LearnHarness Community",
+	"main": "main.js",
+	"backend": "backend.cjs",
+	"styles": "styles.css"
+}

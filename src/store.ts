@@ -1,0 +1,548 @@
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { isValidCalendarDate } from "./planner.ts";
+import {
+	BACKUP_FORMAT,
+	CONFIDENCE_LEVELS,
+	MAX_BACKUP_BYTES,
+	MAX_BUFFER_DAYS,
+	MAX_COURSE_NAME_LEN,
+	MAX_COURSES,
+	MAX_DAILY_TARGET,
+	MAX_TOPIC_NOTES_LEN,
+	MAX_TOPIC_TITLE_LEN,
+	MAX_TOPICS,
+	TOPIC_STATUSES,
+	type ConfidenceLevel,
+	type Course,
+	type ExamPlannerBackupPayload,
+	type ExamPlannerState,
+	type RecoveryWarning,
+	type Topic,
+	type TopicStatus,
+} from "./types.ts";
+
+const STATE_FILENAME = "exam-planner.json";
+const BACKUP_FILENAME = "exam-planner.json.bak";
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const MAX_JSON_DEPTH = 32;
+
+function sleepSync(delayMs: number): void {
+	if (delayMs <= 0) return;
+	try {
+		const sab = new SharedArrayBuffer(4);
+		Atomics.wait(new Int32Array(sab), 0, 0, delayMs);
+	} catch {
+		const deadline = Date.now() + delayMs;
+		while (Date.now() < deadline) {
+			// rövid szinkron várakozás fallback
+		}
+	}
+}
+
+export interface RenameRetryOptions {
+	maxRetries?: number;
+	baseDelayMs?: number;
+	renameFn?: (from: string, to: string) => void;
+}
+
+/** Windows EPERM/EBUSY/EACCES átmeneti zárolások kezelése rövid exponenciális backoff-fal. */
+export function renameWithRetrySync(fromPath: string, toPath: string, options: RenameRetryOptions = {}): void {
+	const maxRetries = options.maxRetries ?? 5;
+	const baseDelayMs = options.baseDelayMs ?? 15;
+	const renameFn = options.renameFn ?? fs.renameSync;
+
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			renameFn(fromPath, toPath);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | null)?.code;
+			if (code && RETRYABLE_RENAME_CODES.has(code) && attempt < maxRetries) {
+				sleepSync(baseDelayMs * Math.pow(2, attempt));
+				continue;
+			}
+			throw error;
+		}
+	}
+}
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+export function assertNoForbiddenKeys(value: unknown, depth = 0): void {
+	if (depth > MAX_JSON_DEPTH) {
+		throw new Error("Túl mélyen beágyazott JSON adatstruktúra.");
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) assertNoForbiddenKeys(item, depth + 1);
+		return;
+	}
+	if (typeof value === "object" && value !== null) {
+		for (const key of Object.getOwnPropertyNames(value)) {
+			if (FORBIDDEN_KEYS.has(key)) {
+				throw new Error(`Tiltott JSON kulcs észlelve: "${key}".`);
+			}
+			assertNoForbiddenKeys((value as Record<string, unknown>)[key], depth + 1);
+		}
+	}
+}
+
+export function validateHexColor(color: unknown): string {
+	if (typeof color !== "string" || !HEX_COLOR_RE.test(color)) {
+		throw new Error("Érvénytelen hex színkód (elvárt formátum: #rrggbb).");
+	}
+	return color.toLowerCase();
+}
+
+export function validateCourseName(name: unknown): string {
+	if (typeof name !== "string") throw new Error("A tantárgy neve szöveg kell legyen.");
+	const trimmed = name.trim();
+	if (trimmed.length < 1 || trimmed.length > MAX_COURSE_NAME_LEN) {
+		throw new Error(`A tantárgy neve 1 és ${MAX_COURSE_NAME_LEN} karakter között legyen.`);
+	}
+	return trimmed;
+}
+
+export function validateBufferDays(value: unknown): number {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_BUFFER_DAYS) {
+		throw new Error(`Az ismétlési puffer napok száma 0 és ${MAX_BUFFER_DAYS} közötti egész szám legyen.`);
+	}
+	return value;
+}
+
+export function validateDailyTarget(value: unknown): number {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_DAILY_TARGET) {
+		throw new Error(`A napi tételcél 1 és ${MAX_DAILY_TARGET} közötti egész szám legyen.`);
+	}
+	return value;
+}
+
+export function validateTopicTitle(title: unknown): string {
+	if (typeof title !== "string") throw new Error("A tétel címe szöveg kell legyen.");
+	const trimmed = title.trim();
+	if (trimmed.length < 1 || trimmed.length > MAX_TOPIC_TITLE_LEN) {
+		throw new Error(`A tétel címe 1 és ${MAX_TOPIC_TITLE_LEN} karakter között legyen.`);
+	}
+	return trimmed;
+}
+
+export function validateTopicStatus(status: unknown): TopicStatus {
+	if (typeof status !== "string" || !(TOPIC_STATUSES as readonly string[]).includes(status)) {
+		throw new Error("Érvénytelen tétel státusz.");
+	}
+	return status as TopicStatus;
+}
+
+export function validateConfidence(confidence: unknown): ConfidenceLevel {
+	if (typeof confidence !== "number" || !(CONFIDENCE_LEVELS as readonly number[]).includes(confidence)) {
+		throw new Error("A magabiztosság 1 és 5 közötti egész szám legyen.");
+	}
+	return confidence as ConfidenceLevel;
+}
+
+export function validateTopicNotes(notes: unknown): string {
+	if (typeof notes !== "string") throw new Error("A jegyzet szöveg kell legyen.");
+	if (notes.length > MAX_TOPIC_NOTES_LEN) {
+		throw new Error(`A jegyzet legfeljebb ${MAX_TOPIC_NOTES_LEN} karakter lehet.`);
+	}
+	return notes;
+}
+
+export function validateIdArray(value: unknown, fieldName: string): string[] {
+	if (!Array.isArray(value)) throw new Error(`A(z) ${fieldName} mező tömb kell legyen.`);
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const item of value) {
+		if (typeof item !== "string" || !item.trim() || item.length > 200) {
+			throw new Error(`Érvénytelen azonosító a(z) ${fieldName} listában.`);
+		}
+		const trimmed = item.trim();
+		if (!seen.has(trimmed)) {
+			seen.add(trimmed);
+			out.push(trimmed);
+		}
+	}
+	return out;
+}
+
+function validateNonEmptyId(value: unknown, label: string): string {
+	if (typeof value !== "string" || !value.trim() || value.length > 128) {
+		throw new Error(`Érvénytelen ${label} azonosító.`);
+	}
+	return value.trim();
+}
+
+function validateIsoTimestamp(value: unknown, label: string): string {
+	if (typeof value !== "string" || !value.trim() || value.length > 64) {
+		throw new Error(`Érvénytelen ${label} időbélyeg.`);
+	}
+	return value;
+}
+
+export function validateCourseRecord(raw: unknown): Course {
+	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
+	const id = validateNonEmptyId(raw.id, "tantárgy");
+	const name = validateCourseName(raw.name);
+	const color = validateHexColor(raw.color);
+	if (!isValidCalendarDate(raw.examDate)) {
+		throw new Error("Érvénytelen examDate dátum (valós YYYY-MM-DD szükséges).");
+	}
+	const bufferDays = validateBufferDays(raw.bufferDays);
+	const dailyTarget = validateDailyTarget(raw.dailyTarget);
+	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
+	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
+	return { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+}
+
+export function validateTopicRecord(raw: unknown): Topic {
+	if (!isPlainObject(raw)) throw new Error("A tétel rekord objektum kell legyen.");
+	const id = validateNonEmptyId(raw.id, "tétel");
+	const courseId = validateNonEmptyId(raw.courseId, "courseId");
+	if (typeof raw.order !== "number" || !Number.isInteger(raw.order) || raw.order < 0) {
+		throw new Error("A tétel sorrendje nemnegatív egész szám legyen.");
+	}
+	const title = validateTopicTitle(raw.title);
+	const status = validateTopicStatus(raw.status);
+	const confidence = validateConfidence(raw.confidence);
+	const notes = validateTopicNotes(raw.notes);
+	let lastReviewedAt: string | null;
+	if (raw.lastReviewedAt === null) {
+		lastReviewedAt = null;
+	} else if (isValidCalendarDate(raw.lastReviewedAt)) {
+		lastReviewedAt = raw.lastReviewedAt;
+	} else {
+		throw new Error("Érvénytelen lastReviewedAt dátum (null vagy valós YYYY-MM-DD szükséges).");
+	}
+	const linkedSessionIds = validateIdArray(raw.linkedSessionIds, "linkedSessionIds");
+	const linkedNodeIds = validateIdArray(raw.linkedNodeIds, "linkedNodeIds");
+	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
+	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
+	return {
+		id,
+		courseId,
+		order: raw.order,
+		title,
+		status,
+		confidence,
+		notes,
+		lastReviewedAt,
+		linkedSessionIds,
+		linkedNodeIds,
+		createdAt,
+		updatedAt,
+	};
+}
+
+export function validateCoursesAndTopics(
+	rawCourses: unknown,
+	rawTopics: unknown,
+): { courses: Course[]; topics: Topic[] } {
+	if (!Array.isArray(rawCourses)) throw new Error("A courses mező tömb kell legyen.");
+	if (!Array.isArray(rawTopics)) throw new Error("A topics mező tömb kell legyen.");
+	if (rawCourses.length > MAX_COURSES) {
+		throw new Error(`Túl sok tantárgy: legfeljebb ${MAX_COURSES} engedélyezett.`);
+	}
+	if (rawTopics.length > MAX_TOPICS) {
+		throw new Error(`Túl sok tétel: legfeljebb ${MAX_TOPICS} engedélyezett.`);
+	}
+
+	const courseIds = new Set<string>();
+	const courses: Course[] = [];
+	for (const item of rawCourses) {
+		const course = validateCourseRecord(item);
+		if (courseIds.has(course.id)) {
+			throw new Error(`Duplikált tantárgy azonosító: "${course.id}".`);
+		}
+		courseIds.add(course.id);
+		courses.push(course);
+	}
+
+	const topicIds = new Set<string>();
+	const topics: Topic[] = [];
+	for (const item of rawTopics) {
+		const topic = validateTopicRecord(item);
+		if (topicIds.has(topic.id)) {
+			throw new Error(`Duplikált tétel azonosító: "${topic.id}".`);
+		}
+		if (!courseIds.has(topic.courseId)) {
+			throw new Error(`Árva tétel courseId hivatkozás: "${topic.courseId}" (tétel: "${topic.id}").`);
+		}
+		topicIds.add(topic.id);
+		topics.push(topic);
+	}
+
+	return { courses, topics };
+}
+
+export function validateStateRecords(raw: unknown): ExamPlannerState {
+	if (!isPlainObject(raw)) throw new Error("Az állapotfájl gyökere objektum kell legyen.");
+	if (raw.version !== 1) throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
+	if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) {
+		throw new Error("Érvénytelen revision számláló.");
+	}
+	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics);
+	return {
+		version: 1,
+		revision: raw.revision,
+		courses,
+		topics,
+	};
+}
+
+export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload {
+	if (typeof rawJson !== "string") {
+		throw new Error("A backup bemenet JSON szöveg kell legyen.");
+	}
+	if (Buffer.byteLength(rawJson, "utf8") > MAX_BACKUP_BYTES) {
+		throw new Error("A backup fájl meghaladja a 2 MiB méretkorlátot.");
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawJson);
+	} catch {
+		throw new Error("A backup nem érvényes JSON formátumú.");
+	}
+	assertNoForbiddenKeys(parsed);
+	if (!isPlainObject(parsed)) {
+		throw new Error("A backup gyökere egyszerű JSON objektum kell legyen.");
+	}
+	if (parsed.format !== BACKUP_FORMAT) {
+		throw new Error(`Ismeretlen backup formátum (elvárt: "${BACKUP_FORMAT}").`);
+	}
+	if (parsed.version !== 1) {
+		throw new Error(`Nem támogatott backup verzió: ${String(parsed.version)}.`);
+	}
+	const exportedAt = validateIsoTimestamp(parsed.exportedAt, "exportedAt");
+	const { courses, topics } = validateCoursesAndTopics(parsed.courses, parsed.topics);
+	return {
+		format: BACKUP_FORMAT,
+		version: 1,
+		exportedAt,
+		courses,
+		topics,
+	};
+}
+
+export function createEmptyState(): ExamPlannerState {
+	return {
+		version: 1,
+		revision: 0,
+		courses: [],
+		topics: [],
+	};
+}
+
+function assertNotSymlinkDirectory(dirPath: string): void {
+	const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+	if (!stat) return;
+	if (stat.isSymbolicLink() || !stat.isDirectory()) {
+		throw new Error(`Symlink vagy nem-könyvtár adatkönyvtár elutasítva: ${dirPath}`);
+	}
+}
+
+function assertSafeChildFile(rootDir: string, filePath: string): void {
+	const resolvedRoot = path.resolve(rootDir);
+	const resolvedFile = path.resolve(filePath);
+	const rel = path.relative(resolvedRoot, resolvedFile);
+	if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+		throw new Error(`Könyvtáron kívüli fájlelérés elutasítva: ${filePath}`);
+	}
+	assertNotSymlinkDirectory(resolvedRoot);
+	const stat = fs.lstatSync(resolvedFile, { throwIfNoEntry: false });
+	if (!stat) return;
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		throw new Error(`Symlink vagy nem-fájl állapotútvonal elutasítva: ${filePath}`);
+	}
+}
+
+export interface StoreLoadResult {
+	state: ExamPlannerState;
+	recoveryWarning: RecoveryWarning | null;
+}
+
+function writeFileAtomicSync(dataDirectory: string, targetPath: string, serialized: string): void {
+	assertSafeChildFile(dataDirectory, targetPath);
+	const tmpPath = path.join(dataDirectory, `.exam-planner.${randomUUID()}.tmp`);
+	assertSafeChildFile(dataDirectory, tmpPath);
+
+	let fd: number | null = null;
+	let renamed = false;
+	try {
+		fd = fs.openSync(tmpPath, "wx", 0o600);
+		fs.writeFileSync(fd, serialized, "utf8");
+		fs.fsyncSync(fd);
+		fs.closeSync(fd);
+		fd = null;
+		renameWithRetrySync(tmpPath, targetPath);
+		renamed = true;
+	} finally {
+		if (fd !== null) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// best-effort close
+			}
+		}
+		if (!renamed) {
+			try {
+				fs.unlinkSync(tmpPath);
+			} catch {
+				// best-effort cleanup
+			}
+		}
+	}
+}
+
+export class ExamPlannerStore {
+	readonly dataDirectory: string;
+	readonly statePath: string;
+	readonly backupPath: string;
+
+	constructor(dataDirectory: string) {
+		this.dataDirectory = path.resolve(dataDirectory);
+		this.statePath = path.join(this.dataDirectory, STATE_FILENAME);
+		this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
+	}
+
+	load(): StoreLoadResult {
+		assertNotSymlinkDirectory(this.dataDirectory);
+		assertSafeChildFile(this.dataDirectory, this.statePath);
+
+		const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+		if (!stat) {
+			return { state: createEmptyState(), recoveryWarning: null };
+		}
+
+		const rawText = fs.readFileSync(this.statePath, "utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawText);
+		} catch (error) {
+			return this.recoverCorruptFile(
+				error instanceof Error ? `Hibás JSON: ${error.message}` : "Hibás JSON szintaxis.",
+			);
+		}
+
+		// KÜLÖN ÁG: version > 1 esetén fail-closed throw, 0 írás és 0 átnevezés!
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const rawVersion = (parsed as Record<string, unknown>).version;
+			if (typeof rawVersion === "number" && rawVersion > 1) {
+				throw new Error(
+					`Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1). Frissítsd a plugint; az adatfájl érintetlen maradt.`,
+				);
+			}
+		}
+
+		try {
+			assertNoForbiddenKeys(parsed);
+			const state = validateStateRecords(parsed);
+			return { state, recoveryWarning: null };
+		} catch (error) {
+			return this.recoverCorruptFile(
+				error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
+			);
+		}
+	}
+
+	private tryLoadLastKnownGoodBackup(): ExamPlannerState | null {
+		assertSafeChildFile(this.dataDirectory, this.backupPath);
+		const bakStat = fs.lstatSync(this.backupPath, { throwIfNoEntry: false });
+		if (!bakStat) return null;
+
+		const rawBak = fs.readFileSync(this.backupPath, "utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawBak);
+		} catch {
+			return null;
+		}
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const rawVersion = (parsed as Record<string, unknown>).version;
+			if (typeof rawVersion === "number" && rawVersion > 1) {
+				throw new Error(
+					`A biztonsági .bak fájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+				);
+			}
+		}
+		try {
+			assertNoForbiddenKeys(parsed);
+			return validateStateRecords(parsed);
+		} catch {
+			return null;
+		}
+	}
+
+	private recoverCorruptFile(reason: string): StoreLoadResult {
+		const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+		const shortId = randomUUID().slice(0, 8);
+		const backupName = `exam-planner.corrupt-${timestamp}-${shortId}.json`;
+		const corruptPath = path.join(this.dataDirectory, backupName);
+
+		assertSafeChildFile(this.dataDirectory, this.statePath);
+		assertSafeChildFile(this.dataDirectory, corruptPath);
+
+		renameWithRetrySync(this.statePath, corruptPath);
+
+		const restoredFromBak = this.tryLoadLastKnownGoodBackup();
+		if (restoredFromBak) {
+			this.save(restoredFromBak);
+			return {
+				state: restoredFromBak,
+				recoveryWarning: {
+					corruptBackupFile: backupName,
+					reason: `${reason} (Visszaállítva a biztonsági .bak másolatból.)`,
+					recoveredAt: new Date().toISOString(),
+				},
+			};
+		}
+
+		const fresh = createEmptyState();
+		this.save(fresh);
+		return {
+			state: fresh,
+			recoveryWarning: {
+				corruptBackupFile: backupName,
+				reason,
+				recoveredAt: new Date().toISOString(),
+			},
+		};
+	}
+
+	save(state: ExamPlannerState): void {
+		const validated = validateStateRecords(state);
+		assertNotSymlinkDirectory(this.dataDirectory);
+		fs.mkdirSync(this.dataDirectory, { recursive: true });
+		assertNotSymlinkDirectory(this.dataDirectory);
+		assertSafeChildFile(this.dataDirectory, this.statePath);
+		assertSafeChildFile(this.dataDirectory, this.backupPath);
+
+		const serialized = JSON.stringify(validated, null, "\t") + "\n";
+
+		// 1. Ha van meglévő érvényes főfájl, mentsük előbb .bak-ba a csere alatti biztonságért
+		const existingStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+		if (existingStat) {
+			try {
+				const prevRaw = fs.readFileSync(this.statePath, "utf8");
+				const prevParsed = JSON.parse(prevRaw);
+				assertNoForbiddenKeys(prevParsed);
+				validateStateRecords(prevParsed);
+				writeFileAtomicSync(this.dataDirectory, this.backupPath, prevRaw);
+			} catch {
+				// Ha az előző főfájl sérült volt, ne írjuk felül vele a jó .bak-ot
+			}
+		}
+
+		// 2. Atomi csere a főfájlra
+		writeFileAtomicSync(this.dataDirectory, this.statePath, serialized);
+
+		// 3. Sikeres mentés után a .bak is tartsa a legfrissebb last-known-good állapotot
+		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
+	}
+}

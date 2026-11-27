@@ -1,0 +1,147 @@
+import type { PluginFrontendContext } from "learnharness-plugin-api";
+import type { PaceStatus, TopicStatus } from "./types.ts";
+
+export const STATIC_CALENDAR_SVG =
+	'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/></svg>';
+
+export const STATIC_PLUS_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+
+export const STATIC_COPY_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+export const STATIC_MORE_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>';
+
+export const STATIC_LIST_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
+
+export const STATIC_EXPORT_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+export const STATIC_IMPORT_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>';
+
+export const TOPIC_STATUS_META: Record<TopicStatus, { label: string; color: string }> = {
+	not_started: { label: "Nincs elkezdve", color: "var(--muted-foreground)" },
+	in_progress: { label: "Folyamatban", color: "#3b82f6" },
+	needs_review: { label: "Ismétlendő", color: "var(--lh-warning)" },
+	understood: { label: "Értem", color: "var(--lh-success)" },
+};
+
+export const PACE_STATUS_META: Record<PaceStatus, { label: string; color: string }> = {
+	empty: { label: "Üres", color: "var(--muted-foreground)" },
+	done: { label: "Kész", color: "var(--lh-success)" },
+	expired: { label: "Lejárt", color: "var(--muted-foreground)" },
+	urgent: { label: "Sürgős", color: "var(--lh-error)" },
+	behind: { label: "Lemaradásban", color: "var(--lh-warning)" },
+	on_track: { label: "Ütemterv szerint", color: "var(--lh-success)" },
+};
+
+export function formatDaysUntilExam(days: number): string {
+	if (days === 0) return "Ma van a vizsga!";
+	if (days === 1) return "Holnap";
+	if (days > 1) return `${days} nap múlva`;
+	if (days === -1) return "Tegnap lejárt";
+	return `${Math.abs(days)} napja lejárt`;
+}
+
+export interface ElementOptions {
+	className?: string;
+	text?: string;
+	title?: string;
+	attrs?: Record<string, string>;
+}
+
+export function createEl<K extends keyof HTMLElementTagNameMap>(
+	tag: K,
+	options: ElementOptions = {},
+	...children: Array<Node | string | null | undefined>
+): HTMLElementTagNameMap[K] {
+	const node = document.createElement(tag);
+	if (options.className) node.className = options.className;
+	if (options.text !== undefined) node.textContent = options.text;
+	if (options.title !== undefined) node.title = options.title;
+	if (options.attrs) {
+		for (const [key, value] of Object.entries(options.attrs)) {
+			node.setAttribute(key, value);
+		}
+	}
+	for (const child of children) {
+		if (child === null || child === undefined) continue;
+		if (typeof child === "string") {
+			node.appendChild(document.createTextNode(child));
+		} else {
+			node.appendChild(child);
+		}
+	}
+	return node;
+}
+
+export function formatErrorMessage(error: unknown): string {
+	if (error instanceof Error && error.message) return error.message;
+	if (typeof error === "string" && error.trim()) return error;
+	return "Váratlan hiba történt.";
+}
+
+export async function copyTextWithDialogFallback(
+	ctx: PluginFrontendContext,
+	title: string,
+	text: string,
+	signal: AbortSignal,
+): Promise<"copied" | "dialog"> {
+	try {
+		if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+			await navigator.clipboard.writeText(text);
+			return "copied";
+		}
+	} catch {
+		// Fallback dialog below
+	}
+
+	if (signal.aborted) return "dialog";
+
+	const handle = ctx.ui.openDialog(
+		{
+			title,
+			content: (container, dialogSignal) => {
+				const root = createEl("div", { className: "ep-dialog" });
+				root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+				root.appendChild(
+					createEl("p", {
+						className: "ep-muted",
+						text: "A vágólap nem érhető el közvetlenül. Jelöld ki és másold ki az alábbi szöveget (Ctrl+C):",
+					}),
+				);
+				const textarea = createEl("textarea", {
+					className: "ep-textarea ep-mono",
+					attrs: { readonly: "true", rows: "10" },
+				});
+				textarea.value = text;
+				root.appendChild(textarea);
+
+				const footer = createEl("div", { className: "ep-dialog-footer" });
+				const closeHost = createEl("span");
+				footer.appendChild(closeHost);
+				root.appendChild(footer);
+				container.appendChild(root);
+
+				ctx.ui.mountButton(
+					closeHost,
+					{
+						label: "Bezárás",
+						variant: "secondary",
+						onClick: () => handle.dispose(),
+					},
+					{ signal: dialogSignal },
+				);
+
+				textarea.focus();
+				textarea.select();
+			},
+		},
+		{ signal },
+	);
+
+	return "dialog";
+}

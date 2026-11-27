@@ -1,0 +1,284 @@
+import {
+	MAX_TOPIC_TITLE_LEN,
+	type Course,
+	type CourseMetrics,
+	type PaceStatus,
+	type TodayFocusItem,
+	type Topic,
+	type TopicStatus,
+} from "./types.ts";
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MS_PER_DAY = 86_400_000;
+
+export interface ParsedCalendarDate {
+	year: number;
+	month: number;
+	day: number;
+	utcMs: number;
+}
+
+export function parseCalendarDate(iso: unknown): ParsedCalendarDate | null {
+	if (typeof iso !== "string") return null;
+	const match = ISO_DATE_RE.exec(iso);
+	if (!match) return null;
+	const year = Number(match[1]);
+	const month = Number(match[2]);
+	const day = Number(match[3]);
+	if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+	if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+	const utcMs = Date.UTC(year, month - 1, day);
+	const roundTrip = new Date(utcMs);
+	if (
+		roundTrip.getUTCFullYear() !== year ||
+		roundTrip.getUTCMonth() !== month - 1 ||
+		roundTrip.getUTCDate() !== day
+	) {
+		return null;
+	}
+	return { year, month, day, utcMs };
+}
+
+export function isValidCalendarDate(iso: unknown): iso is string {
+	return parseCalendarDate(iso) !== null;
+}
+
+export function diffCalendarDays(fromIso: string, toIso: string): number {
+	const from = parseCalendarDate(fromIso);
+	const to = parseCalendarDate(toIso);
+	if (!from || !to) {
+		throw new Error(`Érvénytelen naptári dátum: "${fromIso}" -> "${toIso}"`);
+	}
+	return Math.round((to.utcMs - from.utcMs) / MS_PER_DAY);
+}
+
+/** Lokális naptári YYYY-MM-DD (SOHA nem használ toISOString()-et!). */
+export function localTodayIso(now: Date = new Date()): string {
+	const year = String(now.getFullYear()).padStart(4, "0");
+	const month = String(now.getMonth() + 1).padStart(2, "0");
+	const day = String(now.getDate()).padStart(2, "0");
+	return `${year}-${month}-${day}`;
+}
+
+/** Kliens todayIso validálása: hiányzó esetén localTodayIso() fallback, hibás esetén tiszta hiba. */
+export function resolveTodayIso(clientTodayIso: unknown, now: Date = new Date()): string {
+	if (clientTodayIso === undefined || clientTodayIso === null || clientTodayIso === "") {
+		return localTodayIso(now);
+	}
+	if (!isValidCalendarDate(clientTodayIso)) {
+		throw new Error("Érvénytelen todayIso dátumformátum (valós YYYY-MM-DD szükséges).");
+	}
+	return clientTodayIso;
+}
+
+export function calculateCourseMetrics(
+	course: Course,
+	courseTopics: readonly Topic[],
+	todayIso: string,
+): CourseMetrics {
+	const daysUntilExam = diffCalendarDays(todayIso, course.examDate);
+	const totalTopics = courseTopics.length;
+
+	let understoodTopics = 0;
+	let inProgressTopics = 0;
+	let needsReviewTopics = 0;
+	let notStartedTopics = 0;
+	let confidenceSum = 0;
+
+	for (const topic of courseTopics) {
+		confidenceSum += topic.confidence;
+		switch (topic.status) {
+			case "understood":
+				understoodTopics += 1;
+				break;
+			case "in_progress":
+				inProgressTopics += 1;
+				break;
+			case "needs_review":
+				needsReviewTopics += 1;
+				break;
+			case "not_started":
+				notStartedTopics += 1;
+				break;
+		}
+	}
+
+	const remainingTopics = totalTopics - understoodTopics;
+	const progressPct = totalTopics === 0 ? 0 : Math.round((understoodTopics / totalTopics) * 100);
+	const averageConfidence = totalTopics === 0 ? 0 : Math.round((confidenceSum / totalTopics) * 10) / 10;
+
+	let paceStatus: PaceStatus;
+	let dailyQuota: number;
+	let inBufferWindow: boolean;
+	let effectiveStudyDays: number;
+
+	if (totalTopics === 0) {
+		paceStatus = "empty";
+		dailyQuota = 0;
+		inBufferWindow = false;
+		effectiveStudyDays = Math.max(0, daysUntilExam - course.bufferDays);
+	} else if (remainingTopics === 0) {
+		paceStatus = "done";
+		dailyQuota = 0;
+		inBufferWindow = false;
+		effectiveStudyDays = Math.max(0, daysUntilExam - course.bufferDays);
+	} else if (daysUntilExam < 0) {
+		paceStatus = "expired";
+		effectiveStudyDays = 0;
+		dailyQuota = remainingTopics;
+		inBufferWindow = false;
+	} else if (daysUntilExam === 0) {
+		paceStatus = "urgent";
+		effectiveStudyDays = 0;
+		dailyQuota = remainingTopics;
+		inBufferWindow = true;
+	} else {
+		const studyRaw = daysUntilExam - course.bufferDays;
+		inBufferWindow = studyRaw <= 0;
+		effectiveStudyDays = studyRaw > 0 ? studyRaw : daysUntilExam;
+		dailyQuota = Math.ceil(remainingTopics / effectiveStudyDays);
+		if (inBufferWindow || dailyQuota > course.dailyTarget * 1.5) {
+			paceStatus = "urgent";
+		} else if (dailyQuota > course.dailyTarget) {
+			paceStatus = "behind";
+		} else {
+			paceStatus = "on_track";
+		}
+	}
+
+	return {
+		courseId: course.id,
+		totalTopics,
+		understoodTopics,
+		inProgressTopics,
+		needsReviewTopics,
+		notStartedTopics,
+		remainingTopics,
+		progressPct,
+		daysUntilExam,
+		effectiveStudyDays,
+		dailyQuota,
+		inBufferWindow,
+		paceStatus,
+		averageConfidence,
+	};
+}
+
+const PACE_PRIORITY: Record<PaceStatus, number> = {
+	urgent: 0,
+	behind: 1,
+	on_track: 2,
+	expired: 3,
+	done: 4,
+	empty: 5,
+};
+
+const TOPIC_PRIORITY: Record<TopicStatus, number> = {
+	needs_review: 0,
+	in_progress: 1,
+	not_started: 2,
+	understood: 3,
+};
+
+export function buildTodayFocus(
+	courses: readonly Course[],
+	topics: readonly Topic[],
+	metricsByCourse: Record<string, CourseMetrics>,
+): TodayFocusItem[] {
+	const topicsByCourse = new Map<string, Topic[]>();
+	for (const topic of topics) {
+		let list = topicsByCourse.get(topic.courseId);
+		if (!list) {
+			list = [];
+			topicsByCourse.set(topic.courseId, list);
+		}
+		list.push(topic);
+	}
+
+	const activeCourses = courses
+		.map((course) => ({ course, metrics: metricsByCourse[course.id] }))
+		.filter(
+			(entry): entry is { course: Course; metrics: CourseMetrics } =>
+				entry.metrics !== undefined && entry.metrics.remainingTopics > 0 && entry.metrics.daysUntilExam >= 0,
+		)
+		.sort((a, b) => {
+			const paceDiff = PACE_PRIORITY[a.metrics.paceStatus] - PACE_PRIORITY[b.metrics.paceStatus];
+			if (paceDiff !== 0) return paceDiff;
+			const daysDiff = a.metrics.daysUntilExam - b.metrics.daysUntilExam;
+			if (daysDiff !== 0) return daysDiff;
+			return a.course.name.localeCompare(b.course.name, "hu");
+		});
+
+	const focus: TodayFocusItem[] = [];
+	for (const { course, metrics } of activeCourses) {
+		const remaining = (topicsByCourse.get(course.id) ?? [])
+			.filter((t) => t.status !== "understood")
+			.sort((a, b) => {
+				const statusDiff = TOPIC_PRIORITY[a.status] - TOPIC_PRIORITY[b.status];
+				if (statusDiff !== 0) return statusDiff;
+				if (a.status === "needs_review" || a.status === "in_progress") {
+					const confDiff = a.confidence - b.confidence;
+					if (confDiff !== 0) return confDiff;
+				}
+				return a.order - b.order;
+			});
+
+		const quota = Math.max(0, metrics.dailyQuota);
+		for (const topic of remaining.slice(0, quota)) {
+			focus.push({
+				courseId: course.id,
+				courseName: course.name,
+				courseColor: course.color,
+				examDate: course.examDate,
+				daysUntilExam: metrics.daysUntilExam,
+				paceStatus: metrics.paceStatus,
+				topic,
+			});
+		}
+	}
+	return focus;
+}
+
+export function parseBulkTopicLines(text: string): string[] {
+	if (typeof text !== "string") {
+		throw new Error("A tételsor szöveges bemenetet vár.");
+	}
+	const result: string[] = [];
+	for (const rawLine of text.split(/\r?\n/)) {
+		const cleaned = rawLine.trim().replace(/^[-•*]\s+/, "").trim();
+		if (!cleaned) continue;
+		if (cleaned.length > MAX_TOPIC_TITLE_LEN) {
+			throw new Error(`Egy tétel címe túl hosszú (max. ${MAX_TOPIC_TITLE_LEN} karakter): "${cleaned.slice(0, 40)}..."`);
+		}
+		result.push(cleaned);
+	}
+	return result;
+}
+
+const STATUS_LABEL_HU: Record<TopicStatus, string> = {
+	not_started: "Nincs elkezdve",
+	in_progress: "Folyamatban",
+	understood: "Értem",
+	needs_review: "Ismétlendő",
+};
+
+export function buildStudyPrompt(course: Course, topic: Topic, metrics: CourseMetrics | undefined): string {
+	const lines: string[] = [
+		`Vizsgafelkészülés — ${course.name}`,
+		`Tétel: ${topic.title}`,
+		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
+		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
+	];
+	if (topic.notes.trim()) {
+		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
+	}
+	lines.push(
+		"",
+		"Kérlek, segíts ezt a vizsgatételt mélyen, összefüggéseiben megérteni:",
+		"1. Először röviden mérd fel, mit tudok belőle aktív visszahívással.",
+		"2. Magyarázd el az alapvető fogalmakat, összefüggéseket és mechanizmusokat lépésről lépésre.",
+		"3. Emeld ki a tipikus vizsgabuktatókat és kérdezz vissza rövid ellenőrző kérdésekkel.",
+	);
+	return lines.join("\n");
+}
