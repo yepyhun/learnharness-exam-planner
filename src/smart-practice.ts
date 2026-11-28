@@ -1,0 +1,871 @@
+import type { ChatListItem, ChatRecord, GraphNode } from "learnharness-plugin-api";
+import {
+	ExternalSyncReader,
+	isMistakeActive,
+	matchMistrackerEntries,
+	mistakeCauseWeight,
+	type LastCleanPracticeInfo,
+	type MatchableTarget,
+	type ParsedMistrackerEntry,
+	type RawSyncedLearningPath,
+} from "./external-sync.ts";
+import {
+	projectTopicReadiness,
+	replayFsrs,
+	selectHeroPracticeRows,
+	studyDay,
+} from "./fsrs-practice.ts";
+import { buildSessionTitle, diffCalendarDays } from "./planner.ts";
+import {
+	PracticeDigestCache,
+	aggregateDailyRatings,
+	getOpenRetestDigests,
+	type PracticeProblemDigest,
+} from "./practice-extractor.ts";
+import { resolvePracticeSettings } from "./store.ts";
+import {
+	COURSE_COLOR_PALETTE,
+	DEFAULT_BUFFER_DAYS,
+	DEFAULT_DAILY_TARGET,
+	MAX_GRAPH_CONTEXT_PICKS,
+	type Course,
+	type CourseMetrics,
+	type ExamPlannerState,
+	type GraphContextPick,
+	type NewMaterialRow,
+	type PathOverlayConfig,
+	type PracticeFsrsSettings,
+	type PracticeTarget,
+	type PracticeTopicProjection,
+	type PrepareSmartPracticeLaunchResult,
+	type SmartDashboardSnapshot,
+	type SmartPracticeRow,
+	type SyncedLearningPath,
+	type SyncedLearningPathError,
+	type SyncedLearningPathNode,
+	type TodaySummaryLine,
+	type Topic,
+	type UnboundMistakeSummary,
+} from "./types.ts";
+
+export function targetKeyOf(target: PracticeTarget): string {
+	return target.kind === "topic" ? `topic:${target.topicId}` : `lp:${target.pathId}:${target.nodeId}`;
+}
+
+export function resolvePathOverlayConfig(
+	state: ExamPlannerState,
+	pathId: string,
+	index: number,
+): PathOverlayConfig {
+	const existing = state.pathConfigs?.[pathId];
+	return {
+		examDate: existing?.examDate ?? null,
+		bufferDays: existing?.bufferDays ?? DEFAULT_BUFFER_DAYS,
+		dailyTarget: existing?.dailyTarget ?? DEFAULT_DAILY_TARGET,
+		hidden: existing?.hidden ?? false,
+		color: existing?.color ?? COURSE_COLOR_PALETTE[index % COURSE_COLOR_PALETTE.length]!,
+	};
+}
+
+function safeStudyDayFromIso(iso: string | null | undefined, dayStartHour: number): string | null {
+	if (!iso || typeof iso !== "string") return null;
+	const ms = Date.parse(iso);
+	if (Number.isNaN(ms) || !Number.isFinite(ms)) return null;
+	return studyDay(ms, dayStartHour);
+}
+
+function formatTooltip(proj: PracticeTopicProjection): string {
+	if (proj.reps === 0) {
+		return proj.lifecycle === "unpracticed"
+			? "Első gyakorlás (még nincs FSRS előzmény)"
+			: "Még el nem kezdett téma";
+	}
+	const parts: string[] = [
+		`S=${proj.stability.toFixed(1)}n`,
+		`D=${proj.difficulty.toFixed(1)}`,
+	];
+	if (proj.rToday !== null) parts.push(`R(ma)=${Math.round(proj.rToday * 100)}%`);
+	if (proj.rExamSkip !== null) parts.push(`R(vizsga)=${Math.round(proj.rExamSkip * 100)}%`);
+	if (proj.deltaRExam > 0) parts.push(`ΔR=+${Math.round(proj.deltaRExam * 100)}%`);
+	if (proj.dueDay) parts.push(`esedékes=${proj.dueDay}`);
+	return parts.join(" · ");
+}
+
+function buildSummaryLine(
+	nearestExamDays: number | null,
+	nearestExamName: string | null,
+	duePracticeCount: number,
+	secureCount: number,
+	totalTrackableCount: number,
+): TodaySummaryLine {
+	const practicePart =
+		duePracticeCount > 0 ? `${duePracticeCount} gyakorlás mára` : "Mára nincs esedékes gyakorlás";
+	const securePart = `${secureCount}/${totalTrackableCount} biztos`;
+
+	let text: string;
+	if (nearestExamDays !== null && nearestExamName) {
+		const examPart =
+			nearestExamDays === 0
+				? `Ma van a vizsga (${nearestExamName})`
+				: nearestExamDays === 1
+					? `1 nap a vizsgáig (${nearestExamName})`
+					: `${nearestExamDays} nap a vizsgáig (${nearestExamName})`;
+		text = `${examPart} · ${practicePart} · ${securePart}`;
+	} else {
+		text = `${practicePart} · ${securePart}`;
+	}
+
+	return {
+		nearestExamDays,
+		nearestExamName,
+		duePracticeCount,
+		secureCount,
+		totalTrackableCount,
+		text,
+	};
+}
+
+export interface BuildSmartDashboardInput {
+	state: ExamPlannerState;
+	todayIso: string;
+	sessions: readonly ChatListItem[];
+	sessionMap: ReadonlyMap<string, ChatListItem>;
+	metricsByCourse: Record<string, CourseMetrics>;
+	getSession: (id: string) => ChatRecord | null;
+	digestCache: PracticeDigestCache;
+	externalSync: ExternalSyncReader;
+}
+
+interface InternalTopicContext {
+	projection: PracticeTopicProjection;
+	activeMistracker: ParsedMistrackerEntry[];
+	activeNodeErrors: SyncedLearningPathError[];
+	digests: PracticeProblemDigest[];
+	openRetests: PracticeProblemDigest[];
+}
+
+function collectDigestsForSessionIds(
+	sessionIds: readonly string[],
+	digestsByChatId: ReadonlyMap<string, PracticeProblemDigest[]>,
+): PracticeProblemDigest[] {
+	const seen = new Set<string>();
+	const out: PracticeProblemDigest[] = [];
+	for (const sid of sessionIds) {
+		const list = digestsByChatId.get(sid);
+		if (!list) continue;
+		for (const d of list) {
+			const uniq = `${d.chatId}:${d.concludeCallId}`;
+			if (seen.has(uniq)) continue;
+			seen.add(uniq);
+			out.push(d);
+		}
+	}
+	return out.sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function computeTopicDetails(opts: {
+	target: PracticeTarget;
+	title: string;
+	containerId: string;
+	containerName: string;
+	containerColor: string;
+	sourceKind: "manual" | "learning-path";
+	moduleTitle: string | null;
+	examDate: string | null;
+	bufferDays: number;
+	linkedSessionIds: string[];
+	hasTeachActivity: boolean;
+	lastTeachDay: string | null;
+	digests: PracticeProblemDigest[];
+	matchedMistracker: readonly ParsedMistrackerEntry[];
+	activeNodeErrors: readonly SyncedLearningPathError[];
+	todayIso: string;
+	practiceSettings: PracticeFsrsSettings;
+	goal?: string;
+	notes?: string;
+}): InternalTopicContext {
+	const targetKey = targetKeyOf(opts.target);
+	const openRetests = getOpenRetestDigests(opts.digests);
+
+	// 1. Előzetes napi rating-ek a lastCleanPractice meghatározásához (rating >= 3 független Easy vs Good-tól)
+	const prelimDaily = aggregateDailyRatings(opts.digests, false);
+	let lastCleanPractice: LastCleanPracticeInfo | null = null;
+	for (let i = prelimDaily.length - 1; i >= 0; i -= 1) {
+		const day = prelimDaily[i]!;
+		if (day.rating >= 3 && !day.hasOpenRetest) {
+			lastCleanPractice = {
+				studyDay: day.studyDay,
+				chatIds: new Set(day.chatIds),
+			};
+			break;
+		}
+	}
+
+	// 2. Aktív Mistracker hibák + súlyozás
+	const activeMistracker = opts.matchedMistracker.filter((e) =>
+		isMistakeActive(e, lastCleanPractice, opts.practiceSettings.dayStartHour),
+	);
+	let mistakeBoost = 0;
+	let hasSevereMistake = false;
+	for (const entry of activeMistracker) {
+		const w = mistakeCauseWeight(entry.cause);
+		if (w.boost > mistakeBoost) mistakeBoost = w.boost;
+		if (w.isSevere) hasSevereMistake = true;
+	}
+	if (opts.activeNodeErrors.length > 0) {
+		mistakeBoost = Math.max(mistakeBoost, 0.25);
+		hasSevereMistake = true;
+	}
+	const activeMistakeCount = activeMistracker.length + opts.activeNodeErrors.length;
+
+	// 3. Végleges FSRS-6 replay (aktív hibák blokkolják Easy-t!)
+	const finalDaily = aggregateDailyRatings(opts.digests, activeMistakeCount > 0);
+	const schedule = replayFsrs(finalDaily, {
+		retention: opts.practiceSettings.targetRetention,
+		dayStart: opts.practiceSettings.dayStartHour,
+	});
+	const lastPracticeDay = finalDaily.length > 0 ? finalDaily[finalDaily.length - 1]!.studyDay : null;
+
+	// 4. Read-only vizsgatudatos 2. réteg vetület
+	const readiness = projectTopicReadiness({
+		schedule,
+		lastPracticeDay,
+		lastTeachDay: opts.lastTeachDay,
+		hasTeachActivity: opts.hasTeachActivity,
+		todayIso: opts.todayIso,
+		examDate: opts.examDate,
+		bufferDays: opts.bufferDays,
+		targetRetention: opts.practiceSettings.targetRetention,
+		dayStartHour: opts.practiceSettings.dayStartHour,
+		mistakeBoost,
+		hasSevereMistake,
+		activeMistakeCount,
+	});
+
+	const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1]! : null;
+	const projection: PracticeTopicProjection = {
+		targetKey,
+		target: opts.target,
+		title: opts.title,
+		containerId: opts.containerId,
+		containerName: opts.containerName,
+		containerColor: opts.containerColor,
+		sourceKind: opts.sourceKind,
+		moduleTitle: opts.moduleTitle,
+		examDate: opts.examDate,
+		daysUntilExam: readiness.daysUntilExam,
+		bufferDays: opts.bufferDays,
+		inBufferWindow: readiness.inBufferWindow,
+		lifecycle: readiness.lifecycle,
+		badge: readiness.badge,
+		reasonTag: readiness.reasonTag,
+		dueToday: readiness.dueToday,
+		isSecure: readiness.isSecure,
+		priorityScore: readiness.priorityScore,
+		reps: schedule.reps,
+		lapses: schedule.lapses,
+		stability: readiness.stability,
+		difficulty: readiness.difficulty,
+		rToday: readiness.rToday,
+		rExamSkip: readiness.rExamSkip,
+		deltaRExam: readiness.deltaRExam,
+		dueDay: readiness.dueDay,
+		lastPracticeDay,
+		lastTeachDay: opts.lastTeachDay,
+		activeMistakeCount,
+		hasSevereMistake,
+		mistakeBoost,
+		openRetestCount: openRetests.length,
+		lastMissClass: latestDigest?.missClass ?? null,
+		lastVerdictSnippet: latestDigest?.verdictSnippet || null,
+		linkedSessionIds: opts.linkedSessionIds,
+		...(opts.goal ? { goal: opts.goal } : {}),
+		...(opts.notes ? { notes: opts.notes } : {}),
+	};
+
+	return {
+		projection,
+		activeMistracker,
+		activeNodeErrors: [...opts.activeNodeErrors],
+		digests: opts.digests,
+		openRetests,
+	};
+}
+
+function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
+	snapshot: SmartDashboardSnapshot;
+	contextsByKey: Map<string, InternalTopicContext>;
+	rawPaths: RawSyncedLearningPath[];
+} {
+	const practiceSettings = resolvePracticeSettings(input.state);
+	const lpResult = input.externalSync.readLearningPaths();
+	const mtResult = input.externalSync.readMistracker();
+	const courseMap = new Map<string, Course>(input.state.courses.map((c) => [c.id, c]));
+
+	// Releváns chatId-k összegyűjtése O(1) PracticeDigestCache-hez
+	const relevantChatIds = new Set<string>();
+	const matchTargets: MatchableTarget[] = [];
+
+	const manualLinkedByKey = new Map<string, string[]>();
+	for (const topic of input.state.topics) {
+		const course = courseMap.get(topic.courseId);
+		if (!course) continue;
+		const key = targetKeyOf({ kind: "topic", topicId: topic.id });
+		manualLinkedByKey.set(key, topic.linkedSessionIds);
+		for (const sid of topic.linkedSessionIds) relevantChatIds.add(sid);
+		matchTargets.push({
+			targetKey: key,
+			containerName: course.name,
+			title: topic.title,
+			sessionIds: topic.linkedSessionIds,
+		});
+	}
+
+	const pathConfigsById = new Map<string, PathOverlayConfig>();
+	const pathNodeSessionsByKey = new Map<string, string[]>();
+	lpResult.paths.forEach((rawPath, idx) => {
+		const cfg = resolvePathOverlayConfig(input.state, rawPath.id, idx);
+		pathConfigsById.set(rawPath.id, cfg);
+		if (cfg.hidden) return;
+		for (const mod of rawPath.modules) {
+			for (const node of mod.nodes) {
+				const key = targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id });
+				const merged = new Set<string>();
+				for (const cs of node.childSessions) merged.add(cs.chatId);
+				for (const extId of input.state.externalSessionLinks?.[key] ?? []) merged.add(extId);
+				const sessionIds = [...merged];
+				pathNodeSessionsByKey.set(key, sessionIds);
+				for (const sid of sessionIds) relevantChatIds.add(sid);
+				matchTargets.push({
+					targetKey: key,
+					containerName: rawPath.title,
+					title: node.title,
+					sessionIds,
+				});
+			}
+		}
+	});
+
+	// O(1) cache-elt digest kinyerés (SOHA nem olvas Teach chateket!)
+	const digestsByChatId = input.digestCache.getDigestsForRelevantChats(
+		input.sessions,
+		relevantChatIds,
+		input.getSession,
+		practiceSettings.dayStartHour,
+	);
+
+	// 3-szintű Mistracker kötés
+	const matchedMt = matchMistrackerEntries(mtResult.entries, matchTargets);
+
+	const contextsByKey = new Map<string, InternalTopicContext>();
+	const projectionsByKey: Record<string, PracticeTopicProjection> = {};
+	const allProjections: PracticeTopicProjection[] = [];
+
+	// 1. Manuális kurzusok tételei
+	for (const topic of input.state.topics) {
+		const course = courseMap.get(topic.courseId);
+		if (!course) continue;
+		const target: PracticeTarget = { kind: "topic", topicId: topic.id };
+		const key = targetKeyOf(target);
+		const linkedIds = manualLinkedByKey.get(key) ?? [];
+
+		let teachCount = 0;
+		let lastTeachDay: string | null = null;
+		for (const sid of linkedIds) {
+			const sess = input.sessionMap.get(sid);
+			if (!sess || sess.kind === "practice") continue;
+			teachCount += 1;
+			const day =
+				safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??
+				safeStudyDayFromIso(sess.createdAt, practiceSettings.dayStartHour);
+			if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
+		}
+
+		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+		const ctx = computeTopicDetails({
+			target,
+			title: topic.title,
+			containerId: course.id,
+			containerName: course.name,
+			containerColor: course.color,
+			sourceKind: "manual",
+			moduleTitle: null,
+			examDate: course.examDate,
+			bufferDays: course.bufferDays,
+			linkedSessionIds: linkedIds,
+			hasTeachActivity: teachCount > 0,
+			lastTeachDay,
+			digests,
+			matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
+			activeNodeErrors: [],
+			todayIso: input.todayIso,
+			practiceSettings,
+			notes: topic.notes,
+		});
+		contextsByKey.set(key, ctx);
+		projectionsByKey[key] = ctx.projection;
+		allProjections.push(ctx.projection);
+	}
+
+	// 2. Szinkronizált Learning Path-ok (összes path metaadat + nem-rejtett csomópontok vetületei)
+	const syncedPaths: SyncedLearningPath[] = [];
+	const newMaterialCandidates: Array<NewMaterialRow & { urgencyRank: number; orderIdx: number }> = [];
+
+	// Manuális kurzusokból unstarted "Új anyag tanulása" jelöltek
+	for (const course of input.state.courses) {
+		const metrics = input.metricsByCourse[course.id];
+		if (!metrics || metrics.daysUntilExam < 0 || metrics.dailyQuota <= 0) continue;
+		const unstarted = input.state.topics
+			.filter((t) => t.courseId === course.id)
+			.sort((a, b) => a.order - b.order)
+			.filter((t) => {
+				const p = projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })];
+				return p && p.lifecycle === "unstarted";
+			});
+		const take = unstarted.slice(0, Math.min(2, metrics.dailyQuota));
+		take.forEach((topic, idx) => {
+			newMaterialCandidates.push({
+				targetKey: targetKeyOf({ kind: "topic", topicId: topic.id }),
+				target: { kind: "topic", topicId: topic.id },
+				title: topic.title,
+				containerName: course.name,
+				containerColor: course.color,
+				sourceKind: "manual",
+				examDate: course.examDate,
+				daysUntilExam: metrics.daysUntilExam,
+				dailyQuota: metrics.dailyQuota,
+				urgencyRank: metrics.daysUntilExam,
+				orderIdx: idx,
+			});
+		});
+	}
+
+	lpResult.paths.forEach((rawPath, pathIdx) => {
+		const cfg = pathConfigsById.get(rawPath.id) ?? resolvePathOverlayConfig(input.state, rawPath.id, pathIdx);
+		const color = cfg.color ?? COURSE_COLOR_PALETTE[pathIdx % COURSE_COLOR_PALETTE.length]!;
+		const dExam = cfg.examDate ? diffCalendarDays(input.todayIso, cfg.examDate) : null;
+		const futureExamDays = dExam !== null && dExam >= 0 ? dExam : null;
+		const inBufferWindow = futureExamDays !== null && futureExamDays <= cfg.bufferDays;
+		const effectiveStudyDays =
+			futureExamDays !== null ? Math.max(1, futureExamDays - cfg.bufferDays) : null;
+
+		let totalNodes = 0;
+		let secureNodes = 0;
+		let dueNodes = 0;
+		let unstartedNodes = 0;
+		const unstartedPathNodes: SyncedLearningPathNode[] = [];
+
+		for (const mod of rawPath.modules) {
+			for (const node of mod.nodes) {
+				totalNodes += 1;
+				if (cfg.hidden) {
+					if (node.progression === "unstarted" && node.childSessions.length === 0) unstartedNodes += 1;
+					continue;
+				}
+				const target: PracticeTarget = { kind: "path-node", pathId: rawPath.id, nodeId: node.id };
+				const key = targetKeyOf(target);
+				const linkedIds = pathNodeSessionsByKey.get(key) ?? [];
+
+				let teachSessionCount = 0;
+				let lastTeachDay: string | null = null;
+				for (const cs of node.childSessions) {
+					if (cs.kind !== "practice") teachSessionCount += 1;
+				}
+				for (const sid of linkedIds) {
+					const sess = input.sessionMap.get(sid);
+					if (!sess || sess.kind === "practice") continue;
+					teachSessionCount += 1;
+					const day =
+						safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??
+						safeStudyDayFromIso(sess.createdAt, practiceSettings.dayStartHour);
+					if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
+				}
+				const hasTeachActivity =
+					teachSessionCount > 0 || node.progression === "in_progress" || node.progression === "consolidated";
+
+				const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+				const ctx = computeTopicDetails({
+					target,
+					title: node.title,
+					containerId: rawPath.id,
+					containerName: rawPath.title,
+					containerColor: color,
+					sourceKind: "learning-path",
+					moduleTitle: mod.title,
+					examDate: cfg.examDate,
+					bufferDays: cfg.bufferDays,
+					linkedSessionIds: linkedIds,
+					hasTeachActivity,
+					lastTeachDay,
+					digests,
+					matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
+					activeNodeErrors: node.activeErrors,
+					todayIso: input.todayIso,
+					practiceSettings,
+					goal: node.goal,
+				});
+
+				contextsByKey.set(key, ctx);
+				projectionsByKey[key] = ctx.projection;
+				allProjections.push(ctx.projection);
+
+				if (ctx.projection.isSecure) secureNodes += 1;
+				if (ctx.projection.dueToday) dueNodes += 1;
+				if (ctx.projection.lifecycle === "unstarted") {
+					unstartedNodes += 1;
+					unstartedPathNodes.push(node);
+				}
+			}
+		}
+
+		const dailyTeachQuota =
+			unstartedNodes > 0 && effectiveStudyDays !== null
+				? Math.ceil(unstartedNodes / effectiveStudyDays)
+				: 0;
+
+		if (!cfg.hidden && dailyTeachQuota > 0 && futureExamDays !== null) {
+			unstartedPathNodes.slice(0, Math.min(2, dailyTeachQuota)).forEach((node, idx) => {
+				newMaterialCandidates.push({
+					targetKey: targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id }),
+					target: { kind: "path-node", pathId: rawPath.id, nodeId: node.id },
+					title: node.title,
+					containerName: rawPath.title,
+					containerColor: color,
+					sourceKind: "learning-path",
+					examDate: cfg.examDate,
+					daysUntilExam: futureExamDays,
+					dailyQuota: dailyTeachQuota,
+					urgencyRank: futureExamDays,
+					orderIdx: idx,
+				});
+			});
+		}
+
+		syncedPaths.push({
+			id: rawPath.id,
+			title: rawPath.title,
+			goal: rawPath.goal,
+			revision: rawPath.revision,
+			modules: rawPath.modules,
+			config: cfg,
+			totalNodes,
+			secureNodes,
+			dueNodes,
+			unstartedNodes,
+			daysUntilExam: dExam,
+			effectiveStudyDays,
+			dailyTeachQuota,
+			inBufferWindow,
+		});
+	});
+
+	// Hero Practice sorok (1 sor = 1 konkrét téma, max dailyPracticeCap)
+	const triage = selectHeroPracticeRows(allProjections, practiceSettings.dailyPracticeCap);
+	const toRow = (p: PracticeTopicProjection): SmartPracticeRow => ({
+		targetKey: p.targetKey,
+		target: p.target,
+		title: p.title,
+		containerName: p.containerName,
+		containerColor: p.containerColor,
+		sourceKind: p.sourceKind,
+		examDate: p.examDate,
+		daysUntilExam: p.daysUntilExam,
+		badge: p.badge ?? "ok",
+		reasonTag: p.reasonTag,
+		priorityScore: p.priorityScore,
+		activeMistakeCount: p.activeMistakeCount,
+		openRetestCount: p.openRetestCount,
+		tooltip: formatTooltip(p),
+		projection: p,
+	});
+
+	const heroPracticeRows = triage.selected.map(toRow);
+	const tomorrowRows = allProjections
+		.filter((p) => p.badge === "tomorrow")
+		.sort((a, b) => b.priorityScore - a.priorityScore || a.title.localeCompare(b.title, "hu"))
+		.map(toRow);
+
+	const newMaterialRows: NewMaterialRow[] = newMaterialCandidates
+		.sort((a, b) => a.urgencyRank - b.urgencyRank || a.orderIdx - b.orderIdx || a.title.localeCompare(b.title, "hu"))
+		.slice(0, 5)
+		.map(({ urgencyRank: _u, orderIdx: _o, ...row }) => row);
+
+	// Legközelebbi jövőbeli vizsga (manuális kurzusok ÉS vizsgadátumos Learning Path-ok között!)
+	let nearestExamDays: number | null = null;
+	let nearestExamName: string | null = null;
+	for (const course of input.state.courses) {
+		const m = input.metricsByCourse[course.id];
+		if (!m || m.daysUntilExam < 0) continue;
+		if (nearestExamDays === null || m.daysUntilExam < nearestExamDays) {
+			nearestExamDays = m.daysUntilExam;
+			nearestExamName = course.name;
+		}
+	}
+	for (const sp of syncedPaths) {
+		if (sp.config.hidden || sp.daysUntilExam === null || sp.daysUntilExam < 0) continue;
+		if (nearestExamDays === null || sp.daysUntilExam < nearestExamDays) {
+			nearestExamDays = sp.daysUntilExam;
+			nearestExamName = sp.title;
+		}
+	}
+
+	const secureCount = allProjections.filter((p) => p.isSecure).length;
+	const summary = buildSummaryLine(
+		nearestExamDays,
+		nearestExamName,
+		triage.totalDueCount,
+		secureCount,
+		allProjections.length,
+	);
+
+	const unboundMistakes: UnboundMistakeSummary[] = matchedMt.unbound.slice(0, 5).map((e) => ({
+		id: e.id,
+		concept: e.concept || "Ismeretlen fogalom",
+		cause: e.cause || "Hiba",
+		subject: e.subject,
+		createdAt: e.createdAt,
+	}));
+
+	return {
+		snapshot: {
+			summary,
+			practiceSettings,
+			heroPracticeRows,
+			totalDuePracticeCount: triage.totalDueCount,
+			triageActive: triage.triageActive,
+			tomorrowRows,
+			newMaterialRows,
+			unboundMistakes,
+			unboundMistakeTotal: matchedMt.unbound.length,
+			projectionsByKey,
+			syncedPaths,
+			syncStatus: {
+				learningPathStatus: lpResult.status,
+				mistrackerStatus: mtResult.status,
+				warnings: [...lpResult.warnings, ...mtResult.warnings],
+			},
+		},
+		contextsByKey,
+		rawPaths: lpResult.paths,
+	};
+}
+
+export function buildSmartDashboard(input: BuildSmartDashboardInput): SmartDashboardSnapshot {
+	return buildInternalDashboardContext(input).snapshot;
+}
+
+export interface PrepareSmartLaunchInput extends BuildSmartDashboardInput {
+	target: PracticeTarget;
+	sessionKind: "practice" | "teach";
+	propositionMap: ReadonlyMap<string, GraphNode>;
+	propIdsByChatId: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function reasonHu(proj: PracticeTopicProjection): string {
+	switch (proj.reasonTag) {
+		case "before_exam":
+			return proj.daysUntilExam !== null && proj.daysUntilExam >= 0
+				? `Közelgő vizsga (${proj.daysUntilExam} nap van hátra)`
+				: "Vizsgafelkészülés";
+		case "first_practice":
+			return "Első célzott gyakorlás a tanult anyagból";
+		case "recent_mistake":
+			return "Aktív javítandó hiba a témában";
+		case "due":
+			return "Esedékes ismétlő gyakorlás";
+		default:
+			return "Célzott gyakorlás";
+	}
+}
+
+export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): PrepareSmartPracticeLaunchResult {
+	const { contextsByKey, rawPaths } = buildInternalDashboardContext(input);
+	const key = targetKeyOf(input.target);
+
+	let containerName = "";
+	let topicTitle = "";
+	let goalOrNotes = "";
+	let examDate: string | null = null;
+	let directNodeIds: string[] = [];
+	let linkedSessionIds: string[] = [];
+
+	if (input.target.kind === "topic") {
+		const topic = input.state.topics.find((t) => t.id === (input.target as { kind: "topic"; topicId: string }).topicId);
+		if (!topic) throw new Error(`Nem található tétel: "${input.target.topicId}".`);
+		const course = input.state.courses.find((c) => c.id === topic.courseId);
+		if (!course) throw new Error(`Nem található tantárgy: "${topic.courseId}".`);
+		containerName = course.name;
+		topicTitle = topic.title;
+		goalOrNotes = topic.notes.trim().slice(0, 800);
+		examDate = course.examDate;
+		directNodeIds = topic.linkedNodeIds;
+		linkedSessionIds = topic.linkedSessionIds;
+	} else {
+		const targetRef = input.target;
+		const foundPath = rawPaths.find((p) => p.id === targetRef.pathId);
+		if (!foundPath) throw new Error(`Nem található Learning Path: "${targetRef.pathId}".`);
+		let foundNode: SyncedLearningPathNode | null = null;
+		for (const mod of foundPath.modules) {
+			const n = mod.nodes.find((item) => item.id === targetRef.nodeId);
+			if (n) {
+				foundNode = n;
+				break;
+			}
+		}
+		if (!foundNode) throw new Error(`Nem található tanulási csomópont: "${targetRef.nodeId}".`);
+		containerName = foundPath.title;
+		topicTitle = foundNode.title;
+		goalOrNotes = foundNode.goal.trim().slice(0, 800);
+		examDate = input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
+		const merged = new Set<string>([
+			...foundNode.childSessions.map((cs) => cs.chatId),
+			...(input.state.externalSessionLinks?.[key] ?? []),
+		]);
+		linkedSessionIds = [...merged];
+	}
+
+	// Kizárólag valódi graph.propositions (<= 64, 0 arg_...)
+	const propIds = new Set<string>();
+	for (const id of directNodeIds) {
+		if (input.propositionMap.has(id)) propIds.add(id);
+	}
+	for (const chatId of linkedSessionIds) {
+		const derived = input.propIdsByChatId.get(chatId);
+		if (!derived) continue;
+		for (const id of derived) propIds.add(id);
+	}
+	const propositions: GraphContextPick[] = [...propIds]
+		.slice(0, MAX_GRAPH_CONTEXT_PICKS)
+		.map((id) => {
+			const node = input.propositionMap.get(id)!;
+			return { id: node.id, name: node.name, statement: node.statement };
+		});
+
+	const title = buildSessionTitle(containerName, topicTitle);
+	const detailCtx = contextsByKey.get(key);
+
+	if (input.sessionKind === "teach") {
+		const lines: string[] = [
+			`Vizsgafelkészülés — ${containerName}`,
+			`Téma: ${topicTitle}`,
+		];
+		if (examDate) {
+			const days = diffCalendarDays(input.todayIso, examDate);
+			lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
+		}
+		if (goalOrNotes) lines.push(`Cél / jegyzet: ${goalOrNotes}`);
+		lines.push(
+			"",
+			"Kérlek, segíts ezt az egy témát mélyen, összefüggéseiben megérteni:",
+			"1. Röviden mérd fel az előzetes tudásomat aktív visszahívással.",
+			"2. Magyarázd el a lényeget lépésről lépésre, világos példákkal.",
+			"3. Ellenőrizd a megértésemet rövid visszakérdezésekkel.",
+		);
+		return {
+			target: input.target,
+			sessionKind: "teach",
+			title,
+			prompt: lines.join("\n"),
+			propositions,
+		};
+	}
+
+	// 1-témás, doktrína-kompatibilis Practice nyitó prompt
+	const lines: string[] = [
+		`Célzott gyakorlás (1 téma) — ${containerName}`,
+		`Téma: ${topicTitle}`,
+	];
+	if (examDate) {
+		const days = diffCalendarDays(input.todayIso, examDate);
+		lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
+	}
+	if (detailCtx) {
+		lines.push(`Kiválasztás oka: ${reasonHu(detailCtx.projection)}`);
+	}
+	if (goalOrNotes) {
+		lines.push(`Cél / jegyzet-kivonat: ${goalOrNotes}`);
+	}
+
+	// Korábbi nyitott retest / legutóbbi missClass + verdict kivonat (max 2 tétel)
+	const diagnosticItems: string[] = [];
+	if (detailCtx) {
+		for (const rt of detailCtx.openRetests.slice(0, 2)) {
+			const parts = [`nyitott retest (${rt.outcome})`];
+			if (rt.missClass) parts.push(`missClass: ${rt.missClass}`);
+			if (rt.verdictSnippet) parts.push(`verdict: ${rt.verdictSnippet}`);
+			diagnosticItems.push(`- ${parts.join(" · ")}`);
+		}
+		if (diagnosticItems.length === 0 && detailCtx.digests.length > 0) {
+			const recent = detailCtx.digests.slice(-2);
+			for (const d of recent) {
+				if (!d.missClass && !d.verdictSnippet) continue;
+				const parts: string[] = [d.outcome];
+				if (d.missClass) parts.push(`missClass: ${d.missClass}`);
+				if (d.verdictSnippet) parts.push(`verdict: ${d.verdictSnippet}`);
+				diagnosticItems.push(`- ${parts.join(" · ")}`);
+			}
+		}
+	}
+	if (diagnosticItems.length > 0) {
+		lines.push("", "Korábbi gyakorlási megfigyelések (belső diagnosztika):", ...diagnosticItems.slice(0, 2));
+	}
+
+	// Aktív Mistracker (status === "saved") + !err.resolved node.errors[] (max 3 db)
+	const mistakeLines: string[] = [];
+	let hasDiscriminationNeed = false;
+	let hasStructuralNeed = false;
+
+	if (detailCtx) {
+		for (const mt of detailCtx.activeMistracker) {
+			if (mistakeLines.length >= 3) break;
+			const causeLower = mt.cause.toLowerCase();
+			if (causeLower.includes("mix-up") || causeLower.includes("mixup")) hasDiscriminationNeed = true;
+			if (causeLower.includes("misconception") || causeLower.includes("never learned")) hasStructuralNeed = true;
+			const parts = [`${mt.concept || topicTitle} (${mt.cause || "hiba"})`];
+			if (mt.whyHappened) parts.push(`ok: ${mt.whyHappened}`);
+			if (mt.howToAvoid) parts.push(`elkerülés: ${mt.howToAvoid}`);
+			mistakeLines.push(`- ${parts.join(" · ")}`);
+		}
+		for (const err of detailCtx.activeNodeErrors) {
+			if (mistakeLines.length >= 3) break;
+			const causeLower = err.cause.toLowerCase();
+			if (causeLower.includes("mix-up") || causeLower.includes("mixup")) hasDiscriminationNeed = true;
+			else hasStructuralNeed = true;
+			const parts = [`${err.concept || topicTitle} (${err.cause})`];
+			if (err.description) parts.push(err.description);
+			mistakeLines.push(`- ${parts.join(" · ")}`);
+		}
+		if (detailCtx.projection.lastMissClass === "discrimination") hasDiscriminationNeed = true;
+		if (detailCtx.projection.lastMissClass === "structural") hasStructuralNeed = true;
+	}
+	if (mistakeLines.length > 0) {
+		lines.push("", "Aktív hibák / buktatók (belső diagnosztika):", ...mistakeLines);
+	}
+
+	const instructions: string[] = [
+		"",
+		"Gyakorlási instrukciók:",
+		"- Maradj szigorúan ennél az egy témánál.",
+	];
+	if (detailCtx && detailCtx.openRetests.length > 0) {
+		instructions.push("- A nyitott retest tételeket friss felszínen (új feladattal) teszteld vissza.");
+	}
+	if (hasDiscriminationNeed) {
+		instructions.push("- Használj megkülönböztető (discrimination) feladatot a keverhető esetek elkülönítésére.");
+	}
+	if (hasStructuralNeed) {
+		instructions.push("- Vizsgáld meg a mögöttes előfeltevéseket (probe the premises) mélyebb kérdéssel.");
+	}
+	instructions.push(
+		"- Fontos: a feladat szövegében soha ne áruld el előre a cél-hibát, a várt buktatót vagy a megoldási trükköt!",
+	);
+	lines.push(...instructions);
+
+	return {
+		target: input.target,
+		sessionKind: "practice",
+		title,
+		prompt: lines.join("\n"),
+		propositions,
+	};
+}

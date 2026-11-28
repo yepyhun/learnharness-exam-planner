@@ -179,13 +179,15 @@ function createAgentHarness(dataDirectory: string) {
 }
 
 describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice toolok, proposal életciklus, idempotencia & GC", () => {
-	it("EARS-01: üres tervező 0 toolt ad; nem üresnél prober csak get_context-et kap, teacher/practice mindkettőt; host validatePluginSchema PASS; 0 csonkolás", async () => {
+	it("EARS-01 & EARS-06: üres tervező 0 toolt ad; nem üresnél prober és practice csak get_context-et kap, teacher mindkettőt; host validatePluginSchema PASS; 0 csonkolás", async () => {
 		const dir = makeTempDir();
 		const h = createAgentHarness(dir);
 		const dispose = activate(h.ctx);
 		try {
 			assert.equal(h.instructions.length, 1);
 			assert.deepEqual(h.instructions[0]!.agents, ["prober", "teacher", "practice"]);
+			assert.match(h.instructions[0]!.text, /\(teacher\)/);
+			assert.doesNotMatch(h.instructions[0]!.text, /\(teacher\/practice\)/);
 			assert.equal(h.toolFactories.length, 1);
 			assert.deepEqual(h.toolFactories[0]!.agents, ["prober", "teacher", "practice"]);
 
@@ -224,7 +226,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			);
 			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
 
-			// Teacher & Practice: mindkét tool elérhető
+			// Teacher: mindkét tool elérhető; Practice: v3 zajmentesség -> kizárólag exam_planner_get_context (0 propose_progress!)
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((tool) => tool.name),
@@ -233,7 +235,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice" });
 			assert.deepEqual(
 				practiceTools.map((tool) => tool.name),
-				["exam_planner_get_context", "exam_planner_propose_progress"],
+				["exam_planner_get_context"],
 			);
 			assert.doesNotMatch(practiceTools[0]!.description, /Aktív kötés:/);
 

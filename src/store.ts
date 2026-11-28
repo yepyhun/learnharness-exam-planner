@@ -6,18 +6,26 @@ import {
 	BACKUP_FORMAT,
 	CONFIDENCE_LEVELS,
 	DEFAULT_AI_SETTINGS,
+	DEFAULT_PRACTICE_SETTINGS,
 	MAX_BACKUP_BYTES,
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
 	MAX_COURSE_NAME_LEN,
 	MAX_COURSES,
+	MAX_DAILY_PRACTICE_CAP,
 	MAX_DAILY_TARGET,
+	MAX_EXTERNAL_LINK_KEYS,
+	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
+	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_PROPOSAL_REASON_LEN,
+	MAX_TARGET_RETENTION,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
+	MIN_DAILY_PRACTICE_CAP,
+	MIN_TARGET_RETENTION,
 	PROPOSAL_STATUSES,
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
@@ -26,6 +34,8 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type PathOverlayConfig,
+	type PracticeFsrsSettings,
 	type ProposalStatus,
 	type RecoveryWarning,
 	type Topic,
@@ -429,7 +439,128 @@ export function pruneProposals(list: readonly TopicProgressProposal[]): TopicPro
 	return [...keptClosed, ...keptPending].sort((a, b) => a.idx - b.idx).map((entry) => entry.item);
 }
 
-/** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el aiSettings/proposals mezőket,
+export function resolvePracticeSettings(state: ExamPlannerState): PracticeFsrsSettings {
+	const raw = state.practiceSettings;
+	if (!raw) {
+		return { ...DEFAULT_PRACTICE_SETTINGS };
+	}
+	return {
+		dailyPracticeCap: raw.dailyPracticeCap,
+		targetRetention: raw.targetRetention,
+		dayStartHour: raw.dayStartHour,
+	};
+}
+
+export function validatePracticeSettings(raw: unknown): PracticeFsrsSettings {
+	if (!isPlainObject(raw)) {
+		throw new Error("A practiceSettings mező objektum kell legyen.");
+	}
+	if (
+		typeof raw.dailyPracticeCap !== "number" ||
+		!Number.isInteger(raw.dailyPracticeCap) ||
+		raw.dailyPracticeCap < MIN_DAILY_PRACTICE_CAP ||
+		raw.dailyPracticeCap > MAX_DAILY_PRACTICE_CAP
+	) {
+		throw new Error(
+			`A dailyPracticeCap ${MIN_DAILY_PRACTICE_CAP} és ${MAX_DAILY_PRACTICE_CAP} közötti egész szám legyen.`,
+		);
+	}
+	if (
+		typeof raw.targetRetention !== "number" ||
+		!Number.isFinite(raw.targetRetention) ||
+		raw.targetRetention < MIN_TARGET_RETENTION ||
+		raw.targetRetention > MAX_TARGET_RETENTION
+	) {
+		throw new Error(
+			`A targetRetention ${MIN_TARGET_RETENTION} és ${MAX_TARGET_RETENTION} közötti szám legyen.`,
+		);
+	}
+	if (
+		typeof raw.dayStartHour !== "number" ||
+		!Number.isInteger(raw.dayStartHour) ||
+		raw.dayStartHour < 0 ||
+		raw.dayStartHour > 23
+	) {
+		throw new Error("A dayStartHour 0 és 23 közötti egész szám legyen.");
+	}
+	return {
+		dailyPracticeCap: raw.dailyPracticeCap,
+		targetRetention: Number(raw.targetRetention.toFixed(4)),
+		dayStartHour: raw.dayStartHour,
+	};
+}
+
+export function validatePathOverlayConfig(raw: unknown): PathOverlayConfig {
+	if (!isPlainObject(raw)) {
+		throw new Error("A pathConfigs bejegyzés objektum kell legyen.");
+	}
+	let examDate: string | null;
+	if (raw.examDate === null) {
+		examDate = null;
+	} else if (isValidCalendarDate(raw.examDate)) {
+		examDate = raw.examDate;
+	} else {
+		throw new Error("Érvénytelen pathConfigs.examDate (null vagy valós YYYY-MM-DD szükséges).");
+	}
+	const bufferDays = validateBufferDays(raw.bufferDays);
+	const dailyTarget = validateDailyTarget(raw.dailyTarget);
+	if (typeof raw.hidden !== "boolean") {
+		throw new Error("A pathConfigs.hidden mező logikai érték (boolean) kell legyen.");
+	}
+	const result: PathOverlayConfig = {
+		examDate,
+		bufferDays,
+		dailyTarget,
+		hidden: raw.hidden,
+	};
+	if (raw.color !== undefined) {
+		result.color = validateHexColor(raw.color);
+	}
+	return result;
+}
+
+export function validatePathConfigs(raw: unknown): Record<string, PathOverlayConfig> {
+	if (!isPlainObject(raw)) {
+		throw new Error("A pathConfigs mező objektum kell legyen.");
+	}
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_PATH_CONFIGS) {
+		throw new Error(`Túl sok pathConfigs bejegyzés: legfeljebb ${MAX_PATH_CONFIGS} engedélyezett.`);
+	}
+	const out: Record<string, PathOverlayConfig> = {};
+	for (const [key, value] of entries) {
+		const validKey = validateNonEmptyId(key, "pathId");
+		out[validKey] = validatePathOverlayConfig(value);
+	}
+	return out;
+}
+
+export function validateExternalSessionLinks(raw: unknown): Record<string, string[]> {
+	if (!isPlainObject(raw)) {
+		throw new Error("Az externalSessionLinks mező objektum kell legyen.");
+	}
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_EXTERNAL_LINK_KEYS) {
+		throw new Error(`Túl sok externalSessionLinks kulcs: legfeljebb ${MAX_EXTERNAL_LINK_KEYS} engedélyezett.`);
+	}
+	const out: Record<string, string[]> = {};
+	for (const [key, value] of entries) {
+		const trimmedKey = key.trim();
+		if (!trimmedKey || trimmedKey.length > 256) {
+			throw new Error("Érvénytelen externalSessionLinks kulcs.");
+		}
+		const ids = validateIdArray(value, `externalSessionLinks[${trimmedKey}]`);
+		if (ids.length > MAX_EXTERNAL_SESSION_LINKS_PER_KEY) {
+			throw new Error(
+				`Túl sok session link egy csomóponton (${ids.length} > ${MAX_EXTERNAL_SESSION_LINKS_PER_KEY}).`,
+			);
+		}
+		out[trimmedKey] = ids;
+	}
+	return out;
+}
+
+/** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el az opcionális mezőket,
  *  és hiányuk esetén nem injektálja őket (v1 store.test.ts deepEqual 100% kompatibilis). */
 export function withStatePreserved(
 	prev: ExamPlannerState,
@@ -439,6 +570,9 @@ export function withStatePreserved(
 		topics?: Topic[];
 		aiSettings?: ExamPlannerAiSettings;
 		proposals?: TopicProgressProposal[];
+		pathConfigs?: Record<string, PathOverlayConfig>;
+		externalSessionLinks?: Record<string, string[]>;
+		practiceSettings?: PracticeFsrsSettings;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -454,6 +588,19 @@ export function withStatePreserved(
 	const proposals = patch.proposals !== undefined ? patch.proposals : prev.proposals;
 	if (proposals !== undefined) {
 		next.proposals = proposals;
+	}
+	const pathConfigs = patch.pathConfigs !== undefined ? patch.pathConfigs : prev.pathConfigs;
+	if (pathConfigs !== undefined) {
+		next.pathConfigs = pathConfigs;
+	}
+	const externalSessionLinks =
+		patch.externalSessionLinks !== undefined ? patch.externalSessionLinks : prev.externalSessionLinks;
+	if (externalSessionLinks !== undefined) {
+		next.externalSessionLinks = externalSessionLinks;
+	}
+	const practiceSettings = patch.practiceSettings !== undefined ? patch.practiceSettings : prev.practiceSettings;
+	if (practiceSettings !== undefined) {
+		next.practiceSettings = practiceSettings;
 	}
 	return next;
 }
@@ -490,6 +637,15 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 		}
 		result.proposals = validatedProposals;
 	}
+	if (raw.pathConfigs !== undefined) {
+		result.pathConfigs = validatePathConfigs(raw.pathConfigs);
+	}
+	if (raw.externalSessionLinks !== undefined) {
+		result.externalSessionLinks = validateExternalSessionLinks(raw.externalSessionLinks);
+	}
+	if (raw.practiceSettings !== undefined) {
+		result.practiceSettings = validatePracticeSettings(raw.practiceSettings);
+	}
 	return result;
 }
 
@@ -518,13 +674,23 @@ export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload
 	}
 	const exportedAt = validateIsoTimestamp(parsed.exportedAt, "exportedAt");
 	const { courses, topics } = validateCoursesAndTopics(parsed.courses, parsed.topics);
-	return {
+	const payload: ExamPlannerBackupPayload = {
 		format: BACKUP_FORMAT,
 		version: 1,
 		exportedAt,
 		courses,
 		topics,
 	};
+	if (parsed.pathConfigs !== undefined) {
+		payload.pathConfigs = validatePathConfigs(parsed.pathConfigs);
+	}
+	if (parsed.externalSessionLinks !== undefined) {
+		payload.externalSessionLinks = validateExternalSessionLinks(parsed.externalSessionLinks);
+	}
+	if (parsed.practiceSettings !== undefined) {
+		payload.practiceSettings = validatePracticeSettings(parsed.practiceSettings);
+	}
+	return payload;
 }
 
 export function createEmptyState(): ExamPlannerState {

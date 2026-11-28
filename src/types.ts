@@ -32,6 +32,58 @@ export const MAX_SYLLABUS_IMPORT_TOPICS = 500;
 export const MAX_SESSION_TITLE_LEN = 72;
 export const MAX_GRAPH_CONTEXT_PICKS = 64;
 
+export const MAX_PATH_CONFIGS = 100;
+export const MAX_EXTERNAL_LINK_KEYS = 5000;
+export const MAX_EXTERNAL_SESSION_LINKS_PER_KEY = 200;
+export const DEFAULT_DAILY_PRACTICE_CAP = 3;
+export const MIN_DAILY_PRACTICE_CAP = 1;
+export const MAX_DAILY_PRACTICE_CAP = 4;
+export const DEFAULT_TARGET_RETENTION = 0.9;
+export const MIN_TARGET_RETENTION = 0.8;
+export const MAX_TARGET_RETENTION = 0.97;
+export const DEFAULT_DAY_START_HOUR = 4;
+
+export interface PathOverlayConfig {
+	examDate: string | null;
+	bufferDays: number;
+	dailyTarget: number;
+	hidden: boolean;
+	color?: string;
+}
+
+export interface PracticeFsrsSettings {
+	dailyPracticeCap: number;
+	targetRetention: number;
+	dayStartHour: number;
+}
+
+export const DEFAULT_PRACTICE_SETTINGS: PracticeFsrsSettings = {
+	dailyPracticeCap: DEFAULT_DAILY_PRACTICE_CAP,
+	targetRetention: DEFAULT_TARGET_RETENTION,
+	dayStartHour: DEFAULT_DAY_START_HOUR,
+};
+
+export type PracticeRating = 1 | 2 | 3 | 4;
+export type PracticeBadge = "due_today" | "tomorrow" | "ok";
+export type PracticeReasonTag = "before_exam" | "first_practice" | "recent_mistake" | "due";
+export type PracticeTarget =
+	| { kind: "topic"; topicId: string }
+	| { kind: "path-node"; pathId: string; nodeId: string };
+
+export interface FsrsSchedule {
+	due: number;
+	dueDay?: string;
+	stability: number;
+	difficulty: number;
+	elapsed_days: number;
+	scheduled_days: number;
+	reps: number;
+	lapses: number;
+	learning_steps: number;
+	state: 0 | 1 | 2 | 3;
+	last_review: number | null;
+}
+
 export interface ExamPlannerModelRef {
 	provider: string;
 	id: string;
@@ -117,6 +169,9 @@ export interface ExamPlannerState {
 	topics: Topic[];
 	aiSettings?: ExamPlannerAiSettings;
 	proposals?: TopicProgressProposal[];
+	pathConfigs?: Record<string, PathOverlayConfig>;
+	externalSessionLinks?: Record<string, string[]>;
+	practiceSettings?: PracticeFsrsSettings;
 }
 
 export interface CourseMetrics {
@@ -224,6 +279,7 @@ export interface PlannerSnapshot {
 	todayIso: string;
 	state: ExamPlannerState;
 	aiSettings: ExamPlannerAiSettings;
+	practiceSettings: PracticeFsrsSettings;
 	metricsByCourse: Record<string, CourseMetrics>;
 	liveSummaryByCourse: Record<string, CourseLiveSummary>;
 	todayFocus: TodayFocusItem[];
@@ -232,6 +288,7 @@ export interface PlannerSnapshot {
 	availableSessions: AvailableSessionSummary[];
 	availableNodes: AvailableNodeSummary[];
 	recoveryWarning: RecoveryWarning | null;
+	smartDashboard: SmartDashboardSnapshot;
 }
 
 export interface ExamPlannerBackupPayload {
@@ -240,6 +297,9 @@ export interface ExamPlannerBackupPayload {
 	exportedAt: string;
 	courses: Course[];
 	topics: Topic[];
+	pathConfigs?: Record<string, PathOverlayConfig>;
+	externalSessionLinks?: Record<string, string[]>;
+	practiceSettings?: PracticeFsrsSettings;
 }
 
 export interface GetStateInput {
@@ -409,4 +469,193 @@ export interface DismissProgressProposalInput {
 export interface DismissProgressProposalResult {
 	snapshot: PlannerSnapshot;
 	proposal: TopicProgressProposal;
+}
+
+export interface PracticeTopicProjection {
+	targetKey: string;
+	target: PracticeTarget;
+	title: string;
+	containerId: string;
+	containerName: string;
+	containerColor: string;
+	sourceKind: "manual" | "learning-path";
+	moduleTitle: string | null;
+	examDate: string | null;
+	daysUntilExam: number | null;
+	bufferDays: number;
+	inBufferWindow: boolean;
+	lifecycle: "unstarted" | "unpracticed" | "practiced";
+	badge: PracticeBadge | null;
+	reasonTag: PracticeReasonTag | null;
+	dueToday: boolean;
+	isSecure: boolean;
+	priorityScore: number;
+	reps: number;
+	lapses: number;
+	stability: number;
+	difficulty: number;
+	rToday: number | null;
+	rExamSkip: number | null;
+	deltaRExam: number;
+	dueDay: string | null;
+	lastPracticeDay: string | null;
+	lastTeachDay: string | null;
+	activeMistakeCount: number;
+	hasSevereMistake: boolean;
+	mistakeBoost: number;
+	openRetestCount: number;
+	lastMissClass: string | null;
+	lastVerdictSnippet: string | null;
+	linkedSessionIds: string[];
+	goal?: string;
+	notes?: string;
+}
+
+export interface SmartPracticeRow {
+	targetKey: string;
+	target: PracticeTarget;
+	title: string;
+	containerName: string;
+	containerColor: string;
+	sourceKind: "manual" | "learning-path";
+	examDate: string | null;
+	daysUntilExam: number | null;
+	badge: PracticeBadge;
+	reasonTag: PracticeReasonTag | null;
+	priorityScore: number;
+	activeMistakeCount: number;
+	openRetestCount: number;
+	tooltip: string;
+	projection: PracticeTopicProjection;
+}
+
+export interface NewMaterialRow {
+	targetKey: string;
+	target: PracticeTarget;
+	title: string;
+	containerName: string;
+	containerColor: string;
+	sourceKind: "manual" | "learning-path";
+	examDate: string | null;
+	daysUntilExam: number | null;
+	dailyQuota: number;
+}
+
+export interface TodaySummaryLine {
+	nearestExamDays: number | null;
+	nearestExamName: string | null;
+	duePracticeCount: number;
+	secureCount: number;
+	totalTrackableCount: number;
+	text: string;
+}
+
+export interface UnboundMistakeSummary {
+	id: string;
+	concept: string;
+	cause: string;
+	subject: string;
+	createdAt: string;
+}
+
+export interface SyncedLearningPathError {
+	id: string;
+	concept: string;
+	description: string;
+	cause: string;
+	resolved: boolean;
+}
+
+export interface SyncedLearningPathNode {
+	id: string;
+	type: string;
+	title: string;
+	goal: string;
+	sourceAnchor: string | null;
+	interleavesNodeIds: string[];
+	progression: string;
+	childSessions: Array<{ chatId: string; kind: "teaching" | "practice" }>;
+	activeErrors: SyncedLearningPathError[];
+}
+
+export interface SyncedLearningPathModule {
+	id: string;
+	title: string;
+	nodes: SyncedLearningPathNode[];
+}
+
+export interface SyncedLearningPath {
+	id: string;
+	title: string;
+	goal: string;
+	revision: number;
+	modules: SyncedLearningPathModule[];
+	config: PathOverlayConfig;
+	totalNodes: number;
+	secureNodes: number;
+	dueNodes: number;
+	unstartedNodes: number;
+	daysUntilExam: number | null;
+	effectiveStudyDays: number | null;
+	dailyTeachQuota: number;
+	inBufferWindow: boolean;
+}
+
+export interface ExternalSyncStatus {
+	learningPathStatus: "ok" | "unavailable" | "partial";
+	mistrackerStatus: "ok" | "unavailable" | "error";
+	warnings: string[];
+}
+
+export interface SmartDashboardSnapshot {
+	summary: TodaySummaryLine;
+	practiceSettings: PracticeFsrsSettings;
+	heroPracticeRows: SmartPracticeRow[];
+	totalDuePracticeCount: number;
+	triageActive: boolean;
+	tomorrowRows: SmartPracticeRow[];
+	newMaterialRows: NewMaterialRow[];
+	unboundMistakes: UnboundMistakeSummary[];
+	unboundMistakeTotal: number;
+	projectionsByKey: Record<string, PracticeTopicProjection>;
+	syncedPaths: SyncedLearningPath[];
+	syncStatus: ExternalSyncStatus;
+}
+
+export interface SetPathConfigInput {
+	pathId: string;
+	examDate?: string | null;
+	bufferDays?: number;
+	dailyTarget?: number;
+	hidden?: boolean;
+	color?: string;
+	todayIso?: string;
+}
+
+export interface SavePracticeSettingsInput {
+	dailyPracticeCap?: number;
+	targetRetention?: number;
+	dayStartHour?: number;
+	todayIso?: string;
+}
+
+export interface PrepareSmartPracticeLaunchInput {
+	target: PracticeTarget;
+	sessionKind: "practice" | "teach";
+	todayIso?: string;
+}
+
+export interface PrepareSmartPracticeLaunchResult {
+	target: PracticeTarget;
+	sessionKind: "practice" | "teach";
+	title: string;
+	prompt: string;
+	propositions: GraphContextPick[];
+}
+
+export interface LinkPathNodeSessionInput {
+	pathId: string;
+	nodeId: string;
+	chatId: string;
+	todayIso?: string;
 }

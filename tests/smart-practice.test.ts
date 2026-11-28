@@ -1,0 +1,405 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type { ChatListItem, ChatRecord, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
+import { activate } from "../src/backend.ts";
+import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
+import type { PlannerSnapshot } from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "exam-planner-smart-prac-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function createMemoryStorage(): StorageLike & { map: Map<string, string> } {
+	const map = new Map<string, string>();
+	return {
+		map,
+		setItem(key, value) {
+			map.set(key, value);
+		},
+		getItem(key) {
+			return map.get(key) ?? null;
+		},
+		removeItem(key) {
+			map.delete(key);
+		},
+	};
+}
+
+function writeJson(filePath: string, data: unknown): void {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+	fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+}
+
+function createSmartHarness(opts: {
+	dataDirectory: string;
+	learningDirectory: string;
+	sessions?: ChatListItem[];
+	records?: Map<string, ChatRecord>;
+	graph?: GraphSnapshot;
+}) {
+	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const abortController = new AbortController();
+
+	const prop: GraphNode = {
+		id: "n_prop_1",
+		name: "Dijkstra relaxáció",
+		statement: "Nemnegatív élű gráfban az élek relaxációja a legrövidebb utat adja.",
+		aliases: [],
+		createdAt: "2026-05-01T00:00:00.000Z",
+		provenance: [{ chatId: "chat-lp-teach-1", messageId: "m-1" }],
+	};
+	const syntheticArg: GraphNode = {
+		id: "arg_impl_88",
+		name: "Synthetic",
+		statement: "NEVER EXPOSE",
+		aliases: [],
+		createdAt: "2026-05-01T00:00:00.000Z",
+		provenance: [{ chatId: "chat-lp-teach-1", messageId: "m-2" }],
+	};
+
+	const graph: GraphSnapshot = opts.graph ?? {
+		nodes: [prop, syntheticArg],
+		propositions: [prop],
+		edges: [],
+		logicalEdges: [],
+		impLinks: [],
+		chains: [],
+		sessions: { "chat-lp-teach-1": "Dijkstra tanulás" },
+		fileSources: {},
+		nodeSessions: { n_prop_1: ["chat-lp-teach-1"], arg_impl_88: ["chat-lp-teach-1"] },
+		clusters: [],
+	};
+
+	const sessions = opts.sessions ?? [
+		{
+			id: "chat-lp-teach-1",
+			title: "Dijkstra tanulás",
+			createdAt: "2026-05-30T10:00:00.000Z",
+			updatedAt: "2026-05-30T12:00:00.000Z",
+			kind: "teach",
+			messageCount: 12,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		},
+	];
+
+	const manifest: PluginManifest = {
+		apiVersion: 1,
+		id: "exam-planner",
+		name: "Vizsgatervező",
+		version: "3.0.0",
+		minAppVersion: "0.7.0",
+		main: "main.js",
+		backend: "backend.cjs",
+		styles: "styles.css",
+	};
+
+	const ctx = {
+		manifest,
+		directory: opts.dataDirectory,
+		dataDirectory: opts.dataDirectory,
+		signal: abortController.signal,
+		cleanup: () => undefined,
+		learning: {
+			directory: opts.learningDirectory,
+			listSessions: () => sessions,
+			getSession: (id: string) => opts.records?.get(id) ?? null,
+			graph: () => graph,
+			readGraphFile: () => {
+				throw new Error("unused");
+			},
+		},
+		inference: {
+			catalog: async () => ({
+				models: [],
+				defaults: null,
+				rolePins: {},
+				slots: { strong: null, cheap: null, vision: null },
+				providers: [],
+			}),
+			stream: async function* () {
+				throw new Error("unused");
+			},
+			complete: async () => {
+				throw new Error("unused");
+			},
+		},
+		registerInstructions: () => () => undefined,
+		registerTools: () => () => undefined,
+		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>) {
+			handlers.set(name, handler);
+			return () => handlers.delete(name);
+		},
+		events: {
+			on: () => () => undefined,
+			emit: () => undefined,
+		},
+	} as unknown as PluginBackendContext;
+
+	return {
+		ctx,
+		async call<T = PlannerSnapshot>(name: string, input?: unknown): Promise<T> {
+			const h = handlers.get(name);
+			if (!h) throw new Error(`Missing handler: ${name}`);
+			return (await h(input)) as T;
+		},
+	};
+}
+
+describe("EARS-04 & EARS-05: 1-témás Practice indítás, kétirányú sessions.link (best-effort), Path overlay & 1-soros összegző", () => {
+	it("EARS-04: Learning Path csomópont Practice indítás POST /api/chats + link-path-node-session + best-effort POST /api/plugins/learning-path/call (sessions.link)", async () => {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+
+		writeJson(path.join(learningDir, "plugins", "learning-path", "data", "paths", "alg.json"), {
+			schemaVersion: 1,
+			revision: 2,
+			path: {
+				id: "lp-alg",
+				title: "Algoritmusok",
+				goal: "Gráfok",
+				modules: [
+					{
+						id: "m1",
+						title: "Legrövidebb utak",
+						nodes: [
+							{
+								id: "n-dijkstra",
+								type: "concept",
+								title: "Dijkstra algoritmus",
+								goal: "Relaxációs invariáns",
+								progression: "in_progress",
+								childSessions: [{ chatId: "chat-lp-teach-1", kind: "teaching" }],
+								errors: [{ id: "err-1", concept: "Negatív él", cause: "Misconception", resolved: false }],
+							},
+						],
+					},
+				],
+			},
+		});
+
+		writeJson(path.join(learningDir, "plugins", "mistracker", "data", "mistracker.json"), {
+			entries: [
+				{
+					id: "mt-1",
+					status: "saved",
+					chatId: "chat-lp-teach-1",
+					subject: "Algoritmusok",
+					concept: "Dijkstra algoritmus",
+					cause: "Mix-up",
+					whyHappened: "Bellman-Forddal kevertem",
+					howToAvoid: "Ellenőrizd a negatív éleket",
+					createdAt: "2026-05-31T10:00:00.000Z",
+				},
+			],
+		});
+
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: learningDir });
+		const dispose = activate(h.ctx);
+		try {
+			// Path-ra közvetlen vizsgadátum + puffernap beállítása (0 tárgy-duplikálás!)
+			const snap = await h.call("set-path-config", {
+				pathId: "lp-alg",
+				examDate: "2026-06-19",
+				bufferDays: 3,
+				dailyTarget: 3,
+				hidden: false,
+				todayIso: "2026-06-01",
+			});
+
+			assert.equal(snap.smartDashboard.syncedPaths.length, 1);
+			assert.equal(snap.smartDashboard.syncedPaths[0]!.daysUntilExam, 18);
+			assert.equal(snap.smartDashboard.heroPracticeRows.length, 1);
+			assert.equal(snap.smartDashboard.heroPracticeRows[0]!.title, "Dijkstra algoritmus");
+			assert.equal(snap.smartDashboard.heroPracticeRows[0]!.badge, "due_today");
+			assert.match(snap.smartDashboard.summary.text, /18 nap a vizsgáig \(Algoritmusok\) · 1 gyakorlás mára · 0\/1 biztos/);
+
+			// 1. eset: learning-path RPC sikeres -> kind: "practice"
+			const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+			const mockFetchOk: FetchLike = async (url, init) => {
+				const parsed = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+				calls.push({ url, body: parsed });
+				if (url === "/api/chats") {
+					return { ok: true, status: 200, json: async () => ({ id: "chat_lp_prac_1", title: parsed.title }) };
+				}
+				return { ok: true, status: 200, json: async () => ({ ok: true }) };
+			};
+
+			const storage = createMemoryStorage();
+			const opened: string[] = [];
+			const res1 = await launchSmartSession(
+				{
+					call: (op, input) => h.call(op, input),
+					openSession: (id) => opened.push(id),
+					fetchFn: mockFetchOk,
+					storage,
+					todayIso: "2026-06-01",
+				},
+				{
+					target: { kind: "path-node", pathId: "lp-alg", nodeId: "n-dijkstra" },
+					sessionKind: "practice",
+				},
+			);
+
+			assert.equal(res1.chatId, "chat_lp_prac_1");
+			assert.equal(res1.learningPathLinked, true);
+			assert.deepEqual(opened, ["chat_lp_prac_1"]);
+			assert.equal(calls.length, 2);
+			assert.equal(calls[0]!.url, "/api/chats");
+			assert.equal(calls[0]!.body.kind, "practice");
+			const props = (calls[0]!.body.graphContext as { propositions: Array<{ id: string }> }).propositions;
+			assert.deepEqual(props.map((p) => p.id), ["n_prop_1"], "Csak graph.propositions, 0 arg_...");
+
+			assert.equal(calls[1]!.url, "/api/plugins/learning-path/call");
+			assert.deepEqual(calls[1]!.body, {
+				operation: "sessions.link",
+				input: {
+					pathId: "lp-alg",
+					nodeId: "n-dijkstra",
+					chatId: "chat_lp_prac_1",
+					kind: "practice",
+				},
+			});
+
+			// Prompt tartalmazza az aktív Mistracker hibát és doktrína-szabályt
+			const stashed = JSON.parse(storage.getItem("lh.openingPrompt.chat_lp_prac_1")!) as { text: string };
+			assert.match(stashed.text, /Dijkstra algoritmus/);
+			assert.match(stashed.text, /Mix-up|megkülönböztet/i);
+			assert.match(stashed.text, /soha ne áruld el/i);
+
+			// 2. eset: learning-path kikapcsolt (HTTP 404) és Teach indítás -> kind: "teaching", 0 hiba, chat megnyílik, externalSessionLinks mentve!
+			const callsFail: Array<{ url: string; body: Record<string, unknown> }> = [];
+			const mockFetchLp404: FetchLike = async (url, init) => {
+				const parsed = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+				callsFail.push({ url, body: parsed });
+				if (url === "/api/chats") {
+					return { ok: true, status: 200, json: async () => ({ id: "chat_lp_teach_2", title: parsed.title }) };
+				}
+				return { ok: false, status: 404, json: async () => ({ error: "Plugin disabled" }) };
+			};
+
+			const res2 = await launchSmartSession(
+				{
+					call: (op, input) => h.call(op, input),
+					openSession: (id) => opened.push(id),
+					fetchFn: mockFetchLp404,
+					storage,
+					todayIso: "2026-06-01",
+				},
+				{
+					target: { kind: "path-node", pathId: "lp-alg", nodeId: "n-dijkstra" },
+					sessionKind: "teach",
+				},
+			);
+
+			assert.equal(res2.chatId, "chat_lp_teach_2");
+			assert.equal(res2.learningPathLinked, false);
+			assert.deepEqual(opened, ["chat_lp_prac_1", "chat_lp_teach_2"]);
+			assert.equal((callsFail[1]!.body.input as { kind: string }).kind, "teaching", "Teach -> kind:'teaching'!");
+
+			const afterLinks = await h.call("get-state", { todayIso: "2026-06-01" });
+			assert.deepEqual(afterLinks.state.externalSessionLinks?.["lp:lp-alg:n-dijkstra"], [
+				"chat_lp_prac_1",
+				"chat_lp_teach_2",
+			]);
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("EARS-05: backup export/import megőrzi pathConfigs, externalSessionLinks és practiceSettings mezőket v1/v2-kompatibilisen", async () => {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: learningDir });
+		const dispose = activate(h.ctx);
+		try {
+			await h.call("set-path-config", {
+				pathId: "lp-1",
+				examDate: "2026-06-25",
+				bufferDays: 4,
+				dailyTarget: 2,
+				hidden: false,
+				todayIso: "2026-06-01",
+			});
+			await h.call("link-path-node-session", {
+				pathId: "lp-1",
+				nodeId: "n-1",
+				chatId: "chat_abc_1",
+				todayIso: "2026-06-01",
+			});
+			await h.call("save-practice-settings", {
+				dailyPracticeCap: 2,
+				targetRetention: 0.92,
+				dayStartHour: 5,
+				todayIso: "2026-06-01",
+			});
+
+			const exported = await h.call<{ json: string }>("export-backup", {});
+			const reimported = await h.call<PlannerSnapshot>("import-backup", {
+				mode: "replace",
+				rawJson: exported.json,
+				todayIso: "2026-06-01",
+			});
+
+			assert.equal(reimported.state.pathConfigs?.["lp-1"]?.examDate, "2026-06-25");
+			assert.equal(reimported.state.pathConfigs?.["lp-1"]?.bufferDays, 4);
+			assert.deepEqual(reimported.state.externalSessionLinks?.["lp:lp-1:n-1"], ["chat_abc_1"]);
+			assert.deepEqual(reimported.practiceSettings, {
+				dailyPracticeCap: 2,
+				targetRetention: 0.92,
+				dayStartHour: 5,
+			});
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("review-polish: >5 nem kötött Mistracker hibánál unboundMistakeTotal a teljes darabszámot adja, unboundMistakes max 5 marad", async () => {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+		const entries: Record<string, unknown> = {};
+		for (let i = 1; i <= 7; i += 1) {
+			entries[`u-${i}`] = {
+				id: `u-${i}`,
+				status: "saved",
+				chatId: null,
+				subject: "Külső tárgy",
+				concept: `Nem kötött fogalom ${i}`,
+				cause: "Forgot",
+				createdAt: "2026-06-01T10:00:00.000Z",
+			};
+		}
+		writeJson(path.join(learningDir, "plugins", "mistracker", "data", "mistracker.json"), {
+			version: 2,
+			revision: 1,
+			entries,
+		});
+
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: learningDir });
+		const dispose = activate(h.ctx);
+		try {
+			const snap = await h.call("get-state", { todayIso: "2026-06-01" });
+			assert.equal(snap.smartDashboard.unboundMistakes.length, 5);
+			assert.equal(snap.smartDashboard.unboundMistakeTotal, 7);
+		} finally {
+			dispose?.();
+		}
+	});
+});

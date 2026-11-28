@@ -1,7 +1,8 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { buildPracticePrompt, buildStudyPrompt, localTodayIso, parseBulkTopicLines } from "./planner.ts";
-import { launchTopicSession } from "./session-launcher.ts";
+import { launchSmartSession } from "./session-launcher.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
+import { PRACTICE_BADGE_META, PRACTICE_REASON_LABELS, renderTodayView } from "./today-view.ts";
 import {
 	CONFIDENCE_LEVELS,
 	COURSE_COLOR_PALETTE,
@@ -15,6 +16,8 @@ import {
 	type ExportBackupResult,
 	type ExtractSyllabusTopicsResult,
 	type PlannerSnapshot,
+	type PracticeTarget,
+	type SyncedLearningPath,
 	type Topic,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -27,7 +30,6 @@ import {
 	STATIC_MORE_SVG,
 	STATIC_PLAY_SVG,
 	STATIC_PLUS_SVG,
-	STATIC_SETTINGS_SVG,
 	STATIC_SPARKLES_SVG,
 	STATIC_TARGET_SVG,
 	TOPIC_STATUS_META,
@@ -37,7 +39,8 @@ import {
 	formatErrorMessage,
 } from "./ui-helpers.ts";
 
-type ActiveTab = "focus" | "courses" | "timeline";
+type ActiveTab = "today" | "courses";
+type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
 
 export function mountPlannerView(
 	ctx: PluginFrontendContext,
@@ -45,8 +48,9 @@ export function mountPlannerView(
 	mountSignal: AbortSignal,
 ): () => void {
 	let snapshot: PlannerSnapshot | null = null;
-	let activeTab: ActiveTab = "focus";
-	let selectedCourseId: string | null = null;
+	let activeTab: ActiveTab = "today";
+	let selected: SelectedContainer = null;
+	let showHiddenPaths = false;
 	let topicSearch = "";
 	let topicStatusFilter: "all" | TopicStatus = "all";
 	let errorBanner: string | null = null;
@@ -57,28 +61,32 @@ export function mountPlannerView(
 	let renderAbort: AbortController | null = null;
 	let appEventDebounce: ReturnType<typeof setTimeout> | null = null;
 	let infoTimer: ReturnType<typeof setTimeout> | null = null;
-	const launchingTopicIds = new Set<string>();
+	const launchingKeys = new Set<string>();
 	const busyProposalIds = new Set<string>();
 
-	async function handleLaunchSession(topic: Topic, kind: "teach" | "practice"): Promise<void> {
-		if (mountSignal.aborted || launchingTopicIds.has(topic.id)) return;
-		launchingTopicIds.add(topic.id);
+	async function handleLaunchSmart(
+		target: PracticeTarget,
+		sessionKind: "practice" | "teach",
+		targetKey: string,
+	): Promise<void> {
+		if (mountSignal.aborted || launchingKeys.has(targetKey)) return;
+		launchingKeys.add(targetKey);
 		errorBanner = null;
 		render();
 		try {
-			await launchTopicSession(
+			await launchSmartSession(
 				{
 					call: (op, input) => ctx.call(op, input),
 					openSession: (id) => ctx.app.openSession(id),
 					todayIso: localTodayIso(),
 					signal: mountSignal,
 				},
-				{ topicId: topic.id, kind },
+				{ target, sessionKind },
 			);
 		} catch (error) {
 			if (!mountSignal.aborted) setError(error);
 		} finally {
-			launchingTopicIds.delete(topic.id);
+			launchingKeys.delete(targetKey);
 			if (!mountSignal.aborted) render();
 		}
 	}
@@ -142,11 +150,18 @@ export function mountPlannerView(
 		requestSeq += 1;
 		snapshot = next;
 		loading = false;
-		if (selectedCourseId && !next.state.courses.some((c) => c.id === selectedCourseId)) {
-			selectedCourseId = null;
+		const visiblePaths = next.smartDashboard.syncedPaths.filter((p) => !p.config.hidden);
+		if (selected?.kind === "course" && !next.state.courses.some((c) => c.id === selected!.id)) {
+			selected = null;
+		} else if (selected?.kind === "path" && !next.smartDashboard.syncedPaths.some((p) => p.id === selected!.id)) {
+			selected = null;
 		}
-		if (!selectedCourseId && next.state.courses.length > 0) {
-			selectedCourseId = next.state.courses[0]!.id;
+		if (!selected) {
+			if (next.state.courses.length > 0) {
+				selected = { kind: "course", id: next.state.courses[0]!.id };
+			} else if (visiblePaths.length > 0) {
+				selected = { kind: "path", id: visiblePaths[0]!.id };
+			}
 		}
 		render();
 	}
@@ -327,7 +342,7 @@ export function mountPlannerView(
 									});
 									if (!mountSignal.aborted) {
 										if (!editing && next.state.courses.length > 0) {
-											selectedCourseId = next.state.courses[next.state.courses.length - 1]!.id;
+											selected = { kind: "course", id: next.state.courses[next.state.courses.length - 1]!.id };
 											activeTab = "courses";
 										}
 										adoptSnapshot(next);
@@ -1274,6 +1289,142 @@ export function mountPlannerView(
 		);
 	}
 
+	function openPathConfigDialog(sp: SyncedLearningPath): void {
+		if (mountSignal.aborted) return;
+		const title = `Vizsgadátum és puffer — ${sp.title}`;
+		const dialogHandle = ctx.ui.openDialog(
+			{
+				title,
+				content: (dialogContainer, dialogSignal) => {
+					const root = createEl("div", { className: "ep-dialog" });
+					root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+					root.appendChild(
+						createEl("p", {
+							className: "ep-muted ep-small",
+							text: "A vizsgadátum és a puffernap automatikusan öröklődik a Learning Path összes csomópontjára a napi gyakorlási rangsorhoz.",
+						}),
+					);
+
+					const inlineError = createEl("div", { className: "ep-inline-error" });
+					inlineError.hidden = true;
+					root.appendChild(inlineError);
+
+					const dateInput = createEl("input", {
+						className: "ep-input",
+						attrs: { type: "date" },
+					});
+					dateInput.value = sp.config.examDate ?? "";
+
+					const bufferInput = createEl("input", {
+						className: "ep-input",
+						attrs: { type: "number", min: "0", max: "365", step: "1" },
+					});
+					bufferInput.value = String(sp.config.bufferDays ?? DEFAULT_BUFFER_DAYS);
+
+					const targetInput = createEl("input", {
+						className: "ep-input",
+						attrs: { type: "number", min: "1", max: "100", step: "1" },
+					});
+					targetInput.value = String(sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET);
+
+					const hiddenCheckbox = createEl("input", { attrs: { type: "checkbox" } });
+					hiddenCheckbox.checked = sp.config.hidden;
+
+					const form = createEl("div", { className: "ep-form" });
+					form.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Vizsga dátuma (üres = vizsga nélküli folyamatos gyakorlás)" }),
+							dateInput,
+						),
+					);
+					const twoCol = createEl("div", { className: "ep-form-grid" });
+					twoCol.append(
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Ismétlési puffer (nap)" }), bufferInput),
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi tételcél (db/nap)" }), targetInput),
+					);
+					form.appendChild(twoCol);
+					form.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-check-row" },
+							hiddenCheckbox,
+							createEl("span", { text: "Elrejtés a Vizsgatervezőből (a Learning Path sértetlen marad)" }),
+						),
+					);
+					root.appendChild(form);
+
+					const footer = createEl("div", { className: "ep-dialog-footer" });
+					const clearSlot = createEl("span");
+					const cancelSlot = createEl("span");
+					const saveSlot = createEl("span");
+					footer.append(clearSlot, cancelSlot, saveSlot);
+					root.appendChild(footer);
+					dialogContainer.appendChild(root);
+
+					if (sp.config.examDate) {
+						ctx.ui.mountButton(
+							clearSlot,
+							{
+								label: "Dátum törlése",
+								variant: "outline",
+								onClick: () => {
+									dateInput.value = "";
+								},
+							},
+							{ signal: dialogSignal },
+						);
+					}
+					ctx.ui.mountButton(
+						cancelSlot,
+						{ label: "Mégse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+						{ signal: dialogSignal },
+					);
+
+					let saving = false;
+					const saveBtn = ctx.ui.mountButton(
+						saveSlot,
+						{
+							label: "Mentés",
+							variant: "default",
+							onClick: async () => {
+								if (saving) return;
+								inlineError.hidden = true;
+								saving = true;
+								saveBtn.update({ disabled: true });
+								requestSeq += 1;
+								try {
+									const next = await ctx.call<PlannerSnapshot>("set-path-config", {
+										pathId: sp.id,
+										examDate: dateInput.value.trim() ? dateInput.value.trim() : null,
+										bufferDays: Number.parseInt(bufferInput.value, 10),
+										dailyTarget: Number.parseInt(targetInput.value, 10),
+										hidden: hiddenCheckbox.checked,
+										...(sp.config.color ? { color: sp.config.color } : {}),
+										todayIso: localTodayIso(),
+									});
+									if (!mountSignal.aborted) {
+										adoptSnapshot(next);
+										showInfo(`Mentve: ${sp.title}`);
+									}
+									dialogHandle.dispose();
+								} catch (error) {
+									inlineError.textContent = formatErrorMessage(error);
+									inlineError.hidden = false;
+									saving = false;
+									saveBtn.update({ disabled: false });
+								}
+							},
+						},
+						{ signal: dialogSignal },
+					);
+				},
+			},
+			{ signal: mountSignal },
+		);
+	}
+
 	function renderTopicRow(
 		course: Course,
 		topic: Topic,
@@ -1310,7 +1461,22 @@ export function mountPlannerView(
 			titleCol.appendChild(metaLine);
 		}
 
-		titleCol.appendChild(createEl("div", { className: "ep-topic-title", text: topic.title }));
+		const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
+		titleLine.appendChild(createEl("div", { className: "ep-topic-title", text: topic.title }));
+		const topicKey = `topic:${topic.id}`;
+		const proj = snap.smartDashboard.projectionsByKey[topicKey];
+		if (proj?.badge) {
+			const badgeMeta = PRACTICE_BADGE_META[proj.badge];
+			const bSlot = createEl("span");
+			ctx.ui.mountBadge(bSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
+			titleLine.appendChild(bSlot);
+			if (proj.badge === "due_today" && proj.reasonTag) {
+				titleLine.appendChild(
+					createEl("span", { className: "ep-reason-pill", text: PRACTICE_REASON_LABELS[proj.reasonTag] }),
+				);
+			}
+		}
+		titleCol.appendChild(titleLine);
 		if (topic.notes.trim()) {
 			titleCol.appendChild(createEl("div", { className: "ep-topic-notes-preview", text: topic.notes.trim() }));
 		}
@@ -1366,7 +1532,7 @@ export function mountPlannerView(
 		}
 		controls.appendChild(confGroup);
 
-		const isLaunching = launchingTopicIds.has(topic.id);
+		const isLaunching = launchingKeys.has(topicKey);
 
 		const teachSlot = createEl("span");
 		ctx.ui.mountButton(
@@ -1378,7 +1544,7 @@ export function mountPlannerView(
 				size: "xs",
 				disabled: isLaunching,
 				title: "Új LearnHarness tanulási munkamenet indítása ehhez a tételhez",
-				onClick: () => handleLaunchSession(topic, "teach"),
+				onClick: () => handleLaunchSmart({ kind: "topic", topicId: topic.id }, "teach", topicKey),
 			},
 			{ signal },
 		);
@@ -1393,8 +1559,8 @@ export function mountPlannerView(
 				variant: "secondary",
 				size: "xs",
 				disabled: isLaunching,
-				title: "Új LearnHarness gyakorlási munkamenet indítása ehhez a tételhez",
-				onClick: () => handleLaunchSession(topic, "practice"),
+				title: "1-témás célzott gyakorlás indítása ehhez a tételhez",
+				onClick: () => handleLaunchSmart({ kind: "topic", topicId: topic.id }, "practice", topicKey),
 			},
 			{ signal },
 		);
@@ -1578,77 +1744,233 @@ export function mountPlannerView(
 		return card;
 	}
 
-	function renderFocusTab(snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
-		const section = createEl("section", { className: "ep-section" });
-		if (snap.state.courses.length === 0) {
-			const empty = createEl("div", { className: "ep-empty-state" });
-			empty.appendChild(createEl("h3", { text: "Még nincs felvett vizsgatárgyad" }));
-			empty.appendChild(
-				createEl("p", {
-					className: "ep-muted",
-					text: "Add hozzá az első tantárgyat a vizsgaidőponttal, majd másold be a tételsort — a tervező automatikusan kiszámolja a napi kvótát és a mai fókuszt.",
+	function renderExamTimelineStrip(snap: PlannerSnapshot, signal: AbortSignal): HTMLElement | null {
+		const entries: Array<{
+			kind: "course" | "path";
+			id: string;
+			name: string;
+			color: string;
+			examDate: string;
+			daysUntilExam: number;
+		}> = [];
+
+		for (const course of snap.state.courses) {
+			const m = snap.metricsByCourse[course.id];
+			if (!m) continue;
+			entries.push({
+				kind: "course",
+				id: course.id,
+				name: course.name,
+				color: course.color,
+				examDate: course.examDate,
+				daysUntilExam: m.daysUntilExam,
+			});
+		}
+		for (const sp of snap.smartDashboard.syncedPaths) {
+			if (sp.config.hidden || !sp.config.examDate || sp.daysUntilExam === null) continue;
+			entries.push({
+				kind: "path",
+				id: sp.id,
+				name: sp.title,
+				color: sp.config.color ?? COURSE_COLOR_PALETTE[0]!,
+				examDate: sp.config.examDate,
+				daysUntilExam: sp.daysUntilExam,
+			});
+		}
+
+		if (entries.length === 0) return null;
+		entries.sort((a, b) => a.examDate.localeCompare(b.examDate));
+
+		const strip = createEl("div", { className: "ep-exam-strip" });
+		for (const entry of entries) {
+			const isSelected = selected?.kind === entry.kind && selected.id === entry.id;
+			const pill = createEl("button", {
+				className: `ep-exam-strip-item${isSelected ? " ep-exam-strip-active" : ""}`,
+				attrs: { type: "button" },
+			});
+			pill.style.borderLeftColor = entry.color;
+			pill.append(
+				createEl("span", { className: "ep-exam-strip-name", text: entry.name }),
+				createEl("span", {
+					className: "ep-muted ep-small ep-mono",
+					text: `${entry.examDate} · ${formatDaysUntilExam(entry.daysUntilExam)}`,
 				}),
 			);
-			const btnSlot = createEl("div");
-			ctx.ui.mountButton(
-				btnSlot,
-				{
-					label: "Első tantárgy felvétele",
-					icon: STATIC_PLUS_SVG,
-					variant: "default",
-					onClick: () => openCourseDialog(null),
+			pill.addEventListener(
+				"click",
+				() => {
+					selected = { kind: entry.kind, id: entry.id };
+					render();
 				},
 				{ signal },
 			);
-			empty.appendChild(btnSlot);
-			section.appendChild(empty);
-			return section;
+			strip.appendChild(pill);
 		}
+		return strip;
+	}
 
-		if (snap.todayFocus.length === 0) {
-			const empty = createEl("div", { className: "ep-empty-state" });
-			empty.appendChild(createEl("h3", { text: "Mára nincs nyitott fókusz-tétel" }));
-			empty.appendChild(
-				createEl("p", {
-					className: "ep-muted",
-					text: "Minden aktív vizsgád kész van, vagy még nem adtál hozzá tételeket a közelgő vizsgákhoz.",
-				}),
-			);
-			section.appendChild(empty);
-			return section;
+	function renderPathDetail(sp: SyncedLearningPath, snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
+		const detail = createEl("div", { className: "ep-course-detail" });
+		const detailHeader = createEl("div", { className: "ep-detail-header" });
+		const titleBlock = createEl("div");
+		const titleRow = createEl("div", { className: "ep-hero-row-title-line" });
+		titleRow.appendChild(createEl("h2", { className: "ep-detail-title", text: sp.title }));
+		titleRow.appendChild(createEl("span", { className: "ep-source-tag", text: "Learning Path" }));
+		titleBlock.appendChild(titleRow);
+
+		const subParts: string[] = [`${sp.secureNodes}/${sp.totalNodes} biztos`];
+		if (sp.config.examDate && sp.daysUntilExam !== null) {
+			subParts.push(`Vizsga: ${sp.config.examDate} (${formatDaysUntilExam(sp.daysUntilExam)})`);
+			subParts.push(`Puffer: ${sp.config.bufferDays} nap`);
+			if (sp.dailyTeachQuota > 0) subParts.push(`Új anyag kvóta: ${sp.dailyTeachQuota}/nap`);
+		} else {
+			subParts.push("Nincs vizsgadátum beállítva");
 		}
+		titleBlock.appendChild(createEl("div", { className: "ep-muted ep-small", text: subParts.join(" · ") }));
+		if (sp.goal) {
+			titleBlock.appendChild(createEl("div", { className: "ep-muted ep-small", text: sp.goal }));
+		}
+		detailHeader.appendChild(titleBlock);
 
-		section.appendChild(
-			createEl("p", {
-				className: "ep-muted ep-section-hint",
-				text: `A mai (${snap.todayIso}) prioritizált sorrended a vizsgaidőpontok, az ismétlési puffer-ablakok és a magabiztossági szintek alapján:`,
-			}),
+		const actionSlot = createEl("span");
+		ctx.ui.mountButton(
+			actionSlot,
+			{
+				label: sp.config.examDate ? "Vizsgadátum szerkesztése" : "Vizsgadátum beállítása",
+				variant: "secondary",
+				size: "sm",
+				onClick: () => openPathConfigDialog(sp),
+			},
+			{ signal },
 		);
+		detailHeader.appendChild(actionSlot);
+		detail.appendChild(detailHeader);
 
-		const courseMap = new Map(snap.state.courses.map((c) => [c.id, c]));
-		const list = createEl("div", { className: "ep-topic-list" });
-		for (const item of snap.todayFocus) {
-			const course = courseMap.get(item.courseId);
-			if (!course) continue;
-			list.appendChild(renderTopicRow(course, item.topic, snap, signal, true));
+		const color = sp.config.color ?? COURSE_COLOR_PALETTE[0]!;
+		if (sp.modules.length === 0) {
+			detail.appendChild(
+				createEl("div", { className: "ep-empty-inline ep-muted", text: "Ez a Learning Path még nem tartalmaz csomópontokat." }),
+			);
+			return detail;
 		}
-		section.appendChild(list);
-		return section;
+
+		for (const mod of sp.modules) {
+			const modBox = createEl("div", { className: "ep-path-module" });
+			modBox.appendChild(createEl("h3", { className: "ep-path-module-title", text: mod.title }));
+			const list = createEl("div", { className: "ep-topic-list" });
+			for (const node of mod.nodes) {
+				const nodeKey = `lp:${sp.id}:${node.id}`;
+				const proj = snap.smartDashboard.projectionsByKey[nodeKey];
+				const tooltip = proj
+					? proj.reps > 0
+						? `S=${proj.stability.toFixed(1)}n · D=${proj.difficulty.toFixed(1)}${proj.rToday !== null ? ` · R(ma)=${Math.round(proj.rToday * 100)}%` : ""}${proj.rExamSkip !== null ? ` · R(vizsga)=${Math.round(proj.rExamSkip * 100)}%` : ""}`
+						: "Még nincs FSRS gyakorlási előzmény"
+					: "";
+
+				const card = createEl("div", { className: "ep-topic-card", title: tooltip });
+				card.style.borderLeftColor = color;
+				const topRow = createEl("div", { className: "ep-topic-top" });
+				const titleCol = createEl("div", { className: "ep-topic-title-col" });
+				const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
+				titleLine.appendChild(createEl("span", { className: "ep-topic-title", text: node.title }));
+
+				if (proj?.badge) {
+					const badgeMeta = PRACTICE_BADGE_META[proj.badge];
+					const bSlot = createEl("span", { title: tooltip });
+					ctx.ui.mountBadge(bSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
+					titleLine.appendChild(bSlot);
+					if (proj.badge === "due_today" && proj.reasonTag) {
+						titleLine.appendChild(
+							createEl("span", {
+								className: "ep-reason-pill",
+								text: PRACTICE_REASON_LABELS[proj.reasonTag],
+							}),
+						);
+					}
+				} else {
+					titleLine.appendChild(createEl("span", { className: "ep-muted ep-small", text: "Még nem kezdett" }));
+				}
+				titleCol.appendChild(titleLine);
+				if (node.goal) {
+					titleCol.appendChild(createEl("div", { className: "ep-topic-notes-preview", text: node.goal }));
+				}
+				topRow.appendChild(titleCol);
+
+				const controls = createEl("div", { className: "ep-topic-controls" });
+				const isLaunching = launchingKeys.has(nodeKey);
+				const teachSlot = createEl("span");
+				const pracSlot = createEl("span");
+				controls.append(teachSlot, pracSlot);
+
+				ctx.ui.mountButton(
+					teachSlot,
+					{
+						label: isLaunching ? "Indítás..." : "Tanulás",
+						icon: STATIC_PLAY_SVG,
+						variant: proj?.lifecycle === "unstarted" ? "default" : "outline",
+						size: "xs",
+						disabled: isLaunching,
+						onClick: () =>
+							handleLaunchSmart({ kind: "path-node", pathId: sp.id, nodeId: node.id }, "teach", nodeKey),
+					},
+					{ signal },
+				);
+				ctx.ui.mountButton(
+					pracSlot,
+					{
+						label: "Gyakorlás",
+						icon: STATIC_TARGET_SVG,
+						variant: proj?.dueToday ? "default" : "secondary",
+						size: "xs",
+						disabled: isLaunching,
+						onClick: () =>
+							handleLaunchSmart({ kind: "path-node", pathId: sp.id, nodeId: node.id }, "practice", nodeKey),
+					},
+					{ signal },
+				);
+
+				topRow.appendChild(controls);
+				card.appendChild(topRow);
+				list.appendChild(card);
+			}
+			modBox.appendChild(list);
+			detail.appendChild(modBox);
+		}
+
+		return detail;
 	}
 
 	function renderCoursesTab(snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
-		const layout = createEl("div", { className: "ep-courses-layout" });
+		const wrapper = createEl("section", { className: "ep-section" });
+		const visiblePaths = snap.smartDashboard.syncedPaths.filter((p) => !p.config.hidden);
+		const hiddenPaths = snap.smartDashboard.syncedPaths.filter((p) => p.config.hidden);
 
-		if (snap.state.courses.length === 0) {
-			return renderFocusTab(snap, signal);
+		if (snap.state.courses.length === 0 && visiblePaths.length === 0 && hiddenPaths.length === 0) {
+			return renderTodayView(ctx, snap, signal, {
+				launchingKeys,
+				onLaunchSmart: (t, k, key) => {
+					void handleLaunchSmart(t, k, key);
+				},
+				onOpenNewCourse: () => openCourseDialog(null),
+				onOpenCoursesTab: () => {
+					activeTab = "courses";
+					render();
+				},
+			});
 		}
 
+		// Kompakt vízszintes vizsga-idővonal sáv a Tantárgyak fül tetején (a 3. fül helyett!)
+		const examStrip = renderExamTimelineStrip(snap, signal);
+		if (examStrip) wrapper.appendChild(examStrip);
+
+		const layout = createEl("div", { className: "ep-courses-layout" });
 		const sortedCourses = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
 		const sidebar = createEl("div", { className: "ep-course-list" });
 
+		// 1. Manuális tantárgyak
 		for (const course of sortedCourses) {
 			const metrics = snap.metricsByCourse[course.id];
-			const isSelected = course.id === selectedCourseId;
+			const isSelected = selected?.kind === "course" && selected.id === course.id;
 			const card = createEl("div", {
 				className: `ep-course-card${isSelected ? " ep-course-card-selected" : ""}`,
 			});
@@ -1669,7 +1991,7 @@ export function mountPlannerView(
 			selectBtn.addEventListener(
 				"click",
 				() => {
-					selectedCourseId = course.id;
+					selected = { kind: "course", id: course.id };
 					render();
 				},
 				{ signal },
@@ -1742,28 +2064,13 @@ export function mountPlannerView(
 				);
 				badgeRow.appendChild(paceSlot);
 
-				if (metrics.inBufferWindow && metrics.remainingTopics > 0) {
-					const bufSlot = createEl("span");
-					ctx.ui.mountBadge(bufSlot, { text: "Puffer ablak", color: "var(--lh-error)" }, { signal });
-					badgeRow.appendChild(bufSlot);
-				}
-
 				badgeRow.appendChild(
 					createEl("span", {
 						className: "ep-muted ep-small",
-						text: `${metrics.understoodTopics}/${metrics.totalTopics} kész • ${metrics.dailyQuota}/nap (cél: ${course.dailyTarget})`,
+						text: `${metrics.understoodTopics}/${metrics.totalTopics} kész`,
 					}),
 				);
 				card.appendChild(badgeRow);
-
-				const courseLive = snap.liveSummaryByCourse[course.id];
-				if (courseLive && (courseLive.linkedSessionCount > 0 || courseLive.uniquePropositionCount > 0 || courseLive.pendingProposalCount > 0)) {
-					const liveParts: string[] = [];
-					if (courseLive.linkedSessionCount > 0) liveParts.push(`${courseLive.linkedSessionCount} session`);
-					if (courseLive.uniquePropositionCount > 0) liveParts.push(`${courseLive.uniquePropositionCount} állítás`);
-					if (courseLive.pendingProposalCount > 0) liveParts.push(`${courseLive.pendingProposalCount} javaslat`);
-					card.appendChild(createEl("div", { className: "ep-muted ep-small", text: liveParts.join(" • ") }));
-				}
 
 				const progressTrack = createEl("div", { className: "ep-progress-track" });
 				const progressFill = createEl("div", { className: "ep-progress-fill" });
@@ -1776,11 +2083,169 @@ export function mountPlannerView(
 			sidebar.appendChild(card);
 		}
 
+		// 2. Szinkronizált Learning Path-ok (0 tárgy-duplikálás + 1-kattintásos Vizsgadátum beállítása!)
+		const pathsToShow = showHiddenPaths ? snap.smartDashboard.syncedPaths : visiblePaths;
+		for (const sp of pathsToShow) {
+			const isSelected = selected?.kind === "path" && selected.id === sp.id;
+			const color = sp.config.color ?? COURSE_COLOR_PALETTE[0]!;
+			const card = createEl("div", {
+				className: `ep-course-card${isSelected ? " ep-course-card-selected" : ""}${sp.config.hidden ? " ep-card-hidden" : ""}`,
+			});
+			card.style.borderLeftColor = color;
+
+			const cardHeader = createEl("div", { className: "ep-course-card-header" });
+			const selectBtn = createEl("button", {
+				className: "ep-course-select-btn",
+				attrs: { type: "button" },
+			});
+			const nameRow = createEl("div", { className: "ep-hero-row-title-line" });
+			nameRow.append(
+				createEl("span", { className: "ep-course-name", text: sp.title }),
+				createEl("span", { className: "ep-source-tag", text: "Learning Path" }),
+			);
+			selectBtn.appendChild(nameRow);
+			selectBtn.appendChild(
+				createEl("div", {
+					className: "ep-muted ep-small",
+					text:
+						sp.config.examDate && sp.daysUntilExam !== null
+							? `Vizsga: ${sp.config.examDate} • ${formatDaysUntilExam(sp.daysUntilExam)}`
+							: `${sp.secureNodes}/${sp.totalNodes} biztos · Vizsgadátum nincs beállítva`,
+				}),
+			);
+			selectBtn.addEventListener(
+				"click",
+				() => {
+					selected = { kind: "path", id: sp.id };
+					render();
+				},
+				{ signal },
+			);
+			cardHeader.appendChild(selectBtn);
+
+			const menuAnchor = createEl("span");
+			ctx.ui.mountButton(
+				menuAnchor,
+				{
+					label: `${sp.title} műveletek`,
+					icon: STATIC_MORE_SVG,
+					iconOnly: true,
+					variant: "ghost",
+					size: "icon-sm",
+					onClick: () => {
+						ctx.ui.openMenu(
+							menuAnchor,
+							{
+								label: sp.title,
+								items: [
+									{
+										key: "config",
+										label: "Vizsgadátum és puffer",
+										onSelect: () => openPathConfigDialog(sp),
+									},
+									{
+										key: "toggle-hidden",
+										label: sp.config.hidden ? "Megjelenítés a tervezőben" : "Elrejtés",
+										onSelect: async () => {
+											await runMutation("set-path-config", {
+												pathId: sp.id,
+												hidden: !sp.config.hidden,
+											});
+										},
+									},
+								],
+							},
+							{ signal },
+						);
+					},
+				},
+				{ signal },
+			);
+			cardHeader.appendChild(menuAnchor);
+			card.appendChild(cardHeader);
+
+			const metaRow = createEl("div", { className: "ep-course-badges" });
+			metaRow.appendChild(
+				createEl("span", {
+					className: "ep-muted ep-small",
+					text: `${sp.secureNodes}/${sp.totalNodes} biztos${sp.dueNodes > 0 ? ` · ${sp.dueNodes} esedékes` : ""}`,
+				}),
+			);
+			if (!sp.config.examDate && !sp.config.hidden) {
+				const setDateSlot = createEl("span");
+				ctx.ui.mountButton(
+					setDateSlot,
+					{
+						label: "Vizsgadátum beállítása",
+						variant: "outline",
+						size: "xs",
+						onClick: () => openPathConfigDialog(sp),
+					},
+					{ signal },
+				);
+				metaRow.appendChild(setDateSlot);
+			}
+			card.appendChild(metaRow);
+
+			const pct = sp.totalNodes > 0 ? Math.round((sp.secureNodes / sp.totalNodes) * 100) : 0;
+			const progressTrack = createEl("div", { className: "ep-progress-track" });
+			const progressFill = createEl("div", { className: "ep-progress-fill" });
+			progressFill.style.width = `${pct}%`;
+			progressFill.style.backgroundColor = color;
+			progressTrack.appendChild(progressFill);
+			card.appendChild(progressTrack);
+
+			sidebar.appendChild(card);
+		}
+
+		if (hiddenPaths.length > 0) {
+			const toggleBtn = createEl("button", {
+				className: "ep-link-chip ep-small",
+				text: showHiddenPaths
+					? "Rejtett Learning Path-ok elrejtése"
+					: `Rejtett Learning Path-ok megjelenítése (${hiddenPaths.length})`,
+				attrs: { type: "button" },
+			});
+			toggleBtn.addEventListener(
+				"click",
+				() => {
+					showHiddenPaths = !showHiddenPaths;
+					render();
+				},
+				{ signal },
+			);
+			sidebar.appendChild(toggleBtn);
+		}
+
 		layout.appendChild(sidebar);
 
-		// Kiválasztott tantárgy tételpanele
+		// Jobb oldali részletpanel (kiválasztott manuális tantárgy VAGY szinkronizált Learning Path)
+		const selectedPath =
+			selected?.kind === "path"
+				? snap.smartDashboard.syncedPaths.find((p) => p.id === selected!.id) ?? null
+				: null;
 		const selectedCourse =
-			snap.state.courses.find((c) => c.id === selectedCourseId) ?? sortedCourses[0]!;
+			selected?.kind === "course"
+				? snap.state.courses.find((c) => c.id === selected!.id) ?? null
+				: !selectedPath && sortedCourses.length > 0
+					? sortedCourses[0]!
+					: null;
+
+		if (selectedPath) {
+			layout.appendChild(renderPathDetail(selectedPath, snap, signal));
+			wrapper.appendChild(layout);
+			return wrapper;
+		}
+
+		if (!selectedCourse) {
+			const fallbackPath = visiblePaths[0] ?? pathsToShow[0] ?? null;
+			if (fallbackPath) {
+				layout.appendChild(renderPathDetail(fallbackPath, snap, signal));
+			}
+			wrapper.appendChild(layout);
+			return wrapper;
+		}
+
 		const selectedMetrics = snap.metricsByCourse[selectedCourse.id];
 		const detail = createEl("div", { className: "ep-course-detail" });
 
@@ -1881,7 +2346,7 @@ export function mountPlannerView(
 					text:
 						snap.state.topics.some((t) => t.courseId === selectedCourse.id)
 							? "Nincs a szűrésnek megfelelő tétel."
-							: "Ehhez a tantárgyhoz még nincs felvett tétel. Használd a „Tételsor bemásolása” vagy az „Új tétel” gombot!",
+							: "Ehhez a tantárgyhoz még nincs felvett tétel. Használd a „Tematika import” vagy az „Új tétel” gombot!",
 				}),
 			);
 		} else {
@@ -1893,80 +2358,8 @@ export function mountPlannerView(
 		}
 
 		layout.appendChild(detail);
-		return layout;
-	}
-
-	function renderTimelineTab(snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
-		const section = createEl("section", { className: "ep-section" });
-		if (snap.state.courses.length === 0) {
-			return renderFocusTab(snap, signal);
-		}
-
-		const sorted = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
-		const list = createEl("div", { className: "ep-timeline" });
-
-		for (const course of sorted) {
-			const metrics = snap.metricsByCourse[course.id];
-			if (!metrics) continue;
-
-			const row = createEl("div", { className: "ep-timeline-item" });
-			row.style.borderLeftColor = course.color;
-
-			const dateCol = createEl("div", { className: "ep-timeline-date" });
-			dateCol.appendChild(createEl("div", { className: "ep-mono ep-timeline-iso", text: course.examDate }));
-			dateCol.appendChild(createEl("div", { className: "ep-muted ep-small", text: formatDaysUntilExam(metrics.daysUntilExam) }));
-
-			const bodyCol = createEl("div", { className: "ep-timeline-body" });
-			const head = createEl("div", { className: "ep-timeline-head" });
-			head.appendChild(createEl("strong", { text: course.name }));
-			const paceSlot = createEl("span");
-			ctx.ui.mountBadge(
-				paceSlot,
-				{
-					text: PACE_STATUS_META[metrics.paceStatus].label,
-					color: PACE_STATUS_META[metrics.paceStatus].color,
-				},
-				{ signal },
-			);
-			head.appendChild(paceSlot);
-			bodyCol.appendChild(head);
-
-			bodyCol.appendChild(
-				createEl("div", {
-					className: "ep-muted ep-small",
-					text: `Haladás: ${metrics.understoodTopics}/${metrics.totalTopics} (${metrics.progressPct}%) • Hátralévő: ${metrics.remainingTopics} • Napi kvóta: ${metrics.dailyQuota} tétel/nap • Puffer: ${course.bufferDays} nap • Átlag magabiztosság: ${metrics.averageConfidence}/5`,
-				}),
-			);
-
-			const track = createEl("div", { className: "ep-progress-track" });
-			const fill = createEl("div", { className: "ep-progress-fill" });
-			fill.style.width = `${metrics.progressPct}%`;
-			fill.style.backgroundColor = course.color;
-			track.appendChild(fill);
-			bodyCol.appendChild(track);
-
-			const openBtnSlot = createEl("span");
-			ctx.ui.mountButton(
-				openBtnSlot,
-				{
-					label: "Tételek",
-					variant: "outline",
-					size: "sm",
-					onClick: () => {
-						selectedCourseId = course.id;
-						activeTab = "courses";
-						render();
-					},
-				},
-				{ signal },
-			);
-
-			row.append(dateCol, bodyCol, openBtnSlot);
-			list.appendChild(row);
-		}
-
-		section.appendChild(list);
-		return section;
+		wrapper.appendChild(layout);
+		return wrapper;
 	}
 
 	function render(): void {
@@ -1987,30 +2380,21 @@ export function mountPlannerView(
 
 		const root = createEl("div", { className: "ep-root" });
 
-		// Fejléc
+		// Fejléc (v3 UI-diéta: + Tárgy + egyetlen ⋮ menü)
 		const header = createEl("header", { className: "ep-header" });
 		const headerTitle = createEl("div");
 		headerTitle.appendChild(createEl("h1", { className: "ep-title", text: "Vizsgatervező" }));
-		headerTitle.appendChild(
-			createEl("p", {
-				className: "ep-muted ep-small",
-				text: snapshot ? `Mai nap: ${snapshot.todayIso}` : "Ütemterv betöltése...",
-			}),
-		);
 		header.appendChild(headerTitle);
 
 		const headerActions = createEl("div", { className: "ep-action-group" });
 		const addCourseSlot = createEl("span");
-		const settingsSlot = createEl("span");
-		const exportSlot = createEl("span");
-		const importSlot = createEl("span");
-		headerActions.append(addCourseSlot, settingsSlot, exportSlot, importSlot);
+		const moreMenuSlot = createEl("span");
+		headerActions.append(addCourseSlot, moreMenuSlot);
 
 		ctx.ui.mountButton(
 			addCourseSlot,
 			{
-				label: "Új tantárgy",
-				icon: STATIC_PLUS_SVG,
+				label: "+ Tárgy",
 				variant: "default",
 				size: "sm",
 				onClick: () => openCourseDialog(null),
@@ -2018,40 +2402,54 @@ export function mountPlannerView(
 			{ signal },
 		);
 		ctx.ui.mountButton(
-			settingsSlot,
+			moreMenuSlot,
 			{
-				label: "AI beállítások",
-				icon: STATIC_SETTINGS_SVG,
+				label: "További műveletek",
+				icon: STATIC_MORE_SVG,
+				iconOnly: true,
 				variant: "outline",
-				size: "sm",
-				onClick: () => ctx.app.openSettings(),
-			},
-			{ signal },
-		);
-		ctx.ui.mountButton(
-			exportSlot,
-			{
-				label: "Export",
-				icon: STATIC_EXPORT_SVG,
-				variant: "outline",
-				size: "sm",
-				onClick: () => openExportDialog(),
-			},
-			{ signal },
-		);
-		ctx.ui.mountButton(
-			importSlot,
-			{
-				label: "Import",
-				icon: STATIC_IMPORT_SVG,
-				variant: "outline",
-				size: "sm",
-				onClick: () => openImportDialog(),
+				size: "icon-sm",
+				onClick: () => {
+					ctx.ui.openMenu(
+						moreMenuSlot,
+						{
+							label: "Vizsgatervező",
+							items: [
+								{
+									key: "settings",
+									label: "AI és gyakorlás beállítások",
+									onSelect: () => ctx.app.openSettings(),
+								},
+								{
+									key: "export",
+									label: "Export (.json)",
+									onSelect: () => openExportDialog(),
+								},
+								{
+									key: "import",
+									label: "Import (.json)",
+									onSelect: () => openImportDialog(),
+								},
+							],
+						},
+						{ signal },
+					);
+				},
 			},
 			{ signal },
 		);
 		header.appendChild(headerActions);
 		root.appendChild(header);
+
+		// Egyetlen nyugodt, 1-soros összegző mondat (a 4 zajos stat-kártya helyett!)
+		if (snapshot) {
+			root.appendChild(
+				createEl("div", {
+					className: "ep-summary-line",
+					text: snapshot.smartDashboard.summary.text,
+				}),
+			);
+		}
 
 		// Recovery warning banner
 		if (snapshot?.recoveryWarning) {
@@ -2109,7 +2507,7 @@ export function mountPlannerView(
 			root.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoBanner }));
 		}
 
-		// Függő AI javaslatok kompakt sávja
+		// Függő AI javaslatok kompakt sávja (csak teacher chatekből!)
 		if (snapshot && snapshot.pendingProposals.length > 0) {
 			const proposalsBox = createEl("section", { className: "ep-pending-proposals-bar" });
 			const barHead = createEl("div", { className: "ep-pending-proposals-head" });
@@ -2197,33 +2595,13 @@ export function mountPlannerView(
 			return;
 		}
 
-		// Összefoglaló kártyák
-		const totalTopics = snapshot.state.topics.length;
-		const understoodCount = snapshot.state.topics.filter((t) => t.status === "understood").length;
-		const reviewCount = snapshot.state.topics.filter((t) => t.status === "needs_review").length;
-
-		const statsRow = createEl("div", { className: "ep-stats-row" });
-		const makeStat = (label: string, value: string) =>
-			createEl(
-				"div",
-				{ className: "ep-stat-card" },
-				createEl("div", { className: "ep-stat-value", text: value }),
-				createEl("div", { className: "ep-stat-label ep-muted", text: label }),
-			);
-		statsRow.append(
-			makeStat("Tantárgyak", String(snapshot.state.courses.length)),
-			makeStat("Értett tételek", `${understoodCount} / ${totalTopics}`),
-			makeStat("Ismétlendő", String(reviewCount)),
-			makeStat("Mai fókusz", `${snapshot.todayFocus.length} tétel`),
-		);
-		root.appendChild(statsRow);
-
-		// Fülek (Tabs)
+		// 2 letisztult fül: Ma (alapértelmezett) és Tantárgyak
+		const visiblePathsCount = snapshot.smartDashboard.syncedPaths.filter((p) => !p.config.hidden).length;
+		const totalContainers = snapshot.state.courses.length + visiblePathsCount;
 		const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist" } });
 		const tabDefs: Array<{ id: ActiveTab; label: string }> = [
-			{ id: "focus", label: `Mai fókusz (${snapshot.todayFocus.length})` },
-			{ id: "courses", label: `Tantárgyak & Tételek (${snapshot.state.courses.length})` },
-			{ id: "timeline", label: "Vizsgaidőrend" },
+			{ id: "today", label: "Ma" },
+			{ id: "courses", label: `Tantárgyak (${totalContainers})` },
 		];
 		for (const tab of tabDefs) {
 			const btn = createEl("button", {
@@ -2244,12 +2622,22 @@ export function mountPlannerView(
 		root.appendChild(tabs);
 
 		// Aktív fül tartalma
-		if (activeTab === "focus") {
-			root.appendChild(renderFocusTab(snapshot, signal));
-		} else if (activeTab === "courses") {
-			root.appendChild(renderCoursesTab(snapshot, signal));
+		if (activeTab === "today") {
+			root.appendChild(
+				renderTodayView(ctx, snapshot, signal, {
+					launchingKeys,
+					onLaunchSmart: (t, k, key) => {
+						void handleLaunchSmart(t, k, key);
+					},
+					onOpenNewCourse: () => openCourseDialog(null),
+					onOpenCoursesTab: () => {
+						activeTab = "courses";
+						render();
+					},
+				}),
+			);
 		} else {
-			root.appendChild(renderTimelineTab(snapshot, signal));
+			root.appendChild(renderCoursesTab(snapshot, signal));
 		}
 
 		container.appendChild(root);

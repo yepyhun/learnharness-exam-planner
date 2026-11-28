@@ -821,3 +821,270 @@
 	flex-direction: column;
 	gap: 0.5rem;
 }
+
+/* v3.0.0 — Nyugodt 1-soros összegző, 1-témás Hero kártya, vízszintes vizsga-idővonal & Learning Path */
+.ep-summary-line {
+	font-size: 0.9rem;
+	color: var(--muted-foreground);
+	padding: 0.15rem 0;
+	line-height: 1.45;
+}
+
+.ep-today-view {
+	gap: 1rem;
+}
+
+.ep-hero-card {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	padding: 1rem 1.15rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+}
+
+.ep-hero-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+
+.ep-hero-title {
+	margin: 0;
+	font-size: 1.05rem;
+	font-weight: 700;
+}
+
+.ep-sub-title {
+	margin: 0;
+	font-size: 0.925rem;
+	font-weight: 600;
+}
+
+.ep-triage-note {
+	margin: 0;
+	padding: 0.45rem 0.7rem;
+	border-radius: var(--radius, 8px);
+	background: var(--background);
+	border: 1px solid var(--border);
+}
+
+.ep-hero-empty {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.6rem;
+	padding: 0.5rem 0;
+}
+
+.ep-hero-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+}
+
+.ep-hero-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+	padding: 0.7rem 0.9rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--lh-accent, #3b82f6);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-hero-row-subtle {
+	opacity: 0.9;
+}
+
+.ep-hero-row-info {
+	flex: 1 1 260px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+}
+
+.ep-hero-row-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem;
+}
+
+.ep-hero-row-title-line {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.45rem;
+}
+
+.ep-hero-row-action {
+	flex-shrink: 0;
+}
+
+.ep-reason-pill {
+	font-size: 0.75rem;
+	color: var(--muted-foreground);
+	padding: 0.05rem 0.45rem;
+	border-radius: 999px;
+	background: var(--card);
+	border: 1px solid var(--border);
+}
+
+.ep-source-tag {
+	font-size: 0.7rem;
+	color: var(--muted-foreground);
+	padding: 0.05rem 0.4rem;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	background: var(--background);
+}
+
+.ep-tech-details {
+	margin-top: 0.15rem;
+}
+
+.ep-tech-summary {
+	font-size: 0.72rem;
+	color: var(--muted-foreground);
+	cursor: pointer;
+	user-select: none;
+}
+
+.ep-subtle-panel {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	padding: 0.6rem 0.9rem;
+}
+
+.ep-subtle-summary {
+	font-size: 0.85rem;
+	color: var(--muted-foreground);
+	cursor: pointer;
+	user-select: none;
+}
+
+.ep-subtle-list {
+	margin-top: 0.6rem;
+}
+
+.ep-new-material-panel {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	padding: 0.85rem 1rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+}
+
+.ep-compact-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4rem;
+}
+
+.ep-compact-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	padding: 0.45rem 0.7rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--lh-accent, #3b82f6);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-compact-row-info {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem;
+	min-width: 0;
+}
+
+.ep-unbound-bar {
+	border: 1px dashed var(--border);
+	border-radius: var(--radius, 8px);
+	padding: 0.5rem 0.85rem;
+	background: var(--card);
+}
+
+.ep-unbound-summary {
+	cursor: pointer;
+	user-select: none;
+}
+
+.ep-unbound-list {
+	margin: 0.5rem 0 0;
+	padding-left: 1.15rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+}
+
+.ep-exam-strip {
+	display: flex;
+	flex-wrap: nowrap;
+	overflow-x: auto;
+	gap: 0.55rem;
+	padding-bottom: 0.25rem;
+}
+
+.ep-exam-strip-item {
+	flex: 0 0 auto;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.15rem;
+	padding: 0.45rem 0.75rem;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--lh-accent, #3b82f6);
+	border-radius: var(--radius, 8px);
+	color: inherit;
+	cursor: pointer;
+	text-align: left;
+}
+
+.ep-exam-strip-item:hover {
+	background: var(--accent);
+}
+
+.ep-exam-strip-active {
+	border-color: var(--foreground);
+	background: var(--accent);
+}
+
+.ep-exam-strip-name {
+	font-weight: 600;
+	font-size: 0.85rem;
+}
+
+.ep-path-module {
+	display: flex;
+	flex-direction: column;
+	gap: 0.45rem;
+}
+
+.ep-path-module-title {
+	margin: 0.35rem 0 0;
+	font-size: 0.9rem;
+	font-weight: 600;
+	color: var(--muted-foreground);
+}
+
+.ep-card-hidden {
+	opacity: 0.65;
+	border-style: dashed;
+}

@@ -48,14 +48,14 @@ afterEach(() => {
 	}
 });
 
-describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
-	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t (v2.0.0)", async () => {
+describe("EARS-07: Host kompatibilitás, v3.0.0 manifest, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
+	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t (v3.0.0)", async () => {
 		const srcManifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
 		const distManifestPath = path.join(PROJECT_ROOT, "dist", "manifest.json");
 		assert.equal(fs.existsSync(distManifestPath), true, "dist/manifest.json hiányzik — futtasd előbb: npm run build");
 		const distManifest = JSON.parse(fs.readFileSync(distManifestPath, "utf8"));
 		assert.deepEqual(distManifest, srcManifest);
-		assert.equal(srcManifest.version, "2.0.0");
+		assert.equal(srcManifest.version, "3.0.0");
 
 		const contractPath = resolveHostPluginsContract();
 		if (contractPath) {
@@ -68,7 +68,7 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 
 			const parsedSrc = parsePluginManifest(srcManifest, "exam-planner", "0.7.0");
 			assert.equal(parsedSrc.id, "exam-planner");
-			assert.equal(parsedSrc.version, "2.0.0");
+			assert.equal(parsedSrc.version, "3.0.0");
 			assert.equal(parsedSrc.apiVersion, 1);
 			assert.equal(parsedSrc.main, "main.js");
 			assert.equal(parsedSrc.backend, "backend.cjs");
@@ -79,7 +79,7 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 		} else {
 			assert.equal(distManifest.apiVersion, 1);
 			assert.equal(distManifest.id, "exam-planner");
-			assert.equal(distManifest.version, "2.0.0");
+			assert.equal(distManifest.version, "3.0.0");
 			assert.equal(distManifest.minAppVersion, "0.7.0");
 			assert.equal(distManifest.main, "main.js");
 			assert.equal(distManifest.backend, "backend.cjs");
@@ -87,10 +87,17 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 		}
 	});
 
-	it("statikus biztonsági & privacy szkenner: 0 tiltott sink, backendben 0 fetch, frontendben csak same-origin /api/chats, 0 runtime dep, 0 @earendil-works/typebox import", () => {
+	it("statikus biztonsági & privacy szkenner: 0 tiltott sink, backendben 0 fetch, frontendben csak same-origin /api/chats és /api/plugins/learning-path/call, 0 runtime dep, 0 @earendil-works/typebox import", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		assert.deepEqual(pkg.dependencies ?? {}, {});
-		assert.equal(pkg.version, "2.0.0");
+		assert.equal(pkg.version, "3.0.0");
+
+		const ALLOWED_FRONTEND_FETCH_ARGS = new Set([
+			'"/api/chats"',
+			"'/api/chats'",
+			'"/api/plugins/learning-path/call"',
+			"'/api/plugins/learning-path/call'",
+		]);
 
 		const forbiddenUniversalPattern =
 			/\b(innerHTML|outerHTML|insertAdjacentHTML)\b|\beval\s*\(|\bnew\s+Function\b|\bchild_process\b|\b(?:node:)?(?:http|https|net)\b/;
@@ -108,12 +115,12 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 
 			if (file === "session-launcher.ts") {
 				const fetchArgs = extractFetchCalls(content);
-				assert.ok(fetchArgs.length >= 1, "src/session-launcher.ts kell tartalmazzon same-origin /api/chats fetch-et");
+				assert.ok(fetchArgs.length >= 2, "src/session-launcher.ts kell tartalmazzon same-origin /api/chats és /api/plugins/learning-path/call fetch-et");
 				for (const arg of fetchArgs) {
 					assert.equal(
-						arg === '"/api/chats"' || arg === "'/api/chats'",
+						ALLOWED_FRONTEND_FETCH_ARGS.has(arg),
 						true,
-						`Csak same-origin "/api/chats" fetch engedélyezett src/session-launcher.ts-ben, kapott: ${arg}`,
+						`Csak same-origin "/api/chats" vagy "/api/plugins/learning-path/call" fetch engedélyezett src/session-launcher.ts-ben, kapott: ${arg}`,
 					);
 				}
 			} else {
@@ -127,17 +134,17 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 		assert.equal(forbiddenFetchPattern.test(distBackend), false, "Tiltott fetch hívás: dist/backend.cjs");
 		assert.equal(forbiddenHostImport.test(distBackend), false, "Privát host import: dist/backend.cjs");
 
-		// dist/main.js: 0 tiltott sink, és minden fetch kizárólag same-origin "/api/chats"
+		// dist/main.js: 0 tiltott sink, és minden fetch kizárólag az engedélyezett 2 same-origin végpont
 		const distMain = fs.readFileSync(path.join(PROJECT_ROOT, "dist", "main.js"), "utf8");
 		assert.equal(forbiddenUniversalPattern.test(distMain), false, "Tiltott biztonsági minta: dist/main.js");
 		assert.equal(forbiddenHostImport.test(distMain), false, "Privát host import: dist/main.js");
 		const mainFetchArgs = extractFetchCalls(distMain);
-		assert.ok(mainFetchArgs.length >= 1, "dist/main.js kell tartalmazzon same-origin /api/chats fetch-et");
+		assert.ok(mainFetchArgs.length >= 1, "dist/main.js kell tartalmazzon same-origin fetch-et");
 		for (const arg of mainFetchArgs) {
 			assert.equal(
-				arg === '"/api/chats"' || arg === "'/api/chats'",
+				ALLOWED_FRONTEND_FETCH_ARGS.has(arg),
 				true,
-				`Csak same-origin "/api/chats" fetch engedélyezett dist/main.js-ben, kapott: ${arg}`,
+				`Csak same-origin "/api/chats" vagy "/api/plugins/learning-path/call" fetch engedélyezett dist/main.js-ben, kapott: ${arg}`,
 			);
 		}
 
@@ -314,6 +321,13 @@ describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, 
 		assert.equal(path.basename(result.directory), "dist");
 
 		const installedFiles = fs.readdirSync(result.directory).sort();
-		assert.deepEqual(installedFiles, ["backend.cjs", "main.js", "manifest.json", "styles.css"]);
+		assert.deepEqual(installedFiles, [
+			"FSRS-LICENSE.txt",
+			"LICENSE",
+			"backend.cjs",
+			"main.js",
+			"manifest.json",
+			"styles.css",
+		]);
 	});
 });

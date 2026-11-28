@@ -1,5 +1,9 @@
 import { localTodayIso } from "./planner.ts";
-import type { PrepareSessionLaunchResult } from "./types.ts";
+import type {
+	PracticeTarget,
+	PrepareSessionLaunchResult,
+	PrepareSmartPracticeLaunchResult,
+} from "./types.ts";
 
 export const OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
 export const VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
@@ -148,5 +152,144 @@ export async function launchTopicSession(
 	return {
 		chatId,
 		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+	};
+}
+
+export interface LaunchSmartSessionInput {
+	target: PracticeTarget;
+	sessionKind: "practice" | "teach";
+}
+
+function buildTimeoutSignal(parent?: AbortSignal, timeoutMs = 2500): AbortSignal | undefined {
+	if (typeof AbortSignal === "undefined") return parent;
+	const timeoutSig = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined;
+	if (parent && timeoutSig && typeof AbortSignal.any === "function") {
+		return AbortSignal.any([parent, timeoutSig]);
+	}
+	return timeoutSig ?? parent;
+}
+
+/** 1-témás Practice/Teach indítás (manuális tétel vagy Learning Path node) + best-effort kétirányú sessions.link. */
+export async function launchSmartSession(
+	deps: LaunchTopicSessionDeps,
+	input: LaunchSmartSessionInput,
+): Promise<{ chatId: string; title: string; learningPathLinked: boolean }> {
+	const todayIso = deps.todayIso ?? localTodayIso();
+	const prepared = await deps.call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
+		target: input.target,
+		sessionKind: input.sessionKind,
+		todayIso,
+	});
+
+	if (deps.signal?.aborted) {
+		throw new Error("A munkamenet indítása megszakadt.");
+	}
+
+	const body: Record<string, unknown> = {
+		title: prepared.title,
+		...(input.sessionKind === "practice" ? { kind: "practice" } : {}),
+		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
+	};
+
+	const res = deps.fetchFn
+		? await deps.fetchFn("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			})
+		: await fetch("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			});
+
+	if (!res.ok) {
+		throw new Error(`Nem sikerült létrehozni az új munkamenetet (HTTP ${res.status}).`);
+	}
+
+	const created = (await res.json()) as { id?: unknown; title?: unknown };
+	const chatId = typeof created?.id === "string" ? created.id : "";
+	if (!VALID_CHAT_ID_RE.test(chatId)) {
+		throw new Error("A szerver érvénytelen munkamenet-azonosítót adott vissza.");
+	}
+
+	const storage: StorageLike | null =
+		deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+	if (!storage) {
+		throw new Error("A böngésző sessionStorage nem érhető el — a nyitó prompt nem tárolható.");
+	}
+
+	const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+	if (!stashedOk) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("Nem sikerült eltárolni a nyitó promptot a sessionStorage-ban (read-back hiba).");
+	}
+
+	try {
+		if (input.target.kind === "topic") {
+			await deps.call("link-topic-session", {
+				topicId: input.target.topicId,
+				chatId,
+				todayIso,
+			});
+		} else {
+			await deps.call("link-path-node-session", {
+				pathId: input.target.pathId,
+				nodeId: input.target.nodeId,
+				chatId,
+				todayIso,
+			});
+		}
+	} catch (error) {
+		clearOpeningPromptKey(chatId, storage);
+		throw error;
+	}
+
+	if (deps.signal?.aborted) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("A munkamenet indítása megszakadt.");
+	}
+
+	// Best-effort kétirányú Learning Paths szinkron (csak path-node esetén; 4xx/5xx/timeout csendben elnyelve!)
+	let learningPathLinked = false;
+	if (input.target.kind === "path-node") {
+		const linkSignal = buildTimeoutSignal(deps.signal, 2500);
+		// R2 Plan Arbiter kritikus pont: sessions.link kind === "practice" | "teaching"
+		const linkBody = JSON.stringify({
+			operation: "sessions.link",
+			input: {
+				pathId: input.target.pathId,
+				nodeId: input.target.nodeId,
+				chatId,
+				kind: input.sessionKind === "practice" ? "practice" : "teaching",
+			},
+		});
+		try {
+			const lpRes = deps.fetchFn
+				? await deps.fetchFn("/api/plugins/learning-path/call", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: linkBody,
+						...(linkSignal ? { signal: linkSignal } : {}),
+					})
+				: await fetch("/api/plugins/learning-path/call", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: linkBody,
+						...(linkSignal ? { signal: linkSignal } : {}),
+					});
+			learningPathLinked = lpRes.ok;
+		} catch {
+			learningPathLinked = false;
+		}
+	}
+
+	deps.openSession(chatId);
+	return {
+		chatId,
+		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+		learningPathLinked,
 	};
 }

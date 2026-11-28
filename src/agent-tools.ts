@@ -26,7 +26,7 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"1. Ha nincs exam_planner_* eszköz elérhető ebben a fordulóban, hagyd teljesen figyelmen kívül ezt a szakaszt.",
 	"2. Ha az exam_planner_get_context leírása aktív kötést jelez ehhez a chathez, hívd meg egyszer az elején (vagy szükség szerint) a teljes jegyzetek, határidő és kapcsolt tudásgráf-állítások beolvasásához.",
 	"3. Nem kötött chatben ne hozd fel magadtól a vizsgatervezőt; csak akkor hívd meg az exam_planner_get_context eszközt, ha a tanuló a vizsgatervére, mai penzumára, határidőire vagy tételsorára kérdez rá.",
-	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher/practice), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
+	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 ].join("\n");
@@ -444,7 +444,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		},
 	};
 
-	if (context.agent === "prober") {
+	if (context.agent !== "teacher") {
 		return [getContextTool];
 	}
 

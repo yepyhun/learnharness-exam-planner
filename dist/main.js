@@ -10,6 +10,16 @@ var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
 var MAX_TOPIC_TITLE_LEN = 300;
 var DEFAULT_BUFFER_DAYS = 3;
 var DEFAULT_DAILY_TARGET = 3;
+var DEFAULT_DAILY_PRACTICE_CAP = 3;
+var MIN_DAILY_PRACTICE_CAP = 1;
+var MAX_DAILY_PRACTICE_CAP = 4;
+var DEFAULT_TARGET_RETENTION = 0.9;
+var DEFAULT_DAY_START_HOUR = 4;
+var DEFAULT_PRACTICE_SETTINGS = {
+  dailyPracticeCap: DEFAULT_DAILY_PRACTICE_CAP,
+  targetRetention: DEFAULT_TARGET_RETENTION,
+  dayStartHour: DEFAULT_DAY_START_HOUR
+};
 var COURSE_COLOR_PALETTE = [
   "#3b82f6",
   "#22c55e",
@@ -98,7 +108,6 @@ var STATIC_IMPORT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="n
 var STATIC_PLAY_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>';
 var STATIC_TARGET_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg>';
 var STATIC_SPARKLES_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>';
-var STATIC_SETTINGS_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 var TOPIC_STATUS_META = {
   not_started: { label: "Nincs elkezdve", color: "var(--muted-foreground)" },
   in_progress: { label: "Folyamatban", color: "#3b82f6" },
@@ -213,6 +222,7 @@ function decodeModelValue(raw) {
 function registerExamPlannerSettings(ctx) {
   const unregister = ctx.registerSettings((container, signal) => {
     let data = null;
+    let practiceSettings = { ...DEFAULT_PRACTICE_SETTINGS };
     let errorText = null;
     let infoText = null;
     let renderAbort = null;
@@ -235,8 +245,61 @@ function registerExamPlannerSettings(ctx) {
           label: `${loaded.aiSettings.extractorModel.provider}/${loaded.aiSettings.extractorModel.id} (nem el\xE9rhet\u0151)`
         });
       }
+      const retentionOptions = [
+        { value: "0.85", label: "85% (laz\xE1bb \xFCtemez\xE9s)" },
+        { value: "0.9", label: "90% (aj\xE1nlott)" },
+        { value: "0.93", label: "93% (szigor\xFAbb)" },
+        { value: "0.95", label: "95% (vizsga-f\xF3kusz)" }
+      ];
+      const currentRetentionVal = String(Number(practiceSettings.targetRetention.toFixed(2)));
+      if (!retentionOptions.some((opt) => opt.value === currentRetentionVal)) {
+        retentionOptions.push({
+          value: currentRetentionVal,
+          label: `${Math.round(practiceSettings.targetRetention * 100)}%`
+        });
+      }
       return {
         rows: [
+          {
+            key: "dailyPracticeCap",
+            type: "number",
+            label: "Napi javasolt gyakorl\xE1si t\xE9ma (db)",
+            description: "Legfeljebb h\xE1ny 1-t\xE9m\xE1s gyakorl\xE1si sor jelenjen meg a \u201EMa\u201D k\xE1rty\xE1n (1\u20134).",
+            value: practiceSettings.dailyPracticeCap,
+            min: MIN_DAILY_PRACTICE_CAP,
+            max: MAX_DAILY_PRACTICE_CAP,
+            step: 1,
+            onChange: async (nextCap) => {
+              await savePracticePatch({ dailyPracticeCap: Math.round(nextCap) });
+            }
+          },
+          {
+            key: "targetRetention",
+            type: "dropdown",
+            label: "C\xE9l-megtart\xE1s (FSRS-6)",
+            description: "Mekkora val\xF3sz\xEDn\u0171s\xE9ggel eml\xE9kezz a t\xE9m\xE1kra a k\xF6vetkez\u0151 gyakorl\xE1sn\xE1l \xE9s a vizsga napj\xE1n.",
+            value: currentRetentionVal,
+            options: retentionOptions,
+            onChange: async (nextVal) => {
+              const parsed = Number.parseFloat(nextVal);
+              if (Number.isFinite(parsed)) {
+                await savePracticePatch({ targetRetention: parsed });
+              }
+            }
+          },
+          {
+            key: "dayStartHour",
+            type: "number",
+            label: "Tanul\xE1si nap v\xE1lt\xE1si \xF3r\xE1ja (0\u201323)",
+            description: "H\xE1ny \xF3rakor kezd\u0151dj\xF6n az \xFAj tanul\xE1si nap (alap\xE9rtelmezett: 4:00, az \xE9jszakai tanul\xE1s\xE9rt).",
+            value: practiceSettings.dayStartHour,
+            min: 0,
+            max: 23,
+            step: 1,
+            onChange: async (nextHour) => {
+              await savePracticePatch({ dayStartHour: Math.round(nextHour) });
+            }
+          },
           {
             key: "extractorModel",
             type: "dropdown",
@@ -267,7 +330,7 @@ function registerExamPlannerSettings(ctx) {
       renderAbort = new AbortController();
       const rSignal = renderAbort.signal;
       const root = createEl("div", { className: "ep-settings-root" });
-      root.appendChild(createEl("h3", { className: "ep-settings-title", text: "Vizsgatervez\u0151 \u2014 AI be\xE1ll\xEDt\xE1sok" }));
+      root.appendChild(createEl("h3", { className: "ep-settings-title", text: "Vizsgatervez\u0151 \u2014 Gyakorl\xE1s \xE9s AI be\xE1ll\xEDt\xE1sok" }));
       if (errorText) {
         root.appendChild(createEl("div", { className: "ep-inline-error", text: errorText }));
       }
@@ -275,7 +338,7 @@ function registerExamPlannerSettings(ctx) {
         root.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoText }));
       }
       if (!data) {
-        root.appendChild(createEl("div", { className: "ep-muted ep-small", text: "El\xE9rhet\u0151 AI modellek bet\xF6lt\xE9se..." }));
+        root.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Be\xE1ll\xEDt\xE1sok bet\xF6lt\xE9se..." }));
       } else {
         const rowsHost = createEl("div", { className: "ep-settings-rows" });
         ctx.ui.mountSettingsRows(rowsHost, buildSchema(data), { signal: rSignal });
@@ -294,12 +357,37 @@ function registerExamPlannerSettings(ctx) {
     const loadModels = async () => {
       if (signal.aborted) return;
       try {
-        data = await ctx.call("list-ai-models", {});
+        const [modelsRes, snap] = await Promise.all([
+          ctx.call("list-ai-models", {}),
+          ctx.call("get-state", { todayIso: localTodayIso() })
+        ]);
+        if (signal.aborted) return;
+        data = modelsRes;
+        practiceSettings = snap.practiceSettings ?? { ...DEFAULT_PRACTICE_SETTINGS };
         errorText = null;
       } catch (error) {
         errorText = formatErrorMessage(error);
       }
       render();
+    };
+    const savePracticePatch = async (patch) => {
+      if (signal.aborted) return;
+      errorText = null;
+      infoText = null;
+      try {
+        const snap = await ctx.call("save-practice-settings", {
+          ...patch,
+          todayIso: localTodayIso()
+        });
+        if (signal.aborted) return;
+        practiceSettings = snap.practiceSettings;
+        infoText = "Gyakorl\xE1si be\xE1ll\xEDt\xE1sok elmentve.";
+        render();
+      } catch (error) {
+        errorText = formatErrorMessage(error);
+        render();
+        throw error;
+      }
     };
     const savePatch = async (patch) => {
       if (signal.aborted) return;
@@ -767,11 +855,19 @@ function stashOpeningPromptWithReadback(chatId, text, storage) {
     return false;
   }
 }
-async function launchTopicSession(deps, input) {
+function buildTimeoutSignal(parent, timeoutMs = 2500) {
+  if (typeof AbortSignal === "undefined") return parent;
+  const timeoutSig = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
+  if (parent && timeoutSig && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([parent, timeoutSig]);
+  }
+  return timeoutSig ?? parent;
+}
+async function launchSmartSession(deps, input) {
   const todayIso = deps.todayIso ?? localTodayIso();
-  const prepared = await deps.call("prepare-session-launch", {
-    topicId: input.topicId,
-    kind: input.kind,
+  const prepared = await deps.call("prepare-smart-practice-launch", {
+    target: input.target,
+    sessionKind: input.sessionKind,
     todayIso
   });
   if (deps.signal?.aborted) {
@@ -779,7 +875,7 @@ async function launchTopicSession(deps, input) {
   }
   const body = {
     title: prepared.title,
-    ...input.kind === "practice" ? { kind: "practice" } : {},
+    ...input.sessionKind === "practice" ? { kind: "practice" } : {},
     ...prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}
   };
   const res = deps.fetchFn ? await deps.fetchFn("/api/chats", {
@@ -803,21 +899,28 @@ async function launchTopicSession(deps, input) {
   }
   const storage = deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
   if (!storage) {
-    throw new Error("A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3. Haszn\xE1ld a prompt m\xE1sol\xE1sa men\xFCpontot.");
+    throw new Error("A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3.");
   }
   const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
   if (!stashedOk) {
     clearOpeningPromptKey(chatId, storage);
-    throw new Error(
-      "Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba). A munkamenet nem ny\xEDlt meg; haszn\xE1ld a prompt m\xE1sol\xE1sa lehet\u0151s\xE9get."
-    );
+    throw new Error("Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba).");
   }
   try {
-    await deps.call("link-topic-session", {
-      topicId: input.topicId,
-      chatId,
-      todayIso
-    });
+    if (input.target.kind === "topic") {
+      await deps.call("link-topic-session", {
+        topicId: input.target.topicId,
+        chatId,
+        todayIso
+      });
+    } else {
+      await deps.call("link-path-node-session", {
+        pathId: input.target.pathId,
+        nodeId: input.target.nodeId,
+        chatId,
+        todayIso
+      });
+    }
   } catch (error) {
     clearOpeningPromptKey(chatId, storage);
     throw error;
@@ -826,10 +929,40 @@ async function launchTopicSession(deps, input) {
     clearOpeningPromptKey(chatId, storage);
     throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
   }
+  let learningPathLinked = false;
+  if (input.target.kind === "path-node") {
+    const linkSignal = buildTimeoutSignal(deps.signal, 2500);
+    const linkBody = JSON.stringify({
+      operation: "sessions.link",
+      input: {
+        pathId: input.target.pathId,
+        nodeId: input.target.nodeId,
+        chatId,
+        kind: input.sessionKind === "practice" ? "practice" : "teaching"
+      }
+    });
+    try {
+      const lpRes = deps.fetchFn ? await deps.fetchFn("/api/plugins/learning-path/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: linkBody,
+        ...linkSignal ? { signal: linkSignal } : {}
+      }) : await fetch("/api/plugins/learning-path/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: linkBody,
+        ...linkSignal ? { signal: linkSignal } : {}
+      });
+      learningPathLinked = lpRes.ok;
+    } catch {
+      learningPathLinked = false;
+    }
+  }
   deps.openSession(chatId);
   return {
     chatId,
-    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title
+    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+    learningPathLinked
   };
 }
 
@@ -853,11 +986,262 @@ function formatDocumentExtractionError(error) {
   return "Nem siker\xFClt feldolgozni a kiv\xE1lasztott f\xE1jlt.";
 }
 
+// src/today-view.ts
+var PRACTICE_BADGE_META = {
+  due_today: { label: "Ma esed\xE9kes", color: "var(--lh-warning, #f59e0b)" },
+  tomorrow: { label: "Holnap", color: "var(--muted-foreground)" },
+  ok: { label: "Rendben", color: "var(--lh-success, #22c55e)" }
+};
+var PRACTICE_REASON_LABELS = {
+  before_exam: "vizsga el\u0151tt",
+  first_practice: "1. gyakorl\xE1s",
+  recent_mistake: "friss hiba",
+  due: "esed\xE9kes"
+};
+function renderPracticeRow(ctx, row, signal, callbacks, variant) {
+  const el = createEl("div", {
+    className: `ep-hero-row${variant === "secondary" ? " ep-hero-row-subtle" : ""}`,
+    title: row.tooltip
+  });
+  el.style.borderLeftColor = row.containerColor;
+  const info = createEl("div", { className: "ep-hero-row-info" });
+  const meta = createEl("div", { className: "ep-hero-row-meta" });
+  const dot = createEl("span", { className: "ep-color-dot" });
+  dot.style.backgroundColor = row.containerColor;
+  meta.append(dot, createEl("span", { className: "ep-course-tag-name ep-small", text: row.containerName }));
+  if (row.sourceKind === "learning-path") {
+    meta.appendChild(createEl("span", { className: "ep-source-tag", text: "Learning Path" }));
+  }
+  if (row.daysUntilExam !== null && row.daysUntilExam >= 0) {
+    meta.appendChild(
+      createEl("span", {
+        className: "ep-muted ep-small",
+        text: `\xB7 ${formatDaysUntilExam(row.daysUntilExam)}`
+      })
+    );
+  }
+  info.appendChild(meta);
+  const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
+  titleLine.appendChild(createEl("span", { className: "ep-topic-title", text: row.title }));
+  const badgeSlot = createEl("span", { title: row.tooltip });
+  const badgeMeta = PRACTICE_BADGE_META[row.badge];
+  ctx.ui.mountBadge(badgeSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
+  titleLine.appendChild(badgeSlot);
+  if (row.badge === "due_today" && row.reasonTag) {
+    titleLine.appendChild(
+      createEl("span", {
+        className: "ep-reason-pill",
+        text: PRACTICE_REASON_LABELS[row.reasonTag]
+      })
+    );
+  }
+  info.appendChild(titleLine);
+  if (row.projection.reps > 0) {
+    const details = createEl("details", { className: "ep-tech-details" });
+    details.appendChild(createEl("summary", { className: "ep-tech-summary", text: "R\xE9szletek" }));
+    details.appendChild(createEl("div", { className: "ep-muted ep-small ep-mono", text: row.tooltip }));
+    info.appendChild(details);
+  }
+  el.appendChild(info);
+  const actionSlot = createEl("span", { className: "ep-hero-row-action" });
+  const isLaunching = callbacks.launchingKeys.has(row.targetKey);
+  ctx.ui.mountButton(
+    actionSlot,
+    {
+      label: isLaunching ? "Ind\xEDt\xE1s..." : "Gyakorl\xE1s",
+      icon: STATIC_TARGET_SVG,
+      variant: variant === "primary" ? "default" : "outline",
+      size: "sm",
+      disabled: isLaunching,
+      title: "1-t\xE9m\xE1s c\xE9lzott gyakorl\xE1s ind\xEDt\xE1sa",
+      onClick: () => callbacks.onLaunchSmart(row.target, "practice", row.targetKey)
+    },
+    { signal }
+  );
+  el.appendChild(actionSlot);
+  return el;
+}
+function renderNewMaterialRow(ctx, row, signal, callbacks) {
+  const el = createEl("div", { className: "ep-compact-row" });
+  el.style.borderLeftColor = row.containerColor;
+  const info = createEl("div", { className: "ep-compact-row-info" });
+  const dot = createEl("span", { className: "ep-color-dot" });
+  dot.style.backgroundColor = row.containerColor;
+  info.append(
+    dot,
+    createEl("span", { className: "ep-course-tag-name ep-small", text: row.containerName }),
+    createEl("span", { className: "ep-muted ep-small", text: "\xB7" }),
+    createEl("span", { className: "ep-small", text: row.title })
+  );
+  el.appendChild(info);
+  const btnSlot = createEl("span");
+  const isLaunching = callbacks.launchingKeys.has(row.targetKey);
+  ctx.ui.mountButton(
+    btnSlot,
+    {
+      label: isLaunching ? "Ind\xEDt\xE1s..." : "Tanul\xE1s",
+      icon: STATIC_PLAY_SVG,
+      variant: "secondary",
+      size: "xs",
+      disabled: isLaunching,
+      onClick: () => callbacks.onLaunchSmart(row.target, "teach", row.targetKey)
+    },
+    { signal }
+  );
+  el.appendChild(btnSlot);
+  return el;
+}
+function renderTodayView(ctx, snap, signal, callbacks) {
+  const section = createEl("section", { className: "ep-section ep-today-view" });
+  const dash = snap.smartDashboard;
+  const visiblePaths = dash.syncedPaths.filter((p) => !p.config.hidden);
+  if (snap.state.courses.length === 0 && visiblePaths.length === 0) {
+    const empty = createEl("div", { className: "ep-empty-state" });
+    empty.appendChild(createEl("h3", { text: "M\xE9g nincs akt\xEDv tant\xE1rgyad vagy tanul\xE1si \xFAtvonalad" }));
+    empty.appendChild(
+      createEl("p", {
+        className: "ep-muted",
+        text: "Vegy\xE9l fel egy vizsgat\xE1rgyat, vagy k\xE9sz\xEDts egy Learning Path-ot \u2014 a Vizsgatervez\u0151 automatikusan \xF6ssze\xE1ll\xEDtja a napi gyakorl\xE1si javaslataidat."
+      })
+    );
+    const btnSlot = createEl("div");
+    ctx.ui.mountButton(
+      btnSlot,
+      {
+        label: "Els\u0151 tant\xE1rgy felv\xE9tele",
+        icon: STATIC_PLUS_SVG,
+        variant: "default",
+        onClick: callbacks.onOpenNewCourse
+      },
+      { signal }
+    );
+    empty.appendChild(btnSlot);
+    section.appendChild(empty);
+    return section;
+  }
+  const heroCard = createEl("div", { className: "ep-hero-card" });
+  const heroHead = createEl("div", { className: "ep-hero-head" });
+  heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorl\xE1sok" }));
+  if (dash.heroPracticeRows.length > 0) {
+    heroHead.appendChild(
+      createEl("span", {
+        className: "ep-muted ep-small",
+        text: `${dash.heroPracticeRows.length} t\xE9ma kiv\xE1lasztva`
+      })
+    );
+  }
+  heroCard.appendChild(heroHead);
+  if (dash.triageActive) {
+    const hasUpcomingExam = dash.heroPracticeRows.some((r) => r.daysUntilExam !== null && r.daysUntilExam >= 0);
+    heroCard.appendChild(
+      createEl("p", {
+        className: "ep-triage-note ep-muted ep-small",
+        text: hasUpcomingExam ? "Kev\xE9s id\u0151 maradt a vizsg\xE1ig \u2014 a legnagyobb nyeres\xE9get ad\xF3 t\xE9teleket v\xE1logattam m\xE1ra." : "T\xF6bb t\xE9tel is esed\xE9kes \u2014 a legnagyobb hat\xE1s\xFAakat v\xE1logattam m\xE1ra."
+      })
+    );
+  }
+  if (dash.heroPracticeRows.length === 0) {
+    const okBox = createEl("div", { className: "ep-hero-empty" });
+    const okBadgeSlot = createEl("span");
+    ctx.ui.mountBadge(
+      okBadgeSlot,
+      { text: PRACTICE_BADGE_META.ok.label, color: PRACTICE_BADGE_META.ok.color },
+      { signal }
+    );
+    okBox.append(
+      okBadgeSlot,
+      createEl("span", {
+        className: "ep-muted ep-small",
+        text: "M\xE1ra nincs esed\xE9kes gyakorl\xE1s. Ha szeretn\xE9l, a Tant\xE1rgyak f\xFCl\xF6n b\xE1rmelyik t\xE9telt gyakorolhatod."
+      })
+    );
+    heroCard.appendChild(okBox);
+  } else {
+    const heroList = createEl("div", { className: "ep-hero-list" });
+    for (const row of dash.heroPracticeRows) {
+      heroList.appendChild(renderPracticeRow(ctx, row, signal, callbacks, "primary"));
+    }
+    heroCard.appendChild(heroList);
+  }
+  section.appendChild(heroCard);
+  if (dash.tomorrowRows.length > 0) {
+    const tomorrowBox = createEl("details", { className: "ep-subtle-panel" });
+    tomorrowBox.appendChild(
+      createEl("summary", {
+        className: "ep-subtle-summary",
+        text: `Holnap esed\xE9kes (${dash.tomorrowRows.length}) \u2014 b\xE1rmikor elind\xEDthat\xF3 ma is`
+      })
+    );
+    const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
+    for (const row of dash.tomorrowRows.slice(0, 6)) {
+      tList.appendChild(renderPracticeRow(ctx, row, signal, callbacks, "secondary"));
+    }
+    tomorrowBox.appendChild(tList);
+    section.appendChild(tomorrowBox);
+  }
+  if (dash.newMaterialRows.length > 0) {
+    const newPanel = createEl("div", { className: "ep-new-material-panel" });
+    const head = createEl("div", { className: "ep-hero-head" });
+    head.appendChild(createEl("h3", { className: "ep-sub-title", text: "\xDAj anyag tanul\xE1sa" }));
+    const moreBtnSlot = createEl("span");
+    ctx.ui.mountButton(
+      moreBtnSlot,
+      {
+        label: "\xD6sszes tant\xE1rgy",
+        variant: "ghost",
+        size: "xs",
+        onClick: callbacks.onOpenCoursesTab
+      },
+      { signal }
+    );
+    head.appendChild(moreBtnSlot);
+    newPanel.appendChild(head);
+    const list = createEl("div", { className: "ep-compact-list" });
+    for (const row of dash.newMaterialRows) {
+      list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks));
+    }
+    newPanel.appendChild(list);
+    section.appendChild(newPanel);
+  }
+  const unboundTotal = dash.unboundMistakeTotal ?? dash.unboundMistakes.length;
+  if (unboundTotal > 0 && dash.unboundMistakes.length > 0) {
+    const unbound = createEl("details", { className: "ep-unbound-bar" });
+    unbound.appendChild(
+      createEl("summary", {
+        className: "ep-unbound-summary ep-muted ep-small",
+        text: `${unboundTotal} t\xE9telhez nem k\xF6t\xF6tt hiba a Mistrackerben`
+      })
+    );
+    const mList = createEl("ul", { className: "ep-unbound-list" });
+    const shown = dash.unboundMistakes.slice(0, 5);
+    for (const item of shown) {
+      mList.appendChild(
+        createEl("li", {
+          className: "ep-small",
+          text: `${item.concept} \xB7 ${item.cause}${item.subject ? ` (${item.subject})` : ""}`
+        })
+      );
+    }
+    if (unboundTotal > shown.length) {
+      mList.appendChild(
+        createEl("li", {
+          className: "ep-small ep-muted",
+          text: `\u2026 \xE9s tov\xE1bbi ${unboundTotal - shown.length} hiba a Mistrackerben`
+        })
+      );
+    }
+    unbound.appendChild(mList);
+    section.appendChild(unbound);
+  }
+  return section;
+}
+
 // src/view.ts
 function mountPlannerView(ctx, container, mountSignal) {
   let snapshot = null;
-  let activeTab = "focus";
-  let selectedCourseId = null;
+  let activeTab = "today";
+  let selected = null;
+  let showHiddenPaths = false;
   let topicSearch = "";
   let topicStatusFilter = "all";
   let errorBanner = null;
@@ -867,27 +1251,27 @@ function mountPlannerView(ctx, container, mountSignal) {
   let renderAbort = null;
   let appEventDebounce = null;
   let infoTimer = null;
-  const launchingTopicIds = /* @__PURE__ */ new Set();
+  const launchingKeys = /* @__PURE__ */ new Set();
   const busyProposalIds = /* @__PURE__ */ new Set();
-  async function handleLaunchSession(topic, kind) {
-    if (mountSignal.aborted || launchingTopicIds.has(topic.id)) return;
-    launchingTopicIds.add(topic.id);
+  async function handleLaunchSmart(target, sessionKind, targetKey) {
+    if (mountSignal.aborted || launchingKeys.has(targetKey)) return;
+    launchingKeys.add(targetKey);
     errorBanner = null;
     render();
     try {
-      await launchTopicSession(
+      await launchSmartSession(
         {
           call: (op, input) => ctx.call(op, input),
           openSession: (id) => ctx.app.openSession(id),
           todayIso: localTodayIso(),
           signal: mountSignal
         },
-        { topicId: topic.id, kind }
+        { target, sessionKind }
       );
     } catch (error) {
       if (!mountSignal.aborted) setError(error);
     } finally {
-      launchingTopicIds.delete(topic.id);
+      launchingKeys.delete(targetKey);
       if (!mountSignal.aborted) render();
     }
   }
@@ -944,11 +1328,18 @@ function mountPlannerView(ctx, container, mountSignal) {
     requestSeq += 1;
     snapshot = next;
     loading = false;
-    if (selectedCourseId && !next.state.courses.some((c) => c.id === selectedCourseId)) {
-      selectedCourseId = null;
+    const visiblePaths = next.smartDashboard.syncedPaths.filter((p) => !p.config.hidden);
+    if (selected?.kind === "course" && !next.state.courses.some((c) => c.id === selected.id)) {
+      selected = null;
+    } else if (selected?.kind === "path" && !next.smartDashboard.syncedPaths.some((p) => p.id === selected.id)) {
+      selected = null;
     }
-    if (!selectedCourseId && next.state.courses.length > 0) {
-      selectedCourseId = next.state.courses[0].id;
+    if (!selected) {
+      if (next.state.courses.length > 0) {
+        selected = { kind: "course", id: next.state.courses[0].id };
+      } else if (visiblePaths.length > 0) {
+        selected = { kind: "path", id: visiblePaths[0].id };
+      }
     }
     render();
   }
@@ -1110,7 +1501,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                   });
                   if (!mountSignal.aborted) {
                     if (!editing && next.state.courses.length > 0) {
-                      selectedCourseId = next.state.courses[next.state.courses.length - 1].id;
+                      selected = { kind: "course", id: next.state.courses[next.state.courses.length - 1].id };
                       activeTab = "courses";
                     }
                     adoptSnapshot(next);
@@ -1983,6 +2374,132 @@ function mountPlannerView(ctx, container, mountSignal) {
       { signal: mountSignal }
     );
   }
+  function openPathConfigDialog(sp) {
+    if (mountSignal.aborted) return;
+    const title = `Vizsgad\xE1tum \xE9s puffer \u2014 ${sp.title}`;
+    const dialogHandle = ctx.ui.openDialog(
+      {
+        title,
+        content: (dialogContainer, dialogSignal) => {
+          const root = createEl("div", { className: "ep-dialog" });
+          root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+          root.appendChild(
+            createEl("p", {
+              className: "ep-muted ep-small",
+              text: "A vizsgad\xE1tum \xE9s a puffernap automatikusan \xF6r\xF6kl\u0151dik a Learning Path \xF6sszes csom\xF3pontj\xE1ra a napi gyakorl\xE1si rangsorhoz."
+            })
+          );
+          const inlineError = createEl("div", { className: "ep-inline-error" });
+          inlineError.hidden = true;
+          root.appendChild(inlineError);
+          const dateInput = createEl("input", {
+            className: "ep-input",
+            attrs: { type: "date" }
+          });
+          dateInput.value = sp.config.examDate ?? "";
+          const bufferInput = createEl("input", {
+            className: "ep-input",
+            attrs: { type: "number", min: "0", max: "365", step: "1" }
+          });
+          bufferInput.value = String(sp.config.bufferDays ?? DEFAULT_BUFFER_DAYS);
+          const targetInput = createEl("input", {
+            className: "ep-input",
+            attrs: { type: "number", min: "1", max: "100", step: "1" }
+          });
+          targetInput.value = String(sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET);
+          const hiddenCheckbox = createEl("input", { attrs: { type: "checkbox" } });
+          hiddenCheckbox.checked = sp.config.hidden;
+          const form = createEl("div", { className: "ep-form" });
+          form.appendChild(
+            createEl(
+              "label",
+              { className: "ep-field" },
+              createEl("span", { text: "Vizsga d\xE1tuma (\xFCres = vizsga n\xE9lk\xFCli folyamatos gyakorl\xE1s)" }),
+              dateInput
+            )
+          );
+          const twoCol = createEl("div", { className: "ep-form-grid" });
+          twoCol.append(
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "Ism\xE9tl\xE9si puffer (nap)" }), bufferInput),
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi t\xE9telc\xE9l (db/nap)" }), targetInput)
+          );
+          form.appendChild(twoCol);
+          form.appendChild(
+            createEl(
+              "label",
+              { className: "ep-check-row" },
+              hiddenCheckbox,
+              createEl("span", { text: "Elrejt\xE9s a Vizsgatervez\u0151b\u0151l (a Learning Path s\xE9rtetlen marad)" })
+            )
+          );
+          root.appendChild(form);
+          const footer = createEl("div", { className: "ep-dialog-footer" });
+          const clearSlot = createEl("span");
+          const cancelSlot = createEl("span");
+          const saveSlot = createEl("span");
+          footer.append(clearSlot, cancelSlot, saveSlot);
+          root.appendChild(footer);
+          dialogContainer.appendChild(root);
+          if (sp.config.examDate) {
+            ctx.ui.mountButton(
+              clearSlot,
+              {
+                label: "D\xE1tum t\xF6rl\xE9se",
+                variant: "outline",
+                onClick: () => {
+                  dateInput.value = "";
+                }
+              },
+              { signal: dialogSignal }
+            );
+          }
+          ctx.ui.mountButton(
+            cancelSlot,
+            { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+            { signal: dialogSignal }
+          );
+          let saving = false;
+          const saveBtn = ctx.ui.mountButton(
+            saveSlot,
+            {
+              label: "Ment\xE9s",
+              variant: "default",
+              onClick: async () => {
+                if (saving) return;
+                inlineError.hidden = true;
+                saving = true;
+                saveBtn.update({ disabled: true });
+                requestSeq += 1;
+                try {
+                  const next = await ctx.call("set-path-config", {
+                    pathId: sp.id,
+                    examDate: dateInput.value.trim() ? dateInput.value.trim() : null,
+                    bufferDays: Number.parseInt(bufferInput.value, 10),
+                    dailyTarget: Number.parseInt(targetInput.value, 10),
+                    hidden: hiddenCheckbox.checked,
+                    ...sp.config.color ? { color: sp.config.color } : {},
+                    todayIso: localTodayIso()
+                  });
+                  if (!mountSignal.aborted) {
+                    adoptSnapshot(next);
+                    showInfo(`Mentve: ${sp.title}`);
+                  }
+                  dialogHandle.dispose();
+                } catch (error) {
+                  inlineError.textContent = formatErrorMessage(error);
+                  inlineError.hidden = false;
+                  saving = false;
+                  saveBtn.update({ disabled: false });
+                }
+              }
+            },
+            { signal: dialogSignal }
+          );
+        }
+      },
+      { signal: mountSignal }
+    );
+  }
   function renderTopicRow(course, topic, snap, signal, showCourseTag) {
     const enrichment = snap.enrichmentsByTopic[topic.id];
     const metrics = snap.metricsByCourse[course.id];
@@ -2009,7 +2526,22 @@ function mountPlannerView(ctx, container, mountSignal) {
       }
       titleCol.appendChild(metaLine);
     }
-    titleCol.appendChild(createEl("div", { className: "ep-topic-title", text: topic.title }));
+    const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
+    titleLine.appendChild(createEl("div", { className: "ep-topic-title", text: topic.title }));
+    const topicKey = `topic:${topic.id}`;
+    const proj = snap.smartDashboard.projectionsByKey[topicKey];
+    if (proj?.badge) {
+      const badgeMeta = PRACTICE_BADGE_META[proj.badge];
+      const bSlot = createEl("span");
+      ctx.ui.mountBadge(bSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
+      titleLine.appendChild(bSlot);
+      if (proj.badge === "due_today" && proj.reasonTag) {
+        titleLine.appendChild(
+          createEl("span", { className: "ep-reason-pill", text: PRACTICE_REASON_LABELS[proj.reasonTag] })
+        );
+      }
+    }
+    titleCol.appendChild(titleLine);
     if (topic.notes.trim()) {
       titleCol.appendChild(createEl("div", { className: "ep-topic-notes-preview", text: topic.notes.trim() }));
     }
@@ -2060,7 +2592,7 @@ function mountPlannerView(ctx, container, mountSignal) {
       confGroup.appendChild(btn);
     }
     controls.appendChild(confGroup);
-    const isLaunching = launchingTopicIds.has(topic.id);
+    const isLaunching = launchingKeys.has(topicKey);
     const teachSlot = createEl("span");
     ctx.ui.mountButton(
       teachSlot,
@@ -2071,7 +2603,7 @@ function mountPlannerView(ctx, container, mountSignal) {
         size: "xs",
         disabled: isLaunching,
         title: "\xDAj LearnHarness tanul\xE1si munkamenet ind\xEDt\xE1sa ehhez a t\xE9telhez",
-        onClick: () => handleLaunchSession(topic, "teach")
+        onClick: () => handleLaunchSmart({ kind: "topic", topicId: topic.id }, "teach", topicKey)
       },
       { signal }
     );
@@ -2085,8 +2617,8 @@ function mountPlannerView(ctx, container, mountSignal) {
         variant: "secondary",
         size: "xs",
         disabled: isLaunching,
-        title: "\xDAj LearnHarness gyakorl\xE1si munkamenet ind\xEDt\xE1sa ehhez a t\xE9telhez",
-        onClick: () => handleLaunchSession(topic, "practice")
+        title: "1-t\xE9m\xE1s c\xE9lzott gyakorl\xE1s ind\xEDt\xE1sa ehhez a t\xE9telhez",
+        onClick: () => handleLaunchSmart({ kind: "topic", topicId: topic.id }, "practice", topicKey)
       },
       { signal }
     );
@@ -2249,70 +2781,199 @@ function mountPlannerView(ctx, container, mountSignal) {
     }
     return card;
   }
-  function renderFocusTab(snap, signal) {
-    const section = createEl("section", { className: "ep-section" });
-    if (snap.state.courses.length === 0) {
-      const empty = createEl("div", { className: "ep-empty-state" });
-      empty.appendChild(createEl("h3", { text: "M\xE9g nincs felvett vizsgat\xE1rgyad" }));
-      empty.appendChild(
-        createEl("p", {
-          className: "ep-muted",
-          text: "Add hozz\xE1 az els\u0151 tant\xE1rgyat a vizsgaid\u0151ponttal, majd m\xE1sold be a t\xE9telsort \u2014 a tervez\u0151 automatikusan kisz\xE1molja a napi kv\xF3t\xE1t \xE9s a mai f\xF3kuszt."
+  function renderExamTimelineStrip(snap, signal) {
+    const entries = [];
+    for (const course of snap.state.courses) {
+      const m = snap.metricsByCourse[course.id];
+      if (!m) continue;
+      entries.push({
+        kind: "course",
+        id: course.id,
+        name: course.name,
+        color: course.color,
+        examDate: course.examDate,
+        daysUntilExam: m.daysUntilExam
+      });
+    }
+    for (const sp of snap.smartDashboard.syncedPaths) {
+      if (sp.config.hidden || !sp.config.examDate || sp.daysUntilExam === null) continue;
+      entries.push({
+        kind: "path",
+        id: sp.id,
+        name: sp.title,
+        color: sp.config.color ?? COURSE_COLOR_PALETTE[0],
+        examDate: sp.config.examDate,
+        daysUntilExam: sp.daysUntilExam
+      });
+    }
+    if (entries.length === 0) return null;
+    entries.sort((a, b) => a.examDate.localeCompare(b.examDate));
+    const strip = createEl("div", { className: "ep-exam-strip" });
+    for (const entry of entries) {
+      const isSelected = selected?.kind === entry.kind && selected.id === entry.id;
+      const pill = createEl("button", {
+        className: `ep-exam-strip-item${isSelected ? " ep-exam-strip-active" : ""}`,
+        attrs: { type: "button" }
+      });
+      pill.style.borderLeftColor = entry.color;
+      pill.append(
+        createEl("span", { className: "ep-exam-strip-name", text: entry.name }),
+        createEl("span", {
+          className: "ep-muted ep-small ep-mono",
+          text: `${entry.examDate} \xB7 ${formatDaysUntilExam(entry.daysUntilExam)}`
         })
       );
-      const btnSlot = createEl("div");
-      ctx.ui.mountButton(
-        btnSlot,
-        {
-          label: "Els\u0151 tant\xE1rgy felv\xE9tele",
-          icon: STATIC_PLUS_SVG,
-          variant: "default",
-          onClick: () => openCourseDialog(null)
+      pill.addEventListener(
+        "click",
+        () => {
+          selected = { kind: entry.kind, id: entry.id };
+          render();
         },
         { signal }
       );
-      empty.appendChild(btnSlot);
-      section.appendChild(empty);
-      return section;
+      strip.appendChild(pill);
     }
-    if (snap.todayFocus.length === 0) {
-      const empty = createEl("div", { className: "ep-empty-state" });
-      empty.appendChild(createEl("h3", { text: "M\xE1ra nincs nyitott f\xF3kusz-t\xE9tel" }));
-      empty.appendChild(
-        createEl("p", {
-          className: "ep-muted",
-          text: "Minden akt\xEDv vizsg\xE1d k\xE9sz van, vagy m\xE9g nem adt\xE1l hozz\xE1 t\xE9teleket a k\xF6zelg\u0151 vizsg\xE1khoz."
-        })
-      );
-      section.appendChild(empty);
-      return section;
+    return strip;
+  }
+  function renderPathDetail(sp, snap, signal) {
+    const detail = createEl("div", { className: "ep-course-detail" });
+    const detailHeader = createEl("div", { className: "ep-detail-header" });
+    const titleBlock = createEl("div");
+    const titleRow = createEl("div", { className: "ep-hero-row-title-line" });
+    titleRow.appendChild(createEl("h2", { className: "ep-detail-title", text: sp.title }));
+    titleRow.appendChild(createEl("span", { className: "ep-source-tag", text: "Learning Path" }));
+    titleBlock.appendChild(titleRow);
+    const subParts = [`${sp.secureNodes}/${sp.totalNodes} biztos`];
+    if (sp.config.examDate && sp.daysUntilExam !== null) {
+      subParts.push(`Vizsga: ${sp.config.examDate} (${formatDaysUntilExam(sp.daysUntilExam)})`);
+      subParts.push(`Puffer: ${sp.config.bufferDays} nap`);
+      if (sp.dailyTeachQuota > 0) subParts.push(`\xDAj anyag kv\xF3ta: ${sp.dailyTeachQuota}/nap`);
+    } else {
+      subParts.push("Nincs vizsgad\xE1tum be\xE1ll\xEDtva");
     }
-    section.appendChild(
-      createEl("p", {
-        className: "ep-muted ep-section-hint",
-        text: `A mai (${snap.todayIso}) prioritiz\xE1lt sorrended a vizsgaid\u0151pontok, az ism\xE9tl\xE9si puffer-ablakok \xE9s a magabiztoss\xE1gi szintek alapj\xE1n:`
-      })
+    titleBlock.appendChild(createEl("div", { className: "ep-muted ep-small", text: subParts.join(" \xB7 ") }));
+    if (sp.goal) {
+      titleBlock.appendChild(createEl("div", { className: "ep-muted ep-small", text: sp.goal }));
+    }
+    detailHeader.appendChild(titleBlock);
+    const actionSlot = createEl("span");
+    ctx.ui.mountButton(
+      actionSlot,
+      {
+        label: sp.config.examDate ? "Vizsgad\xE1tum szerkeszt\xE9se" : "Vizsgad\xE1tum be\xE1ll\xEDt\xE1sa",
+        variant: "secondary",
+        size: "sm",
+        onClick: () => openPathConfigDialog(sp)
+      },
+      { signal }
     );
-    const courseMap = new Map(snap.state.courses.map((c) => [c.id, c]));
-    const list = createEl("div", { className: "ep-topic-list" });
-    for (const item of snap.todayFocus) {
-      const course = courseMap.get(item.courseId);
-      if (!course) continue;
-      list.appendChild(renderTopicRow(course, item.topic, snap, signal, true));
+    detailHeader.appendChild(actionSlot);
+    detail.appendChild(detailHeader);
+    const color = sp.config.color ?? COURSE_COLOR_PALETTE[0];
+    if (sp.modules.length === 0) {
+      detail.appendChild(
+        createEl("div", { className: "ep-empty-inline ep-muted", text: "Ez a Learning Path m\xE9g nem tartalmaz csom\xF3pontokat." })
+      );
+      return detail;
     }
-    section.appendChild(list);
-    return section;
+    for (const mod of sp.modules) {
+      const modBox = createEl("div", { className: "ep-path-module" });
+      modBox.appendChild(createEl("h3", { className: "ep-path-module-title", text: mod.title }));
+      const list = createEl("div", { className: "ep-topic-list" });
+      for (const node of mod.nodes) {
+        const nodeKey = `lp:${sp.id}:${node.id}`;
+        const proj = snap.smartDashboard.projectionsByKey[nodeKey];
+        const tooltip = proj ? proj.reps > 0 ? `S=${proj.stability.toFixed(1)}n \xB7 D=${proj.difficulty.toFixed(1)}${proj.rToday !== null ? ` \xB7 R(ma)=${Math.round(proj.rToday * 100)}%` : ""}${proj.rExamSkip !== null ? ` \xB7 R(vizsga)=${Math.round(proj.rExamSkip * 100)}%` : ""}` : "M\xE9g nincs FSRS gyakorl\xE1si el\u0151zm\xE9ny" : "";
+        const card = createEl("div", { className: "ep-topic-card", title: tooltip });
+        card.style.borderLeftColor = color;
+        const topRow = createEl("div", { className: "ep-topic-top" });
+        const titleCol = createEl("div", { className: "ep-topic-title-col" });
+        const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
+        titleLine.appendChild(createEl("span", { className: "ep-topic-title", text: node.title }));
+        if (proj?.badge) {
+          const badgeMeta = PRACTICE_BADGE_META[proj.badge];
+          const bSlot = createEl("span", { title: tooltip });
+          ctx.ui.mountBadge(bSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
+          titleLine.appendChild(bSlot);
+          if (proj.badge === "due_today" && proj.reasonTag) {
+            titleLine.appendChild(
+              createEl("span", {
+                className: "ep-reason-pill",
+                text: PRACTICE_REASON_LABELS[proj.reasonTag]
+              })
+            );
+          }
+        } else {
+          titleLine.appendChild(createEl("span", { className: "ep-muted ep-small", text: "M\xE9g nem kezdett" }));
+        }
+        titleCol.appendChild(titleLine);
+        if (node.goal) {
+          titleCol.appendChild(createEl("div", { className: "ep-topic-notes-preview", text: node.goal }));
+        }
+        topRow.appendChild(titleCol);
+        const controls = createEl("div", { className: "ep-topic-controls" });
+        const isLaunching = launchingKeys.has(nodeKey);
+        const teachSlot = createEl("span");
+        const pracSlot = createEl("span");
+        controls.append(teachSlot, pracSlot);
+        ctx.ui.mountButton(
+          teachSlot,
+          {
+            label: isLaunching ? "Ind\xEDt\xE1s..." : "Tanul\xE1s",
+            icon: STATIC_PLAY_SVG,
+            variant: proj?.lifecycle === "unstarted" ? "default" : "outline",
+            size: "xs",
+            disabled: isLaunching,
+            onClick: () => handleLaunchSmart({ kind: "path-node", pathId: sp.id, nodeId: node.id }, "teach", nodeKey)
+          },
+          { signal }
+        );
+        ctx.ui.mountButton(
+          pracSlot,
+          {
+            label: "Gyakorl\xE1s",
+            icon: STATIC_TARGET_SVG,
+            variant: proj?.dueToday ? "default" : "secondary",
+            size: "xs",
+            disabled: isLaunching,
+            onClick: () => handleLaunchSmart({ kind: "path-node", pathId: sp.id, nodeId: node.id }, "practice", nodeKey)
+          },
+          { signal }
+        );
+        topRow.appendChild(controls);
+        card.appendChild(topRow);
+        list.appendChild(card);
+      }
+      modBox.appendChild(list);
+      detail.appendChild(modBox);
+    }
+    return detail;
   }
   function renderCoursesTab(snap, signal) {
-    const layout = createEl("div", { className: "ep-courses-layout" });
-    if (snap.state.courses.length === 0) {
-      return renderFocusTab(snap, signal);
+    const wrapper = createEl("section", { className: "ep-section" });
+    const visiblePaths = snap.smartDashboard.syncedPaths.filter((p) => !p.config.hidden);
+    const hiddenPaths = snap.smartDashboard.syncedPaths.filter((p) => p.config.hidden);
+    if (snap.state.courses.length === 0 && visiblePaths.length === 0 && hiddenPaths.length === 0) {
+      return renderTodayView(ctx, snap, signal, {
+        launchingKeys,
+        onLaunchSmart: (t, k, key) => {
+          void handleLaunchSmart(t, k, key);
+        },
+        onOpenNewCourse: () => openCourseDialog(null),
+        onOpenCoursesTab: () => {
+          activeTab = "courses";
+          render();
+        }
+      });
     }
+    const examStrip = renderExamTimelineStrip(snap, signal);
+    if (examStrip) wrapper.appendChild(examStrip);
+    const layout = createEl("div", { className: "ep-courses-layout" });
     const sortedCourses = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
     const sidebar = createEl("div", { className: "ep-course-list" });
     for (const course of sortedCourses) {
       const metrics = snap.metricsByCourse[course.id];
-      const isSelected = course.id === selectedCourseId;
+      const isSelected = selected?.kind === "course" && selected.id === course.id;
       const card = createEl("div", {
         className: `ep-course-card${isSelected ? " ep-course-card-selected" : ""}`
       });
@@ -2332,7 +2993,7 @@ function mountPlannerView(ctx, container, mountSignal) {
       selectBtn.addEventListener(
         "click",
         () => {
-          selectedCourseId = course.id;
+          selected = { kind: "course", id: course.id };
           render();
         },
         { signal }
@@ -2401,26 +3062,13 @@ function mountPlannerView(ctx, container, mountSignal) {
           { signal }
         );
         badgeRow.appendChild(paceSlot);
-        if (metrics.inBufferWindow && metrics.remainingTopics > 0) {
-          const bufSlot = createEl("span");
-          ctx.ui.mountBadge(bufSlot, { text: "Puffer ablak", color: "var(--lh-error)" }, { signal });
-          badgeRow.appendChild(bufSlot);
-        }
         badgeRow.appendChild(
           createEl("span", {
             className: "ep-muted ep-small",
-            text: `${metrics.understoodTopics}/${metrics.totalTopics} k\xE9sz \u2022 ${metrics.dailyQuota}/nap (c\xE9l: ${course.dailyTarget})`
+            text: `${metrics.understoodTopics}/${metrics.totalTopics} k\xE9sz`
           })
         );
         card.appendChild(badgeRow);
-        const courseLive = snap.liveSummaryByCourse[course.id];
-        if (courseLive && (courseLive.linkedSessionCount > 0 || courseLive.uniquePropositionCount > 0 || courseLive.pendingProposalCount > 0)) {
-          const liveParts = [];
-          if (courseLive.linkedSessionCount > 0) liveParts.push(`${courseLive.linkedSessionCount} session`);
-          if (courseLive.uniquePropositionCount > 0) liveParts.push(`${courseLive.uniquePropositionCount} \xE1ll\xEDt\xE1s`);
-          if (courseLive.pendingProposalCount > 0) liveParts.push(`${courseLive.pendingProposalCount} javaslat`);
-          card.appendChild(createEl("div", { className: "ep-muted ep-small", text: liveParts.join(" \u2022 ") }));
-        }
         const progressTrack = createEl("div", { className: "ep-progress-track" });
         const progressFill = createEl("div", { className: "ep-progress-fill" });
         progressFill.style.width = `${metrics.progressPct}%`;
@@ -2430,8 +3078,143 @@ function mountPlannerView(ctx, container, mountSignal) {
       }
       sidebar.appendChild(card);
     }
+    const pathsToShow = showHiddenPaths ? snap.smartDashboard.syncedPaths : visiblePaths;
+    for (const sp of pathsToShow) {
+      const isSelected = selected?.kind === "path" && selected.id === sp.id;
+      const color = sp.config.color ?? COURSE_COLOR_PALETTE[0];
+      const card = createEl("div", {
+        className: `ep-course-card${isSelected ? " ep-course-card-selected" : ""}${sp.config.hidden ? " ep-card-hidden" : ""}`
+      });
+      card.style.borderLeftColor = color;
+      const cardHeader = createEl("div", { className: "ep-course-card-header" });
+      const selectBtn = createEl("button", {
+        className: "ep-course-select-btn",
+        attrs: { type: "button" }
+      });
+      const nameRow = createEl("div", { className: "ep-hero-row-title-line" });
+      nameRow.append(
+        createEl("span", { className: "ep-course-name", text: sp.title }),
+        createEl("span", { className: "ep-source-tag", text: "Learning Path" })
+      );
+      selectBtn.appendChild(nameRow);
+      selectBtn.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: sp.config.examDate && sp.daysUntilExam !== null ? `Vizsga: ${sp.config.examDate} \u2022 ${formatDaysUntilExam(sp.daysUntilExam)}` : `${sp.secureNodes}/${sp.totalNodes} biztos \xB7 Vizsgad\xE1tum nincs be\xE1ll\xEDtva`
+        })
+      );
+      selectBtn.addEventListener(
+        "click",
+        () => {
+          selected = { kind: "path", id: sp.id };
+          render();
+        },
+        { signal }
+      );
+      cardHeader.appendChild(selectBtn);
+      const menuAnchor = createEl("span");
+      ctx.ui.mountButton(
+        menuAnchor,
+        {
+          label: `${sp.title} m\u0171veletek`,
+          icon: STATIC_MORE_SVG,
+          iconOnly: true,
+          variant: "ghost",
+          size: "icon-sm",
+          onClick: () => {
+            ctx.ui.openMenu(
+              menuAnchor,
+              {
+                label: sp.title,
+                items: [
+                  {
+                    key: "config",
+                    label: "Vizsgad\xE1tum \xE9s puffer",
+                    onSelect: () => openPathConfigDialog(sp)
+                  },
+                  {
+                    key: "toggle-hidden",
+                    label: sp.config.hidden ? "Megjelen\xEDt\xE9s a tervez\u0151ben" : "Elrejt\xE9s",
+                    onSelect: async () => {
+                      await runMutation("set-path-config", {
+                        pathId: sp.id,
+                        hidden: !sp.config.hidden
+                      });
+                    }
+                  }
+                ]
+              },
+              { signal }
+            );
+          }
+        },
+        { signal }
+      );
+      cardHeader.appendChild(menuAnchor);
+      card.appendChild(cardHeader);
+      const metaRow = createEl("div", { className: "ep-course-badges" });
+      metaRow.appendChild(
+        createEl("span", {
+          className: "ep-muted ep-small",
+          text: `${sp.secureNodes}/${sp.totalNodes} biztos${sp.dueNodes > 0 ? ` \xB7 ${sp.dueNodes} esed\xE9kes` : ""}`
+        })
+      );
+      if (!sp.config.examDate && !sp.config.hidden) {
+        const setDateSlot = createEl("span");
+        ctx.ui.mountButton(
+          setDateSlot,
+          {
+            label: "Vizsgad\xE1tum be\xE1ll\xEDt\xE1sa",
+            variant: "outline",
+            size: "xs",
+            onClick: () => openPathConfigDialog(sp)
+          },
+          { signal }
+        );
+        metaRow.appendChild(setDateSlot);
+      }
+      card.appendChild(metaRow);
+      const pct = sp.totalNodes > 0 ? Math.round(sp.secureNodes / sp.totalNodes * 100) : 0;
+      const progressTrack = createEl("div", { className: "ep-progress-track" });
+      const progressFill = createEl("div", { className: "ep-progress-fill" });
+      progressFill.style.width = `${pct}%`;
+      progressFill.style.backgroundColor = color;
+      progressTrack.appendChild(progressFill);
+      card.appendChild(progressTrack);
+      sidebar.appendChild(card);
+    }
+    if (hiddenPaths.length > 0) {
+      const toggleBtn = createEl("button", {
+        className: "ep-link-chip ep-small",
+        text: showHiddenPaths ? "Rejtett Learning Path-ok elrejt\xE9se" : `Rejtett Learning Path-ok megjelen\xEDt\xE9se (${hiddenPaths.length})`,
+        attrs: { type: "button" }
+      });
+      toggleBtn.addEventListener(
+        "click",
+        () => {
+          showHiddenPaths = !showHiddenPaths;
+          render();
+        },
+        { signal }
+      );
+      sidebar.appendChild(toggleBtn);
+    }
     layout.appendChild(sidebar);
-    const selectedCourse = snap.state.courses.find((c) => c.id === selectedCourseId) ?? sortedCourses[0];
+    const selectedPath = selected?.kind === "path" ? snap.smartDashboard.syncedPaths.find((p) => p.id === selected.id) ?? null : null;
+    const selectedCourse = selected?.kind === "course" ? snap.state.courses.find((c) => c.id === selected.id) ?? null : !selectedPath && sortedCourses.length > 0 ? sortedCourses[0] : null;
+    if (selectedPath) {
+      layout.appendChild(renderPathDetail(selectedPath, snap, signal));
+      wrapper.appendChild(layout);
+      return wrapper;
+    }
+    if (!selectedCourse) {
+      const fallbackPath = visiblePaths[0] ?? pathsToShow[0] ?? null;
+      if (fallbackPath) {
+        layout.appendChild(renderPathDetail(fallbackPath, snap, signal));
+      }
+      wrapper.appendChild(layout);
+      return wrapper;
+    }
     const selectedMetrics = snap.metricsByCourse[selectedCourse.id];
     const detail = createEl("div", { className: "ep-course-detail" });
     const detailHeader = createEl("div", { className: "ep-detail-header" });
@@ -2515,7 +3298,7 @@ function mountPlannerView(ctx, container, mountSignal) {
       detail.appendChild(
         createEl("div", {
           className: "ep-empty-inline ep-muted",
-          text: snap.state.topics.some((t) => t.courseId === selectedCourse.id) ? "Nincs a sz\u0171r\xE9snek megfelel\u0151 t\xE9tel." : "Ehhez a tant\xE1rgyhoz m\xE9g nincs felvett t\xE9tel. Haszn\xE1ld a \u201ET\xE9telsor bem\xE1sol\xE1sa\u201D vagy az \u201E\xDAj t\xE9tel\u201D gombot!"
+          text: snap.state.topics.some((t) => t.courseId === selectedCourse.id) ? "Nincs a sz\u0171r\xE9snek megfelel\u0151 t\xE9tel." : "Ehhez a tant\xE1rgyhoz m\xE9g nincs felvett t\xE9tel. Haszn\xE1ld a \u201ETematika import\u201D vagy az \u201E\xDAj t\xE9tel\u201D gombot!"
         })
       );
     } else {
@@ -2526,69 +3309,8 @@ function mountPlannerView(ctx, container, mountSignal) {
       detail.appendChild(list);
     }
     layout.appendChild(detail);
-    return layout;
-  }
-  function renderTimelineTab(snap, signal) {
-    const section = createEl("section", { className: "ep-section" });
-    if (snap.state.courses.length === 0) {
-      return renderFocusTab(snap, signal);
-    }
-    const sorted = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
-    const list = createEl("div", { className: "ep-timeline" });
-    for (const course of sorted) {
-      const metrics = snap.metricsByCourse[course.id];
-      if (!metrics) continue;
-      const row = createEl("div", { className: "ep-timeline-item" });
-      row.style.borderLeftColor = course.color;
-      const dateCol = createEl("div", { className: "ep-timeline-date" });
-      dateCol.appendChild(createEl("div", { className: "ep-mono ep-timeline-iso", text: course.examDate }));
-      dateCol.appendChild(createEl("div", { className: "ep-muted ep-small", text: formatDaysUntilExam(metrics.daysUntilExam) }));
-      const bodyCol = createEl("div", { className: "ep-timeline-body" });
-      const head = createEl("div", { className: "ep-timeline-head" });
-      head.appendChild(createEl("strong", { text: course.name }));
-      const paceSlot = createEl("span");
-      ctx.ui.mountBadge(
-        paceSlot,
-        {
-          text: PACE_STATUS_META[metrics.paceStatus].label,
-          color: PACE_STATUS_META[metrics.paceStatus].color
-        },
-        { signal }
-      );
-      head.appendChild(paceSlot);
-      bodyCol.appendChild(head);
-      bodyCol.appendChild(
-        createEl("div", {
-          className: "ep-muted ep-small",
-          text: `Halad\xE1s: ${metrics.understoodTopics}/${metrics.totalTopics} (${metrics.progressPct}%) \u2022 H\xE1tral\xE9v\u0151: ${metrics.remainingTopics} \u2022 Napi kv\xF3ta: ${metrics.dailyQuota} t\xE9tel/nap \u2022 Puffer: ${course.bufferDays} nap \u2022 \xC1tlag magabiztoss\xE1g: ${metrics.averageConfidence}/5`
-        })
-      );
-      const track = createEl("div", { className: "ep-progress-track" });
-      const fill = createEl("div", { className: "ep-progress-fill" });
-      fill.style.width = `${metrics.progressPct}%`;
-      fill.style.backgroundColor = course.color;
-      track.appendChild(fill);
-      bodyCol.appendChild(track);
-      const openBtnSlot = createEl("span");
-      ctx.ui.mountButton(
-        openBtnSlot,
-        {
-          label: "T\xE9telek",
-          variant: "outline",
-          size: "sm",
-          onClick: () => {
-            selectedCourseId = course.id;
-            activeTab = "courses";
-            render();
-          }
-        },
-        { signal }
-      );
-      row.append(dateCol, bodyCol, openBtnSlot);
-      list.appendChild(row);
-    }
-    section.appendChild(list);
-    return section;
+    wrapper.appendChild(layout);
+    return wrapper;
   }
   function render() {
     if (mountSignal.aborted) return;
@@ -2605,24 +3327,15 @@ function mountPlannerView(ctx, container, mountSignal) {
     const header = createEl("header", { className: "ep-header" });
     const headerTitle = createEl("div");
     headerTitle.appendChild(createEl("h1", { className: "ep-title", text: "Vizsgatervez\u0151" }));
-    headerTitle.appendChild(
-      createEl("p", {
-        className: "ep-muted ep-small",
-        text: snapshot ? `Mai nap: ${snapshot.todayIso}` : "\xDCtemterv bet\xF6lt\xE9se..."
-      })
-    );
     header.appendChild(headerTitle);
     const headerActions = createEl("div", { className: "ep-action-group" });
     const addCourseSlot = createEl("span");
-    const settingsSlot = createEl("span");
-    const exportSlot = createEl("span");
-    const importSlot = createEl("span");
-    headerActions.append(addCourseSlot, settingsSlot, exportSlot, importSlot);
+    const moreMenuSlot = createEl("span");
+    headerActions.append(addCourseSlot, moreMenuSlot);
     ctx.ui.mountButton(
       addCourseSlot,
       {
-        label: "\xDAj tant\xE1rgy",
-        icon: STATIC_PLUS_SVG,
+        label: "+ T\xE1rgy",
         variant: "default",
         size: "sm",
         onClick: () => openCourseDialog(null)
@@ -2630,40 +3343,52 @@ function mountPlannerView(ctx, container, mountSignal) {
       { signal }
     );
     ctx.ui.mountButton(
-      settingsSlot,
+      moreMenuSlot,
       {
-        label: "AI be\xE1ll\xEDt\xE1sok",
-        icon: STATIC_SETTINGS_SVG,
+        label: "Tov\xE1bbi m\u0171veletek",
+        icon: STATIC_MORE_SVG,
+        iconOnly: true,
         variant: "outline",
-        size: "sm",
-        onClick: () => ctx.app.openSettings()
-      },
-      { signal }
-    );
-    ctx.ui.mountButton(
-      exportSlot,
-      {
-        label: "Export",
-        icon: STATIC_EXPORT_SVG,
-        variant: "outline",
-        size: "sm",
-        onClick: () => openExportDialog()
-      },
-      { signal }
-    );
-    ctx.ui.mountButton(
-      importSlot,
-      {
-        label: "Import",
-        icon: STATIC_IMPORT_SVG,
-        variant: "outline",
-        size: "sm",
-        onClick: () => openImportDialog()
+        size: "icon-sm",
+        onClick: () => {
+          ctx.ui.openMenu(
+            moreMenuSlot,
+            {
+              label: "Vizsgatervez\u0151",
+              items: [
+                {
+                  key: "settings",
+                  label: "AI \xE9s gyakorl\xE1s be\xE1ll\xEDt\xE1sok",
+                  onSelect: () => ctx.app.openSettings()
+                },
+                {
+                  key: "export",
+                  label: "Export (.json)",
+                  onSelect: () => openExportDialog()
+                },
+                {
+                  key: "import",
+                  label: "Import (.json)",
+                  onSelect: () => openImportDialog()
+                }
+              ]
+            },
+            { signal }
+          );
+        }
       },
       { signal }
     );
     header.appendChild(headerActions);
     root.appendChild(header);
+    if (snapshot) {
+      root.appendChild(
+        createEl("div", {
+          className: "ep-summary-line",
+          text: snapshot.smartDashboard.summary.text
+        })
+      );
+    }
     if (snapshot?.recoveryWarning) {
       const warn = snapshot.recoveryWarning;
       const banner = createEl("div", { className: "ep-banner ep-banner-warning" });
@@ -2796,28 +3521,12 @@ function mountPlannerView(ctx, container, mountSignal) {
       container.appendChild(root);
       return;
     }
-    const totalTopics = snapshot.state.topics.length;
-    const understoodCount = snapshot.state.topics.filter((t) => t.status === "understood").length;
-    const reviewCount = snapshot.state.topics.filter((t) => t.status === "needs_review").length;
-    const statsRow = createEl("div", { className: "ep-stats-row" });
-    const makeStat = (label, value) => createEl(
-      "div",
-      { className: "ep-stat-card" },
-      createEl("div", { className: "ep-stat-value", text: value }),
-      createEl("div", { className: "ep-stat-label ep-muted", text: label })
-    );
-    statsRow.append(
-      makeStat("Tant\xE1rgyak", String(snapshot.state.courses.length)),
-      makeStat("\xC9rtett t\xE9telek", `${understoodCount} / ${totalTopics}`),
-      makeStat("Ism\xE9tlend\u0151", String(reviewCount)),
-      makeStat("Mai f\xF3kusz", `${snapshot.todayFocus.length} t\xE9tel`)
-    );
-    root.appendChild(statsRow);
+    const visiblePathsCount = snapshot.smartDashboard.syncedPaths.filter((p) => !p.config.hidden).length;
+    const totalContainers = snapshot.state.courses.length + visiblePathsCount;
     const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist" } });
     const tabDefs = [
-      { id: "focus", label: `Mai f\xF3kusz (${snapshot.todayFocus.length})` },
-      { id: "courses", label: `Tant\xE1rgyak & T\xE9telek (${snapshot.state.courses.length})` },
-      { id: "timeline", label: "Vizsgaid\u0151rend" }
+      { id: "today", label: "Ma" },
+      { id: "courses", label: `Tant\xE1rgyak (${totalContainers})` }
     ];
     for (const tab of tabDefs) {
       const btn = createEl("button", {
@@ -2836,12 +3545,22 @@ function mountPlannerView(ctx, container, mountSignal) {
       tabs.appendChild(btn);
     }
     root.appendChild(tabs);
-    if (activeTab === "focus") {
-      root.appendChild(renderFocusTab(snapshot, signal));
-    } else if (activeTab === "courses") {
-      root.appendChild(renderCoursesTab(snapshot, signal));
+    if (activeTab === "today") {
+      root.appendChild(
+        renderTodayView(ctx, snapshot, signal, {
+          launchingKeys,
+          onLaunchSmart: (t, k, key) => {
+            void handleLaunchSmart(t, k, key);
+          },
+          onOpenNewCourse: () => openCourseDialog(null),
+          onOpenCoursesTab: () => {
+            activeTab = "courses";
+            render();
+          }
+        })
+      );
     } else {
-      root.appendChild(renderTimelineTab(snapshot, signal));
+      root.appendChild(renderCoursesTab(snapshot, signal));
     }
     container.appendChild(root);
     if (restoreSearchSelection) {

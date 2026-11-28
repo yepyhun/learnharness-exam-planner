@@ -6,6 +6,7 @@ import {
 	createExamPlannerTools,
 	type CreateProposalRequest,
 } from "./agent-tools.ts";
+import { ExternalSyncReader } from "./external-sync.ts";
 import {
 	buildPracticePrompt,
 	buildSessionTitle,
@@ -16,12 +17,15 @@ import {
 	parseBulkTopicLines,
 	resolveTodayIso,
 } from "./planner.ts";
+import { PracticeDigestCache } from "./practice-extractor.ts";
+import { buildSmartDashboard, prepareSmartPracticeLaunch, targetKeyOf } from "./smart-practice.ts";
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
 	isPlainObject,
 	pruneProposals,
 	resolveAiSettings,
+	resolvePracticeSettings,
 	validateBackupPayload,
 	validateBufferDays,
 	validateConfidence,
@@ -30,6 +34,8 @@ import {
 	validateHexColor,
 	validateIdArray,
 	validateModelRef,
+	validatePathOverlayConfig,
+	validatePracticeSettings,
 	validateProposalNoteAppend,
 	validateProposalReason,
 	validateTopicNotes,
@@ -48,7 +54,10 @@ import {
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
 	MAX_COURSES,
+	MAX_EXTERNAL_LINK_KEYS,
+	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_GRAPH_CONTEXT_PICKS,
+	MAX_PATH_CONFIGS,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TOPICS,
 	type ApplyProgressProposalResult,
@@ -65,8 +74,11 @@ import {
 	type GetProgressProposalResult,
 	type GraphContextPick,
 	type ListAiModelsResult,
+	type PathOverlayConfig,
 	type PlannerSnapshot,
+	type PracticeTarget,
 	type PrepareSessionLaunchResult,
+	type PrepareSmartPracticeLaunchResult,
 	type RecoveryWarning,
 	type ResolvedNodeRef,
 	type ResolvedSessionRef,
@@ -147,6 +159,8 @@ function buildSnapshot(
 	state: ExamPlannerState,
 	recoveryWarning: RecoveryWarning | null,
 	todayIso: string,
+	digestCache: PracticeDigestCache,
+	externalSync: ExternalSyncReader,
 ): PlannerSnapshot {
 	const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
 
@@ -350,10 +364,22 @@ function buildSnapshot(
 		}))
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
+	const smartDashboard = buildSmartDashboard({
+		state,
+		todayIso,
+		sessions,
+		sessionMap,
+		metricsByCourse,
+		getSession: (id) => ctx.learning.getSession(id),
+		digestCache,
+		externalSync,
+	});
+
 	return {
 		todayIso,
 		state,
 		aiSettings: resolveAiSettings(state),
+		practiceSettings: resolvePracticeSettings(state),
 		metricsByCourse,
 		liveSummaryByCourse,
 		todayFocus,
@@ -362,6 +388,7 @@ function buildSnapshot(
 		availableSessions,
 		availableNodes,
 		recoveryWarning,
+		smartDashboard,
 	};
 }
 
@@ -375,9 +402,14 @@ function mergeTopicNotes(existingNotes: string, noteAppend: string): string {
 
 export function activate(ctx: PluginBackendContext): () => void {
 	const store = new ExamPlannerStore(ctx.dataDirectory);
+	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
+	const externalSync = new ExternalSyncReader(ctx.learning.directory);
 	const loaded = store.load();
 	let state: ExamPlannerState = loaded.state;
 	let recoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
+
+	const snapshotFor = (todayIso: string): PlannerSnapshot =>
+		buildSnapshot(ctx, state, recoveryWarning, todayIso, digestCache, externalSync);
 
 	let queue: Promise<unknown> = Promise.resolve();
 	function enqueue<T>(task: () => T | Promise<T>): Promise<T> {
@@ -447,6 +479,24 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	const unregisters: Array<() => void> = [];
 
+	// Inkrementális cache invalidáció és külső plugin-értesítések figyelése
+	if (typeof ctx.events?.on === "function") {
+		unregisters.push(
+			ctx.events.on((event) => {
+				if (ctx.signal.aborted) return;
+				if (event.type === "turn-settled" || event.type === "record-changed") {
+					digestCache.invalidateChat(event.chatId);
+				} else if (
+					event.type === "plugin-message" &&
+					((event.pluginId === "learning-path" && event.topic === "paths-changed") ||
+						(event.pluginId === "mistracker" && event.topic === "changed"))
+				) {
+					ctx.events.emit("state-changed", { revision: state.revision });
+				}
+			}),
+		);
+	}
+
 	// Natív LearnHarness ágens-integráció (prober / teacher / practice)
 	unregisters.push(
 		ctx.registerInstructions({
@@ -473,7 +523,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("get-state", (rawInput) => {
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
-			return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+			return snapshotFor(todayIso);
 		}),
 	);
 
@@ -532,7 +582,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nextState = withStatePreserved(state, { courses: nextCourses });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -557,7 +607,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
 				});
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -690,7 +740,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nextState = withStatePreserved(state, { topics: nextTopics });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -739,7 +789,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nextState = withStatePreserved(state, { topics: [...state.topics, ...created] });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -800,7 +850,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nextState = withStatePreserved(state, { topics: [...state.topics, ...created] });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -824,7 +874,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
 				});
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -925,7 +975,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				nextTopics[idx] = updated;
 				const nextState = withStatePreserved(state, { topics: nextTopics });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -984,7 +1034,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				};
 				const nextState = withStatePreserved(state, { aiSettings: nextAiSettings });
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -1062,7 +1112,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				// 1. Idempotens no-op, ha már alkalmazva lett (0 dupla noteAppend, 0 új mentés)
 				if (proposal.status === "applied") {
 					return {
-						snapshot: buildSnapshot(ctx, state, recoveryWarning, todayIso),
+						snapshot: snapshotFor(todayIso),
 						proposal,
 						idempotentNoOp: true,
 					};
@@ -1134,7 +1184,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				commit(nextState);
 
 				return {
-					snapshot: buildSnapshot(ctx, state, recoveryWarning, todayIso),
+					snapshot: snapshotFor(todayIso),
 					proposal: updatedProposal,
 					idempotentNoOp: false,
 				};
@@ -1162,7 +1212,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				}
 				if (proposal.status === "dismissed") {
 					return {
-						snapshot: buildSnapshot(ctx, state, recoveryWarning, todayIso),
+						snapshot: snapshotFor(todayIso),
 						proposal,
 					};
 				}
@@ -1180,11 +1230,172 @@ export function activate(ctx: PluginBackendContext): () => void {
 				commit(nextState);
 
 				return {
-					snapshot: buildSnapshot(ctx, state, recoveryWarning, todayIso),
+					snapshot: snapshotFor(todayIso),
 					proposal: updatedProposal,
 				};
 			}),
 		),
+	);
+
+	unregisters.push(
+		ctx.handle("set-path-config", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
+					throw new Error("Érvénytelen pathId.");
+				}
+				const pathId = input.pathId.trim();
+				const existingMap = state.pathConfigs ?? {};
+				const prev = existingMap[pathId];
+				if (!prev && Object.keys(existingMap).length >= MAX_PATH_CONFIGS) {
+					throw new Error(`Elérted a maximális Learning Path konfigurációszámot (${MAX_PATH_CONFIGS}).`);
+				}
+
+				const examDate =
+					input.examDate === undefined
+						? (prev?.examDate ?? null)
+						: input.examDate === null || input.examDate === ""
+							? null
+							: input.examDate;
+				const bufferDays =
+					input.bufferDays === undefined ? (prev?.bufferDays ?? DEFAULT_BUFFER_DAYS) : input.bufferDays;
+				const dailyTarget =
+					input.dailyTarget === undefined ? (prev?.dailyTarget ?? DEFAULT_DAILY_TARGET) : input.dailyTarget;
+				const hidden = input.hidden === undefined ? (prev?.hidden ?? false) : input.hidden;
+				const color = input.color === undefined ? prev?.color : input.color;
+
+				const validated = validatePathOverlayConfig({
+					examDate,
+					bufferDays,
+					dailyTarget,
+					hidden,
+					...(color !== undefined ? { color } : {}),
+				});
+
+				const nextPathConfigs: Record<string, PathOverlayConfig> = {
+					...existingMap,
+					[pathId]: validated,
+				};
+				const nextState = withStatePreserved(state, { pathConfigs: nextPathConfigs });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("save-practice-settings", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				const current = resolvePracticeSettings(state);
+				const validated = validatePracticeSettings({
+					dailyPracticeCap: input.dailyPracticeCap ?? current.dailyPracticeCap,
+					targetRetention: input.targetRetention ?? current.targetRetention,
+					dayStartHour: input.dayStartHour ?? current.dayStartHour,
+				});
+				const nextState = withStatePreserved(state, { practiceSettings: validated });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("link-path-node-session", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
+					throw new Error("Érvénytelen pathId.");
+				}
+				if (typeof input.nodeId !== "string" || !input.nodeId.trim() || input.nodeId.trim().length > 128) {
+					throw new Error("Érvénytelen nodeId.");
+				}
+				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
+					throw new Error("Érvénytelen chatId.");
+				}
+				const pathId = input.pathId.trim();
+				const nodeId = input.nodeId.trim();
+				const chatId = input.chatId.trim();
+				const key = targetKeyOf({ kind: "path-node", pathId, nodeId });
+
+				const existingMap = state.externalSessionLinks ?? {};
+				if (!(key in existingMap) && Object.keys(existingMap).length >= MAX_EXTERNAL_LINK_KEYS) {
+					throw new Error(`Elérted a maximális csomópont-hivatkozási korlátot (${MAX_EXTERNAL_LINK_KEYS}).`);
+				}
+				const prevList = existingMap[key] ?? [];
+				const nextList = prevList.includes(chatId)
+					? prevList
+					: [...prevList, chatId].slice(-MAX_EXTERNAL_SESSION_LINKS_PER_KEY);
+
+				const nextLinks: Record<string, string[]> = {
+					...existingMap,
+					[key]: nextList,
+				};
+				const nextState = withStatePreserved(state, { externalSessionLinks: nextLinks });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("prepare-smart-practice-launch", (rawInput): PrepareSmartPracticeLaunchResult => {
+			const input = asInputObject(rawInput);
+			const todayIso = resolveTodayIso(input.todayIso);
+			const sessionKind = input.sessionKind;
+			if (sessionKind !== "practice" && sessionKind !== "teach") {
+				throw new Error('Érvénytelen sessionKind (elvárt: "practice" vagy "teach").');
+			}
+			const rawTarget = input.target;
+			if (!isPlainObject(rawTarget)) {
+				throw new Error("Hiányzó vagy érvénytelen target objektum.");
+			}
+			let target: PracticeTarget;
+			if (rawTarget.kind === "topic") {
+				if (typeof rawTarget.topicId !== "string" || !rawTarget.topicId.trim()) {
+					throw new Error("Hiányzó target.topicId.");
+				}
+				target = { kind: "topic", topicId: rawTarget.topicId.trim() };
+			} else if (rawTarget.kind === "path-node") {
+				if (typeof rawTarget.pathId !== "string" || !rawTarget.pathId.trim()) {
+					throw new Error("Hiányzó target.pathId.");
+				}
+				if (typeof rawTarget.nodeId !== "string" || !rawTarget.nodeId.trim()) {
+					throw new Error("Hiányzó target.nodeId.");
+				}
+				target = { kind: "path-node", pathId: rawTarget.pathId.trim(), nodeId: rawTarget.nodeId.trim() };
+			} else {
+				throw new Error('Érvénytelen target.kind (elvárt: "topic" vagy "path-node").');
+			}
+
+			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const course of state.courses) {
+				metricsByCourse[course.id] = calculateCourseMetrics(
+					course,
+					state.topics.filter((t) => t.courseId === course.id),
+					todayIso,
+				);
+			}
+
+			return prepareSmartPracticeLaunch({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse,
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				target,
+				sessionKind,
+				propositionMap,
+				propIdsByChatId,
+			});
+		}),
 	);
 
 	unregisters.push(
@@ -1195,6 +1406,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 				exportedAt: new Date().toISOString(),
 				courses: state.courses,
 				topics: state.topics,
+				...(state.pathConfigs !== undefined ? { pathConfigs: state.pathConfigs } : {}),
+				...(state.externalSessionLinks !== undefined
+					? { externalSessionLinks: state.externalSessionLinks }
+					: {}),
+				...(state.practiceSettings !== undefined ? { practiceSettings: state.practiceSettings } : {}),
 			};
 			return {
 				backup,
@@ -1220,10 +1436,15 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				let nextCourses: Course[];
 				let nextTopics: Topic[];
+				let nextPathConfigs: Record<string, PathOverlayConfig> | undefined;
+				let nextExternalLinks: Record<string, string[]> | undefined;
+				let nextPracticeSettings = payload.practiceSettings ?? state.practiceSettings;
 
 				if (mode === "replace") {
 					nextCourses = payload.courses;
 					nextTopics = payload.topics;
+					nextPathConfigs = payload.pathConfigs ?? state.pathConfigs;
+					nextExternalLinks = payload.externalSessionLinks ?? state.externalSessionLinks;
 				} else {
 					const courseMap = new Map<string, Course>();
 					for (const c of state.courses) courseMap.set(c.id, c);
@@ -1246,9 +1467,33 @@ export function activate(ctx: PluginBackendContext): () => void {
 							`Az összevont tételszám meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`,
 						);
 					}
+
+					if (state.pathConfigs !== undefined || payload.pathConfigs !== undefined) {
+						const mergedPaths: Record<string, PathOverlayConfig> = {
+							...(state.pathConfigs ?? {}),
+							...(payload.pathConfigs ?? {}),
+						};
+						if (Object.keys(mergedPaths).length > MAX_PATH_CONFIGS) {
+							throw new Error(`Az összevont pathConfigs meghaladja a plafont (${MAX_PATH_CONFIGS}).`);
+						}
+						nextPathConfigs = mergedPaths;
+					}
+
+					if (state.externalSessionLinks !== undefined || payload.externalSessionLinks !== undefined) {
+						const mergedLinks: Record<string, string[]> = { ...(state.externalSessionLinks ?? {}) };
+						for (const [key, ids] of Object.entries(payload.externalSessionLinks ?? {})) {
+							const seen = new Set<string>(mergedLinks[key] ?? []);
+							for (const id of ids) seen.add(id);
+							mergedLinks[key] = [...seen].slice(-MAX_EXTERNAL_SESSION_LINKS_PER_KEY);
+						}
+						if (Object.keys(mergedLinks).length > MAX_EXTERNAL_LINK_KEYS) {
+							throw new Error(`Az összevont externalSessionLinks meghaladja a plafont (${MAX_EXTERNAL_LINK_KEYS}).`);
+						}
+						nextExternalLinks = mergedLinks;
+					}
 				}
 
-				// Megőrzi aiSettings-t, és kiszűri az árva proposalokat (replace & merge esetén is)!
+				// Megőrzi aiSettings/pathConfigs/externalSessionLinks/practiceSettings-t, és kiszűri az árva proposalokat!
 				const validCourseIds = new Set(nextCourses.map((c) => c.id));
 				const validTopicIds = new Set(nextTopics.map((t) => t.id));
 				const filteredProposals =
@@ -1260,9 +1505,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 					courses: nextCourses,
 					topics: nextTopics,
 					...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+					...(nextPathConfigs !== undefined ? { pathConfigs: nextPathConfigs } : {}),
+					...(nextExternalLinks !== undefined ? { externalSessionLinks: nextExternalLinks } : {}),
+					...(nextPracticeSettings !== undefined ? { practiceSettings: nextPracticeSettings } : {}),
 				});
 				commit(nextState);
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -1274,7 +1522,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const todayIso = resolveTodayIso(input.todayIso);
 				recoveryWarning = null;
 				ctx.events.emit("state-changed", { revision: state.revision });
-				return buildSnapshot(ctx, state, recoveryWarning, todayIso);
+				return snapshotFor(todayIso);
 			}),
 		),
 	);
@@ -1283,5 +1531,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 		for (const unregister of unregisters) {
 			unregister();
 		}
+		digestCache.dispose();
 	};
 }

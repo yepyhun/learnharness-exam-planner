@@ -68,6 +68,8 @@ const [frontendResult, backendResult] = await Promise.all([
 	}),
 	copyFile(path.join(root, "manifest.json"), path.join(out, "manifest.json")),
 	copyFile(path.join(root, "src/styles.css"), path.join(out, "styles.css")),
+	copyFile(path.join(root, "LICENSE"), path.join(out, "LICENSE")),
+	copyFile(path.join(root, "FSRS-LICENSE.txt"), path.join(out, "FSRS-LICENSE.txt")),
 ]);
 
 assertZeroExternalDeps(frontendResult.metafile, "frontend");

@@ -1,6 +1,15 @@
 import type { PluginFrontendContext, PluginSettingsSchema } from "learnharness-plugin-api";
 import { localTodayIso } from "./planner.ts";
-import type { ExamPlannerAiSettings, ExamPlannerModelRef, ListAiModelsResult, PlannerSnapshot } from "./types.ts";
+import {
+	DEFAULT_PRACTICE_SETTINGS,
+	MAX_DAILY_PRACTICE_CAP,
+	MIN_DAILY_PRACTICE_CAP,
+	type ExamPlannerAiSettings,
+	type ExamPlannerModelRef,
+	type ListAiModelsResult,
+	type PlannerSnapshot,
+	type PracticeFsrsSettings,
+} from "./types.ts";
 import { createEl, formatErrorMessage } from "./ui-helpers.ts";
 
 const AUTO_MODEL_VALUE = "__auto__";
@@ -23,6 +32,7 @@ function decodeModelValue(raw: string): ExamPlannerModelRef | null {
 export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => void {
 	const unregister = ctx.registerSettings((container, signal) => {
 		let data: ListAiModelsResult | null = null;
+		let practiceSettings: PracticeFsrsSettings = { ...DEFAULT_PRACTICE_SETTINGS };
 		let errorText: string | null = null;
 		let infoText: string | null = null;
 		let renderAbort: AbortController | null = null;
@@ -54,8 +64,62 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 				});
 			}
 
+			const retentionOptions = [
+				{ value: "0.85", label: "85% (lazább ütemezés)" },
+				{ value: "0.9", label: "90% (ajánlott)" },
+				{ value: "0.93", label: "93% (szigorúbb)" },
+				{ value: "0.95", label: "95% (vizsga-fókusz)" },
+			];
+			const currentRetentionVal = String(Number(practiceSettings.targetRetention.toFixed(2)));
+			if (!retentionOptions.some((opt) => opt.value === currentRetentionVal)) {
+				retentionOptions.push({
+					value: currentRetentionVal,
+					label: `${Math.round(practiceSettings.targetRetention * 100)}%`,
+				});
+			}
+
 			return {
 				rows: [
+					{
+						key: "dailyPracticeCap",
+						type: "number",
+						label: "Napi javasolt gyakorlási téma (db)",
+						description: "Legfeljebb hány 1-témás gyakorlási sor jelenjen meg a „Ma” kártyán (1–4).",
+						value: practiceSettings.dailyPracticeCap,
+						min: MIN_DAILY_PRACTICE_CAP,
+						max: MAX_DAILY_PRACTICE_CAP,
+						step: 1,
+						onChange: async (nextCap) => {
+							await savePracticePatch({ dailyPracticeCap: Math.round(nextCap) });
+						},
+					},
+					{
+						key: "targetRetention",
+						type: "dropdown",
+						label: "Cél-megtartás (FSRS-6)",
+						description: "Mekkora valószínűséggel emlékezz a témákra a következő gyakorlásnál és a vizsga napján.",
+						value: currentRetentionVal,
+						options: retentionOptions,
+						onChange: async (nextVal) => {
+							const parsed = Number.parseFloat(nextVal);
+							if (Number.isFinite(parsed)) {
+								await savePracticePatch({ targetRetention: parsed });
+							}
+						},
+					},
+					{
+						key: "dayStartHour",
+						type: "number",
+						label: "Tanulási nap váltási órája (0–23)",
+						description: "Hány órakor kezdődjön az új tanulási nap (alapértelmezett: 4:00, az éjszakai tanulásért).",
+						value: practiceSettings.dayStartHour,
+						min: 0,
+						max: 23,
+						step: 1,
+						onChange: async (nextHour) => {
+							await savePracticePatch({ dayStartHour: Math.round(nextHour) });
+						},
+					},
 					{
 						key: "extractorModel",
 						type: "dropdown",
@@ -90,7 +154,7 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			const rSignal = renderAbort.signal;
 
 			const root = createEl("div", { className: "ep-settings-root" });
-			root.appendChild(createEl("h3", { className: "ep-settings-title", text: "Vizsgatervező — AI beállítások" }));
+			root.appendChild(createEl("h3", { className: "ep-settings-title", text: "Vizsgatervező — Gyakorlás és AI beállítások" }));
 
 			if (errorText) {
 				root.appendChild(createEl("div", { className: "ep-inline-error", text: errorText }));
@@ -100,7 +164,7 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			}
 
 			if (!data) {
-				root.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Elérhető AI modellek betöltése..." }));
+				root.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Beállítások betöltése..." }));
 			} else {
 				const rowsHost = createEl("div", { className: "ep-settings-rows" });
 				ctx.ui.mountSettingsRows(rowsHost, buildSchema(data), { signal: rSignal });
@@ -122,12 +186,38 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 		const loadModels = async (): Promise<void> => {
 			if (signal.aborted) return;
 			try {
-				data = await ctx.call<ListAiModelsResult>("list-ai-models", {});
+				const [modelsRes, snap] = await Promise.all([
+					ctx.call<ListAiModelsResult>("list-ai-models", {}),
+					ctx.call<PlannerSnapshot>("get-state", { todayIso: localTodayIso() }),
+				]);
+				if (signal.aborted) return;
+				data = modelsRes;
+				practiceSettings = snap.practiceSettings ?? { ...DEFAULT_PRACTICE_SETTINGS };
 				errorText = null;
 			} catch (error) {
 				errorText = formatErrorMessage(error);
 			}
 			render();
+		};
+
+		const savePracticePatch = async (patch: Partial<PracticeFsrsSettings>): Promise<void> => {
+			if (signal.aborted) return;
+			errorText = null;
+			infoText = null;
+			try {
+				const snap = await ctx.call<PlannerSnapshot>("save-practice-settings", {
+					...patch,
+					todayIso: localTodayIso(),
+				});
+				if (signal.aborted) return;
+				practiceSettings = snap.practiceSettings;
+				infoText = "Gyakorlási beállítások elmentve.";
+				render();
+			} catch (error) {
+				errorText = formatErrorMessage(error);
+				render();
+				throw error;
+			}
 		};
 
 		const savePatch = async (patch: Partial<ExamPlannerAiSettings>): Promise<void> => {
