@@ -278,11 +278,13 @@ describe("EARS-04 & EARS-05: 1-témás Practice indítás, kétirányú sessions
 				},
 			});
 
-			// Prompt tartalmazza az aktív Mistracker hibát és doktrína-szabályt
+			// B3: Tiszta, doktrína-harmonikus nyitó prompt (0 saját módszertani utasítás, aktív hiba + progression átadva)
 			const stashed = JSON.parse(storage.getItem("lh.openingPrompt.chat_lp_prac_1")!) as { text: string };
 			assert.match(stashed.text, /Dijkstra algoritmus/);
-			assert.match(stashed.text, /Mix-up|megkülönböztet/i);
-			assert.match(stashed.text, /soha ne áruld el/i);
+			assert.match(stashed.text, /Mix-up/i);
+			assert.match(stashed.text, /in_progress/);
+			assert.doesNotMatch(stashed.text, /Gyakorlási instrukciók/i);
+			assert.doesNotMatch(stashed.text, /soha ne áruld el/i);
 
 			// 2. eset: learning-path kikapcsolt (HTTP 404) és Teach indítás -> kind: "teaching", 0 hiba, chat megnyílik, externalSessionLinks mentve!
 			const callsFail: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -398,6 +400,74 @@ describe("EARS-04 & EARS-05: 1-témás Practice indítás, kétirányú sessions
 			const snap = await h.call("get-state", { todayIso: "2026-06-01" });
 			assert.equal(snap.smartDashboard.unboundMistakes.length, 5);
 			assert.equal(snap.smartDashboard.unboundMistakeTotal, 7);
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("B3 & B4 regresszió: Teach/Practice prompt tartalmazza sourceAnchor+progression-t (0 1-2-3 sablon), procedural_slip pedig medium (+0.15, isSevere:false)", async () => {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+		writeJson(path.join(learningDir, "plugins", "learning-path", "data", "paths", "calc.json"), {
+			schemaVersion: 1,
+			revision: 1,
+			path: {
+				id: "lp-calc",
+				title: "Analízis",
+				goal: "Integrálszámítás",
+				modules: [
+					{
+						id: "m1",
+						title: "Határozott integrál",
+						nodes: [
+							{
+								id: "n-int",
+								type: "concept",
+								title: "Parciális integrálás",
+								goal: "Szorzatfüggvény integrálása",
+								sourceAnchor: { chapter: "3. fejezet", pages: "52-58" },
+								progression: "in_progress",
+								childSessions: [{ chatId: "chat-lp-teach-1", kind: "teaching" }],
+								errors: [
+									{
+										id: "err-slip",
+										category: "procedural_slip",
+										summary: "Előjelhiba a részintegrálásnál",
+										resolved: false,
+									},
+								],
+							},
+						],
+					},
+				],
+			},
+		});
+
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: learningDir });
+		const dispose = activate(h.ctx);
+		try {
+			const snap = await h.call("get-state", { todayIso: "2026-06-01" });
+			const proj = snap.smartDashboard.projectionsByKey["lp:lp-calc:n-int"]!;
+			assert.equal(proj.hasSevereMistake, false, "procedural_slip NEM severe!");
+			assert.equal(proj.mistakeBoost, 0.15, "procedural_slip +0.15 medium boost!");
+
+			const teachPrep = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "path-node", pathId: "lp-calc", nodeId: "n-int" },
+				sessionKind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.match(teachPrep.prompt, /3\. fejezet · 52-58/);
+			assert.match(teachPrep.prompt, /in_progress/);
+			assert.doesNotMatch(teachPrep.prompt, /^1\.\s/m);
+
+			const pracPrep = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "path-node", pathId: "lp-calc", nodeId: "n-int" },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.match(pracPrep.prompt, /3\. fejezet · 52-58/);
+			assert.match(pracPrep.prompt, /in_progress/);
+			assert.doesNotMatch(pracPrep.prompt, /Gyakorlási instrukciók/i);
 		} finally {
 			dispose?.();
 		}

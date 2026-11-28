@@ -1,4 +1,5 @@
 import type { ChatListItem, ChatRecord, GraphNode } from "learnharness-plugin-api";
+import { selectAntiStarvationNewMaterialRows, type NewMaterialCandidateInput } from "./adaptive-roadmap.ts";
 import {
 	ExternalSyncReader,
 	isMistakeActive,
@@ -22,6 +23,11 @@ import {
 	getOpenRetestDigests,
 	type PracticeProblemDigest,
 } from "./practice-extractor.ts";
+import {
+	computePracticeYieldPriorityBonus,
+	computeTopicYieldBoost,
+	formatExamReferenceSamplesBlock,
+} from "./question-bank.ts";
 import { resolvePracticeSettings } from "./store.ts";
 import {
 	COURSE_COLOR_PALETTE,
@@ -31,6 +37,7 @@ import {
 	type Course,
 	type CourseMetrics,
 	type ExamPlannerState,
+	type ExamQuestionItem,
 	type GraphContextPick,
 	type NewMaterialRow,
 	type PathOverlayConfig,
@@ -134,14 +141,18 @@ export interface BuildSmartDashboardInput {
 	getSession: (id: string) => ChatRecord | null;
 	digestCache: PracticeDigestCache;
 	externalSync: ExternalSyncReader;
+	questionCountByTargetKey?: Readonly<Record<string, number>>;
+	slotAllocation?: Readonly<Record<string, number>>;
+	gpsPulseText?: string | null;
 }
 
-interface InternalTopicContext {
+export interface InternalTopicContext {
 	projection: PracticeTopicProjection;
 	activeMistracker: ParsedMistrackerEntry[];
 	activeNodeErrors: SyncedLearningPathError[];
 	digests: PracticeProblemDigest[];
 	openRetests: PracticeProblemDigest[];
+	severeMistakeCount: number;
 }
 
 function collectDigestsForSessionIds(
@@ -181,6 +192,7 @@ function computeTopicDetails(opts: {
 	activeNodeErrors: readonly SyncedLearningPathError[];
 	todayIso: string;
 	practiceSettings: PracticeFsrsSettings;
+	yieldPriorityBonus?: number;
 	goal?: string;
 	notes?: string;
 }): InternalTopicContext {
@@ -201,20 +213,28 @@ function computeTopicDetails(opts: {
 		}
 	}
 
-	// 2. Aktív Mistracker hibák + súlyozás
+	// 2. Aktív Mistracker hibák + B4: mind az 5 learning-path hibakategória pontos súlyozása
 	const activeMistracker = opts.matchedMistracker.filter((e) =>
 		isMistakeActive(e, lastCleanPractice, opts.practiceSettings.dayStartHour),
 	);
 	let mistakeBoost = 0;
 	let hasSevereMistake = false;
+	let severeMistakeCount = 0;
 	for (const entry of activeMistracker) {
 		const w = mistakeCauseWeight(entry.cause);
 		if (w.boost > mistakeBoost) mistakeBoost = w.boost;
-		if (w.isSevere) hasSevereMistake = true;
+		if (w.isSevere) {
+			hasSevereMistake = true;
+			severeMistakeCount += 1;
+		}
 	}
-	if (opts.activeNodeErrors.length > 0) {
-		mistakeBoost = Math.max(mistakeBoost, 0.25);
-		hasSevereMistake = true;
+	for (const err of opts.activeNodeErrors) {
+		const w = mistakeCauseWeight(err.cause);
+		if (w.boost > mistakeBoost) mistakeBoost = w.boost;
+		if (w.isSevere) {
+			hasSevereMistake = true;
+			severeMistakeCount += 1;
+		}
 	}
 	const activeMistakeCount = activeMistracker.length + opts.activeNodeErrors.length;
 
@@ -242,6 +262,12 @@ function computeTopicDetails(opts: {
 		activeMistakeCount,
 	});
 
+	const yieldBonus =
+		readiness.priorityScore > 0 && typeof opts.yieldPriorityBonus === "number" && Number.isFinite(opts.yieldPriorityBonus)
+			? opts.yieldPriorityBonus
+			: 0;
+	const adjustedPriorityScore = Number((readiness.priorityScore + yieldBonus).toFixed(8));
+
 	const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1]! : null;
 	const projection: PracticeTopicProjection = {
 		targetKey,
@@ -261,7 +287,7 @@ function computeTopicDetails(opts: {
 		reasonTag: readiness.reasonTag,
 		dueToday: readiness.dueToday,
 		isSecure: readiness.isSecure,
-		priorityScore: readiness.priorityScore,
+		priorityScore: adjustedPriorityScore,
 		reps: schedule.reps,
 		lapses: schedule.lapses,
 		stability: readiness.stability,
@@ -289,13 +315,16 @@ function computeTopicDetails(opts: {
 		activeNodeErrors: [...opts.activeNodeErrors],
 		digests: opts.digests,
 		openRetests,
+		severeMistakeCount,
 	};
 }
 
-function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
+export function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 	snapshot: SmartDashboardSnapshot;
 	contextsByKey: Map<string, InternalTopicContext>;
 	rawPaths: RawSyncedLearningPath[];
+	relevantChatIds: Set<string>;
+	topicYieldBoostByKey: Map<string, number>;
 } {
 	const practiceSettings = resolvePracticeSettings(input.state);
 	const lpResult = input.externalSync.readLearningPaths();
@@ -307,11 +336,22 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 	const matchTargets: MatchableTarget[] = [];
 
 	const manualLinkedByKey = new Map<string, string[]>();
+	const topicKeysByContainer = new Map<string, string[]>();
+	const addContainerKey = (cid: string, key: string) => {
+		let list = topicKeysByContainer.get(cid);
+		if (!list) {
+			list = [];
+			topicKeysByContainer.set(cid, list);
+		}
+		list.push(key);
+	};
+
 	for (const topic of input.state.topics) {
 		const course = courseMap.get(topic.courseId);
 		if (!course) continue;
 		const key = targetKeyOf({ kind: "topic", topicId: topic.id });
 		manualLinkedByKey.set(key, topic.linkedSessionIds);
+		addContainerKey(course.id, key);
 		for (const sid of topic.linkedSessionIds) relevantChatIds.add(sid);
 		matchTargets.push({
 			targetKey: key,
@@ -330,6 +370,7 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 		for (const mod of rawPath.modules) {
 			for (const node of mod.nodes) {
 				const key = targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id });
+				addContainerKey(rawPath.id, key);
 				const merged = new Set<string>();
 				for (const cs of node.childSessions) merged.add(cs.chatId);
 				for (const extId of input.state.externalSessionLinks?.[key] ?? []) merged.add(extId);
@@ -345,6 +386,18 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 			}
 		}
 	});
+
+	// v4.1: Tétel-szintű examYieldBoost kiszámítása
+	const topicYieldBoostByKey = new Map<string, number>();
+	const qCounts = input.questionCountByTargetKey ?? {};
+	for (const [, keys] of topicKeysByContainer.entries()) {
+		let totalLinked = 0;
+		for (const k of keys) totalLinked += qCounts[k] ?? 0;
+		const qAvg = keys.length > 0 ? Math.max(1, totalLinked / keys.length) : 1;
+		for (const k of keys) {
+			topicYieldBoostByKey.set(k, computeTopicYieldBoost(qCounts[k] ?? 0, qAvg));
+		}
+	}
 
 	// O(1) cache-elt digest kinyerés (SOHA nem olvas Teach chateket!)
 	const digestsByChatId = input.digestCache.getDigestsForRelevantChats(
@@ -400,6 +453,7 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 			activeNodeErrors: [],
 			todayIso: input.todayIso,
 			practiceSettings,
+			yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(key) ?? 1.0),
 			notes: topic.notes,
 		});
 		contextsByKey.set(key, ctx);
@@ -409,7 +463,7 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 
 	// 2. Szinkronizált Learning Path-ok (összes path metaadat + nem-rejtett csomópontok vetületei)
 	const syncedPaths: SyncedLearningPath[] = [];
-	const newMaterialCandidates: Array<NewMaterialRow & { urgencyRank: number; orderIdx: number }> = [];
+	const newMaterialCandidates: NewMaterialCandidateInput[] = [];
 
 	// Manuális kurzusokból unstarted "Új anyag tanulása" jelöltek
 	for (const course of input.state.courses) {
@@ -422,19 +476,19 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 				const p = projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })];
 				return p && p.lifecycle === "unstarted";
 			});
-		const take = unstarted.slice(0, Math.min(2, metrics.dailyQuota));
+		const take = unstarted.slice(0, Math.min(3, Math.max(1, metrics.dailyQuota)));
 		take.forEach((topic, idx) => {
 			newMaterialCandidates.push({
 				targetKey: targetKeyOf({ kind: "topic", topicId: topic.id }),
 				target: { kind: "topic", topicId: topic.id },
 				title: topic.title,
+				containerId: course.id,
 				containerName: course.name,
 				containerColor: course.color,
 				sourceKind: "manual",
 				examDate: course.examDate,
 				daysUntilExam: metrics.daysUntilExam,
 				dailyQuota: metrics.dailyQuota,
-				urgencyRank: metrics.daysUntilExam,
 				orderIdx: idx,
 			});
 		});
@@ -502,6 +556,7 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 					activeNodeErrors: node.activeErrors,
 					todayIso: input.todayIso,
 					practiceSettings,
+					yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(key) ?? 1.0),
 					goal: node.goal,
 				});
 
@@ -524,18 +579,18 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 				: 0;
 
 		if (!cfg.hidden && dailyTeachQuota > 0 && futureExamDays !== null) {
-			unstartedPathNodes.slice(0, Math.min(2, dailyTeachQuota)).forEach((node, idx) => {
+			unstartedPathNodes.slice(0, Math.min(3, Math.max(1, dailyTeachQuota))).forEach((node, idx) => {
 				newMaterialCandidates.push({
 					targetKey: targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id }),
 					target: { kind: "path-node", pathId: rawPath.id, nodeId: node.id },
 					title: node.title,
+					containerId: rawPath.id,
 					containerName: rawPath.title,
 					containerColor: color,
 					sourceKind: "learning-path",
 					examDate: cfg.examDate,
 					daysUntilExam: futureExamDays,
 					dailyQuota: dailyTeachQuota,
-					urgencyRank: futureExamDays,
 					orderIdx: idx,
 				});
 			});
@@ -585,10 +640,11 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 		.sort((a, b) => b.priorityScore - a.priorityScore || a.title.localeCompare(b.title, "hu"))
 		.map(toRow);
 
-	const newMaterialRows: NewMaterialRow[] = newMaterialCandidates
-		.sort((a, b) => a.urgencyRank - b.urgencyRank || a.orderIdx - b.orderIdx || a.title.localeCompare(b.title, "hu"))
-		.slice(0, 5)
-		.map(({ urgencyRank: _u, orderIdx: _o, ...row }) => row);
+	const newMaterialRows: NewMaterialRow[] = selectAntiStarvationNewMaterialRows(
+		newMaterialCandidates,
+		input.slotAllocation ?? {},
+		5,
+	);
 
 	// Legközelebbi jövőbeli vizsga (manuális kurzusok ÉS vizsgadátumos Learning Path-ok között!)
 	let nearestExamDays: number | null = null;
@@ -617,6 +673,9 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 		secureCount,
 		allProjections.length,
 	);
+	if (input.gpsPulseText) {
+		summary.gpsPulseText = input.gpsPulseText;
+	}
 
 	const unboundMistakes: UnboundMistakeSummary[] = matchedMt.unbound.slice(0, 5).map((e) => ({
 		id: e.id,
@@ -647,6 +706,8 @@ function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 		},
 		contextsByKey,
 		rawPaths: lpResult.paths,
+		relevantChatIds,
+		topicYieldBoostByKey,
 	};
 }
 
@@ -659,6 +720,8 @@ export interface PrepareSmartLaunchInput extends BuildSmartDashboardInput {
 	sessionKind: "practice" | "teach";
 	propositionMap: ReadonlyMap<string, GraphNode>;
 	propIdsByChatId: ReadonlyMap<string, ReadonlySet<string>>;
+	referenceQuestions?: readonly ExamQuestionItem[];
+	containerStyleProfile?: string | null;
 }
 
 function reasonHu(proj: PracticeTopicProjection): string {
@@ -686,6 +749,8 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 	let topicTitle = "";
 	let goalOrNotes = "";
 	let examDate: string | null = null;
+	let sourceAnchor: string | null = null;
+	let progression: string | null = null;
 	let directNodeIds: string[] = [];
 	let linkedSessionIds: string[] = [];
 
@@ -716,6 +781,8 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		containerName = foundPath.title;
 		topicTitle = foundNode.title;
 		goalOrNotes = foundNode.goal.trim().slice(0, 800);
+		sourceAnchor = foundNode.sourceAnchor;
+		progression = foundNode.progression;
 		examDate = input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
 		const merged = new Set<string>([
 			...foundNode.childSessions.map((cs) => cs.chatId),
@@ -753,14 +820,9 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			const days = diffCalendarDays(input.todayIso, examDate);
 			lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
 		}
+		if (sourceAnchor) lines.push(`Forráshely: ${sourceAnchor}`);
+		if (progression) lines.push(`Haladási állapot: ${progression}`);
 		if (goalOrNotes) lines.push(`Cél / jegyzet: ${goalOrNotes}`);
-		lines.push(
-			"",
-			"Kérlek, segíts ezt az egy témát mélyen, összefüggéseiben megérteni:",
-			"1. Röviden mérd fel az előzetes tudásomat aktív visszahívással.",
-			"2. Magyarázd el a lényeget lépésről lépésre, világos példákkal.",
-			"3. Ellenőrizd a megértésemet rövid visszakérdezésekkel.",
-		);
 		return {
 			target: input.target,
 			sessionKind: "teach",
@@ -770,7 +832,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		};
 	}
 
-	// 1-témás, doktrína-kompatibilis Practice nyitó prompt
+	// B3: Tiszta, doktrína-harmonikus 1-témás Practice nyitó kontextus (0 saját módszertani utasítás!)
 	const lines: string[] = [
 		`Célzott gyakorlás (1 téma) — ${containerName}`,
 		`Téma: ${topicTitle}`,
@@ -779,6 +841,12 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		const days = diffCalendarDays(input.todayIso, examDate);
 		lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
 	}
+	if (sourceAnchor) {
+		lines.push(`Forráshely: ${sourceAnchor}`);
+	}
+	if (progression) {
+		lines.push(`Haladási állapot: ${progression}`);
+	}
 	if (detailCtx) {
 		lines.push(`Kiválasztás oka: ${reasonHu(detailCtx.projection)}`);
 	}
@@ -786,7 +854,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		lines.push(`Cél / jegyzet-kivonat: ${goalOrNotes}`);
 	}
 
-	// Korábbi nyitott retest / legutóbbi missClass + verdict kivonat (max 2 tétel)
+	// Korábbi nyitott retest / legutóbbi missClass + verdict nyers tényei (max 2 tétel)
 	const diagnosticItems: string[] = [];
 	if (detailCtx) {
 		for (const rt of detailCtx.openRetests.slice(0, 2)) {
@@ -810,17 +878,11 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		lines.push("", "Korábbi gyakorlási megfigyelések (belső diagnosztika):", ...diagnosticItems.slice(0, 2));
 	}
 
-	// Aktív Mistracker (status === "saved") + !err.resolved node.errors[] (max 3 db)
+	// Aktív Mistracker (status === "saved") + !err.resolved node.errors[] nyers tényei (max 3 db)
 	const mistakeLines: string[] = [];
-	let hasDiscriminationNeed = false;
-	let hasStructuralNeed = false;
-
 	if (detailCtx) {
 		for (const mt of detailCtx.activeMistracker) {
 			if (mistakeLines.length >= 3) break;
-			const causeLower = mt.cause.toLowerCase();
-			if (causeLower.includes("mix-up") || causeLower.includes("mixup")) hasDiscriminationNeed = true;
-			if (causeLower.includes("misconception") || causeLower.includes("never learned")) hasStructuralNeed = true;
 			const parts = [`${mt.concept || topicTitle} (${mt.cause || "hiba"})`];
 			if (mt.whyHappened) parts.push(`ok: ${mt.whyHappened}`);
 			if (mt.howToAvoid) parts.push(`elkerülés: ${mt.howToAvoid}`);
@@ -828,38 +890,25 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		}
 		for (const err of detailCtx.activeNodeErrors) {
 			if (mistakeLines.length >= 3) break;
-			const causeLower = err.cause.toLowerCase();
-			if (causeLower.includes("mix-up") || causeLower.includes("mixup")) hasDiscriminationNeed = true;
-			else hasStructuralNeed = true;
 			const parts = [`${err.concept || topicTitle} (${err.cause})`];
 			if (err.description) parts.push(err.description);
 			mistakeLines.push(`- ${parts.join(" · ")}`);
 		}
-		if (detailCtx.projection.lastMissClass === "discrimination") hasDiscriminationNeed = true;
-		if (detailCtx.projection.lastMissClass === "structural") hasStructuralNeed = true;
 	}
 	if (mistakeLines.length > 0) {
 		lines.push("", "Aktív hibák / buktatók (belső diagnosztika):", ...mistakeLines);
 	}
 
-	const instructions: string[] = [
-		"",
-		"Gyakorlási instrukciók:",
-		"- Maradj szigorúan ennél az egy témánál.",
-	];
-	if (detailCtx && detailCtx.openRetests.length > 0) {
-		instructions.push("- A nyitott retest tételeket friss felszínen (új feladattal) teszteld vissza.");
+	// v4.1: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 3 kérdés + stílusprofil, 0 utasítás!)
+	if (input.referenceQuestions || input.containerStyleProfile) {
+		const refBlock = formatExamReferenceSamplesBlock(
+			input.referenceQuestions ?? [],
+			input.containerStyleProfile ?? null,
+		);
+		if (refBlock) {
+			lines.push("", refBlock);
+		}
 	}
-	if (hasDiscriminationNeed) {
-		instructions.push("- Használj megkülönböztető (discrimination) feladatot a keverhető esetek elkülönítésére.");
-	}
-	if (hasStructuralNeed) {
-		instructions.push("- Vizsgáld meg a mögöttes előfeltevéseket (probe the premises) mélyebb kérdéssel.");
-	}
-	instructions.push(
-		"- Fontos: a feladat szövegében soha ne áruld el előre a cél-hibát, a várt buktatót vagy a megoldási trükköt!",
-	);
-	lines.push(...instructions);
 
 	return {
 		target: input.target,

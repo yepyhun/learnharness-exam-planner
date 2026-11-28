@@ -577,4 +577,72 @@ describe("EARS-3, EARS-4, EARS-5: Backend RPC, enqueue sorosítás, propositions
 			dispose?.();
 		}
 	});
+
+	it("v4 EARS-03: default dailyTarget:0, apply-strategy-plan CAS konfliktus, kaszkád-takarítás, reset-strategy-overlay és get-state 0 LLM hívás", async () => {
+		const dir = makeTempDir();
+		const harness = createBackendHarness({ dataDirectory: dir });
+		let llmCalls = 0;
+		harness.ctx.inference.complete = async () => {
+			llmCalls += 1;
+			throw new Error("get-state SOHA nem hívhat LLM-et!");
+		};
+		const dispose = activate(harness.ctx);
+		try {
+			const c = await harness.call("save-course", {
+				name: "Analízis",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(c.state.courses[0]!.dailyTarget, 0, "Új tantárgy alapértelmezett dailyTarget értéke 0 (auto)");
+			const courseId = c.state.courses[0]!.id;
+
+			const t = await harness.call("save-topic", {
+				courseId,
+				title: "Határérték",
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+			const targetKey = `topic:${topicId}`;
+			const rev = t.state.revision;
+
+			// get-state 0 LLM hívás
+			const snap = await harness.call("get-state", { todayIso: "2026-06-01" });
+			assert.equal(llmCalls, 0);
+			assert.ok(snap.adaptiveRoadmap !== undefined);
+
+			// Elavult baseRevision -> CAS konfliktus hiba
+			await assert.rejects(
+				() =>
+					harness.call("apply-strategy-plan", {
+						baseRevision: rev - 1,
+						effortWeights: { [targetKey]: 2.0 },
+						summaryHu: "Teszt terv",
+						triageAdvice: null,
+						todayIso: "2026-06-01",
+					}),
+				/módosult|előnézet|konfliktus/i,
+			);
+
+			// Érvényes CAS alkalmazás + ismeretlen kulcs kiszűrése
+			const applied = await harness.call("apply-strategy-plan", {
+				baseRevision: rev,
+				effortWeights: { [targetKey]: 2.5, "topic:nonexistent": 3.0 },
+				summaryHu: "Nehezebb tétel súlyozva.",
+				triageAdvice: "Napi +15 perc javasolt.",
+				todayIso: "2026-06-01",
+			});
+			assert.deepEqual(applied.state.roadmapOverlay?.effortWeights, { [targetKey]: 2.5 });
+
+			// delete-topic kaszkádosan törli az elárvult kulcsot
+			const afterTopicDel = await harness.call("delete-topic", { id: topicId, todayIso: "2026-06-01" });
+			assert.deepEqual(afterTopicDel.state.roadmapOverlay?.effortWeights, {});
+
+			// reset-strategy-overlay törli az overlay-t
+			const afterReset = await harness.call("reset-strategy-overlay", { todayIso: "2026-06-01" });
+			assert.equal(afterReset.state.roadmapOverlay, undefined);
+		} finally {
+			dispose?.();
+		}
+	});
 });

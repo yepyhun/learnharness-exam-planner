@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
 	ExternalSyncReader,
+	classifyErrorNeed,
 	isMistakeActive,
 	matchMistrackerEntries,
 	mistakeCauseWeight,
@@ -365,5 +366,20 @@ describe("EARS-03: Külső plugin read-only szinkron (learning-path v1 + mistrac
 		assert.equal(node.activeErrors[0]!.id, "err-open");
 		assert.equal(node.activeErrors[0]!.cause, "Mix-up");
 		assert.equal(node.activeErrors[0]!.description, "Felcserélte a feltételes valószínűség irányát");
+	});
+
+	it("B4 regresszió: mind az 5 learning-path hibakategória pontos súlyozása és classifyErrorNeed", () => {
+		assert.deepEqual(mistakeCauseWeight("prerequisite_gap"), { boost: 0.25, isSevere: true });
+		assert.deepEqual(mistakeCauseWeight("discrimination_error"), { boost: 0.25, isSevere: true });
+		assert.deepEqual(mistakeCauseWeight("misconception"), { boost: 0.25, isSevere: true });
+		assert.deepEqual(mistakeCauseWeight("procedural_slip"), { boost: 0.15, isSevere: false });
+		assert.deepEqual(mistakeCauseWeight("cue_failure"), { boost: 0.15, isSevere: false });
+
+		assert.equal(classifyErrorNeed("discrimination_error"), "discrimination");
+		assert.equal(classifyErrorNeed("Mix-up"), "discrimination");
+		assert.equal(classifyErrorNeed("prerequisite_gap"), "structural");
+		assert.equal(classifyErrorNeed("misconception"), "structural");
+		assert.equal(classifyErrorNeed("procedural_slip"), null);
+		assert.equal(classifyErrorNeed("cue_failure"), null);
 	});
 });

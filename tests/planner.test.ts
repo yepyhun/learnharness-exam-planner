@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	buildPracticePrompt,
 	buildStudyPrompt,
 	buildTodayFocus,
 	calculateCourseMetrics,
@@ -193,5 +194,28 @@ describe("EARS-1: Dátum-matematika és ütemterv-metrikák", () => {
 		const prompt = buildStudyPrompt(makeCourse({ name: "Algoritmusok" }), makeTopic({ title: "Dinamikus programozás" }), undefined);
 		assert.match(prompt, /Algoritmusok/);
 		assert.match(prompt, /Dinamikus programozás/);
+	});
+
+	it("EARS-02 & B3: dailyTarget === 0 nem jelöl minden kurzust urgent-nek (gpsHint + izolált fallback), és buildStudyPrompt/buildPracticePrompt 0 1-2-3 sablont tartalmaz", () => {
+		const today = "2026-06-10";
+		const autoCourse = makeCourse({ examDate: "2026-06-25", bufferDays: 3, dailyTarget: 0 });
+		const topics = Array.from({ length: 12 }, (_, i) => makeTopic({ id: `a-${i}`, order: i }));
+
+		// Izolált hívás: 12 / 12 = 1 <= refTarget(2) -> on_track (SOHA nem urgent!)
+		const mIso = calculateCourseMetrics(autoCourse, topics, today);
+		assert.equal(mIso.paceStatus, "on_track");
+
+		// GPS hint-tel: marginDays = 5 -> on_track; marginDays = 0 -> behind; marginDays = -5 (< -bufferDays) -> urgent
+		assert.equal(calculateCourseMetrics(autoCourse, topics, today, { marginDays: 5 }).paceStatus, "on_track");
+		assert.equal(calculateCourseMetrics(autoCourse, topics, today, { marginDays: 0 }).paceStatus, "behind");
+		assert.equal(calculateCourseMetrics(autoCourse, topics, today, { marginDays: -5 }).paceStatus, "urgent");
+
+		// B3: 0 módszertani recept / 1-2-3 lista
+		const study = buildStudyPrompt(autoCourse, topics[0]!, mIso);
+		const prac = buildPracticePrompt(autoCourse, topics[0]!, mIso);
+		assert.doesNotMatch(study, /^1\.\s/m);
+		assert.doesNotMatch(study, /^2\.\s/m);
+		assert.doesNotMatch(prac, /^1\.\s/m);
+		assert.doesNotMatch(prac, /^2\.\s/m);
 	});
 });

@@ -33,6 +33,8 @@ export interface TodayViewCallbacks {
 	onLaunchSmart: (target: PracticeTarget, sessionKind: "practice" | "teach", targetKey: string) => void;
 	onOpenNewCourse: () => void;
 	onOpenCoursesTab: () => void;
+	onOpenRoadmapStrategy?: () => void;
+	onDismissStrategyTrigger?: (triggerKey: string) => void;
 }
 
 function renderPracticeRow(
@@ -188,6 +190,46 @@ export function renderTodayView(
 		empty.appendChild(btnSlot);
 		section.appendChild(empty);
 		return section;
+	}
+
+	// Opcionális, max 1-soros elrejthető AI Stratéga trigger-sáv (ha csúszás / góc aktív)
+	const trigger = snap.adaptiveRoadmap?.trigger;
+	if (trigger && !trigger.dismissed && callbacks.onOpenRoadmapStrategy) {
+		const bar = createEl("div", { className: "ep-strategy-trigger-bar" });
+		bar.appendChild(
+			createEl("span", {
+				className: "ep-small",
+				text: `Ütemterv jelzés: ${trigger.reasons.join(" · ")}`,
+			}),
+		);
+		const acts = createEl("div", { className: "ep-action-group" });
+		const openSlot = createEl("span");
+		const hideSlot = createEl("span");
+		acts.append(openSlot, hideSlot);
+		ctx.ui.mountButton(
+			openSlot,
+			{
+				label: "Ütemterv → AI Stratéga",
+				variant: "secondary",
+				size: "xs",
+				onClick: callbacks.onOpenRoadmapStrategy,
+			},
+			{ signal },
+		);
+		if (callbacks.onDismissStrategyTrigger) {
+			ctx.ui.mountButton(
+				hideSlot,
+				{
+					label: "Elrejtés",
+					variant: "ghost",
+					size: "xs",
+					onClick: () => callbacks.onDismissStrategyTrigger?.(trigger.triggerKey),
+				},
+				{ signal },
+			);
+		}
+		bar.appendChild(acts);
+		section.appendChild(bar);
 	}
 
 	// 1. Hero kártya — Ma javasolt gyakorlások (1 sor = 1 konkrét téma, max dailyPracticeCap)

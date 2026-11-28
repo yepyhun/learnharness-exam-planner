@@ -483,4 +483,94 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			dispose?.();
 		}
 	});
+
+	it("B1 & R2 #2: Path-only felhasználónál (0 manuális kurzus) exam_planner_get_context elérhető (0 propose_progress), Aktív kötés jelöléssel és Path csomópont feloldással", async () => {
+		const dir = makeTempDir();
+		const pathsDir = path.join(dir, "plugins", "learning-path", "data", "paths");
+		fs.mkdirSync(pathsDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(pathsDir, "lp-only.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				revision: 2,
+				path: {
+					id: "lp-only",
+					title: "Adatbázisok",
+					goal: "Relációs modell és normalizálás",
+					modules: [
+						{
+							id: "m1",
+							title: "Normalizálás",
+							nodes: [
+								{
+									id: "n-bcnf",
+									type: "concept",
+									title: "BCNF és 3NF",
+									goal: "Funkcionális függőségek felbontása",
+									sourceAnchor: { chapter: "4. fejezet", pages: "88-95" },
+									progression: "in_progress",
+									childSessions: [{ chatId: "chat-linked", kind: "teaching" }],
+									errors: [
+										{
+											id: "err-bcnf",
+											category: "discrimination_error",
+											summary: "3NF és BCNF feltételek keverése",
+											resolved: false,
+										},
+									],
+								},
+							],
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			await h.call("set-path-config", {
+				pathId: "lp-only",
+				examDate: "2026-06-25",
+				bufferDays: 3,
+				dailyTarget: 0,
+				hidden: false,
+				todayIso: "2026-06-01",
+			});
+
+			// 0 manuális kurzus mellett is regisztrálódik exam_planner_get_context, de teacher-nél sincs propose_progress!
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			assert.deepEqual(
+				teacherTools.map((t) => t.name),
+				["exam_planner_get_context"],
+				"Path-only esetben kizárólag exam_planner_get_context jelenhet meg (0 propose_progress)!",
+			);
+			assert.match(
+				teacherTools[0]!.description,
+				/Aktív kötés:.*BCNF és 3NF/,
+				"R2 #2: getContextDescription tüntesse fel Aktív kötés-ként a Learning Path csomópontot is!",
+			);
+
+			const autoRes = await teacherTools[0]!.execute("tc-lp-1", { scope: "auto" }, new AbortController().signal);
+			const autoText = (autoRes.content.find((p: { type: string }) => p.type === "text") as { text: string }).text;
+			const parsedAuto = JSON.parse(autoText) as Record<string, unknown>;
+			assert.equal(parsedAuto.scope, "linked");
+			const linkedNodes = parsedAuto.linkedPathNodes as Array<Record<string, unknown>>;
+			assert.equal(linkedNodes.length, 1);
+			assert.equal(linkedNodes[0]!.title, "BCNF és 3NF");
+			assert.equal(linkedNodes[0]!.sourceAnchor, "4. fejezet · 88-95");
+			assert.equal(linkedNodes[0]!.progression, "in_progress");
+			assert.equal(linkedNodes[0]!.examDate, "2026-06-25");
+
+			const overviewRes = await teacherTools[0]!.execute("tc-lp-2", { scope: "overview" }, new AbortController().signal);
+			const overviewText = (overviewRes.content.find((p: { type: string }) => p.type === "text") as { text: string }).text;
+			const parsedOverview = JSON.parse(overviewText) as Record<string, unknown>;
+			const lpOverview = parsedOverview.learningPaths as Array<Record<string, unknown>>;
+			assert.equal(lpOverview.length, 1);
+			assert.equal(lpOverview[0]!.title, "Adatbázisok");
+		} finally {
+			dispose?.();
+		}
+	});
 });

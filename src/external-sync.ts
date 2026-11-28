@@ -533,8 +533,22 @@ export function isMistakeActive(
 	return entryDay >= lastCleanPractice.studyDay;
 }
 
-const SEVERE_CAUSES = new Set(["misconception", "mix-up", "mixup", "never learned"]);
-const MEDIUM_CAUSES = new Set(["forgot", "didn't apply", "didnt apply", "wrong steps"]);
+const SEVERE_CAUSES = new Set([
+	"misconception",
+	"mix-up",
+	"mixup",
+	"never learned",
+	"prerequisite_gap",
+	"discrimination_error",
+]);
+const MEDIUM_CAUSES = new Set([
+	"forgot",
+	"didn't apply",
+	"didnt apply",
+	"wrong steps",
+	"procedural_slip",
+	"cue_failure",
+]);
 const LOW_CAUSES = new Set(["better method"]);
 
 export function mistakeCauseWeight(cause: string): { boost: number; isSevere: boolean } {
@@ -543,6 +557,17 @@ export function mistakeCauseWeight(cause: string): { boost: number; isSevere: bo
 	if (MEDIUM_CAUSES.has(norm)) return { boost: 0.15, isSevere: false };
 	if (LOW_CAUSES.has(norm)) return { boost: 0.05, isSevere: false };
 	return { boost: 0.1, isSevere: false };
+}
+
+export function classifyErrorNeed(cause: string): "discrimination" | "structural" | null {
+	const norm = cause.trim().toLowerCase();
+	if (norm === "discrimination_error" || norm === "mix-up" || norm === "mixup") {
+		return "discrimination";
+	}
+	if (norm === "misconception" || norm === "prerequisite_gap" || norm === "never learned") {
+		return "structural";
+	}
+	return null;
 }
 
 function normalizeMatchText(value: string): string {

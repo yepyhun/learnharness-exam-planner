@@ -14,6 +14,8 @@ import {
 	type ConfidenceLevel,
 	type CourseMetrics,
 	type ExamPlannerState,
+	type SyncedLearningPath,
+	type SyncedLearningPathNode,
 	type Topic,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -56,6 +58,12 @@ export interface AgentToolDeps {
 	learning: PluginBackendContext["learning"];
 	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
 	getTodayIso?: () => string;
+	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
+	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+	getRoadmapContext?: (todayIso?: string) => {
+		syncedPaths: readonly SyncedLearningPath[];
+		gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+	};
 }
 
 const GET_CONTEXT_SCHEMA = {
@@ -221,26 +229,72 @@ function buildDetailedTopicView(
 	};
 }
 
+interface LinkedPathNodeMatch {
+	path: SyncedLearningPath;
+	moduleTitle: string;
+	node: SyncedLearningPathNode;
+}
+
+function findLinkedPathNodes(
+	paths: readonly SyncedLearningPath[],
+	state: ExamPlannerState,
+	chatId: string,
+): LinkedPathNodeMatch[] {
+	const matches: LinkedPathNodeMatch[] = [];
+	for (const sp of paths) {
+		if (sp.config.hidden) continue;
+		for (const mod of sp.modules) {
+			for (const node of mod.nodes) {
+				const key = `lp:${sp.id}:${node.id}`;
+				const linkedByChild = node.childSessions.some((cs) => cs.chatId === chatId);
+				const linkedByExt = (state.externalSessionLinks?.[key] ?? []).includes(chatId);
+				if (linkedByChild || linkedByExt) {
+					matches.push({ path: sp, moduleTitle: mod.title, node });
+				}
+			}
+		}
+	}
+	return matches;
+}
+
 export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolContext): NativeTool[] {
 	const snapshotState = deps.getState();
-	if (snapshotState.courses.length === 0) {
+	const initialTodayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
+	const initialSyncedPaths = deps.getRoadmapContext
+		? deps.getRoadmapContext(initialTodayIso).syncedPaths
+		: deps.getSyncedPaths
+			? deps.getSyncedPaths(initialTodayIso)
+			: [];
+	const visiblePathsSnapshot = initialSyncedPaths.filter((p) => !p.config.hidden);
+	if (snapshotState.courses.length === 0 && visiblePathsSnapshot.length === 0) {
 		return [];
 	}
 
 	const courseMap = new Map(snapshotState.courses.map((c) => [c.id, c]));
 	const linkedTopics = snapshotState.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
+	const linkedPathNodesSnapshot = findLinkedPathNodes(visiblePathsSnapshot, snapshotState, context.chatId);
 
 	let getContextDescription =
-		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
-	if (linkedTopics.length > 0) {
-		const summaryParts = linkedTopics.slice(0, 3).map((t) => {
-			const c = courseMap.get(t.courseId);
-			const cName = c?.name ?? "Ismeretlen tantárgy";
-			const examDate = c?.examDate ?? "?";
-			return `"${t.title}" (${cName}, vizsga: ${examDate}, állapot: ${STATUS_HU[t.status]}, magabiztosság: ${t.confidence}/5, topicId: "${t.id}")`;
-		});
-		const suffix = linkedTopics.length > 3 ? ` (+${linkedTopics.length - 3} további)` : "";
-		getContextDescription += ` Aktív kötés: ${summaryParts.join("; ")}${suffix}`;
+		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, Learning Path ütemterv, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
+	const activeBindings: string[] = [];
+	for (const t of linkedTopics.slice(0, 3)) {
+		const c = courseMap.get(t.courseId);
+		const cName = c?.name ?? "Ismeretlen tantárgy";
+		const examDate = c?.examDate ?? "?";
+		activeBindings.push(
+			`"${t.title}" (${cName}, vizsga: ${examDate}, állapot: ${STATUS_HU[t.status]}, magabiztosság: ${t.confidence}/5, topicId: "${t.id}")`,
+		);
+	}
+	for (const m of linkedPathNodesSnapshot.slice(0, Math.max(0, 3 - activeBindings.length))) {
+		const examPart = m.path.config.examDate ? `vizsga: ${m.path.config.examDate}` : "nincs vizsgadátum";
+		activeBindings.push(
+			`"${m.node.title}" (Learning Path: ${m.path.title}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
+		);
+	}
+	const totalBindings = linkedTopics.length + linkedPathNodesSnapshot.length;
+	if (totalBindings > 0) {
+		const suffix = totalBindings > 3 ? ` (+${totalBindings - 3} további)` : "";
+		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix}`;
 	}
 
 	const getContextTool: NativeTool = {
@@ -262,13 +316,27 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 			const state = deps.getState();
 			const todayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
+			let allSyncedPaths: readonly SyncedLearningPath[];
+			let gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+			if (deps.getRoadmapContext) {
+				const rmCtx = deps.getRoadmapContext(todayIso);
+				allSyncedPaths = rmCtx.syncedPaths;
+				gpsByContainer = rmCtx.gpsByContainer;
+			} else {
+				allSyncedPaths = deps.getSyncedPaths ? deps.getSyncedPaths(todayIso) : [];
+				gpsByContainer = deps.getGpsStatusByContainer ? deps.getGpsStatusByContainer(todayIso) : new Map();
+			}
+			const visiblePaths = allSyncedPaths.filter((p) => !p.config.hidden);
+
 			const coursesById = new Map(state.courses.map((c) => [c.id, c]));
 			const metricsByCourse: Record<string, CourseMetrics> = {};
 			for (const c of state.courses) {
+				const gps = gpsByContainer.get(c.id);
 				metricsByCourse[c.id] = calculateCourseMetrics(
 					c,
 					state.topics.filter((t) => t.courseId === c.id),
 					todayIso,
+					gps ? { marginDays: gps.marginDays } : undefined,
 				);
 			}
 
@@ -278,12 +346,18 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 			const includeNotes = params.includeNotes !== false;
 			const currentLinked = state.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
+			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId);
 			const requestedScope = params.scope ?? "auto";
 			const resolvedScope =
-				requestedScope === "auto" ? (currentLinked.length > 0 ? "linked" : "today") : requestedScope;
+				requestedScope === "auto"
+					? currentLinked.length > 0 || currentLinkedPaths.length > 0
+						? "linked"
+						: "today"
+					: requestedScope;
 
 			const courseOverview = state.courses.map((c) => {
 				const m = metricsByCourse[c.id]!;
+				const gps = gpsByContainer.get(c.id) ?? null;
 				return {
 					courseId: c.id,
 					name: c.name,
@@ -294,6 +368,25 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					totalTopics: m.totalTopics,
 					dailyQuota: m.dailyQuota,
 					progressPct: m.progressPct,
+					...(gps ? { gpsStatus: gps } : {}),
+				};
+			});
+
+			const learningPathsOverview = visiblePaths.map((sp) => {
+				const gps = gpsByContainer.get(sp.id) ?? null;
+				return {
+					pathId: sp.id,
+					title: sp.title,
+					goal: sp.goal,
+					examDate: sp.config.examDate,
+					daysUntilExam: sp.daysUntilExam,
+					dailyTarget: sp.config.dailyTarget,
+					dailyTeachQuota: sp.dailyTeachQuota,
+					totalNodes: sp.totalNodes,
+					secureNodes: sp.secureNodes,
+					dueNodes: sp.dueNodes,
+					unstartedNodes: sp.unstartedNodes,
+					...(gps ? { gpsStatus: gps } : {}),
 				};
 			});
 
@@ -314,14 +407,34 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						includeNotes,
 					);
 				});
+				const detailedPathNodes = currentLinkedPaths.map((m) => {
+					const gps = gpsByContainer.get(m.path.id) ?? null;
+					return {
+						pathId: m.path.id,
+						pathTitle: m.path.title,
+						moduleTitle: m.moduleTitle,
+						nodeId: m.node.id,
+						title: m.node.title,
+						goal: m.node.goal,
+						sourceAnchor: m.node.sourceAnchor,
+						progression: m.node.progression,
+						examDate: m.path.config.examDate,
+						daysUntilExam: m.path.daysUntilExam,
+						activeErrors: m.node.activeErrors,
+						gpsStatus: gps,
+					};
+				});
 				payload = {
 					scope: "linked",
 					todayIso,
 					chatId: context.chatId,
 					linkedTopics: detailed,
+					linkedPathNodes: detailedPathNodes,
 					coursesOverview: courseOverview,
+					learningPathsOverview,
 				};
-				summaryText = detailed.length > 0 ? `Kötött tétel (${detailed.length} db)` : "Nincs kötött tétel";
+				const totalLinked = detailed.length + detailedPathNodes.length;
+				summaryText = totalLinked > 0 ? `Kötött téma (${totalLinked} db)` : "Nincs kötött téma";
 			} else if (resolvedScope === "today") {
 				const focus = buildTodayFocus(state.courses, state.topics, metricsByCourse).map((item) => ({
 					courseId: item.courseId,
@@ -340,15 +453,17 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					todayIso,
 					todayFocus: focus,
 					coursesOverview: courseOverview,
+					learningPathsOverview,
 				};
-				summaryText = `Mai fókusz (${focus.length} tétel)`;
+				summaryText = `Mai fókusz (${focus.length} tétel, ${learningPathsOverview.length} Learning Path)`;
 			} else if (resolvedScope === "overview") {
 				payload = {
 					scope: "overview",
 					todayIso,
 					courses: courseOverview,
+					learningPaths: learningPathsOverview,
 				};
-				summaryText = `Áttekintés (${courseOverview.length} tantárgy)`;
+				summaryText = `Áttekintés (${courseOverview.length} tantárgy, ${learningPathsOverview.length} Learning Path)`;
 			} else if (resolvedScope === "course") {
 				const q = params.query?.trim().toLowerCase() ?? "";
 				const targetCourse =
@@ -361,6 +476,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						found: false,
 						message: "Nem található ilyen tantárgy.",
 						coursesOverview: courseOverview,
+						learningPathsOverview,
 					};
 					summaryText = "Tantárgy nem található";
 				} else {
@@ -436,15 +552,17 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				details: {
 					scope: resolvedScope,
 					summary: summaryText,
-					linkedCount: currentLinked.length,
+					linkedCount: currentLinked.length + currentLinkedPaths.length,
 					courseCount: state.courses.length,
+					learningPathCount: visiblePaths.length,
 					topicCount: state.topics.length,
 				},
 			};
 		},
 	};
 
-	if (context.agent !== "teacher") {
+	// B1: propose_progress kizárólag teacher ágens ÉS >= 1 manuális kurzus esetén (0 idegen plugin írás!)
+	if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
 		return [getContextTool];
 	}
 

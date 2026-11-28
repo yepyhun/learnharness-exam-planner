@@ -9,7 +9,8 @@ var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
 var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
 var MAX_TOPIC_TITLE_LEN = 300;
 var DEFAULT_BUFFER_DAYS = 3;
-var DEFAULT_DAILY_TARGET = 3;
+var DEFAULT_DAILY_TARGET = 0;
+var MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
 var DEFAULT_DAILY_PRACTICE_CAP = 3;
 var MIN_DAILY_PRACTICE_CAP = 1;
 var MAX_DAILY_PRACTICE_CAP = 4;
@@ -32,6 +33,32 @@ var COURSE_COLOR_PALETTE = [
 ];
 
 // src/planner.ts
+var ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+var MS_PER_DAY = 864e5;
+function parseCalendarDate(iso) {
+  if (typeof iso !== "string") return null;
+  const match = ISO_DATE_RE.exec(iso);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utcMs = Date.UTC(year, month - 1, day);
+  const roundTrip = new Date(utcMs);
+  if (roundTrip.getUTCFullYear() !== year || roundTrip.getUTCMonth() !== month - 1 || roundTrip.getUTCDate() !== day) {
+    return null;
+  }
+  return { year, month, day, utcMs };
+}
+function diffCalendarDays(fromIso, toIso) {
+  const from = parseCalendarDate(fromIso);
+  const to = parseCalendarDate(toIso);
+  if (!from || !to) {
+    throw new Error(`\xC9rv\xE9nytelen napt\xE1ri d\xE1tum: "${fromIso}" -> "${toIso}"`);
+  }
+  return Math.round((to.utcMs - from.utcMs) / MS_PER_DAY);
+}
 function localTodayIso(now = /* @__PURE__ */ new Date()) {
   const year = String(now.getFullYear()).padStart(4, "0");
   const month = String(now.getMonth() + 1).padStart(2, "0");
@@ -69,13 +96,6 @@ function buildStudyPrompt(course, topic, metrics) {
   if (topic.notes.trim()) {
     lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
   }
-  lines.push(
-    "",
-    "K\xE9rlek, seg\xEDts ezt a vizsgat\xE9telt m\xE9lyen, \xF6sszef\xFCgg\xE9seiben meg\xE9rteni:",
-    "1. El\u0151sz\xF6r r\xF6viden m\xE9rd fel, mit tudok bel\u0151le akt\xEDv visszah\xEDv\xE1ssal.",
-    "2. Magyar\xE1zd el az alapvet\u0151 fogalmakat, \xF6sszef\xFCgg\xE9seket \xE9s mechanizmusokat l\xE9p\xE9sr\u0151l l\xE9p\xE9sre.",
-    "3. Emeld ki a tipikus vizsgabuktat\xF3kat \xE9s k\xE9rdezz vissza r\xF6vid ellen\u0151rz\u0151 k\xE9rd\xE9sekkel."
-  );
   return lines.join("\n");
 }
 function buildPracticePrompt(course, topic, metrics) {
@@ -88,13 +108,6 @@ function buildPracticePrompt(course, topic, metrics) {
   if (topic.notes.trim()) {
     lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
   }
-  lines.push(
-    "",
-    "K\xE9rlek, \xE1ll\xEDts \xF6ssze c\xE9lzott vizsgaszer\u0171 gyakorl\xF3feladatokat ehhez a t\xE9telhez:",
-    "1. Kezdj az aktu\xE1lis magabiztoss\xE1gi szintemhez illeszked\u0151, akt\xEDv gondolkod\xE1st ig\xE9nyl\u0151 feladattal.",
-    "2. F\xF3kusz\xE1lj a kulcs\xF6sszef\xFCgg\xE9sekre, alkalmaz\xE1sokra \xE9s tipikus vizsgak\xE9rd\xE9sekre.",
-    "3. Adj r\xE9szletes visszajelz\xE9st a megold\xE1somra, \xE9s fokozatosan nehez\xEDtsd a feladatokat."
-  );
   return lines.join("\n");
 }
 
@@ -827,6 +840,1510 @@ function registerExamPlannerToolRenderers(ctx) {
   };
 }
 
+// src/syllabus-extractor.ts
+function formatDocumentExtractionError(error) {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const lower = raw.toLowerCase();
+  if (lower.includes("ocr")) {
+    return "Ez a PDF szkennelt (k\xE9p-alap\xFA), OCR nem t\xE1mogatott. Illeszd be a tematika sz\xF6veg\xE9t k\xF6zvetlen\xFCl, vagy haszn\xE1lj sz\xF6veges PDF/Markdown/TXT f\xE1jlt.";
+  }
+  if (lower.includes("blank") || lower.includes("no extractable text") || lower.includes("contains no text") || lower.includes("empty")) {
+    return "A f\xE1jl \xFCres vagy nem tartalmaz kinyerhet\u0151 sz\xF6veget. Ellen\u0151rizd a dokumentumot, vagy illeszd be k\xE9zzel a t\xE9telsort.";
+  }
+  if (lower.includes("413") || lower.includes("too large") || lower.includes("limit") || lower.includes("25 mib")) {
+    return "A kiv\xE1lasztott f\xE1jl t\xFAl nagy (meghaladja a m\xE9retkorl\xE1tot). Darabold kisebb r\xE9szekre vagy m\xE1sold be a tematika sz\xF6veg\xE9t.";
+  }
+  if (lower.includes("409") || lower.includes("busy")) {
+    return "Egy m\xE1sik dokumentum-feldolgoz\xE1s m\xE9g folyamatban van. V\xE1rj n\xE9h\xE1ny m\xE1sodpercet \xE9s pr\xF3b\xE1ld \xFAjra.";
+  }
+  if (raw.trim()) return `Dokumentum-feldolgoz\xE1si hiba: ${raw.trim()}`;
+  return "Nem siker\xFClt feldolgozni a kiv\xE1lasztott f\xE1jlt.";
+}
+
+// src/question-bank-view.ts
+var DIFFICULTY_LABEL = {
+  easy: "K\xF6nny\u0171",
+  medium: "K\xF6zepes",
+  hard: "Neh\xE9z"
+};
+function renderQuestionBankPanel(ctx, containerId, containerName, targets, signal, callbacks) {
+  const root = createEl("div", { className: "ep-qbank-panel" });
+  const targetTitleByKey = new Map(targets.map((t) => [t.targetKey, t.title]));
+  let loadedData = null;
+  let loading = true;
+  let extracting = false;
+  let saving = false;
+  let rawPaperText = "";
+  let sourceName = null;
+  let localError = null;
+  let preview = null;
+  let previewChecked = [];
+  const innerHost = createEl("div", { className: "ep-qbank-inner" });
+  root.appendChild(innerHost);
+  let innerAbort = null;
+  signal.addEventListener(
+    "abort",
+    () => {
+      innerAbort?.abort();
+    },
+    { once: true }
+  );
+  async function loadQuestions() {
+    loading = true;
+    renderInner();
+    try {
+      const res = await ctx.call("get-question-bank", { containerId });
+      if (signal.aborted) return;
+      loadedData = res;
+      localError = null;
+    } catch (err) {
+      if (signal.aborted) return;
+      localError = formatErrorMessage(err);
+    } finally {
+      loading = false;
+      if (!signal.aborted) renderInner();
+    }
+  }
+  function openManualQuestionDialog() {
+    if (signal.aborted) return;
+    const handle = ctx.ui.openDialog(
+      {
+        title: "\xDAj vizsgak\xE9rd\xE9s felv\xE9tele",
+        content: (dlgEl, dlgSignal) => {
+          const box = createEl("div", { className: "ep-dialog" });
+          box.appendChild(createEl("h2", { className: "ep-dialog-title", text: "\xDAj vizsgak\xE9rd\xE9s (0 AI)" }));
+          const textArea = createEl("textarea", {
+            className: "ep-textarea",
+            attrs: { rows: "4", placeholder: "M\xE1sold be a val\xF3di vizsgak\xE9rd\xE9s sz\xF6veg\xE9t..." }
+          });
+          const targetSelect = createEl("select", { className: "ep-select" });
+          targetSelect.appendChild(createEl("option", { text: "\u2014 Nincs t\xE9telhez rendelve \u2014", attrs: { value: "" } }));
+          for (const t of targets) {
+            targetSelect.appendChild(createEl("option", { text: t.title, attrs: { value: t.targetKey } }));
+          }
+          const typeInput = createEl("input", {
+            className: "ep-input",
+            attrs: { type: "text", placeholder: "pl. sz\xE1m\xEDt\xE1s, bizony\xEDt\xE1s, defin\xEDci\xF3" }
+          });
+          typeInput.value = "elm\xE9let";
+          const diffSelect = createEl("select", { className: "ep-select" });
+          for (const d of ["easy", "medium", "hard"]) {
+            const opt = createEl("option", { text: DIFFICULTY_LABEL[d], attrs: { value: d } });
+            if (d === "medium") opt.selected = true;
+            diffSelect.appendChild(opt);
+          }
+          const errEl = createEl("div", { className: "ep-inline-error" });
+          errEl.hidden = true;
+          box.appendChild(errEl);
+          const form = createEl("div", { className: "ep-form" });
+          form.append(
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "K\xE9rd\xE9s sz\xF6vege" }), textArea),
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "Kapcsolt t\xE9tel / csom\xF3pont" }), targetSelect),
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "K\xE9rd\xE9st\xEDpus" }), typeInput),
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "Neh\xE9zs\xE9g" }), diffSelect)
+          );
+          box.appendChild(form);
+          const footer = createEl("div", { className: "ep-dialog-footer" });
+          const cancelSlot = createEl("span");
+          const saveSlot = createEl("span");
+          footer.append(cancelSlot, saveSlot);
+          box.appendChild(footer);
+          dlgEl.appendChild(box);
+          ctx.ui.mountButton(
+            cancelSlot,
+            { label: "M\xE9gse", variant: "ghost", onClick: () => handle.dispose() },
+            { signal: dlgSignal }
+          );
+          ctx.ui.mountButton(
+            saveSlot,
+            {
+              label: "Ment\xE9s",
+              variant: "default",
+              onClick: async () => {
+                errEl.hidden = true;
+                try {
+                  const next = await ctx.call("save-exam-questions", {
+                    containerId,
+                    items: [
+                      {
+                        text: textArea.value.trim(),
+                        targetKey: targetSelect.value || null,
+                        questionType: typeInput.value.trim() || "egy\xE9b",
+                        difficulty: diffSelect.value
+                      }
+                    ],
+                    todayIso: localTodayIso()
+                  });
+                  handle.dispose();
+                  callbacks.onSnapshotUpdated(next, "Vizsgak\xE9rd\xE9s elmentve.");
+                  await loadQuestions();
+                } catch (err) {
+                  errEl.textContent = formatErrorMessage(err);
+                  errEl.hidden = false;
+                }
+              }
+            },
+            { signal: dlgSignal }
+          );
+        }
+      },
+      { signal }
+    );
+  }
+  function openImportQuestionsDialog() {
+    if (signal.aborted) return;
+    const handle = ctx.ui.openDialog(
+      {
+        title: "K\xE9rd\xE9sbank import (.json)",
+        content: (dlgEl, dlgSignal) => {
+          const box = createEl("div", { className: "ep-dialog" });
+          box.appendChild(createEl("h2", { className: "ep-dialog-title", text: "K\xE9rd\xE9sbank import\xE1l\xE1sa" }));
+          const area = createEl("textarea", {
+            className: "ep-textarea ep-mono",
+            attrs: { rows: "8", placeholder: "Illeszd be az export\xE1lt question-bank JSON-t..." }
+          });
+          const errEl = createEl("div", { className: "ep-inline-error" });
+          errEl.hidden = true;
+          box.append(errEl, area);
+          const footer = createEl("div", { className: "ep-dialog-footer" });
+          const cancelSlot = createEl("span");
+          const mergeSlot = createEl("span");
+          footer.append(cancelSlot, mergeSlot);
+          box.appendChild(footer);
+          dlgEl.appendChild(box);
+          ctx.ui.mountButton(
+            cancelSlot,
+            { label: "M\xE9gse", variant: "ghost", onClick: () => handle.dispose() },
+            { signal: dlgSignal }
+          );
+          ctx.ui.mountButton(
+            mergeSlot,
+            {
+              label: "Import\xE1l\xE1s (\xF6sszef\xE9s\xFCl\xE9s)",
+              variant: "default",
+              onClick: async () => {
+                errEl.hidden = true;
+                try {
+                  const next = await ctx.call("import-question-bank", {
+                    mode: "merge",
+                    rawJson: area.value,
+                    todayIso: localTodayIso()
+                  });
+                  handle.dispose();
+                  callbacks.onSnapshotUpdated(next, "K\xE9rd\xE9sbank sikeresen import\xE1lva.");
+                  await loadQuestions();
+                } catch (err) {
+                  errEl.textContent = formatErrorMessage(err);
+                  errEl.hidden = false;
+                }
+              }
+            },
+            { signal: dlgSignal }
+          );
+        }
+      },
+      { signal }
+    );
+  }
+  function renderInner() {
+    if (signal.aborted) return;
+    innerAbort?.abort();
+    innerAbort = new AbortController();
+    const s = innerAbort.signal;
+    innerHost.replaceChildren();
+    if (localError) {
+      innerHost.appendChild(createEl("div", { className: "ep-inline-error", text: localError }));
+    }
+    const topBar = createEl("div", { className: "ep-hero-head" });
+    topBar.appendChild(
+      createEl("span", {
+        className: "ep-muted ep-small",
+        text: `${containerName} \u2014 val\xF3di vizsgak\xE9rd\xE9sek (Practice referencia-mint\xE1k)`
+      })
+    );
+    const btnGroup = createEl("div", { className: "ep-action-group" });
+    const manualSlot = createEl("span");
+    const expSlot = createEl("span");
+    const impSlot = createEl("span");
+    btnGroup.append(manualSlot, expSlot, impSlot);
+    ctx.ui.mountButton(
+      manualSlot,
+      { label: "K\xE9zi k\xE9rd\xE9s", icon: STATIC_PLUS_SVG, variant: "outline", size: "xs", onClick: openManualQuestionDialog },
+      { signal: s }
+    );
+    ctx.ui.mountButton(
+      expSlot,
+      {
+        label: "Export",
+        icon: STATIC_EXPORT_SVG,
+        variant: "ghost",
+        size: "xs",
+        onClick: async () => {
+          try {
+            const res = await ctx.call("export-question-bank", {});
+            await copyTextWithDialogFallback(ctx, "K\xE9rd\xE9sbank export (.json)", res.json, s);
+          } catch (err) {
+            callbacks.onError(err);
+          }
+        }
+      },
+      { signal: s }
+    );
+    ctx.ui.mountButton(
+      impSlot,
+      { label: "Import", icon: STATIC_IMPORT_SVG, variant: "ghost", size: "xs", onClick: openImportQuestionsDialog },
+      { signal: s }
+    );
+    topBar.appendChild(btnGroup);
+    innerHost.appendChild(topBar);
+    const uploadCard = createEl("div", { className: "ep-qbank-upload-card" });
+    const fileRow = createEl("div", { className: "ep-qbank-file-row" });
+    const fileInput = createEl("input", {
+      className: "ep-sr-only",
+      attrs: { type: "file", accept: ".pdf,.md,.txt,text/plain,text/markdown,application/pdf" }
+    });
+    const fileLabelBtn = createEl(
+      "label",
+      { className: "ep-file-picker-btn" },
+      createEl("span", { text: "F\xE1jl kiv\xE1laszt\xE1sa (PDF / MD / TXT)" }),
+      fileInput
+    );
+    const fileHint = createEl("span", {
+      className: "ep-muted ep-small",
+      text: sourceName ? `Forr\xE1s: ${sourceName}` : "Nincs f\xE1jl kiv\xE1lasztva"
+    });
+    fileInput.addEventListener(
+      "change",
+      async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        localError = null;
+        sourceName = file.name;
+        try {
+          const converted = await ctx.documents.toMarkdown(file, { signal: s });
+          const md = converted.markdown?.trim() ?? "";
+          if (!md) {
+            localError = "A felt\xF6lt\xF6tt PDF nem tartalmaz kiolvashat\xF3 sz\xF6veget (szkennelt/OCR-mentes dokumentum). M\xE1sold be a k\xE9rd\xE9seket k\xE9zzel az al\xE1bbi mez\u0151be!";
+          } else {
+            rawPaperText = md;
+          }
+        } catch (err) {
+          localError = `${formatDocumentExtractionError(err)} Beillesztheted a sz\xF6veget k\xF6zvetlen\xFCl az al\xE1bbi mez\u0151be is.`;
+        }
+        if (!signal.aborted) renderInner();
+      },
+      { signal: s }
+    );
+    fileRow.append(fileLabelBtn, fileHint);
+    uploadCard.appendChild(fileRow);
+    const paperArea = createEl("textarea", {
+      className: "ep-textarea",
+      attrs: {
+        rows: "4",
+        placeholder: "Illessz be ide egy kor\xE1bbi vizsgasort \u2014 az AI kinyeri a val\xF3di k\xE9rd\xE9seket \xE9s hozz\xE1rendeli a t\xE9teleidhez (0 kital\xE1lt vari\xE1ns)."
+      }
+    });
+    paperArea.value = rawPaperText;
+    paperArea.addEventListener(
+      "input",
+      () => {
+        rawPaperText = paperArea.value;
+      },
+      { signal: s }
+    );
+    uploadCard.appendChild(paperArea);
+    const extractBar = createEl("div", { className: "ep-action-group" });
+    const extractSlot = createEl("span");
+    extractBar.appendChild(extractSlot);
+    ctx.ui.mountButton(
+      extractSlot,
+      {
+        label: extracting ? "Kinyer\xE9s folyamatban..." : "K\xE9rd\xE9sek kinyer\xE9se (AI)",
+        icon: STATIC_SPARKLES_SVG,
+        variant: "secondary",
+        size: "sm",
+        disabled: extracting || saving,
+        onClick: async () => {
+          if (!rawPaperText.trim()) {
+            localError = "Illessz be vizsgasor sz\xF6veget vagy t\xF6lts fel egy f\xE1jlt el\u0151bb.";
+            renderInner();
+            return;
+          }
+          extracting = true;
+          localError = null;
+          renderInner();
+          try {
+            const res = await ctx.call("extract-exam-questions", {
+              containerId,
+              rawText: rawPaperText,
+              sourceName
+            });
+            if (signal.aborted) return;
+            preview = res;
+            previewChecked = res.questions.map(() => true);
+          } catch (err) {
+            if (!signal.aborted) localError = formatErrorMessage(err);
+          } finally {
+            extracting = false;
+            if (!signal.aborted) renderInner();
+          }
+        }
+      },
+      { signal: s }
+    );
+    uploadCard.appendChild(extractBar);
+    innerHost.appendChild(uploadCard);
+    if (preview) {
+      const prevBox = createEl("div", { className: "ep-strategy-preview" });
+      prevBox.appendChild(
+        createEl("h4", {
+          className: "ep-sub-title",
+          text: `Kinyert k\xE9rd\xE9sek el\u0151n\xE9zete (${preview.questions.length} db) \xB7 ${preview.modelUsed}`
+        })
+      );
+      if (preview.styleProfile) {
+        prevBox.appendChild(
+          createEl("div", { className: "ep-small ep-muted", text: `Vizsgast\xEDlus: ${preview.styleProfile}` })
+        );
+      }
+      const list = createEl("div", { className: "ep-compact-list" });
+      preview.questions.forEach((cand, idx) => {
+        const row = createEl("label", { className: "ep-check-row ep-qbank-preview-row" });
+        const cb = createEl("input", { attrs: { type: "checkbox" } });
+        cb.checked = previewChecked[idx] ?? true;
+        cb.addEventListener(
+          "change",
+          () => {
+            previewChecked[idx] = cb.checked;
+          },
+          { signal: s }
+        );
+        const tLabel = cand.targetKey ? targetTitleByKey.get(cand.targetKey) ?? cand.targetKey : "Nincs t\xE9telhez k\xF6tve";
+        row.append(
+          cb,
+          createEl("span", {
+            className: "ep-small",
+            text: `${cand.text} [${cand.questionType} \xB7 ${DIFFICULTY_LABEL[cand.difficulty]} \xB7 ${tLabel}]`
+          })
+        );
+        list.appendChild(row);
+      });
+      prevBox.appendChild(list);
+      const prevActions = createEl("div", { className: "ep-action-group" });
+      const saveSlot = createEl("span");
+      const discardSlot = createEl("span");
+      prevActions.append(saveSlot, discardSlot);
+      ctx.ui.mountButton(
+        saveSlot,
+        {
+          label: saving ? "Ment\xE9s..." : "Kijel\xF6ltek ment\xE9se",
+          variant: "default",
+          size: "sm",
+          disabled: saving,
+          onClick: async () => {
+            if (!preview) return;
+            const chosen = preview.questions.filter((_, idx) => previewChecked[idx] !== false);
+            if (chosen.length === 0) {
+              localError = "Legal\xE1bb egy k\xE9rd\xE9st jel\xF6lj ki ment\xE9shez.";
+              renderInner();
+              return;
+            }
+            saving = true;
+            localError = null;
+            renderInner();
+            try {
+              const next = await ctx.call("save-exam-questions", {
+                containerId,
+                items: chosen,
+                styleProfile: preview.styleProfile,
+                sourceName,
+                todayIso: localTodayIso()
+              });
+              if (signal.aborted) return;
+              preview = null;
+              rawPaperText = "";
+              callbacks.onSnapshotUpdated(next, `${chosen.length} vizsgak\xE9rd\xE9s elmentve.`);
+              await loadQuestions();
+            } catch (err) {
+              if (!signal.aborted) localError = formatErrorMessage(err);
+            } finally {
+              saving = false;
+              if (!signal.aborted) renderInner();
+            }
+          }
+        },
+        { signal: s }
+      );
+      ctx.ui.mountButton(
+        discardSlot,
+        {
+          label: "Elvet\xE9s",
+          variant: "ghost",
+          size: "sm",
+          onClick: () => {
+            preview = null;
+            renderInner();
+          }
+        },
+        { signal: s }
+      );
+      prevBox.appendChild(prevActions);
+      innerHost.appendChild(prevBox);
+    }
+    if (loading && !loadedData) {
+      innerHost.appendChild(createEl("div", { className: "ep-muted ep-small", text: "K\xE9rd\xE9sbank bet\xF6lt\xE9se..." }));
+      return;
+    }
+    const savedQuestions = loadedData?.questions ?? [];
+    if (loadedData?.styleProfile) {
+      innerHost.appendChild(
+        createEl("div", {
+          className: "ep-triage-note ep-small",
+          text: `Kurzus vizsgast\xEDlus-profil: ${loadedData.styleProfile}`
+        })
+      );
+    }
+    if (savedQuestions.length === 0) {
+      innerHost.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: "M\xE9g nincs mentett vizsgak\xE9rd\xE9s ehhez a tant\xE1rgyhoz."
+        })
+      );
+      return;
+    }
+    const savedList = createEl("div", { className: "ep-compact-list" });
+    for (const q of savedQuestions) {
+      const row = createEl("div", { className: "ep-compact-row" });
+      const info = createEl("div", { className: "ep-qbank-item-info" });
+      info.appendChild(createEl("div", { className: "ep-small", text: q.text }));
+      const meta = createEl("div", { className: "ep-hero-row-meta" });
+      meta.append(
+        createEl("span", { className: "ep-reason-pill", text: q.questionType }),
+        createEl("span", { className: "ep-reason-pill", text: DIFFICULTY_LABEL[q.difficulty] })
+      );
+      if (q.targetKey) {
+        meta.appendChild(
+          createEl("span", {
+            className: "ep-source-tag",
+            text: targetTitleByKey.get(q.targetKey) ?? q.targetKey
+          })
+        );
+      }
+      if (q.sourceName) {
+        meta.appendChild(createEl("span", { className: "ep-muted ep-small", text: q.sourceName }));
+      }
+      info.appendChild(meta);
+      const delSlot = createEl("span");
+      ctx.ui.mountButton(
+        delSlot,
+        {
+          label: "T\xF6rl\xE9s",
+          variant: "ghost",
+          size: "xs",
+          onClick: async () => {
+            try {
+              const next = await ctx.call("delete-exam-question", {
+                questionId: q.id,
+                todayIso: localTodayIso()
+              });
+              callbacks.onSnapshotUpdated(next, "Vizsgak\xE9rd\xE9s t\xF6r\xF6lve.");
+              await loadQuestions();
+            } catch (err) {
+              callbacks.onError(err);
+            }
+          }
+        },
+        { signal: s }
+      );
+      row.append(info, delSlot);
+      savedList.appendChild(row);
+    }
+    innerHost.appendChild(savedList);
+  }
+  void loadQuestions();
+  return root;
+}
+
+// src/fsrs-practice.ts
+var FSRS_W = Object.freeze([
+  0.212,
+  1.2931,
+  2.3065,
+  8.2956,
+  6.4133,
+  0.8334,
+  3.0194,
+  1e-3,
+  1.8722,
+  0.1666,
+  0.796,
+  1.4835,
+  0.0614,
+  0.2629,
+  1.6483,
+  0.6014,
+  1.8729,
+  0.5425,
+  0.0912,
+  0.0658,
+  0.1542
+]);
+var DAY_MS = 864e5;
+var round8 = (v) => Number(v.toFixed(8));
+var FSRS_DECAY = -FSRS_W[20];
+var FSRS_FACTOR = round8(Math.exp(Math.pow(FSRS_DECAY, -1) * Math.log(0.9)) - 1);
+function addCalendarDays(dayIso, deltaDays) {
+  const parsed = parseCalendarDate(dayIso);
+  if (!parsed) throw new RangeError(`\xC9rv\xE9nytelen d\xE1tum: ${dayIso}`);
+  const dt = new Date(parsed.utcMs + deltaDays * DAY_MS);
+  const y = String(dt.getUTCFullYear()).padStart(4, "0");
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+// src/adaptive-roadmap.ts
+var PRACTICE_UNIT_TEU = 0.3;
+function buildClientWhatIfInputs(base) {
+  return base.exams.map((ex) => ({
+    containerId: ex.containerId,
+    containerName: ex.containerName,
+    containerColor: ex.containerColor,
+    sourceKind: ex.sourceKind,
+    examDate: ex.examDate,
+    bufferDays: ex.bufferDays,
+    dailyTarget: ex.dailyTarget,
+    items: ex.remainingItems,
+    totalWorkTEUOverride: ex.totalWorkTEU,
+    examYieldMultiplier: ex.examYieldMultiplier,
+    daysSinceLastTeachActivity: ex.daysSinceLastTeachActivity
+  }));
+}
+function computeEffectiveDailyCapacityTEU(activeDayMinutes, effectiveStudyFreq, minutesPerTEU) {
+  const safeMinutes = Number.isFinite(activeDayMinutes) && activeDayMinutes > 0 ? activeDayMinutes : 0;
+  const safeFreq = Number.isFinite(effectiveStudyFreq) && effectiveStudyFreq > 0 ? effectiveStudyFreq : 0.35;
+  const safePerTeu = Number.isFinite(minutesPerTEU) && minutesPerTEU > 0 ? minutesPerTEU : 45;
+  return Number(Math.max(0.25, safeMinutes * safeFreq / safePerTeu).toFixed(4));
+}
+function round2(v) {
+  return Number(v.toFixed(2));
+}
+function detectStrategyTrigger(exams, appliedOverlay) {
+  const activeFuture = exams.filter((e) => e.status !== "expired" && e.status !== "done");
+  if (activeFuture.length === 0) return null;
+  const reasons = [];
+  const behindIds = [];
+  let totalBottlenecks = 0;
+  for (const ex of activeFuture) {
+    totalBottlenecks += ex.bottleneckCount;
+    if (ex.marginDays !== null && ex.marginDays < -2) {
+      behindIds.push(`${ex.containerId}:${ex.marginDays}`);
+    }
+  }
+  if (behindIds.length > 0) {
+    reasons.push(`${behindIds.length} vizsga 2 napn\xE1l nagyobb cs\xFAsz\xE1sban van`);
+  }
+  if (totalBottlenecks >= 2) {
+    reasons.push(`${totalBottlenecks} elakad\xE1si g\xF3c azonos\xEDtva`);
+  }
+  if (appliedOverlay) {
+    const weightedKeys = new Set(Object.keys(appliedOverlay.effortWeights));
+    const hasNewUnweightedExam = activeFuture.some(
+      (ex) => ex.remainingItems.length > 0 && !ex.remainingItems.some((item) => weightedKeys.has(item.targetKey))
+    );
+    if (hasNewUnweightedExam && Object.keys(appliedOverlay.effortWeights).length > 0) {
+      reasons.push("\xDAj, m\xE9g nem s\xFAlyozott vizsga jelent meg");
+    }
+  }
+  if (reasons.length === 0) return null;
+  const triggerKey = `v4:${behindIds.sort().join(",")}|bn:${totalBottlenecks}|ex:${activeFuture.map((e) => e.containerId).sort().join(",")}`;
+  return {
+    triggerKey,
+    reasons,
+    dismissed: appliedOverlay?.dismissedTriggerKey === triggerKey
+  };
+}
+function simulateMultiExamRoadmap(input) {
+  const effectiveMins = input.overrideActiveDayMinutes !== void 0 && Number.isFinite(input.overrideActiveDayMinutes) ? Math.max(15, Math.min(480, input.overrideActiveDayMinutes)) : input.calibration.effectiveActiveDayMinutes;
+  const totalCapacity = computeEffectiveDailyCapacityTEU(
+    effectiveMins,
+    input.calibration.effectiveStudyFreq,
+    input.calibration.minutesPerTEU
+  );
+  const states = input.exams.map((ex) => {
+    const daysUntilExam = diffCalendarDays(input.todayIso, ex.examDate);
+    let computedTotalWork = 0;
+    let remWork = 0;
+    let hasUnstarted = false;
+    for (const item of ex.items) {
+      const w = Number.isFinite(item.effortWeight) && item.effortWeight > 0 ? item.effortWeight : 1;
+      computedTotalWork += w;
+      const rw = Number.isFinite(item.remainingWorkTEU) && item.remainingWorkTEU > 0 ? item.remainingWorkTEU : 0;
+      remWork += rw;
+      if (item.lifecycle === "unstarted") hasUnstarted = true;
+    }
+    const totalWork = typeof ex.totalWorkTEUOverride === "number" && Number.isFinite(ex.totalWorkTEUOverride) && ex.totalWorkTEUOverride >= remWork ? ex.totalWorkTEUOverride : computedTotalWork;
+    const yieldMult = typeof ex.examYieldMultiplier === "number" && Number.isFinite(ex.examYieldMultiplier) ? Math.max(1, Math.min(1.25, ex.examYieldMultiplier)) : 1;
+    const daysSinceTeach = typeof ex.daysSinceLastTeachActivity === "number" && Number.isFinite(ex.daysSinceLastTeachActivity) ? Math.max(0, ex.daysSinceLastTeachActivity) : 0;
+    return {
+      input: ex,
+      daysUntilExam,
+      totalWorkTEU: totalWork,
+      initialRemainingTEU: remWork,
+      remainingWork: remWork,
+      examYieldMultiplier: yieldMult,
+      daysSinceLastTeachActivity: daysSinceTeach,
+      todayAllocTEU: 0,
+      totalAllocReceived: 0,
+      finishDay: remWork <= 1e-6 ? 0 : null,
+      unmetWorkAtExam: 0,
+      lastDayPriorityMass: 0,
+      todayShare: 0,
+      hasUnstarted
+    };
+  });
+  const activeFutureStates = states.filter((s) => s.daysUntilExam >= 0 && s.initialRemainingTEU > 1e-6);
+  if (activeFutureStates.length === 0) {
+    const reviewOverhead0 = Math.min(
+      totalCapacity * 0.45,
+      Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU
+    );
+    const newCap0 = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverhead0);
+    const projections2 = states.map((s) => buildFinalProjection(s, input, newCap0, 0));
+    return {
+      todayIso: input.todayIso,
+      hasActiveExams: false,
+      horizonDays: 180,
+      calibration: input.calibration,
+      totalDailyCapacityTEU: round2(totalCapacity),
+      reviewOverheadTodayTEU: round2(reviewOverhead0),
+      newCapacityTodayTEU: round2(newCap0),
+      exams: projections2,
+      dailyNewSlotAllocation: {},
+      trigger: null,
+      appliedOverlay: input.appliedOverlay ?? null,
+      hydratingTelemetry: Boolean(input.hydratingTelemetry)
+    };
+  }
+  const maxExamDays = activeFutureStates.reduce((acc, s) => Math.max(acc, s.daysUntilExam), 0);
+  const horizonDays = Math.min(365, Math.max(180, maxExamDays + 1));
+  const dueCountByDay = /* @__PURE__ */ new Map();
+  for (const s of activeFutureStates) {
+    for (const item of s.input.items) {
+      if (item.dueDay && !item.isSecure) {
+        dueCountByDay.set(item.dueDay, (dueCountByDay.get(item.dueDay) ?? 0) + 1);
+      }
+    }
+  }
+  let reviewOverheadToday = 0;
+  let newCapacityToday = totalCapacity;
+  for (let d = 0; d < horizonDays; d += 1) {
+    const dayIso = d === 0 ? input.todayIso : addCalendarDays(input.todayIso, d);
+    let dueCountD;
+    if (d === 0) {
+      dueCountD = Math.max(0, input.totalDueTodayCount);
+    } else {
+      let count = dueCountByDay.get(dayIso) ?? 0;
+      for (const s of activeFutureStates) {
+        const remToExam = s.daysUntilExam - d;
+        if (remToExam >= 0 && remToExam <= s.input.bufferDays && s.input.bufferDays > 0) {
+          const practicedCount = s.input.items.filter(
+            (item) => item.lifecycle === "practiced" && !item.isSecure
+          ).length;
+          if (practicedCount > 0) {
+            count += practicedCount / Math.max(1, s.input.bufferDays);
+          }
+        }
+      }
+      dueCountD = count;
+    }
+    const reviewOverheadD = Math.min(
+      totalCapacity * 0.45,
+      Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU
+    );
+    const cNewD = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverheadD);
+    if (d === 0) {
+      reviewOverheadToday = reviewOverheadD;
+      newCapacityToday = cNewD;
+    }
+    const activeToday = activeFutureStates.filter((s) => d <= s.daysUntilExam && s.remainingWork > 1e-6);
+    if (activeToday.length > 0) {
+      const manualActive = activeToday.filter((s) => s.input.dailyTarget >= 1);
+      const autoActive = activeToday.filter((s) => s.input.dailyTarget === 0);
+      const massByExam = /* @__PURE__ */ new Map();
+      for (const s of activeToday) {
+        const daysLeft = s.daysUntilExam - d;
+        const dRem = daysLeft <= s.input.bufferDays ? Math.max(1, daysLeft) : Math.max(1, daysLeft - s.input.bufferDays);
+        const rateNeeded = s.remainingWork / dRem;
+        const urgencyBoost = daysLeft <= s.input.bufferDays ? 1.5 : daysLeft <= 7 ? 1.25 : 1;
+        const mass = rateNeeded * urgencyBoost * s.examYieldMultiplier;
+        massByExam.set(s, mass);
+        if (d === 0) s.lastDayPriorityMass = mass;
+      }
+      const allocMap = /* @__PURE__ */ new Map();
+      let sumManualAlloc = 0;
+      if (manualActive.length > 0) {
+        const manualCap = autoActive.length > 0 ? cNewD * 0.8 : cNewD;
+        const needs = manualActive.map((s) => ({
+          s,
+          need: Math.min(s.remainingWork, s.input.dailyTarget)
+        }));
+        const totalNeed = needs.reduce((acc, x) => acc + x.need, 0);
+        if (totalNeed > 0) {
+          const scale = totalNeed > manualCap ? manualCap / totalNeed : 1;
+          for (const { s, need } of needs) {
+            const alloc = Math.min(s.remainingWork, need * scale);
+            allocMap.set(s, alloc);
+            sumManualAlloc += alloc;
+          }
+        }
+      }
+      if (autoActive.length > 0) {
+        let autoBudget = Math.max(0, cNewD - sumManualAlloc);
+        let pool = autoActive.filter((s) => s.remainingWork > 1e-6);
+        for (let iter = 0; iter < 12 && autoBudget > 1e-6 && pool.length > 0; iter += 1) {
+          const totalMass = pool.reduce((acc, s) => acc + (massByExam.get(s) ?? 0), 0);
+          if (totalMass <= 0) break;
+          let spent = 0;
+          const nextPool = [];
+          for (const s of pool) {
+            const currentAlloc = allocMap.get(s) ?? 0;
+            const capRem = Math.max(0, s.remainingWork - currentAlloc);
+            const share = autoBudget * ((massByExam.get(s) ?? 0) / totalMass);
+            const grant = Math.min(capRem, share);
+            allocMap.set(s, currentAlloc + grant);
+            spent += grant;
+            if (capRem - grant > 1e-6) {
+              nextPool.push(s);
+            }
+          }
+          if (spent <= 1e-9) break;
+          autoBudget = Math.max(0, autoBudget - spent);
+          pool = nextPool;
+        }
+      }
+      let totalAllocDay0 = 0;
+      for (const s of activeToday) {
+        const alloc = allocMap.get(s) ?? 0;
+        if (d === 0) {
+          s.todayAllocTEU = alloc;
+          totalAllocDay0 += alloc;
+        }
+        s.totalAllocReceived += alloc;
+        s.remainingWork = Math.max(0, s.remainingWork - alloc);
+        if (s.remainingWork <= 1e-6 && s.finishDay === null) {
+          s.finishDay = d;
+        }
+      }
+      if (d === 0 && totalAllocDay0 > 0) {
+        for (const s of activeToday) {
+          s.todayShare = s.todayAllocTEU / totalAllocDay0;
+        }
+      }
+    }
+    for (const s of activeFutureStates) {
+      if (d === s.daysUntilExam && s.remainingWork > 1e-6) {
+        s.unmetWorkAtExam = s.remainingWork;
+      }
+    }
+    const anyLeft = activeFutureStates.some((s) => d < s.daysUntilExam && s.remainingWork > 1e-6);
+    if (!anyLeft) break;
+  }
+  const totalNewSlots = Math.min(5, Math.max(1, Math.round(newCapacityToday)));
+  const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.initialRemainingTEU > 1e-6);
+  const slotMap = allocateDiscreteDailySlots(eligibleForSlots, totalNewSlots);
+  const projections = states.map((s) => buildFinalProjection(s, input, newCapacityToday, slotMap.get(s.input.containerId) ?? 0)).sort((a, b) => {
+    if (a.status === "expired" && b.status !== "expired") return 1;
+    if (a.status !== "expired" && b.status === "expired") return -1;
+    return a.daysUntilExam - b.daysUntilExam || a.containerName.localeCompare(b.containerName, "hu");
+  });
+  const dailyNewSlotAllocation = {};
+  for (const [k, v] of slotMap.entries()) {
+    if (v > 0) dailyNewSlotAllocation[k] = v;
+  }
+  const trigger = detectStrategyTrigger(projections, input.appliedOverlay ?? null);
+  return {
+    todayIso: input.todayIso,
+    hasActiveExams: true,
+    horizonDays,
+    calibration: input.calibration,
+    totalDailyCapacityTEU: round2(totalCapacity),
+    reviewOverheadTodayTEU: round2(reviewOverheadToday),
+    newCapacityTodayTEU: round2(newCapacityToday),
+    exams: projections,
+    dailyNewSlotAllocation,
+    trigger,
+    appliedOverlay: input.appliedOverlay ?? null,
+    hydratingTelemetry: Boolean(input.hydratingTelemetry)
+  };
+}
+function allocateDiscreteDailySlots(eligible, slots) {
+  const result = /* @__PURE__ */ new Map();
+  if (eligible.length === 0 || slots <= 0) return result;
+  if (slots < eligible.length) {
+    const ranked = [...eligible].sort((a, b) => {
+      const daysA = Math.max(0, a.input.daysSinceLastTeachActivity ?? 0);
+      const daysB = Math.max(0, b.input.daysSinceLastTeachActivity ?? 0);
+      const shareA = a.todayShare > 0 ? a.todayShare : 1 / eligible.length;
+      const shareB = b.todayShare > 0 ? b.todayShare : 1 / eligible.length;
+      const scoreA = (daysA + 1) * shareA;
+      const scoreB = (daysB + 1) * shareB;
+      if (Math.abs(scoreB - scoreA) > 1e-9) return scoreB - scoreA;
+      if (Math.abs(b.lastDayPriorityMass - a.lastDayPriorityMass) > 1e-9) {
+        return b.lastDayPriorityMass - a.lastDayPriorityMass;
+      }
+      if (a.daysUntilExam !== b.daysUntilExam) return a.daysUntilExam - b.daysUntilExam;
+      return a.input.containerId.localeCompare(b.input.containerId);
+    });
+    for (const s of ranked.slice(0, slots)) {
+      result.set(s.input.containerId, 1);
+    }
+    return result;
+  }
+  for (const s of eligible) {
+    result.set(s.input.containerId, 1);
+  }
+  let extra = slots - eligible.length;
+  if (extra > 0) {
+    const totalAlloc = eligible.reduce((acc, s) => acc + Math.max(0.01, s.todayAllocTEU), 0);
+    const remainders = eligible.map((s) => {
+      const exact = Math.max(0.01, s.todayAllocTEU) / totalAlloc * extra;
+      const floor = Math.floor(exact);
+      return { s, floor, frac: exact - floor };
+    });
+    let distributed = 0;
+    for (const r of remainders) {
+      if (r.floor > 0) {
+        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + r.floor);
+        distributed += r.floor;
+      }
+    }
+    const left = extra - distributed;
+    if (left > 0) {
+      remainders.sort(
+        (a, b) => b.frac - a.frac || b.s.lastDayPriorityMass - a.s.lastDayPriorityMass || a.s.daysUntilExam - b.s.daysUntilExam || a.s.input.containerId.localeCompare(b.s.input.containerId)
+      );
+      for (const r of remainders.slice(0, left)) {
+        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + 1);
+      }
+    }
+  }
+  return result;
+}
+function buildFinalProjection(s, input, cNew0, todayNewSlots) {
+  const mode = s.input.dailyTarget >= 1 ? "manual" : "auto";
+  const bottlenecks = s.input.items.filter((item) => item.isBottleneck && !item.isSecure).sort((a, b) => b.stuckness - a.stuckness || b.openRetestCount - a.openRetestCount || a.title.localeCompare(b.title, "hu"));
+  const remainingItems = s.input.items.filter((item) => !item.isSecure).sort((a, b) => {
+    if (a.isBottleneck !== b.isBottleneck) return a.isBottleneck ? -1 : 1;
+    if (a.dueToday !== b.dueToday) return a.dueToday ? -1 : 1;
+    return b.remainingWorkTEU - a.remainingWorkTEU || a.title.localeCompare(b.title, "hu");
+  });
+  const completedPct = s.totalWorkTEU <= 0 ? 100 : Math.max(0, Math.min(100, Math.round((s.totalWorkTEU - s.initialRemainingTEU) / s.totalWorkTEU * 100)));
+  if (s.daysUntilExam < 0) {
+    return {
+      containerId: s.input.containerId,
+      containerName: s.input.containerName,
+      containerColor: s.input.containerColor,
+      sourceKind: s.input.sourceKind,
+      examDate: s.input.examDate,
+      daysUntilExam: s.daysUntilExam,
+      bufferDays: s.input.bufferDays,
+      dailyTarget: s.input.dailyTarget,
+      mode,
+      status: "expired",
+      totalWorkTEU: round2(s.totalWorkTEU),
+      remainingWorkTEU: round2(s.initialRemainingTEU),
+      completedPct,
+      examYieldMultiplier: s.examYieldMultiplier,
+      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+      todayAllocTEU: 0,
+      todayNewSlots: 0,
+      etaDate: null,
+      marginDays: null,
+      unmetWorkAtExam: round2(s.initialRemainingTEU),
+      extraMinutesPerDayNeeded: 0,
+      bottleneckCount: bottlenecks.length,
+      bottlenecks,
+      remainingItems
+    };
+  }
+  if (s.initialRemainingTEU <= 1e-6) {
+    return {
+      containerId: s.input.containerId,
+      containerName: s.input.containerName,
+      containerColor: s.input.containerColor,
+      sourceKind: s.input.sourceKind,
+      examDate: s.input.examDate,
+      daysUntilExam: s.daysUntilExam,
+      bufferDays: s.input.bufferDays,
+      dailyTarget: s.input.dailyTarget,
+      mode,
+      status: "done",
+      totalWorkTEU: round2(s.totalWorkTEU),
+      remainingWorkTEU: 0,
+      completedPct: 100,
+      examYieldMultiplier: s.examYieldMultiplier,
+      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+      todayAllocTEU: 0,
+      todayNewSlots: 0,
+      etaDate: input.todayIso,
+      marginDays: s.daysUntilExam - s.input.bufferDays,
+      unmetWorkAtExam: 0,
+      extraMinutesPerDayNeeded: 0,
+      bottleneckCount: 0,
+      bottlenecks: [],
+      remainingItems: []
+    };
+  }
+  let etaDate;
+  let marginDays;
+  let unmetWorkAtExam;
+  let extraMinutesPerDayNeeded;
+  if (s.finishDay !== null && s.finishDay <= s.daysUntilExam && s.unmetWorkAtExam <= 1e-6) {
+    unmetWorkAtExam = 0;
+    etaDate = addCalendarDays(input.todayIso, s.finishDay);
+    marginDays = s.daysUntilExam - s.input.bufferDays - s.finishDay;
+    extraMinutesPerDayNeeded = 0;
+  } else {
+    unmetWorkAtExam = s.unmetWorkAtExam > 1e-6 ? s.unmetWorkAtExam : s.remainingWork;
+    const daysObserved = Math.max(1, s.daysUntilExam + 1);
+    const avgAlloc = s.totalAllocReceived / daysObserved;
+    const postExamRate = Math.max(0.25, avgAlloc > 0 ? avgAlloc : cNew0);
+    const virtualOverrunDays = Math.max(1, Math.ceil(unmetWorkAtExam / postExamRate));
+    const dFinishVirtual = s.daysUntilExam + virtualOverrunDays;
+    etaDate = addCalendarDays(input.todayIso, dFinishVirtual);
+    marginDays = s.daysUntilExam - s.input.bufferDays - dFinishVirtual;
+    extraMinutesPerDayNeeded = Math.max(
+      1,
+      Math.ceil(
+        unmetWorkAtExam / Math.max(1, s.daysUntilExam) * input.calibration.minutesPerTEU / Math.max(0.35, input.calibration.effectiveStudyFreq)
+      )
+    );
+  }
+  let status;
+  if (unmetWorkAtExam > 1e-6 || marginDays < 0) {
+    status = "behind";
+  } else if (marginDays < 2) {
+    status = "tight";
+  } else {
+    status = "on_track";
+  }
+  return {
+    containerId: s.input.containerId,
+    containerName: s.input.containerName,
+    containerColor: s.input.containerColor,
+    sourceKind: s.input.sourceKind,
+    examDate: s.input.examDate,
+    daysUntilExam: s.daysUntilExam,
+    bufferDays: s.input.bufferDays,
+    dailyTarget: s.input.dailyTarget,
+    mode,
+    status,
+    totalWorkTEU: round2(s.totalWorkTEU),
+    remainingWorkTEU: round2(s.initialRemainingTEU),
+    completedPct,
+    examYieldMultiplier: s.examYieldMultiplier,
+    daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+    todayAllocTEU: round2(s.todayAllocTEU),
+    todayNewSlots,
+    etaDate,
+    marginDays,
+    unmetWorkAtExam: round2(unmetWorkAtExam),
+    extraMinutesPerDayNeeded,
+    bottleneckCount: bottlenecks.length,
+    bottlenecks,
+    remainingItems
+  };
+}
+
+// src/roadmap-view.ts
+function formatGpsBadge(ex) {
+  if (ex.status === "done") {
+    return { text: "K\xE9sz", color: "var(--lh-success, #22c55e)" };
+  }
+  if (ex.status === "expired") {
+    return { text: "Lej\xE1rt", color: "var(--muted-foreground)" };
+  }
+  if (ex.marginDays === null) {
+    return { text: "\xDCtemterv", color: "var(--muted-foreground)" };
+  }
+  if (ex.marginDays >= 2) {
+    return { text: `+${ex.marginDays} nap puffer`, color: "var(--lh-success, #22c55e)" };
+  }
+  if (ex.marginDays >= 0) {
+    return { text: "Szoros", color: "var(--lh-warning, #f59e0b)" };
+  }
+  const delay = Math.abs(ex.marginDays);
+  const extra = ex.extraMinutesPerDayNeeded > 0 ? ` \xB7 +${ex.extraMinutesPerDayNeeded} perc/nap` : "";
+  return { text: `${delay} nap cs\xFAsz\xE1s${extra}`, color: "var(--lh-warning, #f59e0b)" };
+}
+function clampPct(v) {
+  return Math.max(0, Math.min(100, v));
+}
+function renderRoadmapView(ctx, snap, viewState, signal, callbacks) {
+  const section = createEl("section", { className: "ep-section ep-roadmap-view" });
+  const baseRoadmap = snap.adaptiveRoadmap;
+  const visibleExams = baseRoadmap.exams.filter((e) => e.status !== "expired");
+  if (visibleExams.length === 0) {
+    const empty = createEl("div", { className: "ep-empty-state" });
+    empty.appendChild(createEl("h3", { text: "M\xE9g nincs akt\xEDv j\xF6v\u0151beli vizsg\xE1d az \xFCtemtervhez" }));
+    empty.appendChild(
+      createEl("p", {
+        className: "ep-muted",
+        text: "Adj meg vizsgad\xE1tumot egy tant\xE1rgyhoz vagy Learning Path-hoz \u2014 a t\xF6bb-vizsg\xE1s GPS automatikusan megmutatja a v\xE1rhat\xF3 k\xE9sz\xFCl\xE9si id\u0151pontokat."
+      })
+    );
+    const btnSlot = createEl("div");
+    ctx.ui.mountButton(
+      btnSlot,
+      {
+        label: "\xDAj tant\xE1rgy felv\xE9tele",
+        icon: STATIC_PLUS_SVG,
+        variant: "default",
+        onClick: callbacks.onOpenNewCourse
+      },
+      { signal }
+    );
+    empty.appendChild(btnSlot);
+    section.appendChild(empty);
+    return section;
+  }
+  const sliderDefaultMins = Math.max(
+    45,
+    Math.min(240, Math.round(baseRoadmap.calibration.effectiveActiveDayMinutes / 5) * 5)
+  );
+  let currentWhatIfMinutes = viewState.whatIfMinutes;
+  let currentSelectedId = viewState.selectedContainerId;
+  const computeActiveRoadmap = () => {
+    if (currentWhatIfMinutes === null) return baseRoadmap;
+    return simulateMultiExamRoadmap({
+      todayIso: baseRoadmap.todayIso,
+      exams: buildClientWhatIfInputs(baseRoadmap),
+      calibration: baseRoadmap.calibration,
+      dailyPracticeCap: snap.practiceSettings.dailyPracticeCap,
+      totalDueTodayCount: snap.smartDashboard.totalDuePracticeCount,
+      overrideActiveDayMinutes: currentWhatIfMinutes,
+      appliedOverlay: baseRoadmap.appliedOverlay,
+      hydratingTelemetry: baseRoadmap.hydratingTelemetry
+    });
+  };
+  const initialActiveRoadmap = computeActiveRoadmap();
+  const formatWhatIfLabelText = (mins) => {
+    const shown = mins ?? sliderDefaultMins;
+    return `Mi lenne, ha\u2026? Akt\xEDv napi id\u0151: ${shown} perc${mins !== null ? " (szimul\xE1ci\xF3)" : ""}`;
+  };
+  const formatCapacityText = (rm) => `Kapacit\xE1s: ${rm.totalDailyCapacityTEU.toFixed(1)} TEU/nap (${Math.round(baseRoadmap.calibration.minutesPerTEU)} perc/t\xE9tel)`;
+  const toolbar = createEl("div", { className: "ep-roadmap-toolbar" });
+  const calGroup = createEl("div", { className: "ep-roadmap-cal-group" });
+  const calBadgeSlot = createEl("span");
+  ctx.ui.mountBadge(
+    calBadgeSlot,
+    {
+      text: baseRoadmap.calibration.calibrationLabel,
+      color: baseRoadmap.calibration.calibrationLevel === "calibrated" ? "var(--lh-success, #22c55e)" : "var(--muted-foreground)"
+    },
+    { signal }
+  );
+  const capacityReadout = createEl("span", {
+    className: "ep-muted ep-small",
+    text: formatCapacityText(initialActiveRoadmap),
+    title: "1 TEU = 1 \xE1tlagos t\xE9telnyi tanul\xE1si munka (az AI Strat\xE9ga vagy az elakad\xE1s alapj\xE1n nehezebb t\xE9telek 1,5\u20133,0 TEU-t \xE9rnek)."
+  });
+  calGroup.append(calBadgeSlot, capacityReadout);
+  toolbar.appendChild(calGroup);
+  const whatIfBox = createEl("div", { className: "ep-whatif-box" });
+  const whatIfLabel = createEl("label", {
+    className: "ep-small ep-whatif-label",
+    text: formatWhatIfLabelText(currentWhatIfMinutes)
+  });
+  const slider = createEl("input", {
+    className: "ep-whatif-slider",
+    attrs: {
+      type: "range",
+      min: "45",
+      max: "240",
+      step: "5",
+      "aria-label": "Mi lenne, ha napi akt\xEDv tanul\xE1si id\u0151 (perc)"
+    }
+  });
+  slider.value = String(currentWhatIfMinutes ?? sliderDefaultMins);
+  const resetWhatIfSlot = createEl("span");
+  resetWhatIfSlot.hidden = currentWhatIfMinutes === null;
+  ctx.ui.mountButton(
+    resetWhatIfSlot,
+    {
+      label: "Alap temp\xF3",
+      variant: "ghost",
+      size: "xs",
+      onClick: () => applyWhatIfMinutes(null)
+    },
+    { signal }
+  );
+  whatIfBox.append(whatIfLabel, slider, resetWhatIfSlot);
+  toolbar.appendChild(whatIfBox);
+  const strategyActions = createEl("div", { className: "ep-action-group" });
+  const aiBtnSlot = createEl("span");
+  ctx.ui.mountButton(
+    aiBtnSlot,
+    {
+      label: viewState.generatingStrategy ? "Elemz\xE9s..." : "AI Strat\xE9ga",
+      icon: STATIC_SPARKLES_SVG,
+      variant: "secondary",
+      size: "sm",
+      disabled: viewState.generatingStrategy || viewState.applyingStrategy,
+      onClick: callbacks.onGenerateStrategy
+    },
+    { signal }
+  );
+  strategyActions.appendChild(aiBtnSlot);
+  const hasAppliedOverlay = baseRoadmap.appliedOverlay !== null && (Object.keys(baseRoadmap.appliedOverlay.effortWeights).length > 0 || Boolean(baseRoadmap.appliedOverlay.summaryHu));
+  if (hasAppliedOverlay) {
+    const resetOverlaySlot = createEl("span");
+    ctx.ui.mountButton(
+      resetOverlaySlot,
+      {
+        label: "Vissza\xE1ll\xEDt\xE1s alapra",
+        variant: "ghost",
+        size: "sm",
+        onClick: callbacks.onResetOverlay
+      },
+      { signal }
+    );
+    strategyActions.appendChild(resetOverlaySlot);
+  }
+  toolbar.appendChild(strategyActions);
+  section.appendChild(toolbar);
+  if (hasAppliedOverlay && !viewState.strategyPreview && baseRoadmap.appliedOverlay) {
+    const appliedBox = createEl("div", { className: "ep-strategy-applied-bar" });
+    appliedBox.appendChild(
+      createEl("div", {
+        className: "ep-small",
+        text: `Akt\xEDv AI s\xFAlyoz\xE1s (${Object.keys(baseRoadmap.appliedOverlay.effortWeights).length} t\xE9tel): ${baseRoadmap.appliedOverlay.summaryHu}`
+      })
+    );
+    if (baseRoadmap.appliedOverlay.triageAdvice) {
+      appliedBox.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: baseRoadmap.appliedOverlay.triageAdvice
+        })
+      );
+    }
+    section.appendChild(appliedBox);
+  }
+  if (viewState.strategyPreview) {
+    const prev = viewState.strategyPreview;
+    const previewCard = createEl("div", { className: "ep-strategy-preview" });
+    const previewHead = createEl("div", { className: "ep-hero-head" });
+    previewHead.append(
+      createEl("h3", { className: "ep-sub-title", text: "AI Strat\xE9ga el\u0151n\xE9zet (m\xE9g nincs elmentve)" }),
+      createEl("span", { className: "ep-muted ep-small", text: prev.modelUsed })
+    );
+    previewCard.appendChild(previewHead);
+    previewCard.appendChild(createEl("p", { className: "ep-small", text: prev.summaryHu }));
+    if (prev.triageAdvice) {
+      previewCard.appendChild(
+        createEl("div", {
+          className: "ep-triage-note ep-small",
+          text: prev.triageAdvice
+        })
+      );
+    }
+    if (prev.etaDiffs.length > 0) {
+      const diffTable = createEl("div", { className: "ep-eta-diff-table" });
+      for (const row of prev.etaDiffs) {
+        const tr = createEl("div", { className: "ep-eta-diff-row ep-small" });
+        const dot = createEl("span", { className: "ep-color-dot" });
+        dot.style.backgroundColor = row.containerColor;
+        tr.append(
+          dot,
+          createEl("strong", { text: row.containerName }),
+          createEl("span", {
+            className: "ep-muted",
+            text: `El\u0151tte: ${row.beforeEtaDate ?? "\u2014"} \u2192 Ut\xE1na: ${row.afterEtaDate ?? "\u2014"} (vizsga: ${row.examDate})`
+          })
+        );
+        diffTable.appendChild(tr);
+      }
+      previewCard.appendChild(diffTable);
+    }
+    if (prev.weightProposals.length > 0) {
+      const weightsList = createEl("ul", { className: "ep-weight-proposal-list" });
+      for (const wp of prev.weightProposals.slice(0, 12)) {
+        weightsList.appendChild(
+          createEl("li", {
+            className: "ep-small",
+            text: `${wp.containerName ? `${wp.containerName} \xB7 ` : ""}${wp.title}: ${wp.currentWeight}\xD7 \u2192 ${wp.proposedWeight}\xD7 (${wp.reason})`
+          })
+        );
+      }
+      previewCard.appendChild(weightsList);
+    }
+    const previewBtns = createEl("div", { className: "ep-action-group" });
+    const acceptSlot = createEl("span");
+    const rejectSlot = createEl("span");
+    previewBtns.append(acceptSlot, rejectSlot);
+    ctx.ui.mountButton(
+      acceptSlot,
+      {
+        label: viewState.applyingStrategy ? "Ment\xE9s..." : "Elfogad\xE1s",
+        variant: "default",
+        size: "sm",
+        disabled: viewState.applyingStrategy,
+        onClick: () => callbacks.onApplyStrategy(prev)
+      },
+      { signal }
+    );
+    ctx.ui.mountButton(
+      rejectSlot,
+      {
+        label: "Elvet\xE9s",
+        variant: "ghost",
+        size: "sm",
+        disabled: viewState.applyingStrategy,
+        onClick: callbacks.onDismissPreview
+      },
+      { signal }
+    );
+    previewCard.appendChild(previewBtns);
+    section.appendChild(previewCard);
+  }
+  const dynamicHost = createEl("div", { className: "ep-roadmap-dynamic" });
+  section.appendChild(dynamicHost);
+  let dynamicAbort = null;
+  signal.addEventListener(
+    "abort",
+    () => {
+      dynamicAbort?.abort();
+      dynamicAbort = null;
+    },
+    { once: true }
+  );
+  function renderDynamicContent(activeRoadmap) {
+    if (signal.aborted) return;
+    dynamicAbort?.abort();
+    dynamicAbort = new AbortController();
+    const dynSignal = dynamicAbort.signal;
+    const activeExams = activeRoadmap.exams.filter((e) => e.status !== "expired");
+    const maxDaySpan = Math.max(
+      7,
+      ...activeExams.map((ex) => {
+        const etaDays = ex.etaDate ? diffCalendarDays(activeRoadmap.todayIso, ex.etaDate) : ex.daysUntilExam;
+        return Math.max(ex.daysUntilExam, etaDays);
+      })
+    );
+    const lanesCard = createEl("div", { className: "ep-gps-lanes-card" });
+    const axisHeader = createEl("div", { className: "ep-gps-axis-header ep-muted ep-small" });
+    axisHeader.append(
+      createEl("span", { text: `Ma (${activeRoadmap.todayIso})` }),
+      createEl("span", { text: `Id\u0151tengely: ${maxDaySpan} nap` })
+    );
+    lanesCard.appendChild(axisHeader);
+    const selectedId = currentSelectedId && activeExams.some((e) => e.containerId === currentSelectedId) ? currentSelectedId : activeExams[0].containerId;
+    for (const ex of activeExams) {
+      const isSelected = ex.containerId === selectedId;
+      const lane = createEl("button", {
+        className: `ep-gps-lane${isSelected ? " ep-gps-lane-selected" : ""}`,
+        attrs: { type: "button", "aria-pressed": String(isSelected) }
+      });
+      lane.style.borderLeftColor = ex.containerColor;
+      lane.addEventListener(
+        "click",
+        () => {
+          currentSelectedId = ex.containerId;
+          callbacks.onSelectContainer(ex.containerId);
+          renderDynamicContent(computeActiveRoadmap());
+        },
+        { signal: dynSignal }
+      );
+      const laneHead = createEl("div", { className: "ep-gps-lane-head" });
+      const titleLeft = createEl("div", { className: "ep-gps-lane-title" });
+      const dot = createEl("span", { className: "ep-color-dot" });
+      dot.style.backgroundColor = ex.containerColor;
+      titleLeft.append(
+        dot,
+        createEl("strong", { text: ex.containerName }),
+        createEl("span", {
+          className: "ep-source-tag",
+          text: ex.mode === "auto" ? `auto \xB7 ${ex.todayAllocTEU.toFixed(1)} TEU/nap` : `k\xE9zi (${ex.dailyTarget}/nap)`
+        })
+      );
+      if (ex.sourceKind === "learning-path") {
+        titleLeft.appendChild(createEl("span", { className: "ep-source-tag", text: "Learning Path" }));
+      }
+      laneHead.appendChild(titleLeft);
+      const badgeSlot = createEl("span");
+      const badge = formatGpsBadge(ex);
+      ctx.ui.mountBadge(badgeSlot, { text: badge.text, color: badge.color }, { signal: dynSignal });
+      laneHead.appendChild(badgeSlot);
+      lane.appendChild(laneHead);
+      const track = createEl("div", { className: "ep-gps-track" });
+      const examPosPct = clampPct(ex.daysUntilExam / maxDaySpan * 100);
+      const bufferStartDays = Math.max(0, ex.daysUntilExam - ex.bufferDays);
+      const bufferStartPct = clampPct(bufferStartDays / maxDaySpan * 100);
+      const bufferWidthPct = Math.max(0, examPosPct - bufferStartPct);
+      if (bufferWidthPct > 0) {
+        const bufZone = createEl("div", {
+          className: "ep-gps-buffer-zone",
+          title: `Ism\xE9tl\xE9si puffer (${ex.bufferDays} nap)`
+        });
+        bufZone.style.left = `${bufferStartPct}%`;
+        bufZone.style.width = `${bufferWidthPct}%`;
+        track.appendChild(bufZone);
+      }
+      const progressFill = createEl("div", { className: "ep-gps-progress-fill" });
+      progressFill.style.width = `${clampPct(ex.completedPct / 100 * examPosPct)}%`;
+      progressFill.style.backgroundColor = ex.containerColor;
+      track.appendChild(progressFill);
+      const examMarker = createEl("div", {
+        className: "ep-gps-exam-marker",
+        title: `Vizsga: ${ex.examDate} (${formatDaysUntilExam(ex.daysUntilExam)})`
+      });
+      examMarker.style.left = `${examPosPct}%`;
+      track.appendChild(examMarker);
+      if (ex.etaDate) {
+        const etaDays = Math.max(0, diffCalendarDays(activeRoadmap.todayIso, ex.etaDate));
+        const etaPct = clampPct(etaDays / maxDaySpan * 100);
+        const etaPin = createEl("div", {
+          className: `ep-gps-eta-pin${ex.status === "behind" ? " ep-gps-eta-behind" : ""}`,
+          title: `V\xE1rhat\xF3 k\xE9sz\xFCl\xE9s (GPS ETA): ${ex.etaDate}`
+        });
+        etaPin.style.left = `${etaPct}%`;
+        track.appendChild(etaPin);
+      }
+      lane.appendChild(track);
+      const laneFoot = createEl("div", { className: "ep-gps-lane-foot ep-muted ep-small" });
+      laneFoot.append(
+        createEl("span", { text: `K\xE9sz\xFClts\xE9g: ${ex.completedPct}% \xB7 H\xE1tral\xE9v\u0151: ${ex.remainingWorkTEU.toFixed(1)} TEU` }),
+        createEl("span", {
+          text: `Vizsga: ${ex.examDate} (${formatDaysUntilExam(ex.daysUntilExam)})${ex.etaDate ? ` \xB7 ETA: ${ex.etaDate}` : ""}`
+        })
+      );
+      lane.appendChild(laneFoot);
+      lanesCard.appendChild(lane);
+    }
+    const selectedExam = activeExams.find((e) => e.containerId === selectedId) ?? activeExams[0];
+    const detailCard = createEl("div", { className: "ep-roadmap-detail-card" });
+    detailCard.appendChild(
+      createEl("h3", {
+        className: "ep-sub-title",
+        text: `${selectedExam.containerName} \u2014 f\xF3kusz \xE9s elakad\xE1sok`
+      })
+    );
+    if (selectedExam.bottlenecks.length > 0) {
+      const bnBox = createEl("div", { className: "ep-roadmap-subblock" });
+      bnBox.appendChild(
+        createEl("div", {
+          className: "ep-small ep-bottleneck-heading",
+          text: `Elakad\xE1si g\xF3cok (${selectedExam.bottlenecks.length})`
+        })
+      );
+      const bnList = createEl("div", { className: "ep-compact-list" });
+      for (const item of selectedExam.bottlenecks.slice(0, 6)) {
+        const row = createEl("div", { className: "ep-compact-row ep-bottleneck-row" });
+        const info = createEl("div", { className: "ep-compact-row-info" });
+        info.append(
+          createEl("span", { className: "ep-small", text: item.title }),
+          createEl("span", {
+            className: "ep-reason-pill",
+            text: `elakad\xE1s: ${Math.round(item.stuckness * 100)}%${item.openRetestCount > 0 ? ` \xB7 ${item.openRetestCount} retest` : ""}`
+          })
+        );
+        const btnSlot = createEl("span");
+        const isLaunching = callbacks.launchingKeys.has(item.targetKey);
+        ctx.ui.mountButton(
+          btnSlot,
+          {
+            label: isLaunching ? "Ind\xEDt\xE1s..." : "Gyakorl\xE1s",
+            icon: STATIC_TARGET_SVG,
+            variant: "default",
+            size: "xs",
+            disabled: isLaunching,
+            onClick: () => callbacks.onLaunchSmart(item.target, "practice", item.targetKey)
+          },
+          { signal: dynSignal }
+        );
+        row.append(info, btnSlot);
+        bnList.appendChild(row);
+      }
+      bnBox.appendChild(bnList);
+      detailCard.appendChild(bnBox);
+    }
+    const remBox = createEl("div", { className: "ep-roadmap-subblock" });
+    remBox.appendChild(
+      createEl("div", {
+        className: "ep-small ep-muted",
+        text: `H\xE1tral\xE9v\u0151 t\xE9m\xE1k (${selectedExam.remainingItems.length})`
+      })
+    );
+    if (selectedExam.remainingItems.length === 0) {
+      remBox.appendChild(createEl("div", { className: "ep-small ep-muted", text: "Minden t\xE9ma biztos \xE1llapotban van." }));
+    } else {
+      const remList = createEl("div", { className: "ep-compact-list" });
+      for (const item of selectedExam.remainingItems.slice(0, 12)) {
+        const row = createEl("div", { className: "ep-compact-row" });
+        row.style.borderLeftColor = selectedExam.containerColor;
+        const info = createEl("div", { className: "ep-compact-row-info" });
+        info.appendChild(createEl("span", { className: "ep-small", text: item.title }));
+        if (item.effortWeight !== 1) {
+          info.appendChild(createEl("span", { className: "ep-reason-pill", text: `${item.effortWeight}\xD7 s\xFAly` }));
+        }
+        if (item.examYieldBoost > 1.01) {
+          info.appendChild(
+            createEl("span", {
+              className: "ep-reason-pill",
+              text: `vizsgas\xFAly \xD7${item.examYieldBoost.toFixed(2)}`
+            })
+          );
+        }
+        const btnSlot = createEl("span");
+        const isLaunching = callbacks.launchingKeys.has(item.targetKey);
+        const kind = item.lifecycle === "unstarted" ? "teach" : "practice";
+        ctx.ui.mountButton(
+          btnSlot,
+          {
+            label: isLaunching ? "Ind\xEDt\xE1s..." : kind === "teach" ? "Tanul\xE1s" : "Gyakorl\xE1s",
+            icon: kind === "teach" ? STATIC_PLAY_SVG : STATIC_TARGET_SVG,
+            variant: "secondary",
+            size: "xs",
+            disabled: isLaunching,
+            onClick: () => callbacks.onLaunchSmart(item.target, kind, item.targetKey)
+          },
+          { signal: dynSignal }
+        );
+        row.append(info, btnSlot);
+        remList.appendChild(row);
+      }
+      remBox.appendChild(remList);
+    }
+    detailCard.appendChild(remBox);
+    dynamicHost.replaceChildren(lanesCard, detailCard);
+  }
+  function applyWhatIfMinutes(nextMinutes) {
+    currentWhatIfMinutes = nextMinutes;
+    slider.value = String(nextMinutes ?? sliderDefaultMins);
+    whatIfLabel.textContent = formatWhatIfLabelText(nextMinutes);
+    resetWhatIfSlot.hidden = nextMinutes === null;
+    const nextRoadmap = computeActiveRoadmap();
+    capacityReadout.textContent = formatCapacityText(nextRoadmap);
+    callbacks.onChangeWhatIfMinutes(nextMinutes);
+    renderDynamicContent(nextRoadmap);
+  }
+  slider.addEventListener(
+    "input",
+    () => {
+      const val = Number.parseInt(slider.value, 10);
+      if (Number.isFinite(val)) {
+        applyWhatIfMinutes(val);
+      }
+    },
+    { signal }
+  );
+  renderDynamicContent(initialActiveRoadmap);
+  return section;
+}
+
 // src/session-launcher.ts
 var OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
 var VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
@@ -966,26 +2483,6 @@ async function launchSmartSession(deps, input) {
   };
 }
 
-// src/syllabus-extractor.ts
-function formatDocumentExtractionError(error) {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  const lower = raw.toLowerCase();
-  if (lower.includes("ocr")) {
-    return "Ez a PDF szkennelt (k\xE9p-alap\xFA), OCR nem t\xE1mogatott. Illeszd be a tematika sz\xF6veg\xE9t k\xF6zvetlen\xFCl, vagy haszn\xE1lj sz\xF6veges PDF/Markdown/TXT f\xE1jlt.";
-  }
-  if (lower.includes("blank") || lower.includes("no extractable text") || lower.includes("contains no text") || lower.includes("empty")) {
-    return "A f\xE1jl \xFCres vagy nem tartalmaz kinyerhet\u0151 sz\xF6veget. Ellen\u0151rizd a dokumentumot, vagy illeszd be k\xE9zzel a t\xE9telsort.";
-  }
-  if (lower.includes("413") || lower.includes("too large") || lower.includes("limit") || lower.includes("25 mib")) {
-    return "A kiv\xE1lasztott f\xE1jl t\xFAl nagy (meghaladja a m\xE9retkorl\xE1tot). Darabold kisebb r\xE9szekre vagy m\xE1sold be a tematika sz\xF6veg\xE9t.";
-  }
-  if (lower.includes("409") || lower.includes("busy")) {
-    return "Egy m\xE1sik dokumentum-feldolgoz\xE1s m\xE9g folyamatban van. V\xE1rj n\xE9h\xE1ny m\xE1sodpercet \xE9s pr\xF3b\xE1ld \xFAjra.";
-  }
-  if (raw.trim()) return `Dokumentum-feldolgoz\xE1si hiba: ${raw.trim()}`;
-  return "Nem siker\xFClt feldolgozni a kiv\xE1lasztott f\xE1jlt.";
-}
-
 // src/today-view.ts
 var PRACTICE_BADGE_META = {
   due_today: { label: "Ma esed\xE9kes", color: "var(--lh-warning, #f59e0b)" },
@@ -1119,6 +2616,44 @@ function renderTodayView(ctx, snap, signal, callbacks) {
     section.appendChild(empty);
     return section;
   }
+  const trigger = snap.adaptiveRoadmap?.trigger;
+  if (trigger && !trigger.dismissed && callbacks.onOpenRoadmapStrategy) {
+    const bar = createEl("div", { className: "ep-strategy-trigger-bar" });
+    bar.appendChild(
+      createEl("span", {
+        className: "ep-small",
+        text: `\xDCtemterv jelz\xE9s: ${trigger.reasons.join(" \xB7 ")}`
+      })
+    );
+    const acts = createEl("div", { className: "ep-action-group" });
+    const openSlot = createEl("span");
+    const hideSlot = createEl("span");
+    acts.append(openSlot, hideSlot);
+    ctx.ui.mountButton(
+      openSlot,
+      {
+        label: "\xDCtemterv \u2192 AI Strat\xE9ga",
+        variant: "secondary",
+        size: "xs",
+        onClick: callbacks.onOpenRoadmapStrategy
+      },
+      { signal }
+    );
+    if (callbacks.onDismissStrategyTrigger) {
+      ctx.ui.mountButton(
+        hideSlot,
+        {
+          label: "Elrejt\xE9s",
+          variant: "ghost",
+          size: "xs",
+          onClick: () => callbacks.onDismissStrategyTrigger?.(trigger.triggerKey)
+        },
+        { signal }
+      );
+    }
+    bar.appendChild(acts);
+    section.appendChild(bar);
+  }
   const heroCard = createEl("div", { className: "ep-hero-card" });
   const heroHead = createEl("div", { className: "ep-hero-head" });
   heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorl\xE1sok" }));
@@ -1240,7 +2775,13 @@ function renderTodayView(ctx, snap, signal, callbacks) {
 function mountPlannerView(ctx, container, mountSignal) {
   let snapshot = null;
   let activeTab = "today";
+  let courseSubTab = "topics";
   let selected = null;
+  let roadmapSelectedId = null;
+  let whatIfMinutes = null;
+  let strategyPreview = null;
+  let generatingStrategy = false;
+  let applyingStrategy = false;
   let showHiddenPaths = false;
   let topicSearch = "";
   let topicStatusFilter = "all";
@@ -1253,6 +2794,62 @@ function mountPlannerView(ctx, container, mountSignal) {
   let infoTimer = null;
   const launchingKeys = /* @__PURE__ */ new Set();
   const busyProposalIds = /* @__PURE__ */ new Set();
+  async function handleGenerateStrategy() {
+    if (mountSignal.aborted || generatingStrategy) return;
+    generatingStrategy = true;
+    errorBanner = null;
+    render();
+    try {
+      const prev = await ctx.call("generate-strategy-plan", {
+        todayIso: localTodayIso()
+      });
+      if (!mountSignal.aborted) {
+        strategyPreview = prev;
+      }
+    } catch (error) {
+      if (!mountSignal.aborted) setError(error);
+    } finally {
+      generatingStrategy = false;
+      if (!mountSignal.aborted) render();
+    }
+  }
+  async function handleApplyStrategy(prev) {
+    if (mountSignal.aborted || applyingStrategy) return;
+    applyingStrategy = true;
+    errorBanner = null;
+    render();
+    try {
+      const next = await ctx.call("apply-strategy-plan", {
+        baseRevision: prev.baseRevision,
+        effortWeights: prev.effortWeights,
+        summaryHu: prev.summaryHu,
+        triageAdvice: prev.triageAdvice,
+        todayIso: localTodayIso()
+      });
+      if (!mountSignal.aborted) {
+        strategyPreview = null;
+        adoptSnapshot(next);
+        showInfo("AI Strat\xE9ga s\xFAlyoz\xE1s elfogadva.");
+      }
+    } catch (error) {
+      if (!mountSignal.aborted) setError(error);
+    } finally {
+      applyingStrategy = false;
+      if (!mountSignal.aborted) render();
+    }
+  }
+  async function handleResetOverlay() {
+    if (mountSignal.aborted) return;
+    const ok = await runMutation("reset-strategy-overlay", {});
+    if (ok) {
+      strategyPreview = null;
+      showInfo("AI s\xFAlyoz\xE1s vissza\xE1ll\xEDtva az alap\xE9rt\xE9kre.");
+    }
+  }
+  async function handleDismissTrigger(triggerKey) {
+    if (mountSignal.aborted) return;
+    await runMutation("dismiss-strategy-trigger", { triggerKey });
+  }
   async function handleLaunchSmart(target, sessionKind, targetKey) {
     if (mountSignal.aborted || launchingKeys.has(targetKey)) return;
     launchingKeys.add(targetKey);
@@ -1403,11 +3000,22 @@ function mountPlannerView(ctx, container, mountSignal) {
             attrs: { type: "number", min: "0", max: "365", step: "1" }
           });
           bufferInput.value = String(editing?.bufferDays ?? DEFAULT_BUFFER_DAYS);
+          const initialDailyTarget = editing?.dailyTarget ?? DEFAULT_DAILY_TARGET;
+          const autoTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
+          autoTargetCheck.checked = initialDailyTarget === 0;
           const targetInput = createEl("input", {
             className: "ep-input",
             attrs: { type: "number", min: "1", max: "100", step: "1" }
           });
-          targetInput.value = String(editing?.dailyTarget ?? DEFAULT_DAILY_TARGET);
+          targetInput.value = String(initialDailyTarget > 0 ? initialDailyTarget : 3);
+          targetInput.disabled = autoTargetCheck.checked;
+          autoTargetCheck.addEventListener(
+            "change",
+            () => {
+              targetInput.disabled = autoTargetCheck.checked;
+            },
+            { signal: dialogSignal }
+          );
           let selectedColor = editing?.color ?? COURSE_COLOR_PALETTE[0];
           const hexInput = createEl("input", {
             className: "ep-input ep-mono ep-hex-input",
@@ -1459,7 +3067,18 @@ function mountPlannerView(ctx, container, mountSignal) {
             createEl("label", { className: "ep-field" }, createEl("span", { text: "Ism\xE9tl\xE9si puffer (nap)" }), bufferInput)
           );
           twoCol.appendChild(
-            createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi t\xE9telc\xE9l (db/nap)" }), targetInput)
+            createEl(
+              "div",
+              { className: "ep-field" },
+              createEl("span", { text: "Napi t\xE9telc\xE9l" }),
+              createEl(
+                "label",
+                { className: "ep-check-row ep-small" },
+                autoTargetCheck,
+                createEl("span", { text: "Automatikus (0 \u2014 GPS)" })
+              ),
+              targetInput
+            )
           );
           form.appendChild(twoCol);
           form.appendChild(createEl("div", { className: "ep-field" }, createEl("span", { text: "Sz\xEDn" }), paletteRow));
@@ -1485,7 +3104,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                 if (saving) return;
                 inlineError.hidden = true;
                 const bufferDays = Number.parseInt(bufferInput.value, 10);
-                const dailyTarget = Number.parseInt(targetInput.value, 10);
+                const dailyTarget = autoTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10);
                 saving = true;
                 saveBtn.update({ disabled: true });
                 requestSeq += 1;
@@ -2402,11 +4021,22 @@ function mountPlannerView(ctx, container, mountSignal) {
             attrs: { type: "number", min: "0", max: "365", step: "1" }
           });
           bufferInput.value = String(sp.config.bufferDays ?? DEFAULT_BUFFER_DAYS);
+          const initialPathTarget = sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET;
+          const autoPathTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
+          autoPathTargetCheck.checked = initialPathTarget === 0;
           const targetInput = createEl("input", {
             className: "ep-input",
             attrs: { type: "number", min: "1", max: "100", step: "1" }
           });
-          targetInput.value = String(sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET);
+          targetInput.value = String(initialPathTarget > 0 ? initialPathTarget : 3);
+          targetInput.disabled = autoPathTargetCheck.checked;
+          autoPathTargetCheck.addEventListener(
+            "change",
+            () => {
+              targetInput.disabled = autoPathTargetCheck.checked;
+            },
+            { signal: dialogSignal }
+          );
           const hiddenCheckbox = createEl("input", { attrs: { type: "checkbox" } });
           hiddenCheckbox.checked = sp.config.hidden;
           const form = createEl("div", { className: "ep-form" });
@@ -2421,7 +4051,18 @@ function mountPlannerView(ctx, container, mountSignal) {
           const twoCol = createEl("div", { className: "ep-form-grid" });
           twoCol.append(
             createEl("label", { className: "ep-field" }, createEl("span", { text: "Ism\xE9tl\xE9si puffer (nap)" }), bufferInput),
-            createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi t\xE9telc\xE9l (db/nap)" }), targetInput)
+            createEl(
+              "div",
+              { className: "ep-field" },
+              createEl("span", { text: "Napi t\xE9telc\xE9l" }),
+              createEl(
+                "label",
+                { className: "ep-check-row ep-small" },
+                autoPathTargetCheck,
+                createEl("span", { text: "Automatikus (0 \u2014 GPS)" })
+              ),
+              targetInput
+            )
           );
           form.appendChild(twoCol);
           form.appendChild(
@@ -2475,7 +4116,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                     pathId: sp.id,
                     examDate: dateInput.value.trim() ? dateInput.value.trim() : null,
                     bufferDays: Number.parseInt(bufferInput.value, 10),
-                    dailyTarget: Number.parseInt(targetInput.value, 10),
+                    dailyTarget: autoPathTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10),
                     hidden: hiddenCheckbox.checked,
                     ...sp.config.color ? { color: sp.config.color } : {},
                     todayIso: localTodayIso()
@@ -2781,59 +4422,29 @@ function mountPlannerView(ctx, container, mountSignal) {
     }
     return card;
   }
-  function renderExamTimelineStrip(snap, signal) {
-    const entries = [];
-    for (const course of snap.state.courses) {
-      const m = snap.metricsByCourse[course.id];
-      if (!m) continue;
-      entries.push({
-        kind: "course",
-        id: course.id,
-        name: course.name,
-        color: course.color,
-        examDate: course.examDate,
-        daysUntilExam: m.daysUntilExam
+  function renderContainerSubTabs(topicCount, questionCount, signal) {
+    const bar = createEl("div", { className: "ep-subtabs", attrs: { role: "tablist" } });
+    const defs = [
+      { id: "topics", label: `T\xE9telek (${topicCount})` },
+      { id: "questions", label: `Vizsgak\xE9rd\xE9sek (${questionCount})` }
+    ];
+    for (const def of defs) {
+      const btn = createEl("button", {
+        className: `ep-subtab${courseSubTab === def.id ? " ep-subtab-active" : ""}`,
+        text: def.label,
+        attrs: { type: "button", role: "tab", "aria-selected": String(courseSubTab === def.id) }
       });
-    }
-    for (const sp of snap.smartDashboard.syncedPaths) {
-      if (sp.config.hidden || !sp.config.examDate || sp.daysUntilExam === null) continue;
-      entries.push({
-        kind: "path",
-        id: sp.id,
-        name: sp.title,
-        color: sp.config.color ?? COURSE_COLOR_PALETTE[0],
-        examDate: sp.config.examDate,
-        daysUntilExam: sp.daysUntilExam
-      });
-    }
-    if (entries.length === 0) return null;
-    entries.sort((a, b) => a.examDate.localeCompare(b.examDate));
-    const strip = createEl("div", { className: "ep-exam-strip" });
-    for (const entry of entries) {
-      const isSelected = selected?.kind === entry.kind && selected.id === entry.id;
-      const pill = createEl("button", {
-        className: `ep-exam-strip-item${isSelected ? " ep-exam-strip-active" : ""}`,
-        attrs: { type: "button" }
-      });
-      pill.style.borderLeftColor = entry.color;
-      pill.append(
-        createEl("span", { className: "ep-exam-strip-name", text: entry.name }),
-        createEl("span", {
-          className: "ep-muted ep-small ep-mono",
-          text: `${entry.examDate} \xB7 ${formatDaysUntilExam(entry.daysUntilExam)}`
-        })
-      );
-      pill.addEventListener(
+      btn.addEventListener(
         "click",
         () => {
-          selected = { kind: entry.kind, id: entry.id };
+          courseSubTab = def.id;
           render();
         },
         { signal }
       );
-      strip.appendChild(pill);
+      bar.appendChild(btn);
     }
-    return strip;
+    return bar;
   }
   function renderPathDetail(sp, snap, signal) {
     const detail = createEl("div", { className: "ep-course-detail" });
@@ -2869,6 +4480,23 @@ function mountPlannerView(ctx, container, mountSignal) {
     );
     detailHeader.appendChild(actionSlot);
     detail.appendChild(detailHeader);
+    const pathQCount = snap.questionBankSummary?.questionCountByContainer?.[sp.id] ?? 0;
+    detail.appendChild(renderContainerSubTabs(sp.totalNodes, pathQCount, signal));
+    if (courseSubTab === "questions") {
+      const pathTargets = sp.modules.flatMap(
+        (m) => m.nodes.map((n) => ({ targetKey: `lp:${sp.id}:${n.id}`, title: n.title }))
+      );
+      detail.appendChild(
+        renderQuestionBankPanel(ctx, sp.id, sp.title, pathTargets, signal, {
+          onSnapshotUpdated: (next, msg) => {
+            adoptSnapshot(next);
+            if (msg) showInfo(msg);
+          },
+          onError: setError
+        })
+      );
+      return detail;
+    }
     const color = sp.config.color ?? COURSE_COLOR_PALETTE[0];
     if (sp.modules.length === 0) {
       detail.appendChild(
@@ -2966,8 +4594,6 @@ function mountPlannerView(ctx, container, mountSignal) {
         }
       });
     }
-    const examStrip = renderExamTimelineStrip(snap, signal);
-    if (examStrip) wrapper.appendChild(examStrip);
     const layout = createEl("div", { className: "ep-courses-layout" });
     const sortedCourses = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
     const sidebar = createEl("div", { className: "ep-course-list" });
@@ -3259,6 +4885,27 @@ function mountPlannerView(ctx, container, mountSignal) {
     );
     detailHeader.appendChild(detailActions);
     detail.appendChild(detailHeader);
+    const allTopicsOfCourse = snap.state.topics.filter((t) => t.courseId === selectedCourse.id).sort((a, b) => a.order - b.order);
+    const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
+    detail.appendChild(renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal));
+    if (courseSubTab === "questions") {
+      const courseTargets = allTopicsOfCourse.map((t) => ({
+        targetKey: `topic:${t.id}`,
+        title: t.title
+      }));
+      detail.appendChild(
+        renderQuestionBankPanel(ctx, selectedCourse.id, selectedCourse.name, courseTargets, signal, {
+          onSnapshotUpdated: (next, msg) => {
+            adoptSnapshot(next);
+            if (msg) showInfo(msg);
+          },
+          onError: setError
+        })
+      );
+      layout.appendChild(detail);
+      wrapper.appendChild(layout);
+      return wrapper;
+    }
     const filterBar = createEl("div", { className: "ep-filter-bar" });
     const searchInput = createEl("input", {
       className: "ep-input",
@@ -3382,12 +5029,22 @@ function mountPlannerView(ctx, container, mountSignal) {
     header.appendChild(headerActions);
     root.appendChild(header);
     if (snapshot) {
-      root.appendChild(
+      const summaryWrap = createEl("div", { className: "ep-summary-wrap" });
+      summaryWrap.appendChild(
         createEl("div", {
           className: "ep-summary-line",
           text: snapshot.smartDashboard.summary.text
         })
       );
+      if (snapshot.smartDashboard.summary.gpsPulseText) {
+        summaryWrap.appendChild(
+          createEl("span", {
+            className: "ep-gps-pulse-pill",
+            text: snapshot.smartDashboard.summary.gpsPulseText
+          })
+        );
+      }
+      root.appendChild(summaryWrap);
     }
     if (snapshot?.recoveryWarning) {
       const warn = snapshot.recoveryWarning;
@@ -3526,6 +5183,7 @@ function mountPlannerView(ctx, container, mountSignal) {
     const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist" } });
     const tabDefs = [
       { id: "today", label: "Ma" },
+      { id: "roadmap", label: "\xDCtemterv" },
       { id: "courses", label: `Tant\xE1rgyak (${totalContainers})` }
     ];
     for (const tab of tabDefs) {
@@ -3556,8 +5214,57 @@ function mountPlannerView(ctx, container, mountSignal) {
           onOpenCoursesTab: () => {
             activeTab = "courses";
             render();
+          },
+          onOpenRoadmapStrategy: () => {
+            activeTab = "roadmap";
+            render();
+            void handleGenerateStrategy();
+          },
+          onDismissStrategyTrigger: (key) => {
+            void handleDismissTrigger(key);
           }
         })
+      );
+    } else if (activeTab === "roadmap") {
+      root.appendChild(
+        renderRoadmapView(
+          ctx,
+          snapshot,
+          {
+            selectedContainerId: roadmapSelectedId,
+            whatIfMinutes,
+            strategyPreview,
+            generatingStrategy,
+            applyingStrategy
+          },
+          signal,
+          {
+            launchingKeys,
+            onSelectContainer: (cid) => {
+              roadmapSelectedId = cid;
+            },
+            onChangeWhatIfMinutes: (mins) => {
+              whatIfMinutes = mins;
+            },
+            onGenerateStrategy: () => {
+              void handleGenerateStrategy();
+            },
+            onApplyStrategy: (prev) => {
+              void handleApplyStrategy(prev);
+            },
+            onDismissPreview: () => {
+              strategyPreview = null;
+              render();
+            },
+            onResetOverlay: () => {
+              void handleResetOverlay();
+            },
+            onLaunchSmart: (t, k, key) => {
+              void handleLaunchSmart(t, k, key);
+            },
+            onOpenNewCourse: () => openCourseDialog(null)
+          }
+        )
       );
     } else {
       root.appendChild(renderCoursesTab(snapshot, signal));

@@ -1,5 +1,7 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { buildPracticePrompt, buildStudyPrompt, localTodayIso, parseBulkTopicLines } from "./planner.ts";
+import { renderQuestionBankPanel } from "./question-bank-view.ts";
+import { renderRoadmapView } from "./roadmap-view.ts";
 import { launchSmartSession } from "./session-launcher.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
 import { PRACTICE_BADGE_META, PRACTICE_REASON_LABELS, renderTodayView } from "./today-view.ts";
@@ -17,6 +19,7 @@ import {
 	type ExtractSyllabusTopicsResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
 	type TopicProgressProposal,
@@ -39,7 +42,8 @@ import {
 	formatErrorMessage,
 } from "./ui-helpers.ts";
 
-type ActiveTab = "today" | "courses";
+type ActiveTab = "today" | "roadmap" | "courses";
+type CourseSubTab = "topics" | "questions";
 type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
 
 export function mountPlannerView(
@@ -49,7 +53,13 @@ export function mountPlannerView(
 ): () => void {
 	let snapshot: PlannerSnapshot | null = null;
 	let activeTab: ActiveTab = "today";
+	let courseSubTab: CourseSubTab = "topics";
 	let selected: SelectedContainer = null;
+	let roadmapSelectedId: string | null = null;
+	let whatIfMinutes: number | null = null;
+	let strategyPreview: StrategyPlanPreview | null = null;
+	let generatingStrategy = false;
+	let applyingStrategy = false;
 	let showHiddenPaths = false;
 	let topicSearch = "";
 	let topicStatusFilter: "all" | TopicStatus = "all";
@@ -63,6 +73,66 @@ export function mountPlannerView(
 	let infoTimer: ReturnType<typeof setTimeout> | null = null;
 	const launchingKeys = new Set<string>();
 	const busyProposalIds = new Set<string>();
+
+	async function handleGenerateStrategy(): Promise<void> {
+		if (mountSignal.aborted || generatingStrategy) return;
+		generatingStrategy = true;
+		errorBanner = null;
+		render();
+		try {
+			const prev = await ctx.call<StrategyPlanPreview>("generate-strategy-plan", {
+				todayIso: localTodayIso(),
+			});
+			if (!mountSignal.aborted) {
+				strategyPreview = prev;
+			}
+		} catch (error) {
+			if (!mountSignal.aborted) setError(error);
+		} finally {
+			generatingStrategy = false;
+			if (!mountSignal.aborted) render();
+		}
+	}
+
+	async function handleApplyStrategy(prev: StrategyPlanPreview): Promise<void> {
+		if (mountSignal.aborted || applyingStrategy) return;
+		applyingStrategy = true;
+		errorBanner = null;
+		render();
+		try {
+			const next = await ctx.call<PlannerSnapshot>("apply-strategy-plan", {
+				baseRevision: prev.baseRevision,
+				effortWeights: prev.effortWeights,
+				summaryHu: prev.summaryHu,
+				triageAdvice: prev.triageAdvice,
+				todayIso: localTodayIso(),
+			});
+			if (!mountSignal.aborted) {
+				strategyPreview = null;
+				adoptSnapshot(next);
+				showInfo("AI Stratéga súlyozás elfogadva.");
+			}
+		} catch (error) {
+			if (!mountSignal.aborted) setError(error);
+		} finally {
+			applyingStrategy = false;
+			if (!mountSignal.aborted) render();
+		}
+	}
+
+	async function handleResetOverlay(): Promise<void> {
+		if (mountSignal.aborted) return;
+		const ok = await runMutation("reset-strategy-overlay", {});
+		if (ok) {
+			strategyPreview = null;
+			showInfo("AI súlyozás visszaállítva az alapértékre.");
+		}
+	}
+
+	async function handleDismissTrigger(triggerKey: string): Promise<void> {
+		if (mountSignal.aborted) return;
+		await runMutation("dismiss-strategy-trigger", { triggerKey });
+	}
 
 	async function handleLaunchSmart(
 		target: PracticeTarget,
@@ -237,11 +307,23 @@ export function mountPlannerView(
 					});
 					bufferInput.value = String(editing?.bufferDays ?? DEFAULT_BUFFER_DAYS);
 
+					const initialDailyTarget = editing?.dailyTarget ?? DEFAULT_DAILY_TARGET;
+					const autoTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
+					autoTargetCheck.checked = initialDailyTarget === 0;
+
 					const targetInput = createEl("input", {
 						className: "ep-input",
 						attrs: { type: "number", min: "1", max: "100", step: "1" },
 					});
-					targetInput.value = String(editing?.dailyTarget ?? DEFAULT_DAILY_TARGET);
+					targetInput.value = String(initialDailyTarget > 0 ? initialDailyTarget : 3);
+					targetInput.disabled = autoTargetCheck.checked;
+					autoTargetCheck.addEventListener(
+						"change",
+						() => {
+							targetInput.disabled = autoTargetCheck.checked;
+						},
+						{ signal: dialogSignal },
+					);
 
 					let selectedColor = editing?.color ?? COURSE_COLOR_PALETTE[0]!;
 					const hexInput = createEl("input", {
@@ -297,7 +379,18 @@ export function mountPlannerView(
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Ismétlési puffer (nap)" }), bufferInput),
 					);
 					twoCol.appendChild(
-						createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi tételcél (db/nap)" }), targetInput),
+						createEl(
+							"div",
+							{ className: "ep-field" },
+							createEl("span", { text: "Napi tételcél" }),
+							createEl(
+								"label",
+								{ className: "ep-check-row ep-small" },
+								autoTargetCheck,
+								createEl("span", { text: "Automatikus (0 — GPS)" }),
+							),
+							targetInput,
+						),
 					);
 					form.appendChild(twoCol);
 					form.appendChild(createEl("div", { className: "ep-field" }, createEl("span", { text: "Szín" }), paletteRow));
@@ -326,7 +419,7 @@ export function mountPlannerView(
 								if (saving) return;
 								inlineError.hidden = true;
 								const bufferDays = Number.parseInt(bufferInput.value, 10);
-								const dailyTarget = Number.parseInt(targetInput.value, 10);
+								const dailyTarget = autoTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10);
 								saving = true;
 								saveBtn.update({ disabled: true });
 								requestSeq += 1;
@@ -1321,11 +1414,23 @@ export function mountPlannerView(
 					});
 					bufferInput.value = String(sp.config.bufferDays ?? DEFAULT_BUFFER_DAYS);
 
+					const initialPathTarget = sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET;
+					const autoPathTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
+					autoPathTargetCheck.checked = initialPathTarget === 0;
+
 					const targetInput = createEl("input", {
 						className: "ep-input",
 						attrs: { type: "number", min: "1", max: "100", step: "1" },
 					});
-					targetInput.value = String(sp.config.dailyTarget ?? DEFAULT_DAILY_TARGET);
+					targetInput.value = String(initialPathTarget > 0 ? initialPathTarget : 3);
+					targetInput.disabled = autoPathTargetCheck.checked;
+					autoPathTargetCheck.addEventListener(
+						"change",
+						() => {
+							targetInput.disabled = autoPathTargetCheck.checked;
+						},
+						{ signal: dialogSignal },
+					);
 
 					const hiddenCheckbox = createEl("input", { attrs: { type: "checkbox" } });
 					hiddenCheckbox.checked = sp.config.hidden;
@@ -1342,7 +1447,18 @@ export function mountPlannerView(
 					const twoCol = createEl("div", { className: "ep-form-grid" });
 					twoCol.append(
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Ismétlési puffer (nap)" }), bufferInput),
-						createEl("label", { className: "ep-field" }, createEl("span", { text: "Napi tételcél (db/nap)" }), targetInput),
+						createEl(
+							"div",
+							{ className: "ep-field" },
+							createEl("span", { text: "Napi tételcél" }),
+							createEl(
+								"label",
+								{ className: "ep-check-row ep-small" },
+								autoPathTargetCheck,
+								createEl("span", { text: "Automatikus (0 — GPS)" }),
+							),
+							targetInput,
+						),
 					);
 					form.appendChild(twoCol);
 					form.appendChild(
@@ -1399,7 +1515,7 @@ export function mountPlannerView(
 										pathId: sp.id,
 										examDate: dateInput.value.trim() ? dateInput.value.trim() : null,
 										bufferDays: Number.parseInt(bufferInput.value, 10),
-										dailyTarget: Number.parseInt(targetInput.value, 10),
+										dailyTarget: autoPathTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10),
 										hidden: hiddenCheckbox.checked,
 										...(sp.config.color ? { color: sp.config.color } : {}),
 										todayIso: localTodayIso(),
@@ -1744,69 +1860,33 @@ export function mountPlannerView(
 		return card;
 	}
 
-	function renderExamTimelineStrip(snap: PlannerSnapshot, signal: AbortSignal): HTMLElement | null {
-		const entries: Array<{
-			kind: "course" | "path";
-			id: string;
-			name: string;
-			color: string;
-			examDate: string;
-			daysUntilExam: number;
-		}> = [];
-
-		for (const course of snap.state.courses) {
-			const m = snap.metricsByCourse[course.id];
-			if (!m) continue;
-			entries.push({
-				kind: "course",
-				id: course.id,
-				name: course.name,
-				color: course.color,
-				examDate: course.examDate,
-				daysUntilExam: m.daysUntilExam,
+	function renderContainerSubTabs(
+		topicCount: number,
+		questionCount: number,
+		signal: AbortSignal,
+	): HTMLElement {
+		const bar = createEl("div", { className: "ep-subtabs", attrs: { role: "tablist" } });
+		const defs: Array<{ id: CourseSubTab; label: string }> = [
+			{ id: "topics", label: `Tételek (${topicCount})` },
+			{ id: "questions", label: `Vizsgakérdések (${questionCount})` },
+		];
+		for (const def of defs) {
+			const btn = createEl("button", {
+				className: `ep-subtab${courseSubTab === def.id ? " ep-subtab-active" : ""}`,
+				text: def.label,
+				attrs: { type: "button", role: "tab", "aria-selected": String(courseSubTab === def.id) },
 			});
-		}
-		for (const sp of snap.smartDashboard.syncedPaths) {
-			if (sp.config.hidden || !sp.config.examDate || sp.daysUntilExam === null) continue;
-			entries.push({
-				kind: "path",
-				id: sp.id,
-				name: sp.title,
-				color: sp.config.color ?? COURSE_COLOR_PALETTE[0]!,
-				examDate: sp.config.examDate,
-				daysUntilExam: sp.daysUntilExam,
-			});
-		}
-
-		if (entries.length === 0) return null;
-		entries.sort((a, b) => a.examDate.localeCompare(b.examDate));
-
-		const strip = createEl("div", { className: "ep-exam-strip" });
-		for (const entry of entries) {
-			const isSelected = selected?.kind === entry.kind && selected.id === entry.id;
-			const pill = createEl("button", {
-				className: `ep-exam-strip-item${isSelected ? " ep-exam-strip-active" : ""}`,
-				attrs: { type: "button" },
-			});
-			pill.style.borderLeftColor = entry.color;
-			pill.append(
-				createEl("span", { className: "ep-exam-strip-name", text: entry.name }),
-				createEl("span", {
-					className: "ep-muted ep-small ep-mono",
-					text: `${entry.examDate} · ${formatDaysUntilExam(entry.daysUntilExam)}`,
-				}),
-			);
-			pill.addEventListener(
+			btn.addEventListener(
 				"click",
 				() => {
-					selected = { kind: entry.kind, id: entry.id };
+					courseSubTab = def.id;
 					render();
 				},
 				{ signal },
 			);
-			strip.appendChild(pill);
+			bar.appendChild(btn);
 		}
-		return strip;
+		return bar;
 	}
 
 	function renderPathDetail(sp: SyncedLearningPath, snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
@@ -1845,6 +1925,25 @@ export function mountPlannerView(
 		);
 		detailHeader.appendChild(actionSlot);
 		detail.appendChild(detailHeader);
+
+		const pathQCount = snap.questionBankSummary?.questionCountByContainer?.[sp.id] ?? 0;
+		detail.appendChild(renderContainerSubTabs(sp.totalNodes, pathQCount, signal));
+
+		if (courseSubTab === "questions") {
+			const pathTargets = sp.modules.flatMap((m) =>
+				m.nodes.map((n) => ({ targetKey: `lp:${sp.id}:${n.id}`, title: n.title })),
+			);
+			detail.appendChild(
+				renderQuestionBankPanel(ctx, sp.id, sp.title, pathTargets, signal, {
+					onSnapshotUpdated: (next, msg) => {
+						adoptSnapshot(next);
+						if (msg) showInfo(msg);
+					},
+					onError: setError,
+				}),
+			);
+			return detail;
+		}
 
 		const color = sp.config.color ?? COURSE_COLOR_PALETTE[0]!;
 		if (sp.modules.length === 0) {
@@ -1959,10 +2058,7 @@ export function mountPlannerView(
 			});
 		}
 
-		// Kompakt vízszintes vizsga-idővonal sáv a Tantárgyak fül tetején (a 3. fül helyett!)
-		const examStrip = renderExamTimelineStrip(snap, signal);
-		if (examStrip) wrapper.appendChild(examStrip);
-
+		// Régi renderExamTimelineStrip nyugdíjazva v4.0-ban (az Ütemterv fül váltotta ki, 0 duplikáció)
 		const layout = createEl("div", { className: "ep-courses-layout" });
 		const sortedCourses = [...snap.state.courses].sort((a, b) => a.examDate.localeCompare(b.examDate));
 		const sidebar = createEl("div", { className: "ep-course-list" });
@@ -2296,6 +2392,31 @@ export function mountPlannerView(
 		detailHeader.appendChild(detailActions);
 		detail.appendChild(detailHeader);
 
+		const allTopicsOfCourse = snap.state.topics
+			.filter((t) => t.courseId === selectedCourse.id)
+			.sort((a, b) => a.order - b.order);
+		const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
+		detail.appendChild(renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal));
+
+		if (courseSubTab === "questions") {
+			const courseTargets = allTopicsOfCourse.map((t) => ({
+				targetKey: `topic:${t.id}`,
+				title: t.title,
+			}));
+			detail.appendChild(
+				renderQuestionBankPanel(ctx, selectedCourse.id, selectedCourse.name, courseTargets, signal, {
+					onSnapshotUpdated: (next, msg) => {
+						adoptSnapshot(next);
+						if (msg) showInfo(msg);
+					},
+					onError: setError,
+				}),
+			);
+			layout.appendChild(detail);
+			wrapper.appendChild(layout);
+			return wrapper;
+		}
+
 		// Szűrő sáv
 		const filterBar = createEl("div", { className: "ep-filter-bar" });
 		const searchInput = createEl("input", {
@@ -2441,14 +2562,24 @@ export function mountPlannerView(
 		header.appendChild(headerActions);
 		root.appendChild(header);
 
-		// Egyetlen nyugodt, 1-soros összegző mondat (a 4 zajos stat-kártya helyett!)
+		// Egyetlen nyugodt, 1-soros összegző mondat (v3 text 100% érintetlen) + diszkrét GPS-pulzus
 		if (snapshot) {
-			root.appendChild(
+			const summaryWrap = createEl("div", { className: "ep-summary-wrap" });
+			summaryWrap.appendChild(
 				createEl("div", {
 					className: "ep-summary-line",
 					text: snapshot.smartDashboard.summary.text,
 				}),
 			);
+			if (snapshot.smartDashboard.summary.gpsPulseText) {
+				summaryWrap.appendChild(
+					createEl("span", {
+						className: "ep-gps-pulse-pill",
+						text: snapshot.smartDashboard.summary.gpsPulseText,
+					}),
+				);
+			}
+			root.appendChild(summaryWrap);
 		}
 
 		// Recovery warning banner
@@ -2595,12 +2726,13 @@ export function mountPlannerView(
 			return;
 		}
 
-		// 2 letisztult fül: Ma (alapértelmezett) és Tantárgyak
+		// 3 kristálytiszta szerepű fül: Ma · Ütemterv · Tantárgyak (0 Kanban, 0 hőtérkép!)
 		const visiblePathsCount = snapshot.smartDashboard.syncedPaths.filter((p) => !p.config.hidden).length;
 		const totalContainers = snapshot.state.courses.length + visiblePathsCount;
 		const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist" } });
 		const tabDefs: Array<{ id: ActiveTab; label: string }> = [
 			{ id: "today", label: "Ma" },
+			{ id: "roadmap", label: "Ütemterv" },
 			{ id: "courses", label: `Tantárgyak (${totalContainers})` },
 		];
 		for (const tab of tabDefs) {
@@ -2634,7 +2766,56 @@ export function mountPlannerView(
 						activeTab = "courses";
 						render();
 					},
+					onOpenRoadmapStrategy: () => {
+						activeTab = "roadmap";
+						render();
+						void handleGenerateStrategy();
+					},
+					onDismissStrategyTrigger: (key) => {
+						void handleDismissTrigger(key);
+					},
 				}),
+			);
+		} else if (activeTab === "roadmap") {
+			root.appendChild(
+				renderRoadmapView(
+					ctx,
+					snapshot,
+					{
+						selectedContainerId: roadmapSelectedId,
+						whatIfMinutes,
+						strategyPreview,
+						generatingStrategy,
+						applyingStrategy,
+					},
+					signal,
+					{
+						launchingKeys,
+						onSelectContainer: (cid) => {
+							roadmapSelectedId = cid;
+						},
+						onChangeWhatIfMinutes: (mins) => {
+							whatIfMinutes = mins;
+						},
+						onGenerateStrategy: () => {
+							void handleGenerateStrategy();
+						},
+						onApplyStrategy: (prev) => {
+							void handleApplyStrategy(prev);
+						},
+						onDismissPreview: () => {
+							strategyPreview = null;
+							render();
+						},
+						onResetOverlay: () => {
+							void handleResetOverlay();
+						},
+						onLaunchSmart: (t, k, key) => {
+							void handleLaunchSmart(t, k, key);
+						},
+						onOpenNewCourse: () => openCourseDialog(null),
+					},
+				),
 			);
 		} else {
 			root.appendChild(renderCoursesTab(snapshot, signal));

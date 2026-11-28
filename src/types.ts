@@ -20,8 +20,16 @@ export const MAX_TOPIC_NOTES_LEN = 5000;
 export const MAX_BUFFER_DAYS = 365;
 export const MAX_DAILY_TARGET = 100;
 export const DEFAULT_BUFFER_DAYS = 3;
-export const DEFAULT_DAILY_TARGET = 3;
+export const DEFAULT_DAILY_TARGET = 0;
 export const BACKUP_FORMAT = "learnharness-exam-planner-backup" as const;
+export const MIN_EFFORT_WEIGHT = 0.5;
+export const MAX_EFFORT_WEIGHT = 3.0;
+export const MAX_ROADMAP_OVERLAY_WEIGHTS = 5000;
+export const MAX_ROADMAP_OVERLAY_TEXT_LEN = 2000;
+export const MAX_TRIGGER_KEY_LEN = 256;
+export const MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
+export const MAX_QUESTIONS_PER_CONTAINER = 1000;
+export const QUESTION_BANK_BACKUP_FORMAT = "learnharness-exam-planner-question-bank" as const;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
 export const MAX_PROPOSAL_NOTE_APPEND_LEN = 2000;
@@ -162,6 +170,14 @@ export interface Topic {
 	updatedAt: string;
 }
 
+export interface RoadmapOverlayState {
+	appliedAt: string;
+	summaryHu: string;
+	triageAdvice: string | null;
+	effortWeights: Record<string, number>;
+	dismissedTriggerKey?: string;
+}
+
 export interface ExamPlannerState {
 	version: 1;
 	revision: number;
@@ -172,6 +188,7 @@ export interface ExamPlannerState {
 	pathConfigs?: Record<string, PathOverlayConfig>;
 	externalSessionLinks?: Record<string, string[]>;
 	practiceSettings?: PracticeFsrsSettings;
+	roadmapOverlay?: RoadmapOverlayState;
 }
 
 export interface CourseMetrics {
@@ -289,6 +306,8 @@ export interface PlannerSnapshot {
 	availableNodes: AvailableNodeSummary[];
 	recoveryWarning: RecoveryWarning | null;
 	smartDashboard: SmartDashboardSnapshot;
+	adaptiveRoadmap: AdaptiveRoadmapSnapshot;
+	questionBankSummary: QuestionBankSummary;
 }
 
 export interface ExamPlannerBackupPayload {
@@ -548,6 +567,7 @@ export interface TodaySummaryLine {
 	secureCount: number;
 	totalTrackableCount: number;
 	text: string;
+	gpsPulseText?: string | null;
 }
 
 export interface UnboundMistakeSummary {
@@ -658,4 +678,169 @@ export interface LinkPathNodeSessionInput {
 	nodeId: string;
 	chatId: string;
 	todayIso?: string;
+}
+
+export interface UserPaceCalibration {
+	activeDaysLast14: number;
+	completedTopicsCount: number;
+	ewmaActiveDayMinutes: number;
+	effectiveActiveDayMinutes: number;
+	effectiveStudyFreq: number;
+	minutesPerTEU: number;
+	effectiveDailyCapacityTEU: number;
+	calibrationLevel: "estimated" | "calibrating" | "calibrated";
+	calibrationLabel: string;
+}
+
+export interface RoadmapTopicItem {
+	targetKey: string;
+	target: PracticeTarget;
+	title: string;
+	containerId: string;
+	lifecycle: "unstarted" | "unpracticed" | "practiced";
+	isSecure: boolean;
+	effortWeight: number;
+	remainingWorkTEU: number;
+	activeMinutes: number;
+	stuckness: number;
+	isBottleneck: boolean;
+	dueDay: string | null;
+	dueToday: boolean;
+	openRetestCount: number;
+	activeMistakeCount: number;
+	examYieldBoost: number;
+	lastTeachDay: string | null;
+}
+
+export type RoadmapExamStatus = "done" | "expired" | "on_track" | "tight" | "behind";
+
+export interface RoadmapExamProjection {
+	containerId: string;
+	containerName: string;
+	containerColor: string;
+	sourceKind: "manual" | "learning-path";
+	examDate: string;
+	daysUntilExam: number;
+	bufferDays: number;
+	dailyTarget: number;
+	mode: "auto" | "manual";
+	status: RoadmapExamStatus;
+	totalWorkTEU: number;
+	remainingWorkTEU: number;
+	completedPct: number;
+	examYieldMultiplier: number;
+	daysSinceLastTeachActivity: number;
+	todayAllocTEU: number;
+	todayNewSlots: number;
+	etaDate: string | null;
+	marginDays: number | null;
+	unmetWorkAtExam: number;
+	extraMinutesPerDayNeeded: number;
+	bottleneckCount: number;
+	bottlenecks: RoadmapTopicItem[];
+	remainingItems: RoadmapTopicItem[];
+}
+
+export interface StrategyTriggerInfo {
+	triggerKey: string;
+	reasons: string[];
+	dismissed: boolean;
+}
+
+export interface AdaptiveRoadmapSnapshot {
+	todayIso: string;
+	hasActiveExams: boolean;
+	horizonDays: number;
+	calibration: UserPaceCalibration;
+	totalDailyCapacityTEU: number;
+	reviewOverheadTodayTEU: number;
+	newCapacityTodayTEU: number;
+	exams: RoadmapExamProjection[];
+	dailyNewSlotAllocation: Record<string, number>;
+	trigger: StrategyTriggerInfo | null;
+	appliedOverlay: RoadmapOverlayState | null;
+	hydratingTelemetry: boolean;
+}
+
+export interface EffortWeightProposal {
+	targetKey: string;
+	title: string;
+	containerName: string;
+	currentWeight: number;
+	proposedWeight: number;
+	reason: string;
+}
+
+export interface ExamEtaDiffRow {
+	containerId: string;
+	containerName: string;
+	containerColor: string;
+	examDate: string;
+	beforeEtaDate: string | null;
+	afterEtaDate: string | null;
+	beforeMarginDays: number | null;
+	afterMarginDays: number | null;
+}
+
+export interface StrategyPlanPreview {
+	baseRevision: number;
+	modelUsed: string;
+	summaryHu: string;
+	triageAdvice: string | null;
+	effortWeights: Record<string, number>;
+	weightProposals: EffortWeightProposal[];
+	etaDiffs: ExamEtaDiffRow[];
+}
+
+export type QuestionDifficulty = "easy" | "medium" | "hard";
+
+export interface ExamQuestionItem {
+	id: string;
+	containerId: string;
+	targetKey: string | null;
+	text: string;
+	questionType: string;
+	difficulty: QuestionDifficulty;
+	sourceName: string | null;
+	createdAt: string;
+}
+
+export interface QuestionBankState {
+	version: 1;
+	revision: number;
+	questions: ExamQuestionItem[];
+	styleProfileByContainer: Record<string, string>;
+}
+
+export interface QuestionBankSummary {
+	questionCountByTargetKey: Record<string, number>;
+	questionCountByContainer: Record<string, number>;
+	styleProfileByContainer: Record<string, string>;
+}
+
+export interface ExtractedQuestionCandidate {
+	text: string;
+	targetKey: string | null;
+	questionType: string;
+	difficulty: QuestionDifficulty;
+}
+
+export interface ExtractExamQuestionsResult {
+	containerId: string;
+	sourceName: string | null;
+	modelUsed: string;
+	questions: ExtractedQuestionCandidate[];
+	styleProfile: string;
+	warnings: string[];
+}
+
+export interface GetQuestionBankResult {
+	containerId: string;
+	questions: ExamQuestionItem[];
+	styleProfile: string;
+}
+
+export interface ExportQuestionBankResult {
+	json: string;
+	count: number;
 }

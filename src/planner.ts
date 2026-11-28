@@ -77,6 +77,7 @@ export function calculateCourseMetrics(
 	course: Course,
 	courseTopics: readonly Topic[],
 	todayIso: string,
+	gpsHint?: { marginDays?: number | null },
 ): CourseMetrics {
 	const daysUntilExam = diffCalendarDays(todayIso, course.examDate);
 	const totalTopics = courseTopics.length;
@@ -139,7 +140,26 @@ export function calculateCourseMetrics(
 		inBufferWindow = studyRaw <= 0;
 		effectiveStudyDays = studyRaw > 0 ? studyRaw : daysUntilExam;
 		dailyQuota = Math.ceil(remainingTopics / effectiveStudyDays);
-		if (inBufferWindow || dailyQuota > course.dailyTarget * 1.5) {
+		if (course.dailyTarget === 0) {
+			if (gpsHint && typeof gpsHint.marginDays === "number" && Number.isFinite(gpsHint.marginDays)) {
+				if (inBufferWindow || gpsHint.marginDays < -course.bufferDays) {
+					paceStatus = "urgent";
+				} else if (gpsHint.marginDays < 2) {
+					paceStatus = "behind";
+				} else {
+					paceStatus = "on_track";
+				}
+			} else {
+				const refTarget = 2;
+				if (inBufferWindow || dailyQuota > refTarget * 1.5) {
+					paceStatus = "urgent";
+				} else if (dailyQuota > refTarget) {
+					paceStatus = "behind";
+				} else {
+					paceStatus = "on_track";
+				}
+			}
+		} else if (inBufferWindow || dailyQuota > course.dailyTarget * 1.5) {
 			paceStatus = "urgent";
 		} else if (dailyQuota > course.dailyTarget) {
 			paceStatus = "behind";
@@ -274,13 +294,6 @@ export function buildStudyPrompt(course: Course, topic: Topic, metrics: CourseMe
 	if (topic.notes.trim()) {
 		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
 	}
-	lines.push(
-		"",
-		"Kérlek, segíts ezt a vizsgatételt mélyen, összefüggéseiben megérteni:",
-		"1. Először röviden mérd fel, mit tudok belőle aktív visszahívással.",
-		"2. Magyarázd el az alapvető fogalmakat, összefüggéseket és mechanizmusokat lépésről lépésre.",
-		"3. Emeld ki a tipikus vizsgabuktatókat és kérdezz vissza rövid ellenőrző kérdésekkel.",
-	);
 	return lines.join("\n");
 }
 
@@ -294,13 +307,6 @@ export function buildPracticePrompt(course: Course, topic: Topic, metrics: Cours
 	if (topic.notes.trim()) {
 		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
 	}
-	lines.push(
-		"",
-		"Kérlek, állíts össze célzott vizsgaszerű gyakorlófeladatokat ehhez a tételhez:",
-		"1. Kezdj az aktuális magabiztossági szintemhez illeszkedő, aktív gondolkodást igénylő feladattal.",
-		"2. Fókuszálj a kulcsösszefüggésekre, alkalmazásokra és tipikus vizsgakérdésekre.",
-		"3. Adj részletes visszajelzést a megoldásomra, és fokozatosan nehezítsd a feladatokat.",
-	);
 	return lines.join("\n");
 }
 

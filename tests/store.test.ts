@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { ExamPlannerStore, renameWithRetrySync, validateBackupPayload } from "../src/store.ts";
+import {
+	ExamPlannerStore,
+	pruneRoadmapOverlay,
+	renameWithRetrySync,
+	validateBackupPayload,
+	validateDailyTarget,
+	validateStateRecords,
+} from "../src/store.ts";
 import { BACKUP_FORMAT, MAX_BACKUP_BYTES, type ExamPlannerState } from "../src/types.ts";
 
 const tempDirs: string[] = [];
@@ -285,5 +292,68 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 				),
 			/100|plafon|túl sok/i,
 		);
+	});
+
+	it("v4 & R2 #3: dailyTarget:0 (auto) elfogadva; roadmapOverlay effortWeights végesség [0.5..3.0], kulcs/szöveg-plafon és pruneRoadmapOverlay", () => {
+		assert.equal(validateDailyTarget(0), 0);
+		assert.equal(validateDailyTarget(5), 5);
+		assert.throws(() => validateDailyTarget(-1));
+		assert.throws(() => validateDailyTarget(101));
+
+		const baseValid: ExamPlannerState = {
+			version: 1,
+			revision: 2,
+			courses: [
+				{
+					id: "c1",
+					name: "Analízis",
+					color: "#3b82f6",
+					examDate: "2026-06-25",
+					bufferDays: 3,
+					dailyTarget: 0,
+					createdAt: "2026-06-01T00:00:00.000Z",
+					updatedAt: "2026-06-01T00:00:00.000Z",
+				},
+			],
+			topics: [],
+			roadmapOverlay: {
+				appliedAt: "2026-06-01T12:00:00.000Z",
+				summaryHu: "Súlyozás frissítve",
+				triageAdvice: null,
+				effortWeights: { "topic:t1": 2.0, "lp:p1:n1": 0.5 },
+			},
+		};
+		const parsed = validateStateRecords(baseValid);
+		assert.deepEqual(parsed.roadmapOverlay?.effortWeights, { "topic:t1": 2.0, "lp:p1:n1": 0.5 });
+
+		// Érvénytelen effortWeight (NaN / <0.5 / >3.0) elutasítva
+		assert.throws(() =>
+			validateStateRecords({
+				...baseValid,
+				roadmapOverlay: { ...baseValid.roadmapOverlay!, effortWeights: { "topic:t1": Number.NaN } },
+			}),
+		);
+		assert.throws(() =>
+			validateStateRecords({
+				...baseValid,
+				roadmapOverlay: { ...baseValid.roadmapOverlay!, effortWeights: { "topic:t1": 0.2 } },
+			}),
+		);
+		assert.throws(() =>
+			validateStateRecords({
+				...baseValid,
+				roadmapOverlay: { ...baseValid.roadmapOverlay!, effortWeights: { "topic:t1": 4.5 } },
+			}),
+		);
+		// Túl hosszú summaryHu elutasítva
+		assert.throws(() =>
+			validateStateRecords({
+				...baseValid,
+				roadmapOverlay: { ...baseValid.roadmapOverlay!, summaryHu: "X".repeat(2500) },
+			}),
+		);
+
+		const pruned = pruneRoadmapOverlay(baseValid.roadmapOverlay, new Set(["lp:p1:n1"]));
+		assert.deepEqual(pruned?.effortWeights, { "lp:p1:n1": 0.5 });
 	});
 });

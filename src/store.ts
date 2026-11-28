@@ -14,17 +14,22 @@ import {
 	MAX_COURSES,
 	MAX_DAILY_PRACTICE_CAP,
 	MAX_DAILY_TARGET,
+	MAX_EFFORT_WEIGHT,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_PROPOSAL_REASON_LEN,
+	MAX_ROADMAP_OVERLAY_TEXT_LEN,
+	MAX_ROADMAP_OVERLAY_WEIGHTS,
 	MAX_TARGET_RETENTION,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
+	MAX_TRIGGER_KEY_LEN,
 	MIN_DAILY_PRACTICE_CAP,
+	MIN_EFFORT_WEIGHT,
 	MIN_TARGET_RETENTION,
 	PROPOSAL_STATUSES,
 	TOPIC_STATUSES,
@@ -38,6 +43,7 @@ import {
 	type PracticeFsrsSettings,
 	type ProposalStatus,
 	type RecoveryWarning,
+	type RoadmapOverlayState,
 	type Topic,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -138,8 +144,8 @@ export function validateBufferDays(value: unknown): number {
 }
 
 export function validateDailyTarget(value: unknown): number {
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_DAILY_TARGET) {
-		throw new Error(`A napi tételcél 1 és ${MAX_DAILY_TARGET} közötti egész szám legyen.`);
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_DAILY_TARGET) {
+		throw new Error(`A napi tételcél 0 (automatikus) vagy 1 és ${MAX_DAILY_TARGET} közötti egész szám legyen.`);
 	}
 	return value;
 }
@@ -560,6 +566,90 @@ export function validateExternalSessionLinks(raw: unknown): Record<string, strin
 	return out;
 }
 
+export function validateRoadmapOverlay(raw: unknown): RoadmapOverlayState {
+	if (!isPlainObject(raw)) {
+		throw new Error("A roadmapOverlay mező objektum kell legyen.");
+	}
+	const appliedAt = validateIsoTimestamp(raw.appliedAt, "roadmapOverlay.appliedAt");
+	if (typeof raw.summaryHu !== "string" || raw.summaryHu.length > MAX_ROADMAP_OVERLAY_TEXT_LEN) {
+		throw new Error(
+			`A roadmapOverlay.summaryHu legfeljebb ${MAX_ROADMAP_OVERLAY_TEXT_LEN} karakteres szöveg lehet.`,
+		);
+	}
+	let triageAdvice: string | null;
+	if (raw.triageAdvice === null) {
+		triageAdvice = null;
+	} else if (typeof raw.triageAdvice === "string" && raw.triageAdvice.length <= MAX_ROADMAP_OVERLAY_TEXT_LEN) {
+		triageAdvice = raw.triageAdvice;
+	} else {
+		throw new Error(
+			`A roadmapOverlay.triageAdvice null vagy legfeljebb ${MAX_ROADMAP_OVERLAY_TEXT_LEN} karakteres szöveg lehet.`,
+		);
+	}
+	if (!isPlainObject(raw.effortWeights)) {
+		throw new Error("A roadmapOverlay.effortWeights mező objektum kell legyen.");
+	}
+	const entries = Object.entries(raw.effortWeights);
+	if (entries.length > MAX_ROADMAP_OVERLAY_WEIGHTS) {
+		throw new Error(
+			`Túl sok roadmapOverlay.effortWeights kulcs: legfeljebb ${MAX_ROADMAP_OVERLAY_WEIGHTS} engedélyezett.`,
+		);
+	}
+	const effortWeights: Record<string, number> = {};
+	for (const [key, value] of entries) {
+		const trimmedKey = key.trim();
+		if (!trimmedKey || trimmedKey.length > 256) {
+			throw new Error("Érvénytelen roadmapOverlay.effortWeights kulcs.");
+		}
+		if (
+			typeof value !== "number" ||
+			!Number.isFinite(value) ||
+			value < MIN_EFFORT_WEIGHT ||
+			value > MAX_EFFORT_WEIGHT
+		) {
+			throw new Error(
+				`A roadmapOverlay.effortWeights["${trimmedKey}"] értéke ${MIN_EFFORT_WEIGHT} és ${MAX_EFFORT_WEIGHT} közötti véges szám kell legyen.`,
+			);
+		}
+		effortWeights[trimmedKey] = Number(value.toFixed(2));
+	}
+
+	const result: RoadmapOverlayState = {
+		appliedAt,
+		summaryHu: raw.summaryHu,
+		triageAdvice,
+		effortWeights,
+	};
+	if (raw.dismissedTriggerKey !== undefined) {
+		if (
+			typeof raw.dismissedTriggerKey !== "string" ||
+			!raw.dismissedTriggerKey.trim() ||
+			raw.dismissedTriggerKey.length > MAX_TRIGGER_KEY_LEN
+		) {
+			throw new Error(`Érvénytelen roadmapOverlay.dismissedTriggerKey (max. ${MAX_TRIGGER_KEY_LEN} kar.).`);
+		}
+		result.dismissedTriggerKey = raw.dismissedTriggerKey.trim();
+	}
+	return result;
+}
+
+export function pruneRoadmapOverlay(
+	overlay: RoadmapOverlayState | undefined,
+	validTargetKeys: ReadonlySet<string>,
+): RoadmapOverlayState | undefined {
+	if (!overlay) return undefined;
+	const kept: Record<string, number> = {};
+	for (const [key, weight] of Object.entries(overlay.effortWeights)) {
+		if (validTargetKeys.has(key)) {
+			kept[key] = weight;
+		}
+	}
+	return {
+		...overlay,
+		effortWeights: kept,
+	};
+}
+
 /** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el az opcionális mezőket,
  *  és hiányuk esetén nem injektálja őket (v1 store.test.ts deepEqual 100% kompatibilis). */
 export function withStatePreserved(
@@ -573,6 +663,7 @@ export function withStatePreserved(
 		pathConfigs?: Record<string, PathOverlayConfig>;
 		externalSessionLinks?: Record<string, string[]>;
 		practiceSettings?: PracticeFsrsSettings;
+		roadmapOverlay?: RoadmapOverlayState | null;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -601,6 +692,15 @@ export function withStatePreserved(
 	const practiceSettings = patch.practiceSettings !== undefined ? patch.practiceSettings : prev.practiceSettings;
 	if (practiceSettings !== undefined) {
 		next.practiceSettings = practiceSettings;
+	}
+	const roadmapOverlay =
+		patch.roadmapOverlay === null
+			? undefined
+			: patch.roadmapOverlay !== undefined
+				? patch.roadmapOverlay
+				: prev.roadmapOverlay;
+	if (roadmapOverlay !== undefined) {
+		next.roadmapOverlay = roadmapOverlay;
 	}
 	return next;
 }
@@ -645,6 +745,9 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 	}
 	if (raw.practiceSettings !== undefined) {
 		result.practiceSettings = validatePracticeSettings(raw.practiceSettings);
+	}
+	if (raw.roadmapOverlay !== undefined) {
+		result.roadmapOverlay = validateRoadmapOverlay(raw.roadmapOverlay);
 	}
 	return result;
 }
@@ -702,7 +805,7 @@ export function createEmptyState(): ExamPlannerState {
 	};
 }
 
-function assertNotSymlinkDirectory(dirPath: string): void {
+export function assertNotSymlinkDirectory(dirPath: string): void {
 	const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
 	if (!stat) return;
 	if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -710,7 +813,7 @@ function assertNotSymlinkDirectory(dirPath: string): void {
 	}
 }
 
-function assertSafeChildFile(rootDir: string, filePath: string): void {
+export function assertSafeChildFile(rootDir: string, filePath: string): void {
 	const resolvedRoot = path.resolve(rootDir);
 	const resolvedFile = path.resolve(filePath);
 	const rel = path.relative(resolvedRoot, resolvedFile);
@@ -730,7 +833,7 @@ export interface StoreLoadResult {
 	recoveryWarning: RecoveryWarning | null;
 }
 
-function writeFileAtomicSync(dataDirectory: string, targetPath: string, serialized: string): void {
+export function writeFileAtomicSync(dataDirectory: string, targetPath: string, serialized: string): void {
 	assertSafeChildFile(dataDirectory, targetPath);
 	const tmpPath = path.join(dataDirectory, `.exam-planner.${randomUUID()}.tmp`);
 	assertSafeChildFile(dataDirectory, tmpPath);
