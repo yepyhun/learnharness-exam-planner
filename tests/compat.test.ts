@@ -31,6 +31,16 @@ function resolveHostPluginsContract(): string | null {
 	return null;
 }
 
+function extractFetchCalls(content: string): string[] {
+	const matches: string[] = [];
+	const re = /\bfetch\s*\(\s*([^,\)\n]+)/g;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(content)) !== null) {
+		matches.push(m[1]!.trim());
+	}
+	return matches;
+}
+
 afterEach(() => {
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
@@ -38,13 +48,14 @@ afterEach(() => {
 	}
 });
 
-describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
-	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t", async () => {
+describe("EARS-06: Host kompatibilitás, v2.0.0 manifest, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
+	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t (v2.0.0)", async () => {
 		const srcManifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
 		const distManifestPath = path.join(PROJECT_ROOT, "dist", "manifest.json");
 		assert.equal(fs.existsSync(distManifestPath), true, "dist/manifest.json hiányzik — futtasd előbb: npm run build");
 		const distManifest = JSON.parse(fs.readFileSync(distManifestPath, "utf8"));
 		assert.deepEqual(distManifest, srcManifest);
+		assert.equal(srcManifest.version, "2.0.0");
 
 		const contractPath = resolveHostPluginsContract();
 		if (contractPath) {
@@ -53,10 +64,11 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 				value: unknown,
 				folder: string,
 				appVersion: string,
-			) => { id: string; apiVersion: number; main?: string; backend?: string; styles?: string };
+			) => { id: string; version: string; apiVersion: number; main?: string; backend?: string; styles?: string };
 
 			const parsedSrc = parsePluginManifest(srcManifest, "exam-planner", "0.7.0");
 			assert.equal(parsedSrc.id, "exam-planner");
+			assert.equal(parsedSrc.version, "2.0.0");
 			assert.equal(parsedSrc.apiVersion, 1);
 			assert.equal(parsedSrc.main, "main.js");
 			assert.equal(parsedSrc.backend, "backend.cjs");
@@ -65,9 +77,9 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 			const parsedDist = parsePluginManifest(distManifest, "exam-planner", "0.7.0");
 			assert.deepEqual(parsedDist, parsedSrc);
 		} else {
-			// Standalone fallback ellenőrzés, ha nincs host repo csatolva
 			assert.equal(distManifest.apiVersion, 1);
 			assert.equal(distManifest.id, "exam-planner");
+			assert.equal(distManifest.version, "2.0.0");
 			assert.equal(distManifest.minAppVersion, "0.7.0");
 			assert.equal(distManifest.main, "main.js");
 			assert.equal(distManifest.backend, "backend.cjs");
@@ -75,30 +87,100 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 		}
 	});
 
-	it("statikus biztonsági szkenner: 0 tiltott DOM/eval/network sink src/, dist/main.js és dist/backend.cjs fájlokban, 0 runtime dep", () => {
+	it("statikus biztonsági & privacy szkenner: 0 tiltott sink, backendben 0 fetch, frontendben csak same-origin /api/chats, 0 runtime dep, 0 @earendil-works/typebox import", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		assert.deepEqual(pkg.dependencies ?? {}, {});
+		assert.equal(pkg.version, "2.0.0");
 
-		const forbiddenSecurityPattern =
-			/\b(innerHTML|outerHTML|insertAdjacentHTML)\b|\beval\s*\(|\bnew\s+Function\b|\bchild_process\b|\bfetch\s*\(|\b(?:node:)?(?:http|https|net)\b/;
+		const forbiddenUniversalPattern =
+			/\b(innerHTML|outerHTML|insertAdjacentHTML)\b|\beval\s*\(|\bnew\s+Function\b|\bchild_process\b|\b(?:node:)?(?:http|https|net)\b/;
+		const forbiddenFetchPattern = /\bfetch\s*\(/;
+		const forbiddenDirectDeps = /from\s+["'](?:@earendil-works\/|typebox)/;
 		const forbiddenHostImport = /learnharness-main|src\/core\/plugins|src\/store\//;
 
 		const srcDir = path.join(PROJECT_ROOT, "src");
 		const srcFiles = fs.readdirSync(srcDir).filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
 		for (const file of srcFiles) {
 			const content = fs.readFileSync(path.join(srcDir, file), "utf8");
-			assert.equal(forbiddenSecurityPattern.test(content), false, `Tiltott biztonsági minta: src/${file}`);
+			assert.equal(forbiddenUniversalPattern.test(content), false, `Tiltott biztonsági minta: src/${file}`);
 			assert.equal(forbiddenHostImport.test(content), false, `Privát host import: src/${file}`);
+			assert.equal(forbiddenDirectDeps.test(content), false, `Tiltott közvetlen dep import: src/${file}`);
+
+			if (file === "session-launcher.ts") {
+				const fetchArgs = extractFetchCalls(content);
+				assert.ok(fetchArgs.length >= 1, "src/session-launcher.ts kell tartalmazzon same-origin /api/chats fetch-et");
+				for (const arg of fetchArgs) {
+					assert.equal(
+						arg === '"/api/chats"' || arg === "'/api/chats'",
+						true,
+						`Csak same-origin "/api/chats" fetch engedélyezett src/session-launcher.ts-ben, kapott: ${arg}`,
+					);
+				}
+			} else {
+				assert.equal(forbiddenFetchPattern.test(content), false, `Tiltott fetch hívás: src/${file}`);
+			}
 		}
 
-		for (const distFile of ["main.js", "backend.cjs"]) {
-			const content = fs.readFileSync(path.join(PROJECT_ROOT, "dist", distFile), "utf8");
-			assert.equal(forbiddenSecurityPattern.test(content), false, `Tiltott biztonsági minta: dist/${distFile}`);
-			assert.equal(forbiddenHostImport.test(content), false, `Privát host import: dist/${distFile}`);
+		// dist/backend.cjs: 0 fetch + 0 tiltott sink
+		const distBackend = fs.readFileSync(path.join(PROJECT_ROOT, "dist", "backend.cjs"), "utf8");
+		assert.equal(forbiddenUniversalPattern.test(distBackend), false, "Tiltott biztonsági minta: dist/backend.cjs");
+		assert.equal(forbiddenFetchPattern.test(distBackend), false, "Tiltott fetch hívás: dist/backend.cjs");
+		assert.equal(forbiddenHostImport.test(distBackend), false, "Privát host import: dist/backend.cjs");
+
+		// dist/main.js: 0 tiltott sink, és minden fetch kizárólag same-origin "/api/chats"
+		const distMain = fs.readFileSync(path.join(PROJECT_ROOT, "dist", "main.js"), "utf8");
+		assert.equal(forbiddenUniversalPattern.test(distMain), false, "Tiltott biztonsági minta: dist/main.js");
+		assert.equal(forbiddenHostImport.test(distMain), false, "Privát host import: dist/main.js");
+		const mainFetchArgs = extractFetchCalls(distMain);
+		assert.ok(mainFetchArgs.length >= 1, "dist/main.js kell tartalmazzon same-origin /api/chats fetch-et");
+		for (const arg of mainFetchArgs) {
+			assert.equal(
+				arg === '"/api/chats"' || arg === "'/api/chats'",
+				true,
+				`Csak same-origin "/api/chats" fetch engedélyezett dist/main.js-ben, kapott: ${arg}`,
+			);
+		}
+
+		// Privacy / szakos példa tiltólista ellenőrzése a teljes plugin repóban (kódpontokkal összeállítva)
+		const forbiddenPrivacy = new RegExp(
+			[
+				String.fromCharCode(105, 109, 114, 101, 107),
+				`\\b${String.fromCharCode(116, 111, 109, 105)}\\b`,
+				String.fromCharCode(67, 58, 92, 92, 85, 115, 101, 114, 115, 92, 92),
+				String.fromCharCode(193, 79, 75),
+				String.fromCharCode(65, 110, 97, 116, 243, 109, 105, 97),
+				String.fromCharCode(201, 108, 101, 116, 116, 97, 110),
+				String.fromCharCode(98, 105, 102, 105, 122),
+				String.fromCharCode(115, 101, 106, 116),
+				String.fromCharCode(78, 101, 112, 116, 117, 110),
+			].join("|"),
+			"i",
+		);
+
+		const filesToScan: string[] = [
+			path.join(PROJECT_ROOT, "manifest.json"),
+			path.join(PROJECT_ROOT, "package.json"),
+			path.join(PROJECT_ROOT, "README.md"),
+		];
+		for (const dirName of ["src", "tests", "scripts", "dist"]) {
+			const fullDir = path.join(PROJECT_ROOT, dirName);
+			if (!fs.existsSync(fullDir)) continue;
+			for (const entry of fs.readdirSync(fullDir)) {
+				const fullPath = path.join(fullDir, entry);
+				if (fs.statSync(fullPath).isFile()) filesToScan.push(fullPath);
+			}
+		}
+		for (const filePath of filesToScan) {
+			const content = fs.readFileSync(filePath, "utf8");
+			assert.equal(
+				forbiddenPrivacy.test(content),
+				false,
+				`Tiltott személyes/szakos minta található itt: ${path.relative(PROJECT_ROOT, filePath)}`,
+			);
 		}
 	});
 
-	it("built dist/backend.cjs aktiválható és teljes RPC életciklust futtat valódi fájlrendszeren", async () => {
+	it("built dist/backend.cjs aktiválható és teljes RPC + ágens életciklust futtat valódi fájlrendszeren", async () => {
 		const distBackendPath = path.join(PROJECT_ROOT, "dist", "backend.cjs");
 		assert.equal(fs.existsSync(distBackendPath), true, "dist/backend.cjs hiányzik");
 
@@ -113,6 +195,8 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 		const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
 		const emitted: Array<{ topic: string; data: unknown }> = [];
 		const abortController = new AbortController();
+		let registeredInstructions = 0;
+		let registeredTools = 0;
 
 		const dispose = activateFn({
 			manifest: JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "dist", "manifest.json"), "utf8")),
@@ -137,6 +221,29 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 					clusters: [],
 				}),
 			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => {
+				registeredInstructions += 1;
+				return () => undefined;
+			},
+			registerTools: () => {
+				registeredTools += 1;
+				return () => undefined;
+			},
 			handle(name: string, fn: (input: unknown) => unknown | Promise<unknown>) {
 				handlers.set(name, fn);
 				return () => handlers.delete(name);
@@ -150,6 +257,9 @@ describe("EARS-6 & EARS-7: Host kompatibilitás, biztonsági szkenner, built dis
 		});
 
 		try {
+			assert.equal(registeredInstructions, 1);
+			assert.equal(registeredTools, 1);
+
 			const c = (await handlers.get("save-course")!({
 				name: "Közgazdaságtan",
 				color: "#a855f7",

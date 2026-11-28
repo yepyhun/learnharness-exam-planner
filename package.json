@@ -1,9 +1,9 @@
 {
 	"name": "learnharness-exam-planner",
-	"version": "1.0.0",
+	"version": "2.0.0",
 	"private": true,
 	"type": "module",
-	"description": "Tantárgy- és vizsgaidőpont-ütemterv LearnHarness közösségi plugin.",
+	"description": "AI-integrált tantárgy- és vizsgaidőpont-ütemterv LearnHarness közösségi plugin.",
 	"scripts": {
 		"build": "node scripts/build.mjs",
 		"typecheck": "tsc --noEmit",

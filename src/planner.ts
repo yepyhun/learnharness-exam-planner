@@ -1,4 +1,5 @@
 import {
+	MAX_SESSION_TITLE_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	type Course,
 	type CourseMetrics,
@@ -281,4 +282,32 @@ export function buildStudyPrompt(course: Course, topic: Topic, metrics: CourseMe
 		"3. Emeld ki a tipikus vizsgabuktatókat és kérdezz vissza rövid ellenőrző kérdésekkel.",
 	);
 	return lines.join("\n");
+}
+
+export function buildPracticePrompt(course: Course, topic: Topic, metrics: CourseMetrics | undefined): string {
+	const lines: string[] = [
+		`Vizsgagyakorlás — ${course.name}`,
+		`Tétel: ${topic.title}`,
+		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
+		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
+	];
+	if (topic.notes.trim()) {
+		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
+	}
+	lines.push(
+		"",
+		"Kérlek, állíts össze célzott vizsgaszerű gyakorlófeladatokat ehhez a tételhez:",
+		"1. Kezdj az aktuális magabiztossági szintemhez illeszkedő, aktív gondolkodást igénylő feladattal.",
+		"2. Fókuszálj a kulcsösszefüggésekre, alkalmazásokra és tipikus vizsgakérdésekre.",
+		"3. Adj részletes visszajelzést a megoldásomra, és fokozatosan nehezítsd a feladatokat.",
+	);
+	return lines.join("\n");
+}
+
+export function buildSessionTitle(courseName: string, topicTitle: string, maxLen = MAX_SESSION_TITLE_LEN): string {
+	const cleanCourse = courseName.trim().replace(/\s+/g, " ");
+	const cleanTopic = topicTitle.trim().replace(/\s+/g, " ");
+	const raw = cleanCourse && cleanTopic ? `${cleanCourse}: ${cleanTopic}` : cleanTopic || cleanCourse || "Vizsgafelkészülés";
+	if (raw.length <= maxLen) return raw;
+	return `${raw.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }

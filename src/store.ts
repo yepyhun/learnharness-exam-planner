@@ -5,21 +5,31 @@ import { isValidCalendarDate } from "./planner.ts";
 import {
 	BACKUP_FORMAT,
 	CONFIDENCE_LEVELS,
+	DEFAULT_AI_SETTINGS,
 	MAX_BACKUP_BYTES,
 	MAX_BUFFER_DAYS,
+	MAX_CLOSED_PROPOSALS,
 	MAX_COURSE_NAME_LEN,
 	MAX_COURSES,
 	MAX_DAILY_TARGET,
+	MAX_PENDING_PROPOSALS,
+	MAX_PROPOSAL_NOTE_APPEND_LEN,
+	MAX_PROPOSAL_REASON_LEN,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
+	PROPOSAL_STATUSES,
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type Course,
+	type ExamPlannerAiSettings,
 	type ExamPlannerBackupPayload,
+	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type ProposalStatus,
 	type RecoveryWarning,
 	type Topic,
+	type TopicProgressProposal,
 	type TopicStatus,
 } from "./types.ts";
 
@@ -281,6 +291,173 @@ export function validateCoursesAndTopics(
 	return { courses, topics };
 }
 
+export function resolveAiSettings(state: ExamPlannerState): ExamPlannerAiSettings {
+	const raw = state.aiSettings;
+	if (!raw) {
+		return { extractorModel: null, autoStatusOnLaunch: DEFAULT_AI_SETTINGS.autoStatusOnLaunch };
+	}
+	return {
+		extractorModel: raw.extractorModel ? { provider: raw.extractorModel.provider, id: raw.extractorModel.id } : null,
+		autoStatusOnLaunch: raw.autoStatusOnLaunch,
+	};
+}
+
+export function validateModelRef(raw: unknown): ExamPlannerModelRef {
+	if (!isPlainObject(raw)) {
+		throw new Error("A modell hivatkozás objektum kell legyen ({ provider, id }).");
+	}
+	if (typeof raw.provider !== "string" || !raw.provider.trim() || raw.provider.trim().length > 100) {
+		throw new Error("Érvénytelen modell provider azonosító.");
+	}
+	if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.trim().length > 200) {
+		throw new Error("Érvénytelen modell id azonosító.");
+	}
+	return {
+		provider: raw.provider.trim(),
+		id: raw.id.trim(),
+	};
+}
+
+export function validateAiSettings(raw: unknown): ExamPlannerAiSettings {
+	if (!isPlainObject(raw)) {
+		throw new Error("Az aiSettings mező objektum kell legyen.");
+	}
+	const extractorModel = raw.extractorModel === null ? null : validateModelRef(raw.extractorModel);
+	if (typeof raw.autoStatusOnLaunch !== "boolean") {
+		throw new Error("Az autoStatusOnLaunch mező logikai érték (boolean) kell legyen.");
+	}
+	return {
+		extractorModel,
+		autoStatusOnLaunch: raw.autoStatusOnLaunch,
+	};
+}
+
+export function validateProposalReason(reason: unknown): string {
+	if (typeof reason !== "string") throw new Error("A javaslat indoklása szöveg kell legyen.");
+	const trimmed = reason.trim();
+	if (trimmed.length < 1 || trimmed.length > MAX_PROPOSAL_REASON_LEN) {
+		throw new Error(`A javaslat indoklása 1 és ${MAX_PROPOSAL_REASON_LEN} karakter között legyen.`);
+	}
+	return trimmed;
+}
+
+export function validateProposalNoteAppend(noteAppend: unknown): string {
+	if (typeof noteAppend !== "string") throw new Error("A jegyzet-kiegészítés szöveg kell legyen.");
+	if (noteAppend.length > MAX_PROPOSAL_NOTE_APPEND_LEN) {
+		throw new Error(`A jegyzet-kiegészítés legfeljebb ${MAX_PROPOSAL_NOTE_APPEND_LEN} karakter lehet.`);
+	}
+	return noteAppend;
+}
+
+export function validateProposalStatus(status: unknown): ProposalStatus {
+	if (typeof status !== "string" || !(PROPOSAL_STATUSES as readonly string[]).includes(status)) {
+		throw new Error("Érvénytelen javaslat státusz.");
+	}
+	return status as ProposalStatus;
+}
+
+export function validateProposalRecord(raw: unknown): TopicProgressProposal {
+	if (!isPlainObject(raw)) throw new Error("A proposal rekord objektum kell legyen.");
+	const id = validateNonEmptyId(raw.id, "proposal");
+	const status = validateProposalStatus(raw.status);
+	const chatId = validateNonEmptyId(raw.chatId, "chatId");
+	const toolCallId = validateNonEmptyId(raw.toolCallId, "toolCallId");
+	const topicId = validateNonEmptyId(raw.topicId, "topicId");
+	const courseId = validateNonEmptyId(raw.courseId, "courseId");
+	const topicTitleSnapshot = validateTopicTitle(raw.topicTitleSnapshot);
+	const courseNameSnapshot = validateCourseName(raw.courseNameSnapshot);
+	const beforeStatus = validateTopicStatus(raw.beforeStatus);
+	const beforeConfidence = validateConfidence(raw.beforeConfidence);
+	const proposedStatus = validateTopicStatus(raw.proposedStatus);
+	const proposedConfidence = validateConfidence(raw.proposedConfidence);
+	const noteAppend = validateProposalNoteAppend(raw.noteAppend);
+	const reason = validateProposalReason(raw.reason);
+	if (typeof raw.linkCurrentSession !== "boolean") {
+		throw new Error("A linkCurrentSession mező boolean kell legyen.");
+	}
+	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
+	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
+
+	const record: TopicProgressProposal = {
+		id,
+		status,
+		chatId,
+		toolCallId,
+		topicId,
+		courseId,
+		topicTitleSnapshot,
+		courseNameSnapshot,
+		beforeStatus,
+		beforeConfidence,
+		proposedStatus,
+		proposedConfidence,
+		noteAppend,
+		reason,
+		linkCurrentSession: raw.linkCurrentSession,
+		createdAt,
+		updatedAt,
+	};
+	if (raw.appliedStatus !== undefined) {
+		record.appliedStatus = validateTopicStatus(raw.appliedStatus);
+	}
+	if (raw.appliedConfidence !== undefined) {
+		record.appliedConfidence = validateConfidence(raw.appliedConfidence);
+	}
+	return record;
+}
+
+/** Szigorú bounded GC: legrégebbi lezártak <= 100, majd legrégebbi pending <= 50. */
+export function pruneProposals(list: readonly TopicProgressProposal[]): TopicProgressProposal[] {
+	const indexed = list.map((item, idx) => ({ item, idx }));
+	const closed = indexed.filter((entry) => entry.item.status !== "pending");
+	const pending = indexed.filter((entry) => entry.item.status === "pending");
+
+	const keptClosed =
+		closed.length <= MAX_CLOSED_PROPOSALS
+			? closed
+			: [...closed]
+					.sort((a, b) => b.item.updatedAt.localeCompare(a.item.updatedAt) || b.idx - a.idx)
+					.slice(0, MAX_CLOSED_PROPOSALS);
+
+	const keptPending =
+		pending.length <= MAX_PENDING_PROPOSALS
+			? pending
+			: [...pending]
+					.sort((a, b) => b.item.createdAt.localeCompare(a.item.createdAt) || b.idx - a.idx)
+					.slice(0, MAX_PENDING_PROPOSALS);
+
+	return [...keptClosed, ...keptPending].sort((a, b) => a.idx - b.idx).map((entry) => entry.item);
+}
+
+/** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el aiSettings/proposals mezőket,
+ *  és hiányuk esetén nem injektálja őket (v1 store.test.ts deepEqual 100% kompatibilis). */
+export function withStatePreserved(
+	prev: ExamPlannerState,
+	patch: {
+		revision?: number;
+		courses?: Course[];
+		topics?: Topic[];
+		aiSettings?: ExamPlannerAiSettings;
+		proposals?: TopicProgressProposal[];
+	},
+): ExamPlannerState {
+	const next: ExamPlannerState = {
+		version: 1,
+		revision: patch.revision ?? prev.revision + 1,
+		courses: patch.courses ?? prev.courses,
+		topics: patch.topics ?? prev.topics,
+	};
+	const aiSettings = patch.aiSettings !== undefined ? patch.aiSettings : prev.aiSettings;
+	if (aiSettings !== undefined) {
+		next.aiSettings = aiSettings;
+	}
+	const proposals = patch.proposals !== undefined ? patch.proposals : prev.proposals;
+	if (proposals !== undefined) {
+		next.proposals = proposals;
+	}
+	return next;
+}
+
 export function validateStateRecords(raw: unknown): ExamPlannerState {
 	if (!isPlainObject(raw)) throw new Error("Az állapotfájl gyökere objektum kell legyen.");
 	if (raw.version !== 1) throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
@@ -288,12 +465,32 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 		throw new Error("Érvénytelen revision számláló.");
 	}
 	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics);
-	return {
+	const result: ExamPlannerState = {
 		version: 1,
 		revision: raw.revision,
 		courses,
 		topics,
 	};
+	if (raw.aiSettings !== undefined) {
+		result.aiSettings = validateAiSettings(raw.aiSettings);
+	}
+	if (raw.proposals !== undefined) {
+		if (!Array.isArray(raw.proposals)) {
+			throw new Error("A proposals mező tömb kell legyen.");
+		}
+		const seenProposalIds = new Set<string>();
+		const validatedProposals: TopicProgressProposal[] = [];
+		for (const item of raw.proposals) {
+			const proposal = validateProposalRecord(item);
+			if (seenProposalIds.has(proposal.id)) {
+				throw new Error(`Duplikált proposal azonosító: "${proposal.id}".`);
+			}
+			seenProposalIds.add(proposal.id);
+			validatedProposals.push(proposal);
+		}
+		result.proposals = validatedProposals;
+	}
+	return result;
 }
 
 export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload {

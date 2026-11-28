@@ -114,6 +114,23 @@ function createBackendHarness(options: {
 				throw new Error("unused");
 			},
 		},
+		inference: {
+			catalog: async () => ({
+				models: [],
+				defaults: null,
+				rolePins: {},
+				slots: { strong: null, cheap: null, vision: null },
+				providers: [],
+			}),
+			stream: async function* () {
+				throw new Error("unused");
+			},
+			complete: async () => {
+				throw new Error("unused");
+			},
+		},
+		registerInstructions: () => () => undefined,
+		registerTools: () => () => undefined,
 		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>) {
 			if (handlers.has(name)) throw new Error(`Duplicate handler ${name}`);
 			handlers.set(name, handler);

@@ -1,0 +1,484 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import type {
+	ChatListItem,
+	GraphNode,
+	GraphSnapshot,
+	PluginBackendContext,
+	PluginInstructions,
+	PluginManifest,
+	PluginTools,
+} from "learnharness-plugin-api";
+import { activate } from "../src/backend.ts";
+import { pruneProposals } from "../src/store.ts";
+import {
+	BACKUP_FORMAT,
+	MAX_CLOSED_PROPOSALS,
+	MAX_PENDING_PROPOSALS,
+	type ApplyProgressProposalResult,
+	type DismissProgressProposalResult,
+	type GetProgressProposalResult,
+	type PlannerSnapshot,
+	type TopicProgressProposal,
+} from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "exam-planner-agent-tools-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+async function loadHostValidatePluginSchema(): Promise<((schema: unknown) => unknown) | null> {
+	const envRoot = process.env.LEARNHARNESS_REPO_ROOT?.trim();
+	const candidate = envRoot ? path.join(envRoot, "src", "core", "plugin-validation.ts") : null;
+	if (candidate && fs.existsSync(candidate)) {
+		const mod = await import(pathToFileURL(candidate).href);
+		return mod.validatePluginSchema as (schema: unknown) => unknown;
+	}
+	return null;
+}
+
+function createAgentHarness(dataDirectory: string) {
+	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const emitted: Array<{ topic: string; data: unknown }> = [];
+	const instructions: PluginInstructions[] = [];
+	const toolFactories: PluginTools[] = [];
+	const abortController = new AbortController();
+
+	const prop1: GraphNode = {
+		id: "n_prop_spectral",
+		name: "Spektráltétel",
+		statement: "Valós szimmetrikus mátrix ortogonálisan diagonalizálható.",
+		aliases: [],
+		createdAt: "2026-05-01T00:00:00.000Z",
+		provenance: [{ chatId: "chat-linked", messageId: "m-1" }],
+	};
+	const syntheticArg: GraphNode = {
+		id: "arg_impl_77",
+		name: "Synthetic arg",
+		statement: "NEVER EXPOSE",
+		aliases: [],
+		createdAt: "2026-05-01T00:00:00.000Z",
+		provenance: [{ chatId: "chat-linked", messageId: "m-2" }],
+	};
+
+	const graph: GraphSnapshot = {
+		nodes: [prop1, syntheticArg],
+		propositions: [prop1],
+		edges: [],
+		logicalEdges: [],
+		impLinks: [],
+		chains: [],
+		sessions: { "chat-linked": "Lineáris algebra tanulás" },
+		fileSources: {},
+		nodeSessions: { n_prop_spectral: ["chat-linked"], arg_impl_77: ["chat-linked"] },
+		clusters: [],
+	};
+
+	const sessions: ChatListItem[] = [
+		{
+			id: "chat-linked",
+			title: "Lineáris algebra tanulás",
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-05-05T12:00:00.000Z",
+			kind: "teach",
+			messageCount: 18,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		},
+	];
+
+	const manifest: PluginManifest = {
+		apiVersion: 1,
+		id: "exam-planner",
+		name: "Vizsgatervező",
+		version: "2.0.0",
+		minAppVersion: "0.7.0",
+		main: "main.js",
+		backend: "backend.cjs",
+		styles: "styles.css",
+	};
+
+	const ctx = {
+		manifest,
+		directory: dataDirectory,
+		dataDirectory,
+		signal: abortController.signal,
+		cleanup: () => undefined,
+		learning: {
+			directory: dataDirectory,
+			listSessions: () => sessions,
+			getSession: () => null,
+			graph: () => graph,
+			readGraphFile: () => {
+				throw new Error("unused");
+			},
+		},
+		inference: {
+			catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+			stream: async function* () {
+				throw new Error("unused");
+			},
+			complete: async () => {
+				throw new Error("unused");
+			},
+		},
+		registerInstructions(contrib: PluginInstructions) {
+			instructions.push(contrib);
+			return () => {
+				const idx = instructions.indexOf(contrib);
+				if (idx >= 0) instructions.splice(idx, 1);
+			};
+		},
+		registerTools(contrib: PluginTools) {
+			toolFactories.push(contrib);
+			return () => {
+				const idx = toolFactories.indexOf(contrib);
+				if (idx >= 0) toolFactories.splice(idx, 1);
+			};
+		},
+		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>) {
+			handlers.set(name, handler);
+			return () => handlers.delete(name);
+		},
+		events: {
+			on: () => () => undefined,
+			emit(topic: string, data?: unknown) {
+				emitted.push({ topic, data });
+			},
+		},
+	} as unknown as PluginBackendContext;
+
+	return {
+		ctx,
+		instructions,
+		toolFactories,
+		emitted,
+		async call<T = PlannerSnapshot>(name: string, input?: unknown): Promise<T> {
+			const h = handlers.get(name);
+			if (!h) throw new Error(`Missing handler: ${name}`);
+			return (await h(input)) as T;
+		},
+	};
+}
+
+describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice toolok, proposal életciklus, idempotencia & GC", () => {
+	it("EARS-01: üres tervező 0 toolt ad; nem üresnél prober csak get_context-et kap, teacher/practice mindkettőt; host validatePluginSchema PASS; 0 csonkolás", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			assert.equal(h.instructions.length, 1);
+			assert.deepEqual(h.instructions[0]!.agents, ["prober", "teacher", "practice"]);
+			assert.equal(h.toolFactories.length, 1);
+			assert.deepEqual(h.toolFactories[0]!.agents, ["prober", "teacher", "practice"]);
+
+			// Üres tervező -> 0 tool minden ágensnél
+			for (const agent of ["prober", "teacher", "practice"] as const) {
+				const emptyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent });
+				assert.deepEqual(emptyTools, []);
+			}
+
+			// Tantárgy + hosszú jegyzetű, linkelt tétel létrehozása
+			const c = await h.call("save-course", {
+				name: "Lineáris algebra",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const fullNotes = `Kezdő megjegyzés — ${"X".repeat(2500)} — Záró kulcsszó_END_MARKER`;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Sajátértékek és spektráltétel",
+				status: "in_progress",
+				confidence: 3,
+				notes: fullNotes,
+				linkedSessionIds: ["chat-linked"],
+				linkedNodeIds: ["n_prop_spectral"],
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			// Prober: kizárólag exam_planner_get_context (0 propose_progress!)
+			const proberTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "prober" });
+			assert.deepEqual(
+				proberTools.map((tool) => tool.name),
+				["exam_planner_get_context"],
+			);
+			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
+
+			// Teacher & Practice: mindkét tool elérhető
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			assert.deepEqual(
+				teacherTools.map((tool) => tool.name),
+				["exam_planner_get_context", "exam_planner_propose_progress"],
+			);
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice" });
+			assert.deepEqual(
+				practiceTools.map((tool) => tool.name),
+				["exam_planner_get_context", "exam_planner_propose_progress"],
+			);
+			assert.doesNotMatch(practiceTools[0]!.description, /Aktív kötés:/);
+
+			// Valódi host validatePluginSchema ellenőrzés minden tool sémára
+			const validatePluginSchema = await loadHostValidatePluginSchema();
+			if (validatePluginSchema) {
+				for (const tool of teacherTools) {
+					assert.doesNotThrow(() => validatePluginSchema(tool.parameters), `Schema invalid: ${tool.name}`);
+				}
+			}
+
+			// Pull: teljes, csonkolatlan jegyzet + graph.propositions (0 arg_...)
+			const ctxRes = await proberTools[0]!.execute("tc-1", { scope: "auto" }, new AbortController().signal);
+			const textBlock = ctxRes.content.find((part: { type: string }) => part.type === "text") as { text: string };
+			assert.ok(textBlock.text.includes("Záró kulcsszó_END_MARKER"), "A jegyzet nem lehet csonkolva!");
+			assert.ok(textBlock.text.includes("Spektráltétel"));
+			assert.equal(textBlock.text.includes("arg_impl_77"), false, "Szintetikus arg_ csomópont nem jelenhet meg!");
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("EARS-02: propose_progress nem módosít tételt; apply idempotens; >5000 noteAppend pending marad; dismissed elutasítva; GC és state-megőrzés", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			// AI settings mentése
+			await h.call("save-ai-settings", {
+				extractorModel: { provider: "openai", id: "gpt-5.4" },
+				autoStatusOnLaunch: false,
+				todayIso: "2026-06-01",
+			});
+
+			const c = await h.call("save-course", {
+				name: "Algoritmusok",
+				color: "#22c55e",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const baseNotes = "B".repeat(4900);
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Dinamikus programozás",
+				status: "in_progress",
+				confidence: 2,
+				notes: baseNotes,
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			// v1 save-course / save-topic megőrzi aiSettings-t
+			assert.deepEqual(t.aiSettings, {
+				extractorModel: { provider: "openai", id: "gpt-5.4" },
+				autoStatusOnLaunch: false,
+			});
+
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const proposeTool = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
+
+			const proposeRes = await proposeTool.execute(
+				"tc-prop-1",
+				{
+					topicId,
+					proposedStatus: "understood",
+					proposedConfidence: 4,
+					reason: "Önállóan levezette a rekurziót és az optimalitási elvet.",
+					noteAppend: "Kiegészítés: memoizálás.",
+					linkCurrentSession: true,
+				},
+				new AbortController().signal,
+			);
+			const proposalId = (proposeRes.details as { proposalId: string }).proposalId;
+			assert.ok(proposalId.startsWith("prop_"));
+
+			// Eredeti tétel érintetlen jóváhagyás előtt!
+			const beforeApply = await h.call("get-state", { todayIso: "2026-06-01" });
+			assert.equal(beforeApply.state.topics[0]!.status, "in_progress");
+			assert.equal(beforeApply.state.topics[0]!.confidence, 2);
+			assert.equal(beforeApply.pendingProposals.length, 1);
+
+			// >5000 kar. jegyzet-túlcsordulás -> hiba, 0 írás, proposal marad pending!
+			await assert.rejects(
+				() =>
+					h.call<ApplyProgressProposalResult>("apply-progress-proposal", {
+						proposalId,
+						noteAppend: "Z".repeat(200),
+						todayIso: "2026-06-01",
+					}),
+				/5000|jegyzet/i,
+			);
+			const stillPending = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId });
+			assert.equal(stillPending.proposal?.status, "pending");
+
+			// Sikeres jóváhagyás inline szerkesztett értékkel
+			const applied = await h.call<ApplyProgressProposalResult>("apply-progress-proposal", {
+				proposalId,
+				status: "understood",
+				confidence: 5,
+				noteAppend: "Kulcs: részproblémák átfedése.",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(applied.idempotentNoOp, false);
+			assert.equal(applied.proposal.status, "applied");
+			assert.equal(applied.proposal.appliedConfidence, 5);
+			assert.equal(applied.snapshot.state.topics[0]!.status, "understood");
+			assert.equal(applied.snapshot.state.topics[0]!.confidence, 5);
+			assert.ok(applied.snapshot.state.topics[0]!.notes.includes("Kulcs: részproblémák átfedése."));
+			assert.ok(applied.snapshot.state.topics[0]!.linkedSessionIds.includes("chat-linked"));
+
+			const revAfterFirstApply = applied.snapshot.state.revision;
+			const notesAfterFirstApply = applied.snapshot.state.topics[0]!.notes;
+
+			// 2. apply ugyanarra a proposalra -> idempotens no-op, 0 dupla noteAppend, 0 új revision!
+			const secondApply = await h.call<ApplyProgressProposalResult>("apply-progress-proposal", {
+				proposalId,
+				noteAppend: "Kulcs: részproblémák átfedése.",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(secondApply.idempotentNoOp, true);
+			assert.equal(secondApply.snapshot.state.revision, revAfterFirstApply);
+			assert.equal(secondApply.snapshot.state.topics[0]!.notes, notesAfterFirstApply);
+
+			// Elvetett proposal nem alkalmazható
+			const p2Res = await proposeTool.execute(
+				"tc-prop-2",
+				{
+					topicId,
+					proposedStatus: "needs_review",
+					proposedConfidence: 2,
+					reason: "Ismétlés javasolt.",
+				},
+				new AbortController().signal,
+			);
+			const p2Id = (p2Res.details as { proposalId: string }).proposalId;
+			const dismissed = await h.call<DismissProgressProposalResult>("dismiss-progress-proposal", {
+				proposalId: p2Id,
+				todayIso: "2026-06-01",
+			});
+			assert.equal(dismissed.proposal.status, "dismissed");
+			await assert.rejects(
+				() => h.call("apply-progress-proposal", { proposalId: p2Id, todayIso: "2026-06-01" }),
+				/elvetett|dismissed/i,
+			);
+
+			// Szigorú bounded GC: >50 pending -> max 50 pending marad; >100 closed -> max 100 closed marad
+			for (let i = 0; i < MAX_PENDING_PROPOSALS + 8; i += 1) {
+				await proposeTool.execute(
+					`tc-gc-p-${i}`,
+					{
+						topicId,
+						proposedStatus: "in_progress",
+						proposedConfidence: 3,
+						reason: `GC pending teszt #${i}`,
+					},
+					new AbortController().signal,
+				);
+			}
+			const afterPendingGc = await h.call("get-state", { todayIso: "2026-06-01" });
+			assert.equal(afterPendingGc.pendingProposals.length, MAX_PENDING_PROPOSALS);
+			// A legfrissebb megmaradt
+			assert.ok(afterPendingGc.pendingProposals.some((p) => p.reason === `GC pending teszt #${MAX_PENDING_PROPOSALS + 7}`));
+
+			// import-backup (replace) megőrzi aiSettings-t és kiszűri az árva proposalokat!
+			const replacementCourse = {
+				id: "c-replacement",
+				name: "Fizika II.",
+				color: "#f59e0b",
+				examDate: "2026-07-01",
+				bufferDays: 3,
+				dailyTarget: 3,
+				createdAt: "2026-05-01T00:00:00.000Z",
+				updatedAt: "2026-05-01T00:00:00.000Z",
+			};
+			const replaced = await h.call("import-backup", {
+				mode: "replace",
+				rawJson: JSON.stringify({
+					format: BACKUP_FORMAT,
+					version: 1,
+					exportedAt: "2026-05-15T00:00:00.000Z",
+					courses: [replacementCourse],
+					topics: [],
+				}),
+				todayIso: "2026-06-01",
+			});
+			assert.deepEqual(replaced.aiSettings, {
+				extractorModel: { provider: "openai", id: "gpt-5.4" },
+				autoStatusOnLaunch: false,
+			});
+			assert.equal(replaced.pendingProposals.length, 0);
+			assert.equal((replaced.state.proposals ?? []).length, 0);
+
+			// Lezárt proposalok (applied/dismissed) > 100 szigorú GC ellenőrzése
+			const syntheticList: TopicProgressProposal[] = [
+				...Array.from({ length: MAX_CLOSED_PROPOSALS + 7 }, (_, i) => ({
+					id: `prop_closed_${i}`,
+					status: (i % 2 === 0 ? "applied" : "dismissed") as "applied" | "dismissed",
+					chatId: "chat-linked",
+					toolCallId: `tc_c_${i}`,
+					topicId: "t-1",
+					courseId: "c-1",
+					topicTitleSnapshot: "Tétel",
+					courseNameSnapshot: "Tantárgy",
+					beforeStatus: "in_progress" as const,
+					beforeConfidence: 2 as const,
+					proposedStatus: "understood" as const,
+					proposedConfidence: 4 as const,
+					noteAppend: "",
+					reason: `Closed #${i}`,
+					linkCurrentSession: true,
+					createdAt: `2026-05-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+					updatedAt: `2026-05-01T01:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+				})),
+				...Array.from({ length: MAX_PENDING_PROPOSALS + 5 }, (_, i) => ({
+					id: `prop_pend_${i}`,
+					status: "pending" as const,
+					chatId: "chat-linked",
+					toolCallId: `tc_p_${i}`,
+					topicId: "t-1",
+					courseId: "c-1",
+					topicTitleSnapshot: "Tétel",
+					courseNameSnapshot: "Tantárgy",
+					beforeStatus: "in_progress" as const,
+					beforeConfidence: 2 as const,
+					proposedStatus: "understood" as const,
+					proposedConfidence: 4 as const,
+					noteAppend: "",
+					reason: `Pending #${i}`,
+					linkCurrentSession: true,
+					createdAt: `2026-05-02T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+					updatedAt: `2026-05-02T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+				})),
+			];
+			const pruned = pruneProposals(syntheticList);
+			const prunedClosed = pruned.filter((p) => p.status !== "pending");
+			const prunedPending = pruned.filter((p) => p.status === "pending");
+			assert.equal(prunedClosed.length, MAX_CLOSED_PROPOSALS);
+			assert.equal(prunedPending.length, MAX_PENDING_PROPOSALS);
+			assert.equal(prunedClosed.some((p) => p.id === "prop_closed_0"), false);
+			assert.equal(prunedClosed.some((p) => p.id === `prop_closed_${MAX_CLOSED_PROPOSALS + 6}`), true);
+			assert.equal(prunedPending.some((p) => p.id === "prop_pend_0"), false);
+			assert.equal(prunedPending.some((p) => p.id === `prop_pend_${MAX_PENDING_PROPOSALS + 4}`), true);
+		} finally {
+			dispose?.();
+		}
+	});
+});

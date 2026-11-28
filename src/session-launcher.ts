@@ -1,0 +1,152 @@
+import { localTodayIso } from "./planner.ts";
+import type { PrepareSessionLaunchResult } from "./types.ts";
+
+export const OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
+export const VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+export interface StorageLike {
+	setItem(key: string, value: string): void;
+	getItem(key: string): string | null;
+	removeItem(key: string): void;
+}
+
+export interface FetchResponseLike {
+	ok: boolean;
+	status: number;
+	json(): Promise<unknown>;
+}
+
+export type FetchLike = (
+	input: string,
+	init?: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string;
+		signal?: AbortSignal;
+	},
+) => Promise<FetchResponseLike>;
+
+export function openingPromptKey(chatId: string): string {
+	return `${OPENING_PROMPT_PREFIX}${chatId}`;
+}
+
+export function clearOpeningPromptKey(chatId: string, storage: StorageLike): void {
+	try {
+		storage.removeItem(openingPromptKey(chatId));
+	} catch {
+		// best-effort rollback
+	}
+}
+
+export function stashOpeningPromptWithReadback(chatId: string, text: string, storage: StorageLike): boolean {
+	const key = openingPromptKey(chatId);
+	const serialized = JSON.stringify({ text, attempted: false });
+	try {
+		storage.setItem(key, serialized);
+		const readBack = storage.getItem(key);
+		if (readBack !== serialized) {
+			clearOpeningPromptKey(chatId, storage);
+			return false;
+		}
+		return true;
+	} catch {
+		clearOpeningPromptKey(chatId, storage);
+		return false;
+	}
+}
+
+export interface LaunchTopicSessionDeps {
+	call: <T = unknown>(operation: string, input?: unknown) => Promise<T>;
+	openSession: (chatId: string) => void;
+	fetchFn?: FetchLike;
+	storage?: StorageLike;
+	todayIso?: string;
+	signal?: AbortSignal;
+}
+
+export interface LaunchTopicSessionInput {
+	topicId: string;
+	kind: "teach" | "practice";
+}
+
+export async function launchTopicSession(
+	deps: LaunchTopicSessionDeps,
+	input: LaunchTopicSessionInput,
+): Promise<{ chatId: string; title: string }> {
+	const todayIso = deps.todayIso ?? localTodayIso();
+	const prepared = await deps.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+		topicId: input.topicId,
+		kind: input.kind,
+		todayIso,
+	});
+
+	if (deps.signal?.aborted) {
+		throw new Error("A munkamenet indítása megszakadt.");
+	}
+
+	const body: Record<string, unknown> = {
+		title: prepared.title,
+		...(input.kind === "practice" ? { kind: "practice" } : {}),
+		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
+	};
+
+	const res = deps.fetchFn
+		? await deps.fetchFn("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			})
+		: await fetch("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			});
+
+	if (!res.ok) {
+		throw new Error(`Nem sikerült létrehozni az új munkamenetet (HTTP ${res.status}).`);
+	}
+
+	const created = (await res.json()) as { id?: unknown; title?: unknown };
+	const chatId = typeof created?.id === "string" ? created.id : "";
+	if (!VALID_CHAT_ID_RE.test(chatId)) {
+		throw new Error("A szerver érvénytelen munkamenet-azonosítót adott vissza.");
+	}
+
+	const storage: StorageLike | null =
+		deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+	if (!storage) {
+		throw new Error("A böngésző sessionStorage nem érhető el — a nyitó prompt nem tárolható. Használd a prompt másolása menüpontot.");
+	}
+
+	const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+	if (!stashedOk) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error(
+			"Nem sikerült eltárolni a nyitó promptot a sessionStorage-ban (read-back hiba). A munkamenet nem nyílt meg; használd a prompt másolása lehetőséget.",
+		);
+	}
+
+	try {
+		await deps.call("link-topic-session", {
+			topicId: input.topicId,
+			chatId,
+			todayIso,
+		});
+	} catch (error) {
+		clearOpeningPromptKey(chatId, storage);
+		throw error;
+	}
+
+	if (deps.signal?.aborted) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("A munkamenet indítása megszakadt.");
+	}
+
+	deps.openSession(chatId);
+	return {
+		chatId,
+		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+	};
+}

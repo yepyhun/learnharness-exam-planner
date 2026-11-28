@@ -1,4 +1,6 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { registerExamPlannerSettings } from "./settings.ts";
+import { registerExamPlannerToolRenderers } from "./tool-card.ts";
 import { STATIC_CALENDAR_SVG } from "./ui-helpers.ts";
 import { mountPlannerView } from "./view.ts";
 
@@ -24,7 +26,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		location: "sidebar",
 	});
 
+	const unregisterToolRenderers = registerExamPlannerToolRenderers(ctx);
+	const unregisterSettings = registerExamPlannerSettings(ctx);
+
 	return () => {
+		unregisterSettings();
+		unregisterToolRenderers();
 		unregisterPlacement();
 		unregisterAction();
 		unregisterView();

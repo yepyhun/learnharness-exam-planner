@@ -1,11 +1,104 @@
+// src/types.ts
+var TOPIC_STATUSES = [
+  "not_started",
+  "in_progress",
+  "understood",
+  "needs_review"
+];
+var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
+var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+var MAX_TOPIC_TITLE_LEN = 300;
+var DEFAULT_BUFFER_DAYS = 3;
+var DEFAULT_DAILY_TARGET = 3;
+var COURSE_COLOR_PALETTE = [
+  "#3b82f6",
+  "#22c55e",
+  "#f59e0b",
+  "#ef4444",
+  "#a855f7",
+  "#06b6d4",
+  "#ec4899",
+  "#14b8a6"
+];
+
+// src/planner.ts
+function localTodayIso(now = /* @__PURE__ */ new Date()) {
+  const year = String(now.getFullYear()).padStart(4, "0");
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+function parseBulkTopicLines(text) {
+  if (typeof text !== "string") {
+    throw new Error("A t\xE9telsor sz\xF6veges bemenetet v\xE1r.");
+  }
+  const result = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const cleaned = rawLine.trim().replace(/^[-•*]\s+/, "").trim();
+    if (!cleaned) continue;
+    if (cleaned.length > MAX_TOPIC_TITLE_LEN) {
+      throw new Error(`Egy t\xE9tel c\xEDme t\xFAl hossz\xFA (max. ${MAX_TOPIC_TITLE_LEN} karakter): "${cleaned.slice(0, 40)}..."`);
+    }
+    result.push(cleaned);
+  }
+  return result;
+}
+var STATUS_LABEL_HU = {
+  not_started: "Nincs elkezdve",
+  in_progress: "Folyamatban",
+  understood: "\xC9rtem",
+  needs_review: "Ism\xE9tlend\u0151"
+};
+function buildStudyPrompt(course, topic, metrics) {
+  const lines = [
+    `Vizsgafelk\xE9sz\xFCl\xE9s \u2014 ${course.name}`,
+    `T\xE9tel: ${topic.title}`,
+    `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
+    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
+  ];
+  if (topic.notes.trim()) {
+    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  }
+  lines.push(
+    "",
+    "K\xE9rlek, seg\xEDts ezt a vizsgat\xE9telt m\xE9lyen, \xF6sszef\xFCgg\xE9seiben meg\xE9rteni:",
+    "1. El\u0151sz\xF6r r\xF6viden m\xE9rd fel, mit tudok bel\u0151le akt\xEDv visszah\xEDv\xE1ssal.",
+    "2. Magyar\xE1zd el az alapvet\u0151 fogalmakat, \xF6sszef\xFCgg\xE9seket \xE9s mechanizmusokat l\xE9p\xE9sr\u0151l l\xE9p\xE9sre.",
+    "3. Emeld ki a tipikus vizsgabuktat\xF3kat \xE9s k\xE9rdezz vissza r\xF6vid ellen\u0151rz\u0151 k\xE9rd\xE9sekkel."
+  );
+  return lines.join("\n");
+}
+function buildPracticePrompt(course, topic, metrics) {
+  const lines = [
+    `Vizsgagyakorl\xE1s \u2014 ${course.name}`,
+    `T\xE9tel: ${topic.title}`,
+    `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
+    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
+  ];
+  if (topic.notes.trim()) {
+    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  }
+  lines.push(
+    "",
+    "K\xE9rlek, \xE1ll\xEDts \xF6ssze c\xE9lzott vizsgaszer\u0171 gyakorl\xF3feladatokat ehhez a t\xE9telhez:",
+    "1. Kezdj az aktu\xE1lis magabiztoss\xE1gi szintemhez illeszked\u0151, akt\xEDv gondolkod\xE1st ig\xE9nyl\u0151 feladattal.",
+    "2. F\xF3kusz\xE1lj a kulcs\xF6sszef\xFCgg\xE9sekre, alkalmaz\xE1sokra \xE9s tipikus vizsgak\xE9rd\xE9sekre.",
+    "3. Adj r\xE9szletes visszajelz\xE9st a megold\xE1somra, \xE9s fokozatosan nehez\xEDtsd a feladatokat."
+  );
+  return lines.join("\n");
+}
+
 // src/ui-helpers.ts
 var STATIC_CALENDAR_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/></svg>';
 var STATIC_PLUS_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
 var STATIC_COPY_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 var STATIC_MORE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>';
-var STATIC_LIST_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
 var STATIC_EXPORT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 var STATIC_IMPORT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>';
+var STATIC_PLAY_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>';
+var STATIC_TARGET_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg>';
+var STATIC_SPARKLES_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>';
+var STATIC_SETTINGS_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 var TOPIC_STATUS_META = {
   not_started: { label: "Nincs elkezdve", color: "var(--muted-foreground)" },
   in_progress: { label: "Folyamatban", color: "#3b82f6" },
@@ -102,75 +195,662 @@ async function copyTextWithDialogFallback(ctx, title, text, signal) {
   return "dialog";
 }
 
-// src/types.ts
-var TOPIC_STATUSES = [
-  "not_started",
-  "in_progress",
-  "understood",
-  "needs_review"
-];
-var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
-var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
-var MAX_TOPIC_TITLE_LEN = 300;
-var DEFAULT_BUFFER_DAYS = 3;
-var DEFAULT_DAILY_TARGET = 3;
-var COURSE_COLOR_PALETTE = [
-  "#3b82f6",
-  "#22c55e",
-  "#f59e0b",
-  "#ef4444",
-  "#a855f7",
-  "#06b6d4",
-  "#ec4899",
-  "#14b8a6"
-];
+// src/settings.ts
+var AUTO_MODEL_VALUE = "__auto__";
+function encodeModelValue(ref) {
+  if (!ref) return AUTO_MODEL_VALUE;
+  return `${ref.provider}::${ref.id}`;
+}
+function decodeModelValue(raw) {
+  if (!raw || raw === AUTO_MODEL_VALUE) return null;
+  const sep = raw.indexOf("::");
+  if (sep <= 0 || sep >= raw.length - 2) return null;
+  return {
+    provider: raw.slice(0, sep),
+    id: raw.slice(sep + 2)
+  };
+}
+function registerExamPlannerSettings(ctx) {
+  const unregister = ctx.registerSettings((container, signal) => {
+    let data = null;
+    let errorText = null;
+    let infoText = null;
+    let renderAbort = null;
+    const buildSchema = (loaded) => {
+      const defaultLabel = loaded.effectiveDefault ? `Automatikus (${loaded.effectiveDefault.label})` : "Automatikus (er\u0151s slot \u2192 alap\xE9rtelmezett \u2192 olcs\xF3)";
+      const options = [
+        { value: AUTO_MODEL_VALUE, label: defaultLabel },
+        ...loaded.models.map((m) => {
+          const tag = m.isStrongSlot ? " \xB7 er\u0151s slot" : m.isCheapSlot ? " \xB7 olcs\xF3 slot" : "";
+          return {
+            value: encodeModelValue({ provider: m.provider, id: m.id }),
+            label: `${m.name} (${m.provider}/${m.id})${tag}`
+          };
+        })
+      ];
+      const currentVal = encodeModelValue(loaded.aiSettings.extractorModel);
+      if (loaded.aiSettings.extractorModel !== null && !options.some((opt) => opt.value === currentVal)) {
+        options.push({
+          value: currentVal,
+          label: `${loaded.aiSettings.extractorModel.provider}/${loaded.aiSettings.extractorModel.id} (nem el\xE9rhet\u0151)`
+        });
+      }
+      return {
+        rows: [
+          {
+            key: "extractorModel",
+            type: "dropdown",
+            label: "Tematika AI kinyer\u0151 modell",
+            description: "A PDF \xE9s nyers tematika kinyer\xE9s\xE9hez haszn\xE1lt modell. A claude-code kiz\xE1rva; a v\xE1lasztott modell thinkingLevel be\xE1ll\xEDt\xE1sa meg\u0151rz\u0151dik.",
+            value: currentVal,
+            options,
+            onChange: async (nextVal) => {
+              await savePatch({ extractorModel: decodeModelValue(nextVal) });
+            }
+          },
+          {
+            key: "autoStatusOnLaunch",
+            type: "toggle",
+            label: "Automatikus \u201EFolyamatban\u201D st\xE1tusz ind\xEDt\xE1skor",
+            description: "Ha be van kapcsolva, egy m\xE9g el nem kezdett t\xE9telb\u0151l ind\xEDtott Tanul\xE1s vagy Gyakorl\xE1s automatikusan \u201EFolyamatban\u201D \xE1llapotra \xE1ll\xEDtja a t\xE9telt.",
+            value: loaded.aiSettings.autoStatusOnLaunch,
+            onChange: async (nextBool) => {
+              await savePatch({ autoStatusOnLaunch: nextBool });
+            }
+          }
+        ]
+      };
+    };
+    const render = () => {
+      if (signal.aborted) return;
+      renderAbort?.abort();
+      renderAbort = new AbortController();
+      const rSignal = renderAbort.signal;
+      const root = createEl("div", { className: "ep-settings-root" });
+      root.appendChild(createEl("h3", { className: "ep-settings-title", text: "Vizsgatervez\u0151 \u2014 AI be\xE1ll\xEDt\xE1sok" }));
+      if (errorText) {
+        root.appendChild(createEl("div", { className: "ep-inline-error", text: errorText }));
+      }
+      if (infoText) {
+        root.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoText }));
+      }
+      if (!data) {
+        root.appendChild(createEl("div", { className: "ep-muted ep-small", text: "El\xE9rhet\u0151 AI modellek bet\xF6lt\xE9se..." }));
+      } else {
+        const rowsHost = createEl("div", { className: "ep-settings-rows" });
+        ctx.ui.mountSettingsRows(rowsHost, buildSchema(data), { signal: rSignal });
+        root.appendChild(rowsHost);
+        if (data.models.length === 0) {
+          root.appendChild(
+            createEl("div", {
+              className: "ep-muted ep-small",
+              text: "Jelenleg nincs API-kulccsal konfigur\xE1lt modell a katal\xF3gusban (a claude-code kiz\xE1rva). A k\xE9zi soronk\xE9nti t\xE9telsor-beilleszt\xE9s tov\xE1bbra is m\u0171k\xF6dik."
+            })
+          );
+        }
+      }
+      container.replaceChildren(root);
+    };
+    const loadModels = async () => {
+      if (signal.aborted) return;
+      try {
+        data = await ctx.call("list-ai-models", {});
+        errorText = null;
+      } catch (error) {
+        errorText = formatErrorMessage(error);
+      }
+      render();
+    };
+    const savePatch = async (patch) => {
+      if (signal.aborted) return;
+      errorText = null;
+      infoText = null;
+      try {
+        const snap = await ctx.call("save-ai-settings", {
+          ...patch,
+          todayIso: localTodayIso()
+        });
+        if (signal.aborted) return;
+        if (data) {
+          data = { ...data, aiSettings: snap.aiSettings };
+        }
+        infoText = "Be\xE1ll\xEDt\xE1sok elmentve.";
+        render();
+      } catch (error) {
+        errorText = formatErrorMessage(error);
+        render();
+        throw error;
+      }
+    };
+    const onAbort = () => {
+      renderAbort?.abort();
+      renderAbort = null;
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    const unsubNotif = ctx.onNotification((event) => {
+      if (event.topic === "state-changed") void loadModels();
+    });
+    const unsubResync = ctx.onResync(() => {
+      void loadModels();
+    });
+    render();
+    void loadModels();
+    return () => {
+      signal.removeEventListener("abort", onAbort);
+      onAbort();
+      unsubNotif();
+      unsubResync();
+      container.replaceChildren();
+    };
+  });
+  return unregister;
+}
 
-// src/planner.ts
-function localTodayIso(now = /* @__PURE__ */ new Date()) {
-  const year = String(now.getFullYear()).padStart(4, "0");
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-function parseBulkTopicLines(text) {
-  if (typeof text !== "string") {
-    throw new Error("A t\xE9telsor sz\xF6veges bemenetet v\xE1r.");
+// src/tool-card.ts
+function readDetails(tool) {
+  const candidate = tool.result && typeof tool.result === "object" && "details" in tool.result && tool.result.details ? tool.result.details : tool.output;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    return candidate;
   }
-  const result = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const cleaned = rawLine.trim().replace(/^[-•*]\s+/, "").trim();
-    if (!cleaned) continue;
-    if (cleaned.length > MAX_TOPIC_TITLE_LEN) {
-      throw new Error(`Egy t\xE9tel c\xEDme t\xFAl hossz\xFA (max. ${MAX_TOPIC_TITLE_LEN} karakter): "${cleaned.slice(0, 40)}..."`);
-    }
-    result.push(cleaned);
-  }
-  return result;
+  return null;
 }
-var STATUS_LABEL_HU = {
-  not_started: "Nincs elkezdve",
-  in_progress: "Folyamatban",
-  understood: "\xC9rtem",
-  needs_review: "Ism\xE9tlend\u0151"
+function statusLabel(status) {
+  if (!status) return "\u2014";
+  return TOPIC_STATUS_META[status]?.label ?? status;
+}
+var SCOPE_LABELS_HU = {
+  auto: "automatikus",
+  linked: "k\xF6t\xF6tt t\xE9tel",
+  today: "mai f\xF3kusz",
+  overview: "\xE1ttekint\xE9s",
+  course: "tant\xE1rgy",
+  topic: "t\xE9tel"
 };
-function buildStudyPrompt(course, topic, metrics) {
-  const lines = [
-    `Vizsgafelk\xE9sz\xFCl\xE9s \u2014 ${course.name}`,
-    `T\xE9tel: ${topic.title}`,
-    `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
-    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
-  ];
-  if (topic.notes.trim()) {
-    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+function mountGetContextCard(container, tool) {
+  const root = createEl("div", { className: "ep-tool-pill" });
+  if (tool.state === "input-streaming" || tool.state === "input-available") {
+    root.appendChild(createEl("span", { className: "ep-tool-pill-dot" }));
+    root.appendChild(createEl("span", { text: "Vizsgatervez\u0151 kontextus beolvas\xE1sa..." }));
+  } else if (tool.state === "output-error" || tool.result?.isError) {
+    root.classList.add("ep-tool-pill-error");
+    root.appendChild(
+      createEl("span", {
+        text: `Vizsgatervez\u0151 kontextus hiba: ${tool.errorText ?? "ismeretlen hiba"}`
+      })
+    );
+  } else {
+    const details = readDetails(tool);
+    const scopeText = details?.summary || (details?.scope ? SCOPE_LABELS_HU[details.scope] ?? details.scope : "adatok bet\xF6ltve");
+    root.appendChild(createEl("span", { className: "ep-tool-pill-dot ep-tool-pill-ok" }));
+    root.appendChild(createEl("span", { text: `Vizsgatervez\u0151 kontextus bet\xF6ltve \xB7 ${scopeText}` }));
   }
-  lines.push(
-    "",
-    "K\xE9rlek, seg\xEDts ezt a vizsgat\xE9telt m\xE9lyen, \xF6sszef\xFCgg\xE9seiben meg\xE9rteni:",
-    "1. El\u0151sz\xF6r r\xF6viden m\xE9rd fel, mit tudok bel\u0151le akt\xEDv visszah\xEDv\xE1ssal.",
-    "2. Magyar\xE1zd el az alapvet\u0151 fogalmakat, \xF6sszef\xFCgg\xE9seket \xE9s mechanizmusokat l\xE9p\xE9sr\u0151l l\xE9p\xE9sre.",
-    "3. Emeld ki a tipikus vizsgabuktat\xF3kat \xE9s k\xE9rdezz vissza r\xF6vid ellen\u0151rz\u0151 k\xE9rd\xE9sekkel."
-  );
-  return lines.join("\n");
+  container.replaceChildren(root);
+  return () => {
+    container.replaceChildren();
+  };
+}
+function mountProposeProgressCard(ctx, container, tool) {
+  const signal = tool.signal;
+  const details = readDetails(tool);
+  const proposalId = typeof details?.proposalId === "string" ? details.proposalId : null;
+  let renderAbort = null;
+  let loaded = null;
+  let loading = proposalId !== null && tool.state === "output-available";
+  let busy = false;
+  let cardError = null;
+  let draftInitialized = false;
+  let draftStatus = details?.proposedStatus ?? "in_progress";
+  let draftConfidence = details?.proposedConfidence ?? 3;
+  let draftNoteAppend = "";
+  let draftLinkSession = true;
+  const syncDraftFromProposal = (proposal) => {
+    if (draftInitialized) return;
+    draftInitialized = true;
+    draftStatus = proposal.proposedStatus;
+    draftConfidence = proposal.proposedConfidence;
+    draftNoteAppend = proposal.noteAppend;
+    draftLinkSession = proposal.linkCurrentSession;
+  };
+  const render = () => {
+    if (signal.aborted) return;
+    renderAbort?.abort();
+    renderAbort = new AbortController();
+    const rSignal = renderAbort.signal;
+    const card = createEl("div", { className: "ep-proposal-card" });
+    if (loaded?.courseColor) {
+      card.style.borderLeftColor = loaded.courseColor;
+    }
+    if (tool.state === "input-streaming" || tool.state === "input-available") {
+      card.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Halad\xE1s-friss\xEDt\xE9si javaslat el\u0151k\xE9sz\xEDt\xE9se..." }));
+      container.replaceChildren(card);
+      return;
+    }
+    if (tool.state === "output-error" || tool.result?.isError) {
+      card.classList.add("ep-proposal-card-error");
+      card.appendChild(
+        createEl("div", {
+          className: "ep-small",
+          text: `Nem siker\xFClt l\xE9trehozni a javaslatot: ${tool.errorText ?? "ismeretlen hiba"}`
+        })
+      );
+      container.replaceChildren(card);
+      return;
+    }
+    if (loading) {
+      card.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Javaslat bet\xF6lt\xE9se..." }));
+      container.replaceChildren(card);
+      return;
+    }
+    const proposal = loaded?.proposal ?? null;
+    const topicTitle = proposal?.topicTitleSnapshot ?? details?.topicTitle ?? "Vizsgat\xE9tel";
+    const courseName = proposal?.courseNameSnapshot ?? details?.courseName ?? "Vizsgatervez\u0151";
+    const reasonText = proposal?.reason ?? details?.reason ?? "";
+    const header = createEl("div", { className: "ep-proposal-header" });
+    const titleWrap = createEl("div", { className: "ep-proposal-title-wrap" });
+    titleWrap.appendChild(createEl("div", { className: "ep-muted ep-small", text: courseName }));
+    titleWrap.appendChild(createEl("div", { className: "ep-proposal-title", text: topicTitle }));
+    header.appendChild(titleWrap);
+    const badgeSlot = createEl("span");
+    if (!proposal) {
+      ctx.ui.mountBadge(badgeSlot, { text: "Archiv\xE1lt javaslat" }, { signal: rSignal });
+    } else if (proposal.status === "pending") {
+      ctx.ui.mountBadge(badgeSlot, { text: "J\xF3v\xE1hagy\xE1sra v\xE1r", color: "var(--lh-warning)" }, { signal: rSignal });
+    } else if (proposal.status === "applied") {
+      ctx.ui.mountBadge(badgeSlot, { text: "J\xF3v\xE1hagyva", color: "var(--lh-success)" }, { signal: rSignal });
+    } else {
+      ctx.ui.mountBadge(badgeSlot, { text: "Elvetve", color: "var(--muted-foreground)" }, { signal: rSignal });
+    }
+    header.appendChild(badgeSlot);
+    card.appendChild(header);
+    if (reasonText) {
+      card.appendChild(createEl("div", { className: "ep-proposal-reason", text: reasonText }));
+    }
+    if (cardError) {
+      card.appendChild(createEl("div", { className: "ep-inline-error", text: cardError }));
+    }
+    if (!proposal) {
+      const fallbackLine = details?.proposedStatus ? `Javasolt: ${statusLabel(details.beforeStatus)} (${details.beforeConfidence ?? "?"}/5) \u2192 ${statusLabel(details.proposedStatus)} (${details.proposedConfidence ?? "?"}/5)` : "A javaslat m\xE1r nincs a t\xE1rol\xF3ban (t\xF6r\xF6lt t\xE9tel vagy archiv\xE1lt \xE1llapot).";
+      card.appendChild(createEl("div", { className: "ep-muted ep-small", text: fallbackLine }));
+    } else if (proposal.status === "applied") {
+      const appliedSt = proposal.appliedStatus ?? proposal.proposedStatus;
+      const appliedCf = proposal.appliedConfidence ?? proposal.proposedConfidence;
+      card.appendChild(
+        createEl("div", {
+          className: "ep-small",
+          text: `Alkalmazva: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) \u2192 ${statusLabel(appliedSt)} (${appliedCf}/5)`
+        })
+      );
+    } else if (proposal.status === "dismissed") {
+      card.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: `Elvetve (eredeti javaslat: ${statusLabel(proposal.proposedStatus)}, ${proposal.proposedConfidence}/5).`
+        })
+      );
+    } else if (!loaded?.topicExists) {
+      card.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: "A c\xE9l vizsgat\xE9tel id\u0151k\xF6zben t\xF6r\xF6lve lett."
+        })
+      );
+    } else {
+      card.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: `Jelenlegi: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) \u2192 Javasolt: ${statusLabel(proposal.proposedStatus)} (${proposal.proposedConfidence}/5)`
+        })
+      );
+      const editGrid = createEl("div", { className: "ep-proposal-edit-row" });
+      const statusSelect = createEl("select", {
+        className: "ep-select ep-select-compact",
+        attrs: { "aria-label": "\xDAj st\xE1tusz" }
+      });
+      for (const st of TOPIC_STATUSES) {
+        const opt = createEl("option", { text: TOPIC_STATUS_META[st].label, attrs: { value: st } });
+        if (st === draftStatus) opt.selected = true;
+        statusSelect.appendChild(opt);
+      }
+      statusSelect.disabled = busy;
+      statusSelect.addEventListener(
+        "change",
+        () => {
+          draftStatus = statusSelect.value;
+        },
+        { signal: rSignal }
+      );
+      editGrid.appendChild(statusSelect);
+      const confGroup = createEl("div", {
+        className: "ep-conf-group",
+        attrs: { role: "group", "aria-label": "Javasolt magabiztoss\xE1g" }
+      });
+      for (const lvl of CONFIDENCE_LEVELS) {
+        const btn = createEl("button", {
+          className: `ep-conf-btn${lvl <= draftConfidence ? " ep-conf-active" : ""}`,
+          text: String(lvl),
+          title: `Magabiztoss\xE1g: ${lvl}/5`,
+          attrs: { type: "button" }
+        });
+        btn.disabled = busy;
+        btn.addEventListener(
+          "click",
+          () => {
+            draftConfidence = lvl;
+            render();
+          },
+          { signal: rSignal }
+        );
+        confGroup.appendChild(btn);
+      }
+      editGrid.appendChild(confGroup);
+      card.appendChild(editGrid);
+      const noteArea = createEl("textarea", {
+        className: "ep-textarea ep-proposal-note",
+        attrs: {
+          rows: "2",
+          maxlength: "2000",
+          placeholder: "Opcion\xE1lis jegyzet-kieg\xE9sz\xEDt\xE9s (a megl\xE9v\u0151 jegyzethez f\u0171z\u0151dik hozz\xE1)..."
+        }
+      });
+      noteArea.value = draftNoteAppend;
+      noteArea.disabled = busy;
+      noteArea.addEventListener(
+        "input",
+        () => {
+          draftNoteAppend = noteArea.value;
+        },
+        { signal: rSignal }
+      );
+      card.appendChild(noteArea);
+      const actions = createEl("div", { className: "ep-proposal-actions" });
+      const approveSlot = createEl("span");
+      const dismissSlot = createEl("span");
+      const openSlot = createEl("span");
+      actions.append(approveSlot, dismissSlot, openSlot);
+      ctx.ui.mountButton(
+        approveSlot,
+        {
+          label: busy ? "Ment\xE9s..." : "J\xF3v\xE1hagy\xE1s",
+          variant: "default",
+          size: "sm",
+          disabled: busy,
+          onClick: async () => {
+            if (busy || !proposalId) return;
+            busy = true;
+            cardError = null;
+            render();
+            try {
+              const res = await ctx.call("apply-progress-proposal", {
+                proposalId,
+                status: draftStatus,
+                confidence: draftConfidence,
+                noteAppend: draftNoteAppend,
+                linkCurrentSession: draftLinkSession,
+                todayIso: localTodayIso()
+              });
+              if (!signal.aborted) {
+                loaded = {
+                  proposal: res.proposal,
+                  topicExists: true,
+                  currentTopic: res.snapshot.state.topics.find((t) => t.id === res.proposal.topicId) ?? null,
+                  courseColor: loaded?.courseColor ?? null
+                };
+              }
+            } catch (error) {
+              if (!signal.aborted) cardError = formatErrorMessage(error);
+            } finally {
+              if (!signal.aborted) {
+                busy = false;
+                render();
+              }
+            }
+          }
+        },
+        { signal: rSignal }
+      );
+      ctx.ui.mountButton(
+        dismissSlot,
+        {
+          label: "Elvet\xE9s",
+          variant: "ghost",
+          size: "sm",
+          disabled: busy,
+          onClick: async () => {
+            if (busy || !proposalId) return;
+            busy = true;
+            cardError = null;
+            render();
+            try {
+              const res = await ctx.call("dismiss-progress-proposal", {
+                proposalId,
+                todayIso: localTodayIso()
+              });
+              if (!signal.aborted) {
+                loaded = {
+                  proposal: res.proposal,
+                  topicExists: loaded?.topicExists ?? true,
+                  currentTopic: loaded?.currentTopic ?? null,
+                  courseColor: loaded?.courseColor ?? null
+                };
+              }
+            } catch (error) {
+              if (!signal.aborted) cardError = formatErrorMessage(error);
+            } finally {
+              if (!signal.aborted) {
+                busy = false;
+                render();
+              }
+            }
+          }
+        },
+        { signal: rSignal }
+      );
+      ctx.ui.mountButton(
+        openSlot,
+        {
+          label: "Megnyit\xE1s a tervez\u0151ben",
+          variant: "outline",
+          size: "sm",
+          onClick: () => ctx.app.openView("planner")
+        },
+        { signal: rSignal }
+      );
+      card.appendChild(actions);
+    }
+    if (proposal && proposal.status !== "pending") {
+      const footerActions = createEl("div", { className: "ep-proposal-actions" });
+      const openSlot = createEl("span");
+      footerActions.appendChild(openSlot);
+      ctx.ui.mountButton(
+        openSlot,
+        {
+          label: "Megnyit\xE1s a tervez\u0151ben",
+          variant: "outline",
+          size: "sm",
+          onClick: () => ctx.app.openView("planner")
+        },
+        { signal: rSignal }
+      );
+      card.appendChild(footerActions);
+    }
+    container.replaceChildren(card);
+  };
+  const loadProposal = async () => {
+    if (!proposalId || signal.aborted) return;
+    try {
+      const prevStatus = loaded?.proposal?.status;
+      const hadError = cardError !== null;
+      const res = await ctx.call("get-progress-proposal", { proposalId });
+      if (signal.aborted) return;
+      const statusChanged = prevStatus !== res.proposal?.status;
+      loaded = res;
+      loading = false;
+      cardError = null;
+      if (res.proposal) {
+        syncDraftFromProposal(res.proposal);
+      }
+      if (!prevStatus || statusChanged || hadError) {
+        render();
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      loading = false;
+      cardError = formatErrorMessage(error);
+      render();
+    }
+  };
+  const onAbort = () => {
+    renderAbort?.abort();
+    renderAbort = null;
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  const unsubNotif = ctx.onNotification((event) => {
+    if (event.topic === "state-changed") {
+      void loadProposal();
+    }
+  });
+  const unsubResync = ctx.onResync(() => {
+    void loadProposal();
+  });
+  render();
+  if (proposalId && tool.state === "output-available") {
+    void loadProposal();
+  }
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+    onAbort();
+    unsubNotif();
+    unsubResync();
+    container.replaceChildren();
+  };
+}
+function registerExamPlannerToolRenderers(ctx) {
+  const unregPropose = ctx.registerToolRenderer({
+    toolName: "exam_planner_propose_progress",
+    mount: (container, tool) => mountProposeProgressCard(ctx, container, tool)
+  });
+  const unregContext = ctx.registerToolRenderer({
+    toolName: "exam_planner_get_context",
+    mount: (container, tool) => mountGetContextCard(container, tool)
+  });
+  return () => {
+    unregContext();
+    unregPropose();
+  };
+}
+
+// src/session-launcher.ts
+var OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
+var VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
+function openingPromptKey(chatId) {
+  return `${OPENING_PROMPT_PREFIX}${chatId}`;
+}
+function clearOpeningPromptKey(chatId, storage) {
+  try {
+    storage.removeItem(openingPromptKey(chatId));
+  } catch {
+  }
+}
+function stashOpeningPromptWithReadback(chatId, text, storage) {
+  const key = openingPromptKey(chatId);
+  const serialized = JSON.stringify({ text, attempted: false });
+  try {
+    storage.setItem(key, serialized);
+    const readBack = storage.getItem(key);
+    if (readBack !== serialized) {
+      clearOpeningPromptKey(chatId, storage);
+      return false;
+    }
+    return true;
+  } catch {
+    clearOpeningPromptKey(chatId, storage);
+    return false;
+  }
+}
+async function launchTopicSession(deps, input) {
+  const todayIso = deps.todayIso ?? localTodayIso();
+  const prepared = await deps.call("prepare-session-launch", {
+    topicId: input.topicId,
+    kind: input.kind,
+    todayIso
+  });
+  if (deps.signal?.aborted) {
+    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
+  }
+  const body = {
+    title: prepared.title,
+    ...input.kind === "practice" ? { kind: "practice" } : {},
+    ...prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}
+  };
+  const res = deps.fetchFn ? await deps.fetchFn("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  }) : await fetch("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  });
+  if (!res.ok) {
+    throw new Error(`Nem siker\xFClt l\xE9trehozni az \xFAj munkamenetet (HTTP ${res.status}).`);
+  }
+  const created = await res.json();
+  const chatId = typeof created?.id === "string" ? created.id : "";
+  if (!VALID_CHAT_ID_RE.test(chatId)) {
+    throw new Error("A szerver \xE9rv\xE9nytelen munkamenet-azonos\xEDt\xF3t adott vissza.");
+  }
+  const storage = deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+  if (!storage) {
+    throw new Error("A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3. Haszn\xE1ld a prompt m\xE1sol\xE1sa men\xFCpontot.");
+  }
+  const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+  if (!stashedOk) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error(
+      "Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba). A munkamenet nem ny\xEDlt meg; haszn\xE1ld a prompt m\xE1sol\xE1sa lehet\u0151s\xE9get."
+    );
+  }
+  try {
+    await deps.call("link-topic-session", {
+      topicId: input.topicId,
+      chatId,
+      todayIso
+    });
+  } catch (error) {
+    clearOpeningPromptKey(chatId, storage);
+    throw error;
+  }
+  if (deps.signal?.aborted) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
+  }
+  deps.openSession(chatId);
+  return {
+    chatId,
+    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title
+  };
+}
+
+// src/syllabus-extractor.ts
+function formatDocumentExtractionError(error) {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const lower = raw.toLowerCase();
+  if (lower.includes("ocr")) {
+    return "Ez a PDF szkennelt (k\xE9p-alap\xFA), OCR nem t\xE1mogatott. Illeszd be a tematika sz\xF6veg\xE9t k\xF6zvetlen\xFCl, vagy haszn\xE1lj sz\xF6veges PDF/Markdown/TXT f\xE1jlt.";
+  }
+  if (lower.includes("blank") || lower.includes("no extractable text") || lower.includes("contains no text") || lower.includes("empty")) {
+    return "A f\xE1jl \xFCres vagy nem tartalmaz kinyerhet\u0151 sz\xF6veget. Ellen\u0151rizd a dokumentumot, vagy illeszd be k\xE9zzel a t\xE9telsort.";
+  }
+  if (lower.includes("413") || lower.includes("too large") || lower.includes("limit") || lower.includes("25 mib")) {
+    return "A kiv\xE1lasztott f\xE1jl t\xFAl nagy (meghaladja a m\xE9retkorl\xE1tot). Darabold kisebb r\xE9szekre vagy m\xE1sold be a tematika sz\xF6veg\xE9t.";
+  }
+  if (lower.includes("409") || lower.includes("busy")) {
+    return "Egy m\xE1sik dokumentum-feldolgoz\xE1s m\xE9g folyamatban van. V\xE1rj n\xE9h\xE1ny m\xE1sodpercet \xE9s pr\xF3b\xE1ld \xFAjra.";
+  }
+  if (raw.trim()) return `Dokumentum-feldolgoz\xE1si hiba: ${raw.trim()}`;
+  return "Nem siker\xFClt feldolgozni a kiv\xE1lasztott f\xE1jlt.";
 }
 
 // src/view.ts
@@ -187,6 +867,62 @@ function mountPlannerView(ctx, container, mountSignal) {
   let renderAbort = null;
   let appEventDebounce = null;
   let infoTimer = null;
+  const launchingTopicIds = /* @__PURE__ */ new Set();
+  const busyProposalIds = /* @__PURE__ */ new Set();
+  async function handleLaunchSession(topic, kind) {
+    if (mountSignal.aborted || launchingTopicIds.has(topic.id)) return;
+    launchingTopicIds.add(topic.id);
+    errorBanner = null;
+    render();
+    try {
+      await launchTopicSession(
+        {
+          call: (op, input) => ctx.call(op, input),
+          openSession: (id) => ctx.app.openSession(id),
+          todayIso: localTodayIso(),
+          signal: mountSignal
+        },
+        { topicId: topic.id, kind }
+      );
+    } catch (error) {
+      if (!mountSignal.aborted) setError(error);
+    } finally {
+      launchingTopicIds.delete(topic.id);
+      if (!mountSignal.aborted) render();
+    }
+  }
+  async function handleQuickProposalAction(proposal, action) {
+    if (mountSignal.aborted || busyProposalIds.has(proposal.id)) return;
+    busyProposalIds.add(proposal.id);
+    errorBanner = null;
+    render();
+    try {
+      if (action === "apply") {
+        const res = await ctx.call("apply-progress-proposal", {
+          proposalId: proposal.id,
+          todayIso: localTodayIso()
+        });
+        if (!mountSignal.aborted) {
+          adoptSnapshot(res.snapshot);
+          showInfo(`Javaslat j\xF3v\xE1hagyva: ${proposal.topicTitleSnapshot}`);
+        }
+      } else {
+        const res = await ctx.call("dismiss-progress-proposal", {
+          proposalId: proposal.id,
+          todayIso: localTodayIso()
+        });
+        if (!mountSignal.aborted) {
+          adoptSnapshot(res.snapshot);
+          showInfo("Javaslat elvetve.");
+        }
+      }
+    } catch (error) {
+      if (!mountSignal.aborted) setError(error);
+    } finally {
+      busyProposalIds.delete(proposal.id);
+      if (!mountSignal.aborted) render();
+    }
+  }
   function showInfo(message) {
     infoBanner = message;
     if (infoTimer) clearTimeout(infoTimer);
@@ -396,89 +1132,463 @@ function mountPlannerView(ctx, container, mountSignal) {
       { signal: mountSignal }
     );
   }
-  function openBulkTopicsDialog(course) {
+  function openSyllabusImportDialog(course, initialTab = "ai") {
     if (mountSignal.aborted) return;
-    const title = `T\xE9telsor bem\xE1sol\xE1sa \u2014 ${course.name}`;
+    const title = `Tematika import\xE1l\xE1sa \u2014 ${course.name}`;
+    const existingTitles = new Set(
+      (snapshot?.state.topics ?? []).filter((t) => t.courseId === course.id).map((t) => t.title.trim().toLowerCase())
+    );
     const dialogHandle = ctx.ui.openDialog(
       {
         title,
         content: (dialogContainer, dialogSignal) => {
-          const root = createEl("div", { className: "ep-dialog" });
-          root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
-          root.appendChild(
-            createEl("p", {
-              className: "ep-muted",
-              text: "Illeszd be soronk\xE9nt a t\xE9teleket (60+ sor is mehet egyszerre). Az \xFCres sorok kihagy\xE1sra ker\xFClnek."
-            })
-          );
-          const inlineError = createEl("div", { className: "ep-inline-error" });
-          inlineError.hidden = true;
-          root.appendChild(inlineError);
-          const textarea = createEl("textarea", {
-            className: "ep-textarea",
-            attrs: { rows: "12", placeholder: "1. Vektorterek \xE9s line\xE1ris lek\xE9pez\xE9sek\n2. Saj\xE1t\xE9rt\xE9kek \xE9s saj\xE1tvektorok\n..." }
-          });
-          const counter = createEl("div", { className: "ep-muted ep-small", text: "0 t\xE9tel felismerve" });
-          textarea.addEventListener(
-            "input",
-            () => {
-              try {
-                const parsed = parseBulkTopicLines(textarea.value);
-                counter.textContent = `${parsed.length} t\xE9tel felismerve`;
-                inlineError.hidden = true;
-              } catch (error) {
-                inlineError.textContent = formatErrorMessage(error);
-                inlineError.hidden = false;
+          let tab = initialTab;
+          let rawText = "";
+          let sourceName = null;
+          let notices = [];
+          let modelUsed = null;
+          let extracting = false;
+          let readingFile = false;
+          let saving = false;
+          let inlineErrorText = null;
+          let previewRows = null;
+          let nextRowId = 1;
+          let manualText = "";
+          let tabRenderAbort = null;
+          const renderDialog = () => {
+            if (dialogSignal.aborted) return;
+            tabRenderAbort?.abort();
+            tabRenderAbort = new AbortController();
+            const rSignal = tabRenderAbort.signal;
+            const root = createEl("div", { className: "ep-dialog ep-dialog-wide" });
+            root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+            const tabsBar = createEl("div", { className: "ep-tabs ep-dialog-tabs", attrs: { role: "tablist" } });
+            const aiTabBtn = createEl("button", {
+              className: `ep-tab${tab === "ai" ? " ep-tab-active" : ""}`,
+              text: "AI kinyer\xE9s (PDF / sz\xF6veg)",
+              attrs: { type: "button", role: "tab", "aria-selected": String(tab === "ai") }
+            });
+            const manualTabBtn = createEl("button", {
+              className: `ep-tab${tab === "manual" ? " ep-tab-active" : ""}`,
+              text: "Soronk\xE9nti gyors beilleszt\xE9s (0 AI)",
+              attrs: { type: "button", role: "tab", "aria-selected": String(tab === "manual") }
+            });
+            aiTabBtn.addEventListener(
+              "click",
+              () => {
+                if (extracting || saving) return;
+                tab = "ai";
+                inlineErrorText = null;
+                renderDialog();
+              },
+              { signal: rSignal }
+            );
+            manualTabBtn.addEventListener(
+              "click",
+              () => {
+                if (extracting || saving) return;
+                tab = "manual";
+                inlineErrorText = null;
+                renderDialog();
+              },
+              { signal: rSignal }
+            );
+            tabsBar.append(aiTabBtn, manualTabBtn);
+            root.appendChild(tabsBar);
+            if (inlineErrorText) {
+              root.appendChild(createEl("div", { className: "ep-inline-error", text: inlineErrorText }));
+            }
+            if (tab === "ai") {
+              if (notices.length > 0) {
+                const warnBox = createEl("div", { className: "ep-banner ep-banner-warning ep-small" });
+                warnBox.appendChild(createEl("div", { text: `Figyelmeztet\xE9s: ${notices.join(" ")}` }));
+                root.appendChild(warnBox);
               }
-            },
-            { signal: dialogSignal }
-          );
-          root.append(textarea, counter);
-          const footer = createEl("div", { className: "ep-dialog-footer" });
-          const cancelSlot = createEl("span");
-          const submitSlot = createEl("span");
-          footer.append(cancelSlot, submitSlot);
-          root.appendChild(footer);
-          dialogContainer.appendChild(root);
-          ctx.ui.mountButton(
-            cancelSlot,
-            { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
-            { signal: dialogSignal }
-          );
-          let submitting = false;
-          const submitBtn = ctx.ui.mountButton(
-            submitSlot,
-            {
-              label: "T\xE9telek hozz\xE1ad\xE1sa",
-              variant: "default",
-              onClick: async () => {
-                if (submitting) return;
-                inlineError.hidden = true;
-                submitting = true;
-                submitBtn.update({ disabled: true });
-                requestSeq += 1;
-                try {
-                  const next = await ctx.call("bulk-add-topics", {
-                    courseId: course.id,
-                    text: textarea.value,
-                    todayIso: localTodayIso()
-                  });
-                  if (!mountSignal.aborted) {
-                    adoptSnapshot(next);
-                    showInfo("T\xE9telsor sikeresen hozz\xE1adva.");
+              if (!previewRows) {
+                root.appendChild(
+                  createEl("p", {
+                    className: "ep-muted ep-small",
+                    text: "T\xF6lts fel sz\xF6veges .pdf, .md vagy .txt f\xE1jlt, vagy illeszd be k\xF6zvetlen\xFCl a tematika sz\xF6veg\xE9t. Az AI kinyeri a t\xE9teleket, majd ment\xE9s el\u0151tt szerkeszthet\u0151 el\u0151n\xE9zetben hagyhatod j\xF3v\xE1."
+                  })
+                );
+                const fileInput = createEl("input", {
+                  className: "ep-input",
+                  attrs: { type: "file", accept: ".pdf,.md,.txt,application/pdf,text/markdown,text/plain" }
+                });
+                fileInput.disabled = readingFile || extracting;
+                fileInput.addEventListener(
+                  "change",
+                  async () => {
+                    const file = fileInput.files?.[0];
+                    if (!file) return;
+                    readingFile = true;
+                    inlineErrorText = null;
+                    notices = [];
+                    renderDialog();
+                    try {
+                      const converted = await ctx.documents.toMarkdown(file, { signal: dialogSignal });
+                      if (dialogSignal.aborted) return;
+                      rawText = converted.markdown;
+                      sourceName = converted.name || file.name;
+                      notices = Array.isArray(converted.notices) ? [...converted.notices] : [];
+                    } catch (error) {
+                      if (!dialogSignal.aborted) {
+                        inlineErrorText = formatDocumentExtractionError(error);
+                      }
+                    } finally {
+                      readingFile = false;
+                      if (!dialogSignal.aborted) renderDialog();
+                    }
+                  },
+                  { signal: rSignal }
+                );
+                const textArea = createEl("textarea", {
+                  className: "ep-textarea",
+                  attrs: {
+                    rows: "10",
+                    placeholder: "Illeszd be ide a tant\xE1rgyi tematik\xE1t, vagy t\xF6lts fel fent egy PDF/MD/TXT f\xE1jlt..."
                   }
-                  dialogHandle.dispose();
-                } catch (error) {
-                  inlineError.textContent = formatErrorMessage(error);
-                  inlineError.hidden = false;
-                  submitting = false;
-                  submitBtn.update({ disabled: false });
+                });
+                textArea.value = rawText;
+                textArea.disabled = readingFile || extracting;
+                textArea.addEventListener(
+                  "input",
+                  () => {
+                    rawText = textArea.value;
+                  },
+                  { signal: rSignal }
+                );
+                const form = createEl("div", { className: "ep-form" });
+                form.append(
+                  createEl(
+                    "label",
+                    { className: "ep-field" },
+                    createEl("span", {
+                      text: readingFile ? "F\xE1jl feldolgoz\xE1sa folyamatban..." : sourceName ? `Forr\xE1sf\xE1jl: ${sourceName}` : "Tematika f\xE1jl (.pdf, .md, .txt)"
+                    }),
+                    fileInput
+                  ),
+                  createEl("label", { className: "ep-field" }, createEl("span", { text: "Tematika sz\xF6vege" }), textArea)
+                );
+                root.appendChild(form);
+                const footer = createEl("div", { className: "ep-dialog-footer" });
+                const cancelSlot = createEl("span");
+                const extractSlot = createEl("span");
+                footer.append(cancelSlot, extractSlot);
+                root.appendChild(footer);
+                ctx.ui.mountButton(
+                  cancelSlot,
+                  { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+                  { signal: rSignal }
+                );
+                ctx.ui.mountButton(
+                  extractSlot,
+                  {
+                    label: extracting ? "Kinyer\xE9s AI-val..." : "Kinyer\xE9s AI-val",
+                    icon: STATIC_SPARKLES_SVG,
+                    variant: "default",
+                    disabled: extracting || readingFile,
+                    onClick: async () => {
+                      if (extracting || readingFile) return;
+                      inlineErrorText = null;
+                      extracting = true;
+                      renderDialog();
+                      try {
+                        const res = await ctx.call("extract-syllabus-topics", {
+                          courseId: course.id,
+                          rawText,
+                          ...sourceName ? { sourceName } : {}
+                        });
+                        if (dialogSignal.aborted) return;
+                        modelUsed = res.modelUsed;
+                        if (res.warnings.length > 0) {
+                          notices = [...notices, ...res.warnings];
+                        }
+                        previewRows = res.topics.map((t) => ({
+                          id: nextRowId++,
+                          selected: !existingTitles.has(t.title.trim().toLowerCase()),
+                          title: t.title,
+                          notes: t.notes
+                        }));
+                      } catch (error) {
+                        if (!dialogSignal.aborted) {
+                          inlineErrorText = formatErrorMessage(error);
+                        }
+                      } finally {
+                        extracting = false;
+                        if (!dialogSignal.aborted) renderDialog();
+                      }
+                    }
+                  },
+                  { signal: rSignal }
+                );
+              } else {
+                const selectedCount = previewRows.filter((r) => r.selected && r.title.trim().length > 0).length;
+                const metaRow = createEl("div", { className: "ep-preview-meta" });
+                const metaSpan = createEl("span", {
+                  className: "ep-muted ep-small",
+                  text: `Kinyerve: ${previewRows.length} t\xE9tel${modelUsed ? ` \xB7 modell: ${modelUsed}` : ""} \xB7 kijel\xF6lve: ${selectedCount} db`
+                });
+                metaRow.appendChild(metaSpan);
+                let saveBtnHandle = null;
+                const syncSelectionUi = () => {
+                  const rows = previewRows ?? [];
+                  const count = rows.filter((r) => r.selected && r.title.trim().length > 0).length;
+                  metaSpan.textContent = `Kinyerve: ${rows.length} t\xE9tel${modelUsed ? ` \xB7 modell: ${modelUsed}` : ""} \xB7 kijel\xF6lve: ${count} db`;
+                  saveBtnHandle?.update({
+                    label: saving ? "Ment\xE9s..." : `Kiv\xE1lasztottak ment\xE9se (${count})`,
+                    disabled: saving || count === 0
+                  });
+                };
+                const addRowSlot = createEl("span");
+                metaRow.appendChild(addRowSlot);
+                ctx.ui.mountButton(
+                  addRowSlot,
+                  {
+                    label: "+ Sor hozz\xE1ad\xE1sa",
+                    variant: "outline",
+                    size: "xs",
+                    disabled: saving,
+                    onClick: () => {
+                      previewRows = [...previewRows ?? [], { id: nextRowId++, selected: true, title: "", notes: "" }];
+                      renderDialog();
+                    }
+                  },
+                  { signal: rSignal }
+                );
+                root.appendChild(metaRow);
+                const listEl = createEl("div", { className: "ep-preview-list" });
+                for (const row of previewRows) {
+                  const isDup = existingTitles.has(row.title.trim().toLowerCase());
+                  const rowEl = createEl("div", { className: "ep-preview-row" });
+                  const cb = createEl("input", { attrs: { type: "checkbox" } });
+                  cb.checked = row.selected;
+                  cb.disabled = saving;
+                  cb.addEventListener(
+                    "change",
+                    () => {
+                      row.selected = cb.checked;
+                      renderDialog();
+                    },
+                    { signal: rSignal }
+                  );
+                  const fields = createEl("div", { className: "ep-preview-fields" });
+                  const titleLine = createEl("div", { className: "ep-preview-title-line" });
+                  const titleInput = createEl("input", {
+                    className: "ep-input ep-input-sm",
+                    attrs: { type: "text", maxlength: "300", placeholder: "T\xE9tel c\xEDme" }
+                  });
+                  titleInput.value = row.title;
+                  titleInput.disabled = saving;
+                  titleInput.addEventListener(
+                    "input",
+                    () => {
+                      row.title = titleInput.value;
+                      syncSelectionUi();
+                    },
+                    { signal: rSignal }
+                  );
+                  titleLine.appendChild(titleInput);
+                  if (isDup) {
+                    const dupBadge = createEl("span");
+                    ctx.ui.mountBadge(dupBadge, { text: "M\xE1r l\xE9tezik", color: "var(--lh-warning)" }, { signal: rSignal });
+                    titleLine.appendChild(dupBadge);
+                  }
+                  const notesInput = createEl("input", {
+                    className: "ep-input ep-input-sm ep-muted",
+                    attrs: { type: "text", maxlength: "5000", placeholder: "R\xF6vid jegyzet / alpontok (opcion\xE1lis)" }
+                  });
+                  notesInput.value = row.notes;
+                  notesInput.disabled = saving;
+                  notesInput.addEventListener(
+                    "input",
+                    () => {
+                      row.notes = notesInput.value;
+                    },
+                    { signal: rSignal }
+                  );
+                  fields.append(titleLine, notesInput);
+                  const removeBtn = createEl("button", {
+                    className: "ep-icon-btn-plain",
+                    text: "\xD7",
+                    title: "Sor elt\xE1vol\xEDt\xE1sa",
+                    attrs: { type: "button", "aria-label": "Sor elt\xE1vol\xEDt\xE1sa" }
+                  });
+                  removeBtn.disabled = saving;
+                  removeBtn.addEventListener(
+                    "click",
+                    () => {
+                      previewRows = (previewRows ?? []).filter((r) => r.id !== row.id);
+                      renderDialog();
+                    },
+                    { signal: rSignal }
+                  );
+                  rowEl.append(cb, fields, removeBtn);
+                  listEl.appendChild(rowEl);
                 }
+                root.appendChild(listEl);
+                const footer = createEl("div", { className: "ep-dialog-footer" });
+                const backSlot = createEl("span");
+                const cancelSlot = createEl("span");
+                const saveSlot = createEl("span");
+                footer.append(backSlot, cancelSlot, saveSlot);
+                root.appendChild(footer);
+                ctx.ui.mountButton(
+                  backSlot,
+                  {
+                    label: "Vissza a forr\xE1shoz",
+                    variant: "outline",
+                    disabled: saving,
+                    onClick: () => {
+                      previewRows = null;
+                      inlineErrorText = null;
+                      renderDialog();
+                    }
+                  },
+                  { signal: rSignal }
+                );
+                ctx.ui.mountButton(
+                  cancelSlot,
+                  { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+                  { signal: rSignal }
+                );
+                saveBtnHandle = ctx.ui.mountButton(
+                  saveSlot,
+                  {
+                    label: saving ? "Ment\xE9s..." : `Kiv\xE1lasztottak ment\xE9se (${selectedCount})`,
+                    variant: "default",
+                    disabled: saving || selectedCount === 0,
+                    onClick: async () => {
+                      if (saving || !previewRows) return;
+                      const items = previewRows.filter((r) => r.selected && r.title.trim().length > 0).map((r) => ({ title: r.title.trim(), notes: r.notes.trim() }));
+                      if (items.length === 0) {
+                        inlineErrorText = "Jel\xF6lj ki legal\xE1bb egy nem \xFCres t\xE9telt.";
+                        renderDialog();
+                        return;
+                      }
+                      saving = true;
+                      inlineErrorText = null;
+                      requestSeq += 1;
+                      renderDialog();
+                      try {
+                        const next = await ctx.call("bulk-add-topics-structured", {
+                          courseId: course.id,
+                          items,
+                          todayIso: localTodayIso()
+                        });
+                        if (!mountSignal.aborted) {
+                          adoptSnapshot(next);
+                          showInfo(`${items.length} t\xE9tel sikeresen hozz\xE1adva.`);
+                        }
+                        dialogHandle.dispose();
+                      } catch (error) {
+                        if (!dialogSignal.aborted) {
+                          inlineErrorText = formatErrorMessage(error);
+                          saving = false;
+                          renderDialog();
+                        }
+                      }
+                    }
+                  },
+                  { signal: rSignal }
+                );
               }
+            } else {
+              root.appendChild(
+                createEl("p", {
+                  className: "ep-muted ep-small",
+                  text: "Illeszd be soronk\xE9nt a t\xE9teleket (AI h\xEDv\xE1s n\xE9lk\xFCl). Az \xFCres sorok kihagy\xE1sra ker\xFClnek."
+                })
+              );
+              const textarea = createEl("textarea", {
+                className: "ep-textarea",
+                attrs: {
+                  rows: "11",
+                  placeholder: "1. Vektorterek \xE9s line\xE1ris lek\xE9pez\xE9sek\n2. Saj\xE1t\xE9rt\xE9kek \xE9s saj\xE1tvektorok\n..."
+                }
+              });
+              textarea.value = manualText;
+              const counter = createEl("div", {
+                className: "ep-muted ep-small",
+                text: `${(() => {
+                  try {
+                    return parseBulkTopicLines(manualText).length;
+                  } catch {
+                    return 0;
+                  }
+                })()} t\xE9tel felismerve`
+              });
+              textarea.addEventListener(
+                "input",
+                () => {
+                  manualText = textarea.value;
+                  try {
+                    const parsed = parseBulkTopicLines(manualText);
+                    counter.textContent = `${parsed.length} t\xE9tel felismerve`;
+                    inlineErrorText = null;
+                  } catch (error) {
+                    counter.textContent = formatErrorMessage(error);
+                  }
+                },
+                { signal: rSignal }
+              );
+              root.append(textarea, counter);
+              const footer = createEl("div", { className: "ep-dialog-footer" });
+              const cancelSlot = createEl("span");
+              const submitSlot = createEl("span");
+              footer.append(cancelSlot, submitSlot);
+              root.appendChild(footer);
+              ctx.ui.mountButton(
+                cancelSlot,
+                { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+                { signal: rSignal }
+              );
+              ctx.ui.mountButton(
+                submitSlot,
+                {
+                  label: saving ? "Ment\xE9s..." : "T\xE9telek hozz\xE1ad\xE1sa",
+                  variant: "default",
+                  disabled: saving,
+                  onClick: async () => {
+                    if (saving) return;
+                    inlineErrorText = null;
+                    saving = true;
+                    requestSeq += 1;
+                    renderDialog();
+                    try {
+                      const next = await ctx.call("bulk-add-topics", {
+                        courseId: course.id,
+                        text: manualText,
+                        todayIso: localTodayIso()
+                      });
+                      if (!mountSignal.aborted) {
+                        adoptSnapshot(next);
+                        showInfo("T\xE9telsor sikeresen hozz\xE1adva.");
+                      }
+                      dialogHandle.dispose();
+                    } catch (error) {
+                      if (!dialogSignal.aborted) {
+                        inlineErrorText = formatErrorMessage(error);
+                        saving = false;
+                        renderDialog();
+                      }
+                    }
+                  }
+                },
+                { signal: rSignal }
+              );
+            }
+            dialogContainer.replaceChildren(root);
+          };
+          dialogSignal.addEventListener(
+            "abort",
+            () => {
+              tabRenderAbort?.abort();
+              tabRenderAbort = null;
             },
-            { signal: dialogSignal }
+            { once: true }
           );
-          textarea.focus();
+          renderDialog();
         }
       },
       { signal: mountSignal }
@@ -950,25 +2060,37 @@ function mountPlannerView(ctx, container, mountSignal) {
       confGroup.appendChild(btn);
     }
     controls.appendChild(confGroup);
-    const promptSlot = createEl("span");
+    const isLaunching = launchingTopicIds.has(topic.id);
+    const teachSlot = createEl("span");
     ctx.ui.mountButton(
-      promptSlot,
+      teachSlot,
       {
-        label: "Tanul\xE1si prompt m\xE1sol\xE1sa",
-        icon: STATIC_COPY_SVG,
-        iconOnly: true,
-        variant: "ghost",
-        size: "icon-sm",
-        title: "Tanul\xE1si prompt m\xE1sol\xE1sa LearnHarness chathez",
-        onClick: async () => {
-          const prompt = buildStudyPrompt(course, topic, metrics);
-          const res = await copyTextWithDialogFallback(ctx, `Tanul\xE1si prompt \u2014 ${topic.title}`, prompt, mountSignal);
-          if (res === "copied") showInfo("Tanul\xE1si prompt a v\xE1g\xF3lapra m\xE1solva.");
-        }
+        label: isLaunching ? "Ind\xEDt\xE1s..." : "Tanul\xE1s",
+        icon: STATIC_PLAY_SVG,
+        variant: "default",
+        size: "xs",
+        disabled: isLaunching,
+        title: "\xDAj LearnHarness tanul\xE1si munkamenet ind\xEDt\xE1sa ehhez a t\xE9telhez",
+        onClick: () => handleLaunchSession(topic, "teach")
       },
       { signal }
     );
-    controls.appendChild(promptSlot);
+    controls.appendChild(teachSlot);
+    const practiceSlot = createEl("span");
+    ctx.ui.mountButton(
+      practiceSlot,
+      {
+        label: "Gyakorl\xE1s",
+        icon: STATIC_TARGET_SVG,
+        variant: "secondary",
+        size: "xs",
+        disabled: isLaunching,
+        title: "\xDAj LearnHarness gyakorl\xE1si munkamenet ind\xEDt\xE1sa ehhez a t\xE9telhez",
+        onClick: () => handleLaunchSession(topic, "practice")
+      },
+      { signal }
+    );
+    controls.appendChild(practiceSlot);
     const menuAnchor = createEl("span");
     ctx.ui.mountButton(
       menuAnchor,
@@ -990,7 +2112,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                   onSelect: () => openTopicDialog(course, topic)
                 },
                 {
-                  key: "prompt",
+                  key: "prompt-teach",
                   label: "Tanul\xE1si prompt m\xE1sol\xE1sa",
                   onSelect: async () => {
                     const prompt = buildStudyPrompt(course, topic, metrics);
@@ -1001,6 +2123,20 @@ function mountPlannerView(ctx, container, mountSignal) {
                       mountSignal
                     );
                     if (res === "copied") showInfo("Tanul\xE1si prompt a v\xE1g\xF3lapra m\xE1solva.");
+                  }
+                },
+                {
+                  key: "prompt-practice",
+                  label: "Gyakorl\xE1si prompt m\xE1sol\xE1sa",
+                  onSelect: async () => {
+                    const prompt = buildPracticePrompt(course, topic, metrics);
+                    const res = await copyTextWithDialogFallback(
+                      ctx,
+                      `Gyakorl\xE1si prompt \u2014 ${topic.title}`,
+                      prompt,
+                      mountSignal
+                    );
+                    if (res === "copied") showInfo("Gyakorl\xE1si prompt a v\xE1g\xF3lapra m\xE1solva.");
                   }
                 },
                 {
@@ -1026,13 +2162,46 @@ function mountPlannerView(ctx, container, mountSignal) {
     topRow.appendChild(controls);
     card.appendChild(topRow);
     if (enrichment) {
-      const hasLinks = enrichment.resolvedSessions.length > 0 || enrichment.resolvedNodes.length > 0 || enrichment.resolvedDerivedNodes.length > 0 || topic.lastReviewedAt !== null;
+      const live = enrichment.live;
+      const hasLinks = enrichment.resolvedSessions.length > 0 || enrichment.resolvedNodes.length > 0 || enrichment.resolvedDerivedNodes.length > 0 || live.pendingProposalCount > 0 || topic.lastReviewedAt !== null;
       if (hasLinks) {
         const linkRow = createEl("div", { className: "ep-links-row" });
         if (topic.lastReviewedAt) {
           linkRow.appendChild(
             createEl("span", { className: "ep-meta-pill", text: `\xC1tn\xE9zve: ${topic.lastReviewedAt}` })
           );
+        }
+        if (live.activeBusy) {
+          const busySlot = createEl("span");
+          ctx.ui.mountBadge(busySlot, { text: "Akt\xEDv chat", color: "#3b82f6" }, { signal });
+          linkRow.appendChild(busySlot);
+        }
+        if (live.totalMessages > 0) {
+          linkRow.appendChild(
+            createEl("span", { className: "ep-meta-pill", text: `${live.totalMessages} \xFCzenet` })
+          );
+        }
+        if (live.totalUniquePropositionCount > 0) {
+          linkRow.appendChild(
+            createEl("span", {
+              className: "ep-meta-pill",
+              text: `${live.totalUniquePropositionCount} \xE1ll\xEDt\xE1s`
+            })
+          );
+        }
+        if (live.needsPracticeHint) {
+          const hintSlot = createEl("span");
+          ctx.ui.mountBadge(hintSlot, { text: "Gyakorl\xE1s javasolt", color: "var(--lh-warning)" }, { signal });
+          linkRow.appendChild(hintSlot);
+        }
+        if (live.pendingProposalCount > 0) {
+          const propSlot = createEl("span");
+          ctx.ui.mountBadge(
+            propSlot,
+            { text: `${live.pendingProposalCount} f\xFCgg\u0151 AI javaslat`, color: "var(--lh-warning)" },
+            { signal }
+          );
+          linkRow.appendChild(propSlot);
         }
         for (const sess of enrichment.resolvedSessions) {
           if (sess.missing) {
@@ -1044,9 +2213,10 @@ function mountPlannerView(ctx, container, mountSignal) {
             );
             linkRow.appendChild(slot);
           } else {
+            const kindTag = sess.kind === "practice" ? "Gyakorl\xE1s" : "Tanul\xE1s";
             const btn = createEl("button", {
               className: "ep-link-chip",
-              text: `Session: ${sess.title ?? sess.id}`,
+              text: `${kindTag}: ${sess.title ?? sess.id}${sess.messageCount > 0 ? ` (${sess.messageCount})` : ""}`,
               title: "Megnyit\xE1s a LearnHarness-ben",
               attrs: { type: "button" }
             });
@@ -1189,9 +2359,14 @@ function mountPlannerView(ctx, container, mountSignal) {
                     onSelect: () => openCourseDialog(course)
                   },
                   {
-                    key: "bulk",
-                    label: "T\xE9telsor bem\xE1sol\xE1sa",
-                    onSelect: () => openBulkTopicsDialog(course)
+                    key: "bulk-ai",
+                    label: "Tematika import (AI / PDF)",
+                    onSelect: () => openSyllabusImportDialog(course, "ai")
+                  },
+                  {
+                    key: "bulk-manual",
+                    label: "Soronk\xE9nti beilleszt\xE9s (0 AI)",
+                    onSelect: () => openSyllabusImportDialog(course, "manual")
                   },
                   {
                     key: "delete",
@@ -1238,6 +2413,14 @@ function mountPlannerView(ctx, container, mountSignal) {
           })
         );
         card.appendChild(badgeRow);
+        const courseLive = snap.liveSummaryByCourse[course.id];
+        if (courseLive && (courseLive.linkedSessionCount > 0 || courseLive.uniquePropositionCount > 0 || courseLive.pendingProposalCount > 0)) {
+          const liveParts = [];
+          if (courseLive.linkedSessionCount > 0) liveParts.push(`${courseLive.linkedSessionCount} session`);
+          if (courseLive.uniquePropositionCount > 0) liveParts.push(`${courseLive.uniquePropositionCount} \xE1ll\xEDt\xE1s`);
+          if (courseLive.pendingProposalCount > 0) liveParts.push(`${courseLive.pendingProposalCount} javaslat`);
+          card.appendChild(createEl("div", { className: "ep-muted ep-small", text: liveParts.join(" \u2022 ") }));
+        }
         const progressTrack = createEl("div", { className: "ep-progress-track" });
         const progressFill = createEl("div", { className: "ep-progress-fill" });
         progressFill.style.width = `${metrics.progressPct}%`;
@@ -1255,10 +2438,12 @@ function mountPlannerView(ctx, container, mountSignal) {
     const titleBlock = createEl("div");
     titleBlock.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
     if (selectedMetrics) {
+      const selectedLive = snap.liveSummaryByCourse[selectedCourse.id];
+      const liveText = selectedLive && (selectedLive.linkedSessionCount > 0 || selectedLive.uniquePropositionCount > 0) ? ` \u2022 \xC9l\u0151: ${selectedLive.studiedTopicsCount} tanult, ${selectedLive.practicedTopicsCount} gyakorolt, ${selectedLive.uniquePropositionCount} \xE1ll\xEDt\xE1s` : "";
       titleBlock.appendChild(
         createEl("div", {
           className: "ep-muted ep-small",
-          text: `Vizsga: ${selectedCourse.examDate} (${formatDaysUntilExam(selectedMetrics.daysUntilExam)}) \u2022 Puffer: ${selectedCourse.bufferDays} nap \u2022 Hat\xE9kony tanul\xE1si napok: ${selectedMetrics.effectiveStudyDays} \u2022 Napi kv\xF3ta: ${selectedMetrics.dailyQuota} t\xE9tel`
+          text: `Vizsga: ${selectedCourse.examDate} (${formatDaysUntilExam(selectedMetrics.daysUntilExam)}) \u2022 Puffer: ${selectedCourse.bufferDays} nap \u2022 Hat\xE9kony tanul\xE1si napok: ${selectedMetrics.effectiveStudyDays} \u2022 Napi kv\xF3ta: ${selectedMetrics.dailyQuota} t\xE9tel${liveText}`
         })
       );
     }
@@ -1270,11 +2455,11 @@ function mountPlannerView(ctx, container, mountSignal) {
     ctx.ui.mountButton(
       bulkSlot,
       {
-        label: "T\xE9telsor bem\xE1sol\xE1sa",
-        icon: STATIC_LIST_SVG,
+        label: "Tematika import (AI / PDF)",
+        icon: STATIC_SPARKLES_SVG,
         variant: "secondary",
         size: "sm",
-        onClick: () => openBulkTopicsDialog(selectedCourse)
+        onClick: () => openSyllabusImportDialog(selectedCourse, "ai")
       },
       { signal }
     );
@@ -1429,9 +2614,10 @@ function mountPlannerView(ctx, container, mountSignal) {
     header.appendChild(headerTitle);
     const headerActions = createEl("div", { className: "ep-action-group" });
     const addCourseSlot = createEl("span");
+    const settingsSlot = createEl("span");
     const exportSlot = createEl("span");
     const importSlot = createEl("span");
-    headerActions.append(addCourseSlot, exportSlot, importSlot);
+    headerActions.append(addCourseSlot, settingsSlot, exportSlot, importSlot);
     ctx.ui.mountButton(
       addCourseSlot,
       {
@@ -1440,6 +2626,17 @@ function mountPlannerView(ctx, container, mountSignal) {
         variant: "default",
         size: "sm",
         onClick: () => openCourseDialog(null)
+      },
+      { signal }
+    );
+    ctx.ui.mountButton(
+      settingsSlot,
+      {
+        label: "AI be\xE1ll\xEDt\xE1sok",
+        icon: STATIC_SETTINGS_SVG,
+        variant: "outline",
+        size: "sm",
+        onClick: () => ctx.app.openSettings()
       },
       { signal }
     );
@@ -1518,6 +2715,77 @@ function mountPlannerView(ctx, container, mountSignal) {
     }
     if (infoBanner) {
       root.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoBanner }));
+    }
+    if (snapshot && snapshot.pendingProposals.length > 0) {
+      const proposalsBox = createEl("section", { className: "ep-pending-proposals-bar" });
+      const barHead = createEl("div", { className: "ep-pending-proposals-head" });
+      barHead.appendChild(
+        createEl("strong", {
+          text: `F\xFCgg\u0151 AI halad\xE1s-javaslatok (${snapshot.pendingProposals.length})`
+        })
+      );
+      barHead.appendChild(
+        createEl("span", {
+          className: "ep-muted ep-small",
+          text: "A tervez\u0151 csak j\xF3v\xE1hagy\xE1sod ut\xE1n friss\xFCl."
+        })
+      );
+      proposalsBox.appendChild(barHead);
+      const listEl = createEl("div", { className: "ep-pending-proposals-list" });
+      for (const prop of snapshot.pendingProposals.slice(0, 5)) {
+        const isBusy = busyProposalIds.has(prop.id);
+        const item = createEl("div", { className: "ep-pending-proposal-item" });
+        const info = createEl("div", { className: "ep-pending-proposal-info" });
+        info.appendChild(
+          createEl("div", {
+            className: "ep-small",
+            text: `${prop.courseNameSnapshot} \xB7 ${prop.topicTitleSnapshot}: ${TOPIC_STATUS_META[prop.beforeStatus].label} (${prop.beforeConfidence}/5) \u2192 ${TOPIC_STATUS_META[prop.proposedStatus].label} (${prop.proposedConfidence}/5)`
+          })
+        );
+        info.appendChild(createEl("div", { className: "ep-muted ep-small", text: prop.reason }));
+        item.appendChild(info);
+        const itemActions = createEl("div", { className: "ep-action-group" });
+        const okSlot = createEl("span");
+        const noSlot = createEl("span");
+        const chatSlot = createEl("span");
+        itemActions.append(okSlot, noSlot, chatSlot);
+        ctx.ui.mountButton(
+          okSlot,
+          {
+            label: isBusy ? "..." : "J\xF3v\xE1hagy\xE1s",
+            variant: "default",
+            size: "xs",
+            disabled: isBusy,
+            onClick: () => handleQuickProposalAction(prop, "apply")
+          },
+          { signal }
+        );
+        ctx.ui.mountButton(
+          noSlot,
+          {
+            label: "Elvet\xE9s",
+            variant: "ghost",
+            size: "xs",
+            disabled: isBusy,
+            onClick: () => handleQuickProposalAction(prop, "dismiss")
+          },
+          { signal }
+        );
+        ctx.ui.mountButton(
+          chatSlot,
+          {
+            label: "Chat",
+            variant: "outline",
+            size: "xs",
+            onClick: () => ctx.app.openSession(prop.chatId)
+          },
+          { signal }
+        );
+        item.appendChild(itemActions);
+        listEl.appendChild(item);
+      }
+      proposalsBox.appendChild(listEl);
+      root.appendChild(proposalsBox);
     }
     if (loading && !snapshot) {
       root.appendChild(createEl("div", { className: "ep-muted ep-loading", text: "Vizsgatervez\u0151 bet\xF6lt\xE9se..." }));
@@ -1608,12 +2876,12 @@ function mountPlannerView(ctx, container, mountSignal) {
     void refreshState();
   });
   const unsubApp = ctx.onAppEvent((event) => {
-    if (event.type === "chats-changed" || event.type === "activity-changed") {
+    if (event.type === "turn-started" || event.type === "turn-settled" || event.type === "record-changed" || event.type === "chats-changed" || event.type === "activity-changed") {
       if (appEventDebounce) clearTimeout(appEventDebounce);
       appEventDebounce = setTimeout(() => {
         appEventDebounce = null;
         void refreshState();
-      }, 150);
+      }, 200);
     }
   });
   render();
@@ -1648,7 +2916,11 @@ function activate(ctx) {
     actionId: "open-planner",
     location: "sidebar"
   });
+  const unregisterToolRenderers = registerExamPlannerToolRenderers(ctx);
+  const unregisterSettings = registerExamPlannerSettings(ctx);
   return () => {
+    unregisterSettings();
+    unregisterToolRenderers();
     unregisterPlacement();
     unregisterAction();
     unregisterView();
