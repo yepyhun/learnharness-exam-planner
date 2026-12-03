@@ -12,7 +12,10 @@ import {
 	EXAM_PLANNER_INSTRUCTIONS,
 	createExamPlannerTools,
 	type CreateProposalRequest,
+	type SearchSourceHitItem,
 } from "./agent-tools.ts";
+import { ExamBundleService } from "./bundle-service.ts";
+import { readExternalCardLoad } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
 	buildPracticePrompt,
@@ -57,6 +60,8 @@ import {
 	prepareSmartPracticeLaunch,
 	targetKeyOf,
 } from "./smart-practice.ts";
+import { HARD_SECTION_MAX_CHARS, readIndexedSection, searchSourceIndex } from "./source-index.ts";
+import { SourceStore, decodeBase64Strict } from "./source-store.ts";
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
@@ -70,16 +75,20 @@ import {
 	validateBufferDays,
 	validateConfidence,
 	validateCourseName,
+	validateCoursesAndTopics,
 	validateDailyTarget,
 	validateHexColor,
 	validateIdArray,
+	validateLinkedPathId,
 	validateModelRef,
 	validatePathOverlayConfig,
 	validatePracticeSettings,
 	validateProposalNoteAppend,
 	validateProposalReason,
 	validateRoadmapOverlay,
+	validateSubjectAliases,
 	validateTopicNotes,
+	validateTopicSourceAnchors,
 	validateTopicStatus,
 	validateTopicTitle,
 	withStatePreserved,
@@ -100,6 +109,9 @@ import {
 	MAX_GRAPH_CONTEXT_PICKS,
 	MAX_PATH_CONFIGS,
 	MAX_QUESTIONS_PER_CONTAINER,
+	MAX_RAW_SOURCE_READ_BYTES,
+	MAX_SOURCE_RAW_BYTES,
+	MAX_SOURCES_PER_COURSE,
 	MAX_STYLE_PROFILE_LEN,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TOPICS,
@@ -108,9 +120,13 @@ import {
 	type ApplyProgressProposalResult,
 	type AvailableNodeSummary,
 	type AvailableSessionSummary,
+	type BundleExportBeginResult,
+	type BundleExportChunkResult,
+	type BundleImportCommitResult,
 	type Course,
 	type CourseLiveSummary,
 	type CourseMetrics,
+	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExamPlannerAiSettings,
 	type ExamPlannerBackupPayload,
@@ -128,6 +144,8 @@ import {
 	type PrepareSessionLaunchResult,
 	type PrepareSmartPracticeLaunchResult,
 	type QuestionBankState,
+	type ReadCourseAssetsBatchResult,
+	type ReadCourseSourceRawResult,
 	type RecoveryWarning,
 	type ResolvedNodeRef,
 	type ResolvedSessionRef,
@@ -342,12 +360,16 @@ function buildRoadmapInputsFromDashboard(opts: {
 		return latest ? Math.max(0, diffCalendarDays(latest, todayIso)) : 7;
 	};
 
-	// Manuális kurzusok
+	// Manuális kurzusok (+ Fázis 4 linkedPathId read-fallback elemek egyetlen egységes vizsgában!)
 	for (const course of state.courses) {
 		const courseTopics = state.topics.filter((t) => t.courseId === course.id).sort((a, b) => a.order - b.order);
 		const items: RoadmapTopicItem[] = [];
 		for (const topic of courseTopics) {
 			const item = makeTopicItem(targetKeyOf({ kind: "topic", topicId: topic.id }), topic);
+			if (item) items.push(item);
+		}
+		for (const nodeKey of dashInternal.inheritedNodeKeysByCourseId.get(course.id) ?? []) {
+			const item = makeTopicItem(nodeKey);
 			if (item) items.push(item);
 		}
 		const remainingBoosts = items.filter((i) => !i.isSecure).map((i) => i.examYieldBoost);
@@ -540,6 +562,11 @@ function buildSnapshot(
 	if (pulseText) {
 		smartDashboard.summary.gpsPulseText = pulseText;
 	}
+
+	// Fázis 4 (W3): Read-only napi FSRS-6 kártyaterhelés (image-occlusion + core flashcards, 0 keresztbe-írás!)
+	const cardLoadNow =
+		todayIso === localTodayIso() ? new Date() : new Date(`${todayIso}T12:00:00`);
+	smartDashboard.externalCardLoad = readExternalCardLoad(ctx.learning.directory, cardLoadNow);
 
 	const courseSessionIds = new Map<string, Set<string>>();
 	const courseBusySessionIds = new Map<string, Set<string>>();
@@ -754,6 +781,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
+	const sourceStore = new SourceStore(ctx.dataDirectory);
+	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 	const loaded = store.load();
 	let state: ExamPlannerState = loaded.state;
 	let recoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
@@ -882,7 +911,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				} else if (
 					event.type === "plugin-message" &&
 					((event.pluginId === "learning-path" && event.topic === "paths-changed") ||
-						(event.pluginId === "mistracker" && event.topic === "changed"))
+						(event.pluginId === "mistracker" && event.topic === "changed") ||
+						event.pluginId === "image-occlusion" ||
+						event.pluginId === "flashcards")
 				) {
 					ctx.events.emit("state-changed", { revision: state.revision });
 				}
@@ -947,6 +978,126 @@ export function activate(ctx: PluginBackendContext): () => void {
 								})),
 							};
 						},
+						searchSource: (req) => {
+							const candidates: Array<{ course: Course; source: CourseSourceRef }> = [];
+							if (req.sourceId) {
+								for (const c of state.courses) {
+									if (req.containerId && c.id !== req.containerId) continue;
+									for (const s of c.sources ?? []) {
+										if (s.id === req.sourceId) {
+											candidates.push({ course: c, source: s });
+										}
+									}
+								}
+							} else if (req.containerId) {
+								const c = state.courses.find((course) => course.id === req.containerId);
+								if (c?.sources) {
+									for (const s of c.sources) {
+										candidates.push({ course: c, source: s });
+									}
+								}
+							} else {
+								const linkedCourseIds = new Set(
+									state.topics
+										.filter((t) => t.linkedSessionIds.includes(req.chatId))
+										.map((t) => t.courseId),
+								);
+								const targetCourses =
+									linkedCourseIds.size > 0
+										? state.courses.filter((c) => linkedCourseIds.has(c.id))
+										: state.courses;
+								for (const c of targetCourses) {
+									for (const s of c.sources ?? []) {
+										candidates.push({ course: c, source: s });
+									}
+								}
+							}
+
+							const scored: Array<{ score: number; item: SearchSourceHitItem }> = [];
+							const unindexedSourceTitles: string[] = [];
+							let searchedSourceCount = 0;
+							const safeLimit = Math.max(1, Math.min(5, Math.floor(req.limit)));
+
+							for (const { course, source } of candidates) {
+								if (!source.indexed) {
+									unindexedSourceTitles.push(source.title);
+									continue;
+								}
+								const loadedSrc = sourceStore.loadIndexedSource(course.id, source);
+								if (!loadedSrc) continue;
+								searchedSourceCount += 1;
+								const hits = searchSourceIndex(loadedSrc.index, loadedSrc.rawText, req.query, safeLimit);
+								for (const h of hits) {
+									scored.push({
+										score: h.score,
+										item: {
+											sourceId: source.id,
+											sourceTitle: source.title,
+											courseId: course.id,
+											heading: h.heading,
+											...(h.pageStart !== undefined ? { pageStart: h.pageStart } : {}),
+											...(h.pageEnd !== undefined ? { pageEnd: h.pageEnd } : {}),
+											snippet: h.snippet,
+										},
+									});
+								}
+							}
+
+							scored.sort(
+								(a, b) =>
+									b.score - a.score ||
+									a.item.sourceId.localeCompare(b.item.sourceId) ||
+									a.item.heading.localeCompare(b.item.heading),
+							);
+
+							return {
+								query: req.query,
+								searchedSourceCount,
+								hits: scored.slice(0, safeLimit).map((s) => s.item),
+								...(unindexedSourceTitles.length > 0 ? { unindexedSourceTitles } : {}),
+							};
+						},
+						readSection: (req) => {
+							let foundCourse: Course | null = null;
+							let foundSource: CourseSourceRef | null = null;
+							for (const c of state.courses) {
+								const match = (c.sources ?? []).find((s) => s.id === req.sourceId);
+								if (match) {
+									foundCourse = c;
+									foundSource = match;
+									break;
+								}
+							}
+							if (!foundCourse || !foundSource) {
+								throw new Error(`Nem található forrás: "${req.sourceId}".`);
+							}
+							if (!foundSource.indexed) {
+								throw new Error(
+									`A forrás még nincs indexelve ("${foundSource.title}"). Indexeld előbb a Vizsgatervezőben.`,
+								);
+							}
+							const loadedSrc = sourceStore.loadIndexedSource(foundCourse.id, foundSource);
+							if (!loadedSrc) {
+								throw new Error(`A forrás indexfájlja nem található a lemezen: "${foundSource.title}".`);
+							}
+							const res = readIndexedSection(loadedSrc.index, loadedSrc.rawText, {
+								...(req.heading !== undefined ? { heading: req.heading } : {}),
+								...(req.pageStart !== undefined ? { pageStart: req.pageStart } : {}),
+								...(req.pageEnd !== undefined ? { pageEnd: req.pageEnd } : {}),
+								maxChars: Math.min(HARD_SECTION_MAX_CHARS, req.maxChars),
+							});
+							return {
+								sourceId: foundSource.id,
+								sourceTitle: foundSource.title,
+								kind: foundSource.kind,
+								...(res.heading !== undefined ? { heading: res.heading } : {}),
+								...(res.pageStart !== undefined ? { pageStart: res.pageStart } : {}),
+								...(res.pageEnd !== undefined ? { pageEnd: res.pageEnd } : {}),
+								content: res.content,
+								truncated: res.truncated,
+								totalMatchedChars: res.totalMatchedChars,
+							};
+						},
 						getRoadmapContext: (todayIsoArg) => {
 							const snap = snapshotFor(todayIsoArg ?? localTodayIso());
 							const gpsByContainer = new Map<
@@ -994,6 +1145,21 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nowIso = new Date().toISOString();
 				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+				const hasLinkedPathInput = "linkedPathId" in input;
+				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
+				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
+				const parsedAliases = hasAliasesInput ? validateSubjectAliases(input.subjectAliases) : undefined;
+
+				if (parsedLinkedPathId) {
+					const conflict = state.courses.find(
+						(c) => c.id !== existingId && c.linkedPathId === parsedLinkedPathId,
+					);
+					if (conflict) {
+						throw new Error(
+							`Ez a Learning Path már össze van kapcsolva a(z) „${conflict.name}” tantárggyal.`,
+						);
+					}
+				}
 
 				let nextCourses: Course[];
 				if (existingId) {
@@ -1004,6 +1170,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					const prev = state.courses[idx]!;
 					const bufferDays =
 						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
+					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
+					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
 					const updated: Course = {
 						...prev,
 						name,
@@ -1013,6 +1181,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 						dailyTarget,
 						updatedAt: nowIso,
 					};
+					if (nextLinkedPathId !== undefined) {
+						updated.linkedPathId = nextLinkedPathId;
+					} else {
+						delete updated.linkedPathId;
+					}
+					if (nextAliases && nextAliases.length > 0) {
+						updated.subjectAliases = nextAliases;
+					} else {
+						delete updated.subjectAliases;
+					}
 					nextCourses = [...state.courses];
 					nextCourses[idx] = updated;
 				} else {
@@ -1030,6 +1208,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 						examDate: input.examDate,
 						bufferDays,
 						dailyTarget,
+						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
+						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
 						createdAt: nowIso,
 						updatedAt: nowIso,
 					};
@@ -1070,6 +1250,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
 						: baseNext;
 				commit(nextState);
+				sourceStore.deleteCourseDirectories(id);
 				const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, id);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
@@ -1138,6 +1319,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 						input.linkedNodeIds === undefined
 							? prev.linkedNodeIds
 							: validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+					const sourceAnchors =
+						input.sourceAnchors === undefined
+							? prev.sourceAnchors
+							: validateTopicSourceAnchors(input.sourceAnchors);
 
 					const updated: Topic = {
 						...prev,
@@ -1150,6 +1335,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						lastReviewedAt,
 						linkedSessionIds,
 						linkedNodeIds,
+						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
 						updatedAt: nowIso,
 					};
 					nextTopics = [...state.topics];
@@ -1187,6 +1373,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 							: validateIdArray(input.linkedSessionIds, "linkedSessionIds");
 					const linkedNodeIds =
 						input.linkedNodeIds === undefined ? [] : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+					const sourceAnchors =
+						input.sourceAnchors === undefined ? undefined : validateTopicSourceAnchors(input.sourceAnchors);
 
 					const created: Topic = {
 						id: `topic_${randomUUID()}`,
@@ -1199,6 +1387,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						lastReviewedAt,
 						linkedSessionIds,
 						linkedNodeIds,
+						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
 						createdAt: nowIso,
 						updatedAt: nowIso,
 					};
@@ -1975,6 +2164,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 							`Az összevont tételszám meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`,
 						);
 					}
+					// BLOCKER-1: összevont linkedPathId egyediség és hivatkozási épség ellenőrzése commit() előtt!
+					validateCoursesAndTopics(nextCourses, nextTopics);
 
 					if (state.pathConfigs !== undefined || payload.pathConfigs !== undefined) {
 						const mergedPaths: Record<string, PathOverlayConfig> = {
@@ -2481,10 +2672,340 @@ export function activate(ctx: PluginBackendContext): () => void {
 		),
 	);
 
+	// --- Fázis 3: Kanonikus forrás-tárolás & Heading/Oldal Index RPC-k ---
+	unregisters.push(
+		ctx.handle("save-course-source", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = input.courseId.trim();
+				const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+				if (courseIdx === -1) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				const course = state.courses[courseIdx]!;
+				const existingSources = course.sources ?? [];
+				const explicitSourceId =
+					typeof input.sourceId === "string" && input.sourceId.trim() ? input.sourceId.trim() : undefined;
+				const isUpdate = explicitSourceId ? existingSources.some((s) => s.id === explicitSourceId) : false;
+				if (!isUpdate && existingSources.length >= MAX_SOURCES_PER_COURSE) {
+					throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forrás csatolható.`);
+				}
+				if (input.kind !== "md" && input.kind !== "pdf") {
+					throw new Error('Érvénytelen forrástípus (elvárt: "md" vagy "pdf").');
+				}
+				const title = typeof input.title === "string" ? input.title : "";
+
+				let savedRef: CourseSourceRef;
+				if (input.kind === "md") {
+					let mdText: string;
+					if (typeof input.text === "string") {
+						mdText = input.text;
+					} else if (typeof input.dataBase64 === "string") {
+						mdText = decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "Markdown forrás").toString("utf8");
+					} else {
+						throw new Error("Markdown forráshoz text vagy dataBase64 tartalom szükséges.");
+					}
+					savedRef = sourceStore.saveMarkdownSource(courseId, {
+						...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
+						title,
+						text: mdText,
+					});
+				} else {
+					const pdfBuffer =
+						typeof input.dataBase64 === "string" && input.dataBase64.trim()
+							? decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "PDF forrás")
+							: undefined;
+					const markdown = typeof input.markdown === "string" ? input.markdown : undefined;
+					savedRef = sourceStore.savePdfSource(courseId, {
+						...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
+						title,
+						...(pdfBuffer !== undefined ? { pdfBuffer } : {}),
+						...(markdown !== undefined ? { markdown } : {}),
+					});
+				}
+
+				const nextSources = isUpdate
+					? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
+					: [...existingSources, savedRef];
+				const nextCourses = [...state.courses];
+				nextCourses[courseIdx] = {
+					...course,
+					sources: nextSources,
+					updatedAt: new Date().toISOString(),
+				};
+				const nextState = withStatePreserved(state, { courses: nextCourses });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("save-course-source-index", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+					throw new Error("Hiányzó sourceId.");
+				}
+				if (typeof input.markdown !== "string") {
+					throw new Error("Hiányzó markdown tartalom az indexeléshez.");
+				}
+				const courseId = input.courseId.trim();
+				const sourceId = input.sourceId.trim();
+				const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+				if (courseIdx === -1) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				const course = state.courses[courseIdx]!;
+				const existingSources = course.sources ?? [];
+				const srcIdx = existingSources.findIndex((s) => s.id === sourceId);
+				if (srcIdx === -1) {
+					throw new Error(`Nem található forrás: "${sourceId}".`);
+				}
+
+				const updatedRef = sourceStore.saveSourceIndex(courseId, existingSources[srcIdx]!, input.markdown);
+				const nextSources = [...existingSources];
+				nextSources[srcIdx] = updatedRef;
+				const nextCourses = [...state.courses];
+				nextCourses[courseIdx] = {
+					...course,
+					sources: nextSources,
+					updatedAt: new Date().toISOString(),
+				};
+				const nextState = withStatePreserved(state, { courses: nextCourses });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("delete-course-source", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+					throw new Error("Hiányzó sourceId.");
+				}
+				const courseId = input.courseId.trim();
+				const sourceId = input.sourceId.trim();
+				const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+				if (courseIdx === -1) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				const course = state.courses[courseIdx]!;
+				const existingSources = course.sources ?? [];
+				const targetSource = existingSources.find((s) => s.id === sourceId);
+				if (!targetSource) {
+					throw new Error(`Nem található forrás: "${sourceId}".`);
+				}
+
+				const nextSources = existingSources.filter((s) => s.id !== sourceId);
+				const nextCourse: Course = { ...course, updatedAt: new Date().toISOString() };
+				if (nextSources.length > 0) {
+					nextCourse.sources = nextSources;
+				} else {
+					delete nextCourse.sources;
+				}
+				const nextCourses = [...state.courses];
+				nextCourses[courseIdx] = nextCourse;
+
+				// Törölt forrásra mutató tétel sourceAnchors elemek tisztítása
+				const nowIso = new Date().toISOString();
+				const nextTopics = state.topics.map((t) => {
+					if (t.courseId !== courseId || !t.sourceAnchors || !t.sourceAnchors.some((a) => a.sourceId === sourceId)) {
+						return t;
+					}
+					const kept = t.sourceAnchors.filter((a) => a.sourceId !== sourceId);
+					const updatedTopic: Topic = { ...t, updatedAt: nowIso };
+					if (kept.length > 0) {
+						updatedTopic.sourceAnchors = kept;
+					} else {
+						delete updatedTopic.sourceAnchors;
+					}
+					return updatedTopic;
+				});
+
+				const nextState = withStatePreserved(state, { courses: nextCourses, topics: nextTopics });
+				commit(nextState);
+				sourceStore.deleteSourceFiles(courseId, targetSource);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("read-course-source-raw", (rawInput): ReadCourseSourceRawResult => {
+			const input = asInputObject(rawInput);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+				throw new Error("Hiányzó sourceId.");
+			}
+			const courseId = input.courseId.trim();
+			const sourceId = input.sourceId.trim();
+			const course = state.courses.find((c) => c.id === courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${courseId}".`);
+			}
+			const source = (course.sources ?? []).find((s) => s.id === sourceId);
+			if (!source) {
+				throw new Error(`Nem található forrás: "${sourceId}".`);
+			}
+			const loadedRaw = sourceStore.readRawSource(courseId, source, MAX_RAW_SOURCE_READ_BYTES);
+			if (!loadedRaw) {
+				throw new Error(`A forrásfájl nem található a lemezen: "${source.title}".`);
+			}
+			return {
+				sourceId: source.id,
+				filename: loadedRaw.filename,
+				mimeType: loadedRaw.mimeType,
+				dataBase64: loadedRaw.buffer.toString("base64"),
+				byteLength: loadedRaw.buffer.length,
+			};
+		}),
+	);
+
+	// --- Fázis 3: Chunkolt ExamBundle v1 ZIP import & bounded export + asset batch olvasó ---
+	unregisters.push(
+		ctx.handle("bundle-import-begin", (rawInput) => {
+			const input = asInputObject(rawInput);
+			return bundleService.beginImport({
+				totalBytes: input.totalBytes as number,
+				sha256: input.sha256 as string,
+				mode: input.mode as "merge" | "replace",
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("bundle-import-chunk", (rawInput) => {
+			const input = asInputObject(rawInput);
+			return bundleService.appendImportChunk({
+				uploadId: input.uploadId as string,
+				seq: input.seq as number,
+				base64: input.base64 as string,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("bundle-import-abort", (rawInput) => {
+			const input = asInputObject(rawInput);
+			if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+				throw new Error("Hiányzó uploadId.");
+			}
+			return bundleService.abortImport(input.uploadId.trim());
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("bundle-import-commit", (rawInput): Promise<BundleImportCommitResult> =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+					throw new Error("Hiányzó uploadId.");
+				}
+				const todayIso = resolveTodayIso(input.todayIso);
+				const commitResult = bundleService.commitUpload(input.uploadId.trim());
+				const applied = bundleService.applyImportedBundle({
+					commitResult,
+					state,
+					qBankState,
+					todayIso,
+					collectValidTargetKeys: collectCurrentValidTargetKeys,
+				});
+				commit(applied.nextState);
+				if (applied.qBankChanged) {
+					commitQuestionBank(applied.nextQBankState);
+				}
+				return applied.result;
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("bundle-export-begin", (rawInput): BundleExportBeginResult => {
+			const input = asInputObject(rawInput);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			const course = state.courses.find((c) => c.id === courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${courseId}".`);
+			}
+			const includeSources = input.includeSources === undefined ? true : Boolean(input.includeSources);
+			const includeAssets = input.includeAssets === undefined ? true : Boolean(input.includeAssets);
+			const courseTopics = state.topics.filter((t) => t.courseId === courseId);
+			const courseQuestions = qBankState.questions.filter((q) => q.containerId === courseId);
+			const styleProfile = qBankState.styleProfileByContainer[courseId];
+
+			return bundleService.beginExport({
+				course,
+				topics: courseTopics,
+				questions: courseQuestions,
+				...(styleProfile ? { styleProfile } : {}),
+				includeSources,
+				includeAssets,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("bundle-export-chunk", (rawInput): BundleExportChunkResult => {
+			const input = asInputObject(rawInput);
+			if (typeof input.exportId !== "string" || !input.exportId.trim()) {
+				throw new Error("Hiányzó exportId.");
+			}
+			return bundleService.readExportChunk({
+				exportId: input.exportId.trim(),
+				seq: input.seq as number,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("read-course-assets-batch", (rawInput): ReadCourseAssetsBatchResult => {
+			const input = asInputObject(rawInput);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			const course = state.courses.find((c) => c.id === courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${courseId}".`);
+			}
+			if (!Array.isArray(input.assetRefs) || input.assetRefs.some((r) => typeof r !== "string")) {
+				throw new Error("Az assetRefs mező karakterlánc-tömb kell legyen.");
+			}
+			const titleByRef = new Map<string, string>();
+			for (const q of qBankState.questions) {
+				if (q.containerId === courseId && q.imageRef && !titleByRef.has(q.imageRef)) {
+					titleByRef.set(q.imageRef, sanitizeReferenceText(q.text, 120));
+				}
+			}
+			return sourceStore.readCourseAssetsBatch(courseId, input.assetRefs as string[], titleByRef);
+		}),
+	);
+
 	return () => {
 		for (const unregister of unregisters) {
 			unregister();
 		}
+		bundleService.dispose();
 		digestCache.dispose();
 		telemetryCache.dispose();
 	};

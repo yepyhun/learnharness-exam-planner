@@ -1448,3 +1448,101 @@
 	outline: 2px solid var(--lh-accent, #3b82f6);
 	outline-offset: 2px;
 }
+
+.ep-sources-card {
+	display: flex;
+	flex-direction: column;
+	gap: 0.45rem;
+	padding: 0.65rem 0.8rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-sources-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+
+.ep-sources-title {
+	font-size: 0.85rem;
+	font-weight: 600;
+}
+
+.ep-sources-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+}
+
+.ep-source-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	padding: 0.35rem 0.5rem;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: calc(var(--radius, 8px) - 2px);
+}
+
+.ep-source-info {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem;
+	min-width: 0;
+	flex: 1 1 200px;
+}
+
+.ep-source-name {
+	font-weight: 500;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ep-bundle-mode-row {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+	padding: 0.55rem 0.7rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-bundle-progress {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+}
+
+.ep-bundle-summary,
+.ep-bundle-handoff {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding: 0.75rem 0.85rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-card-load-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.45rem;
+	padding: 0.45rem 0.75rem;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-card-load-label {
+	font-weight: 600;
+}

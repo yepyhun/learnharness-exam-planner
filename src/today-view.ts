@@ -232,6 +232,40 @@ export function renderTodayView(
 		section.appendChild(bar);
 	}
 
+	// Fázis 4 (W3): Read-only kompakt 1-soros Kártyaterhelés ma sáv (image-occlusion + core flashcards)
+	const cardLoad = dash.externalCardLoad;
+	if (cardLoad) {
+		const io = cardLoad.imageOcclusion;
+		const fc = cardLoad.flashcards;
+		const showIo = io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0);
+		const showFc = fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0);
+		if (showIo || showFc) {
+			const loadBar = createEl("div", { className: "ep-card-load-bar ep-small" });
+			loadBar.appendChild(createEl("span", { className: "ep-card-load-label", text: "Kártyaterhelés ma:" }));
+			const parts: string[] = [];
+			if (showIo) {
+				parts.push(
+					`Képkitakarás: ${io.totalDueToday} (${io.dueReviewCount} ismétlés + ${io.dueNewCount} új)`,
+				);
+			}
+			if (showFc) {
+				parts.push(
+					`Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ismétlés + ${fc.dueNewCount} új)`,
+				);
+			}
+			loadBar.appendChild(createEl("span", { className: "ep-muted", text: parts.join(" · ") }));
+			if (showIo && showFc) {
+				loadBar.appendChild(
+					createEl("span", {
+						className: "ep-meta-pill",
+						text: `Összesen: ${cardLoad.totalDueToday}`,
+					}),
+				);
+			}
+			section.appendChild(loadBar);
+		}
+	}
+
 	// 1. Hero kártya — Ma javasolt gyakorlások (1 sor = 1 konkrét téma, max dailyPracticeCap)
 	const heroCard = createEl("div", { className: "ep-hero-card" });
 	const heroHead = createEl("div", { className: "ep-hero-head" });
