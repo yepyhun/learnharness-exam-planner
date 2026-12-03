@@ -5575,14 +5575,434 @@ function decodeBase64Strict(raw, maxRawBytes, label) {
 function isPdfBuffer(buf) {
   return buf.length >= PDF_MAGIC.length && buf.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC);
 }
+var MAX_CARD_TITLE_LEN = 100;
+var MAX_CARD_RECOGNITION_FIELDS = 8;
+var MAX_CARD_FIELD_LABEL_LEN = 80;
+var MAX_CARD_FIELD_VALUE_LEN = 600;
+var MAX_CARD_ATLAS_NOTE_LEN = 1500;
+var MAX_CARD_NOTE_LEN = 2e3;
+var SPOILER_TAG_HEAD_RE = /^\[\s*(?:kulcs|key|válasz|valasz|answer)\s*:/i;
+var MD_KV_LINE_RE = /^(?:(?:[-*+]|\d+\.)[ \t]*)?\*\*([^*:\n]{1,80}?)(?::\*\*|\*\*:)[ \t]*(.+)$/;
+var GENERIC_STEM_RE = /^(?:img|image|pic|picture|photo|scan|screenshot|screen|asset|file|fig|figure|slide|page|p|f|untitled)\s*\d*$/i;
+var PURE_DIGITS_RE = /^\d[\d\s]*$/;
+var HEX_HASH_RE = /^[0-9a-f]{12,}$/i;
+var UUID_SPACED_RE = /^[0-9a-f]{8}\s+[0-9a-f]{4}\s+[0-9a-f]{4}\s+[0-9a-f]{4}\s+[0-9a-f]{12}$/i;
+var PREFIX_CODE_RE = /^([A-Z]{1,6})(\d{1,4})([A-Z])?$/i;
+var GENERIC_FILENAME_TOKENS = /* @__PURE__ */ new Set([
+  "img",
+  "image",
+  "pic",
+  "picture",
+  "photo",
+  "scan",
+  "screenshot",
+  "screen",
+  "asset",
+  "file",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+  "slide",
+  "page"
+]);
+function foldForMatch(input) {
+  return input.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function sanitizeInlineCardText(raw) {
+  return raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/\s+/g, " ").trim();
+}
+function sanitizeMultilineCardText(raw) {
+  return raw.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, " ").split("\n").map((l) => l.trimEnd()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+function truncateCleanAtBoundary(text, maxLen) {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  if (maxLen <= 3) return trimmed.slice(0, maxLen);
+  const limit = maxLen - 3;
+  const candidate = trimmed.slice(0, limit);
+  const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
+  const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
+  return `${cut}...`;
+}
+function isMeaningfulFileStem(humanStem) {
+  if (humanStem.length < 3) return false;
+  if (PURE_DIGITS_RE.test(humanStem)) return false;
+  if (GENERIC_STEM_RE.test(humanStem)) return false;
+  if (HEX_HASH_RE.test(humanStem)) return false;
+  if (UUID_SPACED_RE.test(humanStem)) return false;
+  return true;
+}
+function extractAndStripSpoilers(raw) {
+  const spoilers = [];
+  const outParts = [];
+  let i = 0;
+  let plainStart = 0;
+  const len = raw.length;
+  while (i < len) {
+    if (raw.charCodeAt(i) === 91) {
+      const headSlice = raw.slice(i, Math.min(len, i + 24));
+      const headMatch = SPOILER_TAG_HEAD_RE.exec(headSlice);
+      if (headMatch) {
+        if (i > plainStart) {
+          outParts.push(raw.slice(plainStart, i));
+        }
+        const contentStart = i + headMatch[0].length;
+        let j = contentStart;
+        let depth = 1;
+        while (j < len && depth > 0) {
+          const code = raw.charCodeAt(j);
+          if (code === 91) {
+            depth += 1;
+          } else if (code === 93) {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+          j += 1;
+        }
+        const extracted = sanitizeInlineCardText(raw.slice(contentStart, j));
+        if (extracted) {
+          spoilers.push(extracted);
+        }
+        outParts.push(" ");
+        i = depth === 0 ? j + 1 : len;
+        plainStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (plainStart < len) {
+    outParts.push(raw.slice(plainStart));
+  }
+  return {
+    stripped: sanitizeInlineCardText(outParts.join("")),
+    spoilers
+  };
+}
+function isWordBoundaryChar2(ch) {
+  if (!ch) return true;
+  return !/[\p{L}\p{N}]/u.test(ch);
+}
+function isBasenameBoundaryBefore(ch) {
+  if (!ch) return true;
+  return !/[\p{L}\p{N}_-]/u.test(ch);
+}
+function isBasenameBoundaryAfter(ch) {
+  if (!ch) return true;
+  return !/[\p{L}\p{N}._-]/u.test(ch);
+}
+function hasBasenameWithBoundary(haystack, basenameFolded) {
+  if (basenameFolded.length < 5) return false;
+  let pos = 0;
+  while (pos <= haystack.length - basenameFolded.length) {
+    const idx = haystack.indexOf(basenameFolded, pos);
+    if (idx === -1) return false;
+    const before = idx > 0 ? haystack[idx - 1] : void 0;
+    const after = idx + basenameFolded.length < haystack.length ? haystack[idx + basenameFolded.length] : void 0;
+    if (isBasenameBoundaryBefore(before) && isBasenameBoundaryAfter(after)) {
+      return true;
+    }
+    pos = idx + 1;
+  }
+  return false;
+}
+function hasWholeWordFolded(haystack, needle) {
+  if (!needle) return false;
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) return false;
+    const before = idx > 0 ? haystack[idx - 1] : void 0;
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : void 0;
+    if (isWordBoundaryChar2(before) && isWordBoundaryChar2(after)) {
+      return true;
+    }
+    pos = idx + 1;
+  }
+  return false;
+}
+function parseAssetFilenameTokens(assetRef) {
+  const base = path4.posix.basename(assetRef);
+  const dot = base.lastIndexOf(".");
+  const rawStem = dot > 0 ? base.slice(0, dot) : base;
+  const rawParts = rawStem.split(/[^A-Za-z0-9\p{L}\p{N}]+/u).filter((t) => t.length > 0);
+  let prefixExact = null;
+  let prefixFlexibleRe = null;
+  const firstPart = rawParts[0] ?? "";
+  const directPrefix = PREFIX_CODE_RE.exec(firstPart);
+  const splitPrefix = !directPrefix && rawParts.length >= 2 && /^[A-Z]{1,6}$/i.test(firstPart) && /^\d{1,4}$/.test(rawParts[1]) ? [firstPart + rawParts[1], firstPart, rawParts[1], void 0] : null;
+  const prefixMatch = directPrefix ?? splitPrefix;
+  if (prefixMatch) {
+    const letters = prefixMatch[1].toLowerCase();
+    const digits = prefixMatch[2];
+    const suffix = (prefixMatch[3] ?? "").toLowerCase();
+    const num = Number.parseInt(digits, 10);
+    if (Number.isSafeInteger(num)) {
+      prefixExact = `${letters}${digits}${suffix}`;
+      prefixFlexibleRe = new RegExp(
+        `(?:^|[^\\p{L}\\p{N}])${letters}[-_\\s]?0*${num}${suffix}(?=$|[^\\p{L}\\p{N}])`,
+        "u"
+      );
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const significantTokens = [];
+  for (const part of rawParts) {
+    const folded = foldForMatch(part);
+    if (folded.length < 3) continue;
+    if (/^\d+$/.test(folded)) continue;
+    if (GENERIC_FILENAME_TOKENS.has(folded)) continue;
+    if (!seen.has(folded)) {
+      seen.add(folded);
+      significantTokens.push(folded);
+    }
+  }
+  return {
+    basenameFolded: foldForMatch(base),
+    prefixExact,
+    prefixFlexibleRe,
+    significantTokens
+  };
+}
+function findMatchingAtlasSection(assetRef, sources) {
+  if (sources.length === 0) return null;
+  const parsed = parseAssetFilenameTokens(assetRef);
+  if (!parsed.prefixExact && parsed.significantTokens.length < 2 && !parsed.basenameFolded) {
+    return null;
+  }
+  let best = null;
+  for (const source2 of sources) {
+    if (!source2 || typeof source2.rawText !== "string" || !Array.isArray(source2.index?.sections)) {
+      continue;
+    }
+    const sections = source2.index.sections;
+    for (let i = 0; i < sections.length; i += 1) {
+      const sec = sections[i];
+      if (!sec || typeof sec.heading !== "string" || typeof sec.startOffset !== "number" || typeof sec.endOffset !== "number" || !Number.isFinite(sec.startOffset) || !Number.isFinite(sec.endOffset) || sec.startOffset < 0 || sec.endOffset <= sec.startOffset) {
+        continue;
+      }
+      const secLevel = typeof sec.level === "number" && Number.isFinite(sec.level) ? sec.level : 1;
+      const ownText = source2.rawText.slice(sec.startOffset, sec.endOffset);
+      const foldedHeading = foldForMatch(sec.heading);
+      const foldedOwn = foldForMatch(ownText);
+      let score = 0;
+      let matchedCriterion = false;
+      if (parsed.prefixExact && parsed.prefixFlexibleRe) {
+        if (hasWholeWordFolded(foldedHeading, parsed.prefixExact)) {
+          score += 120;
+          matchedCriterion = true;
+        } else if (parsed.prefixFlexibleRe.test(foldedHeading)) {
+          score += 100;
+          matchedCriterion = true;
+        } else if (hasWholeWordFolded(foldedOwn, parsed.prefixExact) || parsed.prefixFlexibleRe.test(foldedOwn)) {
+          score += 40;
+          matchedCriterion = true;
+        }
+      }
+      if (hasBasenameWithBoundary(foldedOwn, parsed.basenameFolded)) {
+        score += 90;
+        matchedCriterion = true;
+      }
+      if (parsed.significantTokens.length > 0) {
+        let headingHits = 0;
+        let ownHits = 0;
+        for (const tok of parsed.significantTokens) {
+          if (hasWholeWordFolded(foldedHeading, tok)) {
+            headingHits += 1;
+            ownHits += 1;
+          } else if (hasWholeWordFolded(foldedOwn, tok)) {
+            ownHits += 1;
+          }
+        }
+        if (headingHits >= 2) {
+          score += headingHits * 20;
+          if (headingHits === parsed.significantTokens.length) score += 10;
+          matchedCriterion = true;
+        } else if (headingHits >= 1 && ownHits >= 2) {
+          score += headingHits * 15 + ownHits * 5;
+          matchedCriterion = true;
+        }
+      }
+      if (!matchedCriterion || score < 30) continue;
+      if (!best || score > best.score || score === best.score && secLevel > best.level || score === best.score && secLevel === best.level && sec.startOffset < best.startOffset) {
+        best = {
+          source: source2,
+          secIdx: i,
+          score,
+          level: secLevel,
+          startOffset: sec.startOffset
+        };
+      }
+    }
+  }
+  if (!best) return null;
+  const { source, secIdx } = best;
+  const rootSec = source.index.sections[secIdx];
+  const rootLevel = typeof rootSec.level === "number" && Number.isFinite(rootSec.level) ? rootSec.level : 1;
+  let endOffset = rootSec.endOffset;
+  for (let i = secIdx + 1; i < source.index.sections.length; i += 1) {
+    const next = source.index.sections[i];
+    if (!next || typeof next.level !== "number" || typeof next.endOffset !== "number" || !Number.isFinite(next.endOffset)) {
+      break;
+    }
+    if (next.level <= rootLevel) break;
+    endOffset = Math.max(endOffset, next.endOffset);
+  }
+  return {
+    content: source.rawText.slice(rootSec.startOffset, endOffset)
+  };
+}
+function parseAtlasSectionContent(sectionContent) {
+  const rawLines = sectionContent.replace(/\r\n/g, "\n").split("\n");
+  const fields = [];
+  const remainderLines = [];
+  let skippedFirstHeading = false;
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!skippedFirstHeading && /^#{1,6}[ \t]+/.test(trimmed)) {
+      skippedFirstHeading = true;
+      continue;
+    }
+    if (trimmed.length <= 64 && (/^<!--\s*page(?:[ \t]*:[ \t]*|[ \t]+)\d+\s*-->$/i.test(trimmed) || /^---[ \t]*page(?:[ \t]*:[ \t]*|[ \t]+)\d+[ \t]*---$/i.test(trimmed) || /^\[page(?:[ \t]*:[ \t]*|[ \t]+)\d+\]$/i.test(trimmed)) || /^[-*_]{3,}$/.test(trimmed)) {
+      continue;
+    }
+    const kvMatch = MD_KV_LINE_RE.exec(trimmed);
+    if (kvMatch?.[1] && kvMatch[2]) {
+      const label = sanitizeInlineCardText(kvMatch[1]).replace(/:+$/, "").trim();
+      const value = sanitizeInlineCardText(kvMatch[2]);
+      if (label && value) {
+        fields.push({ label, value });
+        continue;
+      }
+    }
+    if (/^#{1,6}[ \t]+/.test(trimmed)) {
+      remainderLines.push(trimmed.replace(/^#{1,6}[ \t]+/, "").trim());
+    } else {
+      remainderLines.push(line.trimEnd());
+    }
+  }
+  const note = truncateCleanAtBoundary(
+    sanitizeMultilineCardText(remainderLines.join("\n")),
+    MAX_CARD_ATLAS_NOTE_LEN
+  );
+  return { fields, note };
+}
+function deriveSpoilerFreeTitle(assetRef, matchingQuestions) {
+  const base = path4.posix.basename(assetRef);
+  const dot = base.lastIndexOf(".");
+  const rawStem = dot > 0 ? base.slice(0, dot) : base;
+  const humanStem = sanitizeInlineCardText(rawStem.replace(/[_-]+/g, " "));
+  if (isMeaningfulFileStem(humanStem)) {
+    return truncateCleanAtBoundary(humanStem, MAX_CARD_TITLE_LEN);
+  }
+  const firstQuestion = matchingQuestions[0]?.text;
+  if (firstQuestion) {
+    const { stripped } = extractAndStripSpoilers(firstQuestion);
+    if (stripped) {
+      const colonIdx = stripped.indexOf(":");
+      if (colonIdx > 0) {
+        const head = stripped.slice(0, colonIdx).trim();
+        if (head.length >= 2) {
+          return truncateCleanAtBoundary(head, MAX_CARD_TITLE_LEN);
+        }
+      }
+      return truncateCleanAtBoundary(stripped, MAX_CARD_TITLE_LEN);
+    }
+  }
+  if (humanStem) {
+    return truncateCleanAtBoundary(humanStem, MAX_CARD_TITLE_LEN);
+  }
+  return "Vizsga\xE1bra";
+}
+function buildAssetCardMetadata(assetRef, matchingQuestions, courseIndexedSources) {
+  const title = deriveSpoilerFreeTitle(assetRef, matchingQuestions);
+  const atlasMatch = findMatchingAtlasSection(assetRef, courseIndexedSources);
+  const atlasParsed = atlasMatch ? parseAtlasSectionContent(atlasMatch.content) : { fields: [], note: "" };
+  const extractedKeys = [];
+  const seenKeysFolded = /* @__PURE__ */ new Set();
+  const cleanQuestions = [];
+  const seenQuestionsFolded = /* @__PURE__ */ new Set();
+  for (const q of matchingQuestions) {
+    if (!q || typeof q.text !== "string") continue;
+    const parsedQ = extractAndStripSpoilers(q.text);
+    for (const keyPart of parsedQ.spoilers) {
+      const folded = foldForMatch(keyPart);
+      if (folded && !seenKeysFolded.has(folded)) {
+        seenKeysFolded.add(folded);
+        extractedKeys.push(keyPart);
+      }
+    }
+    const cleanQ = parsedQ.stripped;
+    const foldedQ = foldForMatch(cleanQ);
+    if (cleanQ && foldedQ && !seenQuestionsFolded.has(foldedQ)) {
+      seenQuestionsFolded.add(foldedQ);
+      cleanQuestions.push(cleanQ);
+    }
+  }
+  const keyCombined = extractedKeys.join("; ");
+  const keyCombinedFolded = foldForMatch(keyCombined);
+  const keyAlreadyInAtlas = keyCombinedFolded.length > 0 && atlasParsed.fields.some(
+    (f) => foldForMatch(f.value) === keyCombinedFolded || foldForMatch(f.label) === "kulcspontok" && foldForMatch(f.value).includes(keyCombinedFolded)
+  );
+  const keyField = keyCombined && !keyAlreadyInAtlas ? { label: "Kulcspontok", value: keyCombined } : null;
+  const questionFields = cleanQuestions.length === 1 ? [{ label: "Vizsgak\xE9rd\xE9s", value: cleanQuestions[0] }] : cleanQuestions.map((text, idx) => ({ label: `Vizsgak\xE9rd\xE9s ${idx + 1}`, value: text }));
+  const rawFields = [];
+  const overflowNotes = [];
+  const totalRawCount = atlasParsed.fields.length + (keyField ? 1 : 0) + questionFields.length;
+  if (totalRawCount <= MAX_CARD_RECOGNITION_FIELDS) {
+    rawFields.push(...atlasParsed.fields);
+    if (keyField) rawFields.push(keyField);
+    rawFields.push(...questionFields);
+  } else {
+    const reservedForKey = keyField ? 1 : 0;
+    const reservedForQuestions = questionFields.length > 0 ? 1 : 0;
+    const atlasLimit = Math.max(0, MAX_CARD_RECOGNITION_FIELDS - reservedForKey - reservedForQuestions);
+    const keptAtlas = atlasParsed.fields.slice(0, atlasLimit);
+    const droppedAtlas = atlasParsed.fields.slice(atlasLimit);
+    rawFields.push(...keptAtlas);
+    if (keyField) rawFields.push(keyField);
+    const remainingSlots = MAX_CARD_RECOGNITION_FIELDS - rawFields.length;
+    const keptQuestions = questionFields.slice(0, remainingSlots);
+    const droppedQuestions = questionFields.slice(remainingSlots);
+    rawFields.push(...keptQuestions);
+    for (const f of [...droppedAtlas, ...droppedQuestions]) {
+      overflowNotes.push(`${f.label}: ${f.value}`);
+    }
+  }
+  const recognitionFields = [];
+  for (const field of rawFields) {
+    const label = truncateCleanAtBoundary(sanitizeInlineCardText(field.label), MAX_CARD_FIELD_LABEL_LEN);
+    const fullValue = sanitizeInlineCardText(field.value);
+    if (!label || !fullValue) continue;
+    const value = truncateCleanAtBoundary(fullValue, MAX_CARD_FIELD_VALUE_LEN);
+    recognitionFields.push({ label, value });
+    if (fullValue.length > MAX_CARD_FIELD_VALUE_LEN) {
+      overflowNotes.push(`${label}: ${fullValue}`);
+    }
+  }
+  const noteParts = [];
+  if (atlasParsed.note) noteParts.push(atlasParsed.note);
+  if (overflowNotes.length > 0) noteParts.push(overflowNotes.join("\n"));
+  const combinedNote = noteParts.length > 0 ? truncateCleanAtBoundary(sanitizeMultilineCardText(noteParts.join("\n\n")), MAX_CARD_NOTE_LEN) : "";
+  const result = { title };
+  if (combinedNote) {
+    result.note = combinedNote;
+  }
+  if (recognitionFields.length > 0) {
+    result.recognitionFields = recognitionFields;
+  }
+  return result;
+}
 function deriveAssetTitle(ref, lookupTitle) {
   if (lookupTitle && lookupTitle.trim()) {
-    return lookupTitle.trim().slice(0, 120);
+    return truncateCleanAtBoundary(sanitizeInlineCardText(lookupTitle), MAX_CARD_TITLE_LEN);
   }
   const base = path4.posix.basename(ref);
   const dot = base.lastIndexOf(".");
   const stem = (dot > 0 ? base.slice(0, dot) : base).replace(/[_-]+/g, " ").trim();
-  return (stem || "Vizsga\xE1bra").slice(0, 120);
+  return truncateCleanAtBoundary(stem || "Vizsga\xE1bra", MAX_CARD_TITLE_LEN);
 }
 var SourceStore = class {
   dataDirectory;
@@ -6014,7 +6434,7 @@ var SourceStore = class {
     }
     return { buffer, mimeType };
   }
-  readCourseAssetsBatch(courseId, assetRefs, titleByRef) {
+  readCourseAssetsBatch(courseId, assetRefs, metadataByRef) {
     const safeCourseId = validateSafePathSegment(courseId, "courseId");
     if (!Array.isArray(assetRefs) || assetRefs.length === 0) {
       throw new Error("Legal\xE1bb egy assetRef megad\xE1sa k\xF6telez\u0151.");
@@ -6042,12 +6462,20 @@ var SourceStore = class {
           `Az \xE1bracsomag \xF6sszm\xE9rete meghaladja a ${Math.floor(MAX_ASSET_BATCH_BYTES / (1024 * 1024))} MiB korl\xE1tot.`
         );
       }
-      items.push({
+      const meta = metadataByRef?.get(validated);
+      const item = {
         externalKey: `ep:${safeCourseId}:${validated}`.slice(0, 256),
-        title: deriveAssetTitle(validated, titleByRef?.get(validated)),
+        title: typeof meta === "string" ? deriveAssetTitle(validated, meta) : meta ? deriveAssetTitle(validated, meta.title) : deriveAssetTitle(validated),
         mimeType: loaded.mimeType,
         dataBase64: loaded.buffer.toString("base64")
-      });
+      };
+      if (meta && typeof meta !== "string") {
+        if (meta.note) item.note = meta.note;
+        if (meta.recognitionFields && meta.recognitionFields.length > 0) {
+          item.recognitionFields = meta.recognitionFields;
+        }
+      }
+      items.push(item);
     }
     return { items };
   }
@@ -12175,13 +12603,46 @@ function activate(ctx) {
       if (!Array.isArray(input.assetRefs) || input.assetRefs.some((r) => typeof r !== "string")) {
         throw new Error("Az assetRefs mez\u0151 karakterl\xE1nc-t\xF6mb kell legyen.");
       }
-      const titleByRef = /* @__PURE__ */ new Map();
-      for (const q of qBankState.questions) {
-        if (q.containerId === courseId && q.imageRef && !titleByRef.has(q.imageRef)) {
-          titleByRef.set(q.imageRef, sanitizeReferenceText(q.text, 120));
+      const requestedRefs = input.assetRefs;
+      const metadataByRef = /* @__PURE__ */ new Map();
+      if (requestedRefs.length > 0 && requestedRefs.length <= MAX_ASSET_BATCH_ITEMS) {
+        const questionsByRef = /* @__PURE__ */ new Map();
+        for (const q of qBankState.questions) {
+          if (q.containerId === courseId && q.imageRef) {
+            let list = questionsByRef.get(q.imageRef);
+            if (!list) {
+              list = [];
+              questionsByRef.set(q.imageRef, list);
+            }
+            list.push(q);
+          }
+        }
+        const courseIndexedSources = [];
+        for (const srcRef of course.sources ?? []) {
+          if (!srcRef.indexed) continue;
+          try {
+            const loadedSrc = sourceStore.loadIndexedSource(courseId, srcRef);
+            if (loadedSrc) {
+              courseIndexedSources.push({
+                index: loadedSrc.index,
+                rawText: loadedSrc.rawText,
+                title: srcRef.title
+              });
+            }
+          } catch {
+          }
+        }
+        const seenRefs = /* @__PURE__ */ new Set();
+        for (const ref of requestedRefs) {
+          if (!ref.startsWith(`${courseId}/`) || seenRefs.has(ref)) continue;
+          seenRefs.add(ref);
+          metadataByRef.set(
+            ref,
+            buildAssetCardMetadata(ref, questionsByRef.get(ref) ?? [], courseIndexedSources)
+          );
         }
       }
-      return sourceStore.readCourseAssetsBatch(courseId, input.assetRefs, titleByRef);
+      return sourceStore.readCourseAssetsBatch(courseId, requestedRefs, metadataByRef);
     })
   );
   return () => {

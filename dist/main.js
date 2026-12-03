@@ -3067,6 +3067,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
     return {
       status: "ok",
       createdCount: 0,
+      updatedCount: 0,
       skippedCount: 0,
       batchesSent: 0,
       message: "Nincs \xE1tadhat\xF3 \xE1bra a vizsgacsomagban."
@@ -3077,6 +3078,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
     queue.push(uniqueRefs.slice(i, i + MAX_ASSET_BATCH_ITEMS));
   }
   let createdCount = 0;
+  let updatedCount = 0;
   let skippedCount = 0;
   let batchesSent = 0;
   let processedAssets = 0;
@@ -3086,6 +3088,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
       return {
         status: "error",
         createdCount,
+        updatedCount,
         skippedCount,
         batchesSent,
         message: "Az \xE1br\xE1k \xE1tad\xE1sa megszak\xEDtva."
@@ -3108,6 +3111,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
       return {
         status: "error",
         createdCount,
+        updatedCount,
         skippedCount,
         batchesSent,
         message: `\xC1br\xE1k kiolvas\xE1sa sikertelen: ${formatErrorMessage(error)}`
@@ -3118,12 +3122,21 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
       opts.onProgress?.(processedAssets, uniqueRefs.length);
       continue;
     }
+    const items = batchRes.items.map((item) => ({
+      externalKey: item.externalKey,
+      title: item.title,
+      mimeType: item.mimeType,
+      dataBase64: item.dataBase64,
+      ...item.note ? { note: item.note } : {},
+      ...item.recognitionFields && item.recognitionFields.length > 0 ? { recognitionFields: item.recognitionFields } : {}
+    }));
     const body = JSON.stringify({
       operation: "cards.importBatch",
       input: {
         deckName: opts.deckName,
         cardMode,
-        items: batchRes.items
+        updateExisting: true,
+        items
       }
     });
     let res;
@@ -3144,6 +3157,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
         return {
           status: "error",
           createdCount,
+          updatedCount,
           skippedCount,
           batchesSent,
           message: "Az \xE1br\xE1k \xE1tad\xE1sa megszak\xEDtva."
@@ -3152,6 +3166,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
       return {
         status: "unavailable",
         createdCount,
+        updatedCount,
         skippedCount,
         batchesSent,
         message: `A K\xE9pkitakar\xE1s (image-occlusion) plugin jelenleg nem \xE9rhet\u0151 el (${formatErrorMessage(error)}). A vizsgacsomag importja ett\u0151l f\xFCggetlen\xFCl sikeres.`
@@ -3162,6 +3177,7 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
       return {
         status: unavailable ? "unavailable" : "error",
         createdCount,
+        updatedCount,
         skippedCount,
         batchesSent,
         message: unavailable ? "A K\xE9pkitakar\xE1s (image-occlusion) plugin nincs telep\xEDtve vagy enged\xE9lyezve. Enged\xE9lyezd a b\u0151v\xEDtm\xE9nyek k\xF6z\xF6tt az \xE1br\xE1k k\xE1rty\xE1s\xEDt\xE1s\xE1hoz." : `A K\xE9pkitakar\xE1s plugin hib\xE1t adott vissza (HTTP ${res.status}).`
@@ -3177,18 +3193,21 @@ async function handoffCourseAssetsToImageOcclusion(deps, opts) {
     } catch {
     }
     if (typeof parsed.createdCount === "number") createdCount += parsed.createdCount;
+    if (typeof parsed.updatedCount === "number") updatedCount += parsed.updatedCount;
     if (typeof parsed.skippedCount === "number") skippedCount += parsed.skippedCount;
     batchesSent += 1;
     processedAssets += batch.length;
     opts.onProgress?.(processedAssets, uniqueRefs.length);
   }
   const skipText = skippedCount > 0 ? ` (${skippedCount} m\xE1r l\xE9tezett)` : "";
+  const message = updatedCount > 0 && createdCount > 0 ? `K\xE9sz: ${createdCount} \xFAj \xE9s ${updatedCount} friss\xEDtett felismer\xE9si \xE1brak\xE1rtya \xE1tadva a K\xE9pkitakar\xE1sba${skipText}.` : updatedCount > 0 ? `K\xE9sz: ${updatedCount} megl\xE9v\u0151 felismer\xE9si \xE1brak\xE1rtya friss\xEDtve a K\xE9pkitakar\xE1sban${skipText}.` : `K\xE9sz: ${createdCount} \xFAj felismer\xE9si \xE1brak\xE1rtya \xE1tadva a K\xE9pkitakar\xE1sba${skipText}.`;
   return {
     status: "ok",
     createdCount,
+    updatedCount,
     skippedCount,
     batchesSent,
-    message: `K\xE9sz: ${createdCount} \xFAj felismer\xE9si \xE1brak\xE1rtya \xE1tadva a K\xE9pkitakar\xE1sba${skipText}.`
+    message
   };
 }
 function mountPlannerView(ctx, container, mountSignal) {

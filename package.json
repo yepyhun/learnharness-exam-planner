@@ -1,20 +1,20 @@
 {
-	"name": "learnharness-exam-planner",
-	"version": "4.2.0",
-	"private": true,
-	"type": "module",
-	"description": "AI-integrált tantárgy- és vizsgaidőpont-ütemterv LearnHarness közösségi plugin.",
-	"scripts": {
-		"build": "node scripts/build.mjs",
-		"typecheck": "tsc --noEmit",
-		"test": "tsx --test tests/*.test.ts"
-	},
-	"dependencies": {},
-	"devDependencies": {
-		"@types/node": "^24.0.0",
-		"esbuild": "0.28.2",
-		"learnharness-plugin-api": "file:.sdk",
-		"tsx": "^4.19.0",
-		"typescript": "^5.8.0"
-	}
+  "name": "learnharness-exam-planner",
+  "version": "4.2.1",
+  "private": true,
+  "type": "module",
+  "description": "AI-integrált tantárgy- és vizsgaidőpont-ütemterv LearnHarness közösségi plugin.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "0.28.2",
+    "learnharness-plugin-api": "file:.sdk",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
 }
