@@ -1,0 +1,643 @@
+import type {
+	ChatListItem,
+	GraphNode,
+	PluginAgentKind,
+	PluginBackendContext,
+	PluginToolContext,
+	PluginTools,
+} from "learnharness-plugin-api";
+import { buildTodayFocus, calculateCourseMetrics, localTodayIso } from "./planner.ts";
+import {
+	MAX_PROPOSAL_NOTE_APPEND_LEN,
+	MAX_PROPOSAL_REASON_LEN,
+	TOPIC_STATUSES,
+	type ConfidenceLevel,
+	type CourseMetrics,
+	type ExamPlannerState,
+	type SyncedLearningPath,
+	type SyncedLearningPathNode,
+	type Topic,
+	type TopicProgressProposal,
+	type TopicStatus,
+} from "./types.ts";
+
+export const EXAM_PLANNER_AGENT_KINDS: PluginAgentKind[] = ["prober", "teacher", "practice"];
+
+export const EXAM_PLANNER_INSTRUCTIONS = [
+	"Vizsgatervező (Exam Planner) együttműködési szabályok:",
+	"1. Ha nincs exam_planner_* eszköz elérhető ebben a fordulóban, hagyd teljesen figyelmen kívül ezt a szakaszt.",
+	"2. Ha az exam_planner_get_context leírása aktív kötést jelez ehhez a chathez, hívd meg egyszer az elején (vagy szükség szerint) a teljes jegyzetek, határidő és kapcsolt tudásgráf-állítások beolvasásához.",
+	"3. Nem kötött chatben ne hozd fel magadtól a vizsgatervezőt; csak akkor hívd meg az exam_planner_get_context eszközt, ha a tanuló a vizsgatervére, mai penzumára, határidőire vagy tételsorára kérdez rá.",
+	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
+	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
+	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
+].join("\n");
+
+const STATUS_HU: Record<TopicStatus, string> = {
+	not_started: "Nincs elkezdve",
+	in_progress: "Folyamatban",
+	understood: "Értem",
+	needs_review: "Ismétlendő",
+};
+
+type NativeTool = ReturnType<PluginTools["create"]>[number];
+
+export interface CreateProposalRequest {
+	chatId: string;
+	toolCallId: string;
+	topicId: string;
+	proposedStatus: TopicStatus;
+	proposedConfidence: ConfidenceLevel;
+	reason: string;
+	noteAppend: string;
+	linkCurrentSession: boolean;
+}
+
+export interface AgentToolDeps {
+	getState: () => ExamPlannerState;
+	learning: PluginBackendContext["learning"];
+	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
+	getTodayIso?: () => string;
+	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
+	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+	getRoadmapContext?: (todayIso?: string) => {
+		syncedPaths: readonly SyncedLearningPath[];
+		gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+	};
+}
+
+const GET_CONTEXT_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		scope: {
+			type: "string",
+			enum: ["auto", "linked", "today", "overview", "course", "topic"],
+			description: "Lekérdezési hatókör (alapértelmezett: auto).",
+		},
+		courseId: {
+			type: "string",
+			description: "Tantárgy azonosító (scope: course esetén).",
+		},
+		topicId: {
+			type: "string",
+			description: "Tétel azonosító (scope: topic esetén).",
+		},
+		query: {
+			type: "string",
+			description: "Opcionális keresőkifejezés tantárgy- vagy tételcímre.",
+		},
+		statusFilter: {
+			type: "string",
+			enum: [...TOPIC_STATUSES],
+			description: "Opcionális státusz-szűrő.",
+		},
+		includeNotes: {
+			type: "boolean",
+			description: "Teljes jegyzetek beolvasása (alapértelmezett: true).",
+		},
+	},
+} as const;
+
+const PROPOSE_PROGRESS_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["topicId", "proposedStatus", "proposedConfidence", "reason"],
+	properties: {
+		topicId: {
+			type: "string",
+			minLength: 1,
+			description: "A vizsgatétel pontos azonosítója (exam_planner_get_context-ből).",
+		},
+		proposedStatus: {
+			type: "string",
+			enum: [...TOPIC_STATUSES],
+			description: "Javasolt új tétel státusz.",
+		},
+		proposedConfidence: {
+			type: "integer",
+			minimum: 1,
+			maximum: 5,
+			description: "Javasolt magabiztossági szint (1..5).",
+		},
+		reason: {
+			type: "string",
+			minLength: 1,
+			maxLength: MAX_PROPOSAL_REASON_LEN,
+			description: "Rövid, konkrét indoklás a tanulói teljesítmény alapján.",
+		},
+		noteAppend: {
+			type: "string",
+			maxLength: MAX_PROPOSAL_NOTE_APPEND_LEN,
+			description: "Opcionális kiegészítés, amely jóváhagyáskor a tétel meglévő jegyzetéhez fűződik hozzá.",
+		},
+		linkCurrentSession: {
+			type: "boolean",
+			description: "Ha true (alapértelmezett), jóváhagyáskor a jelenlegi chat is összekötésre kerül a tétellel.",
+		},
+	},
+} as const;
+
+function buildPropositionLookup(learning: PluginBackendContext["learning"]) {
+	const graph = learning.graph();
+	const propositions: GraphNode[] = Array.isArray(graph.propositions) ? graph.propositions : [];
+	const propMap = new Map<string, GraphNode>();
+	for (const p of propositions) propMap.set(p.id, p);
+
+	const propIdsByChat = new Map<string, Set<string>>();
+	const add = (chatId: string, propId: string) => {
+		if (!propMap.has(propId)) return;
+		let set = propIdsByChat.get(chatId);
+		if (!set) {
+			set = new Set<string>();
+			propIdsByChat.set(chatId, set);
+		}
+		set.add(propId);
+	};
+
+	for (const p of propositions) {
+		if (Array.isArray(p.provenance)) {
+			for (const pt of p.provenance) {
+				if (typeof pt.chatId === "string" && pt.chatId) add(pt.chatId, p.id);
+			}
+		}
+	}
+	if (graph.nodeSessions && typeof graph.nodeSessions === "object") {
+		for (const [nodeId, chatIds] of Object.entries(graph.nodeSessions)) {
+			if (!propMap.has(nodeId) || !Array.isArray(chatIds)) continue;
+			for (const chatId of chatIds) {
+				if (typeof chatId === "string" && chatId) add(chatId, nodeId);
+			}
+		}
+	}
+	return { propMap, propIdsByChat };
+}
+
+function buildDetailedTopicView(
+	topic: Topic,
+	courseName: string,
+	courseExamDate: string,
+	metrics: CourseMetrics | undefined,
+	sessionMap: Map<string, ChatListItem>,
+	propMap: Map<string, GraphNode>,
+	propIdsByChat: Map<string, Set<string>>,
+	includeNotes: boolean,
+) {
+	const linkedSessions = topic.linkedSessionIds.map((id) => {
+		const s = sessionMap.get(id);
+		if (!s) return { id, missing: true };
+		return {
+			id: s.id,
+			title: s.title,
+			kind: s.kind,
+			messageCount: s.messageCount,
+			phase: s.phase,
+			busy: s.busy,
+			updatedAt: s.updatedAt,
+		};
+	});
+
+	const propIdSet = new Set<string>();
+	for (const id of topic.linkedNodeIds) {
+		if (propMap.has(id)) propIdSet.add(id);
+	}
+	for (const chatId of topic.linkedSessionIds) {
+		const derived = propIdsByChat.get(chatId);
+		if (derived) {
+			for (const id of derived) propIdSet.add(id);
+		}
+	}
+	const propositions = [...propIdSet].map((id) => {
+		const p = propMap.get(id)!;
+		return { id: p.id, name: p.name, statement: p.statement };
+	});
+
+	return {
+		topicId: topic.id,
+		courseId: topic.courseId,
+		courseName,
+		examDate: courseExamDate,
+		daysUntilExam: metrics?.daysUntilExam ?? null,
+		paceStatus: metrics?.paceStatus ?? null,
+		title: topic.title,
+		status: topic.status,
+		confidence: topic.confidence,
+		lastReviewedAt: topic.lastReviewedAt,
+		...(includeNotes ? { notes: topic.notes } : {}),
+		linkedSessions,
+		propositions,
+	};
+}
+
+interface LinkedPathNodeMatch {
+	path: SyncedLearningPath;
+	moduleTitle: string;
+	node: SyncedLearningPathNode;
+}
+
+function findLinkedPathNodes(
+	paths: readonly SyncedLearningPath[],
+	state: ExamPlannerState,
+	chatId: string,
+): LinkedPathNodeMatch[] {
+	const matches: LinkedPathNodeMatch[] = [];
+	for (const sp of paths) {
+		if (sp.config.hidden) continue;
+		for (const mod of sp.modules) {
+			for (const node of mod.nodes) {
+				const key = `lp:${sp.id}:${node.id}`;
+				const linkedByChild = node.childSessions.some((cs) => cs.chatId === chatId);
+				const linkedByExt = (state.externalSessionLinks?.[key] ?? []).includes(chatId);
+				if (linkedByChild || linkedByExt) {
+					matches.push({ path: sp, moduleTitle: mod.title, node });
+				}
+			}
+		}
+	}
+	return matches;
+}
+
+export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolContext): NativeTool[] {
+	const snapshotState = deps.getState();
+	const initialTodayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
+	const initialSyncedPaths = deps.getRoadmapContext
+		? deps.getRoadmapContext(initialTodayIso).syncedPaths
+		: deps.getSyncedPaths
+			? deps.getSyncedPaths(initialTodayIso)
+			: [];
+	const visiblePathsSnapshot = initialSyncedPaths.filter((p) => !p.config.hidden);
+	if (snapshotState.courses.length === 0 && visiblePathsSnapshot.length === 0) {
+		return [];
+	}
+
+	const courseMap = new Map(snapshotState.courses.map((c) => [c.id, c]));
+	const linkedTopics = snapshotState.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
+	const linkedPathNodesSnapshot = findLinkedPathNodes(visiblePathsSnapshot, snapshotState, context.chatId);
+
+	let getContextDescription =
+		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, Learning Path ütemterv, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
+	const activeBindings: string[] = [];
+	for (const t of linkedTopics.slice(0, 3)) {
+		const c = courseMap.get(t.courseId);
+		const cName = c?.name ?? "Ismeretlen tantárgy";
+		const examDate = c?.examDate ?? "?";
+		activeBindings.push(
+			`"${t.title}" (${cName}, vizsga: ${examDate}, állapot: ${STATUS_HU[t.status]}, magabiztosság: ${t.confidence}/5, topicId: "${t.id}")`,
+		);
+	}
+	for (const m of linkedPathNodesSnapshot.slice(0, Math.max(0, 3 - activeBindings.length))) {
+		const examPart = m.path.config.examDate ? `vizsga: ${m.path.config.examDate}` : "nincs vizsgadátum";
+		activeBindings.push(
+			`"${m.node.title}" (Learning Path: ${m.path.title}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
+		);
+	}
+	const totalBindings = linkedTopics.length + linkedPathNodesSnapshot.length;
+	if (totalBindings > 0) {
+		const suffix = totalBindings > 3 ? ` (+${totalBindings - 3} további)` : "";
+		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix}`;
+	}
+
+	const getContextTool: NativeTool = {
+		name: "exam_planner_get_context",
+		label: "Vizsgatervező kontextus",
+		description: getContextDescription,
+		parameters: GET_CONTEXT_SCHEMA as unknown as NativeTool["parameters"],
+		async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+			if (signal?.aborted) throw new Error("Művelet megszakítva.");
+
+			const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+				scope?: "auto" | "linked" | "today" | "overview" | "course" | "topic";
+				courseId?: string;
+				topicId?: string;
+				query?: string;
+				statusFilter?: TopicStatus;
+				includeNotes?: boolean;
+			};
+
+			const state = deps.getState();
+			const todayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
+			let allSyncedPaths: readonly SyncedLearningPath[];
+			let gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+			if (deps.getRoadmapContext) {
+				const rmCtx = deps.getRoadmapContext(todayIso);
+				allSyncedPaths = rmCtx.syncedPaths;
+				gpsByContainer = rmCtx.gpsByContainer;
+			} else {
+				allSyncedPaths = deps.getSyncedPaths ? deps.getSyncedPaths(todayIso) : [];
+				gpsByContainer = deps.getGpsStatusByContainer ? deps.getGpsStatusByContainer(todayIso) : new Map();
+			}
+			const visiblePaths = allSyncedPaths.filter((p) => !p.config.hidden);
+
+			const coursesById = new Map(state.courses.map((c) => [c.id, c]));
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const c of state.courses) {
+				const gps = gpsByContainer.get(c.id);
+				metricsByCourse[c.id] = calculateCourseMetrics(
+					c,
+					state.topics.filter((t) => t.courseId === c.id),
+					todayIso,
+					gps ? { marginDays: gps.marginDays } : undefined,
+				);
+			}
+
+			const sessions = deps.learning.listSessions();
+			const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+			const { propMap, propIdsByChat } = buildPropositionLookup(deps.learning);
+
+			const includeNotes = params.includeNotes !== false;
+			const currentLinked = state.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
+			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId);
+			const requestedScope = params.scope ?? "auto";
+			const resolvedScope =
+				requestedScope === "auto"
+					? currentLinked.length > 0 || currentLinkedPaths.length > 0
+						? "linked"
+						: "today"
+					: requestedScope;
+
+			const courseOverview = state.courses.map((c) => {
+				const m = metricsByCourse[c.id]!;
+				const gps = gpsByContainer.get(c.id) ?? null;
+				return {
+					courseId: c.id,
+					name: c.name,
+					examDate: c.examDate,
+					daysUntilExam: m.daysUntilExam,
+					paceStatus: m.paceStatus,
+					understoodTopics: m.understoodTopics,
+					totalTopics: m.totalTopics,
+					dailyQuota: m.dailyQuota,
+					progressPct: m.progressPct,
+					...(gps ? { gpsStatus: gps } : {}),
+				};
+			});
+
+			const learningPathsOverview = visiblePaths.map((sp) => {
+				const gps = gpsByContainer.get(sp.id) ?? null;
+				return {
+					pathId: sp.id,
+					title: sp.title,
+					goal: sp.goal,
+					examDate: sp.config.examDate,
+					daysUntilExam: sp.daysUntilExam,
+					dailyTarget: sp.config.dailyTarget,
+					dailyTeachQuota: sp.dailyTeachQuota,
+					totalNodes: sp.totalNodes,
+					secureNodes: sp.secureNodes,
+					dueNodes: sp.dueNodes,
+					unstartedNodes: sp.unstartedNodes,
+					...(gps ? { gpsStatus: gps } : {}),
+				};
+			});
+
+			let payload: Record<string, unknown>;
+			let summaryText: string;
+
+			if (resolvedScope === "linked") {
+				const detailed = currentLinked.map((t) => {
+					const c = coursesById.get(t.courseId);
+					return buildDetailedTopicView(
+						t,
+						c?.name ?? "",
+						c?.examDate ?? "",
+						c ? metricsByCourse[c.id] : undefined,
+						sessionMap,
+						propMap,
+						propIdsByChat,
+						includeNotes,
+					);
+				});
+				const detailedPathNodes = currentLinkedPaths.map((m) => {
+					const gps = gpsByContainer.get(m.path.id) ?? null;
+					return {
+						pathId: m.path.id,
+						pathTitle: m.path.title,
+						moduleTitle: m.moduleTitle,
+						nodeId: m.node.id,
+						title: m.node.title,
+						goal: m.node.goal,
+						sourceAnchor: m.node.sourceAnchor,
+						progression: m.node.progression,
+						examDate: m.path.config.examDate,
+						daysUntilExam: m.path.daysUntilExam,
+						activeErrors: m.node.activeErrors,
+						gpsStatus: gps,
+					};
+				});
+				payload = {
+					scope: "linked",
+					todayIso,
+					chatId: context.chatId,
+					linkedTopics: detailed,
+					linkedPathNodes: detailedPathNodes,
+					coursesOverview: courseOverview,
+					learningPathsOverview,
+				};
+				const totalLinked = detailed.length + detailedPathNodes.length;
+				summaryText = totalLinked > 0 ? `Kötött téma (${totalLinked} db)` : "Nincs kötött téma";
+			} else if (resolvedScope === "today") {
+				const focus = buildTodayFocus(state.courses, state.topics, metricsByCourse).map((item) => ({
+					courseId: item.courseId,
+					courseName: item.courseName,
+					examDate: item.examDate,
+					daysUntilExam: item.daysUntilExam,
+					paceStatus: item.paceStatus,
+					topicId: item.topic.id,
+					title: item.topic.title,
+					status: item.topic.status,
+					confidence: item.topic.confidence,
+					...(includeNotes && item.topic.notes ? { notes: item.topic.notes } : {}),
+				}));
+				payload = {
+					scope: "today",
+					todayIso,
+					todayFocus: focus,
+					coursesOverview: courseOverview,
+					learningPathsOverview,
+				};
+				summaryText = `Mai fókusz (${focus.length} tétel, ${learningPathsOverview.length} Learning Path)`;
+			} else if (resolvedScope === "overview") {
+				payload = {
+					scope: "overview",
+					todayIso,
+					courses: courseOverview,
+					learningPaths: learningPathsOverview,
+				};
+				summaryText = `Áttekintés (${courseOverview.length} tantárgy, ${learningPathsOverview.length} Learning Path)`;
+			} else if (resolvedScope === "course") {
+				const q = params.query?.trim().toLowerCase() ?? "";
+				const targetCourse =
+					(params.courseId ? coursesById.get(params.courseId) : undefined) ??
+					(q ? state.courses.find((c) => c.name.toLowerCase().includes(q)) : undefined);
+				if (!targetCourse) {
+					payload = {
+						scope: "course",
+						todayIso,
+						found: false,
+						message: "Nem található ilyen tantárgy.",
+						coursesOverview: courseOverview,
+						learningPathsOverview,
+					};
+					summaryText = "Tantárgy nem található";
+				} else {
+					const matchingTopics = state.topics
+						.filter((t) => t.courseId === targetCourse.id)
+						.filter((t) => (params.statusFilter ? t.status === params.statusFilter : true))
+						.filter((t) =>
+							q && !targetCourse.name.toLowerCase().includes(q)
+								? t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q)
+								: true,
+						)
+						.sort((a, b) => a.order - b.order)
+						.map((t) =>
+							buildDetailedTopicView(
+								t,
+								targetCourse.name,
+								targetCourse.examDate,
+								metricsByCourse[targetCourse.id],
+								sessionMap,
+								propMap,
+								propIdsByChat,
+								includeNotes,
+							),
+						);
+					payload = {
+						scope: "course",
+						todayIso,
+						found: true,
+						course: {
+							...targetCourse,
+							metrics: metricsByCourse[targetCourse.id],
+						},
+						topics: matchingTopics,
+					};
+					summaryText = `${targetCourse.name} (${matchingTopics.length} tétel)`;
+				}
+			} else {
+				const q = params.query?.trim().toLowerCase() ?? "";
+				let matched: Topic[] = [];
+				if (params.topicId) {
+					const found = state.topics.find((t) => t.id === params.topicId);
+					if (found) matched = [found];
+				} else if (q) {
+					matched = state.topics
+						.filter((t) => t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q))
+						.filter((t) => (params.statusFilter ? t.status === params.statusFilter : true))
+						.slice(0, 20);
+				}
+				const detailed = matched.map((t) => {
+					const c = coursesById.get(t.courseId);
+					return buildDetailedTopicView(
+						t,
+						c?.name ?? "",
+						c?.examDate ?? "",
+						c ? metricsByCourse[c.id] : undefined,
+						sessionMap,
+						propMap,
+						propIdsByChat,
+						includeNotes,
+					);
+				});
+				payload = {
+					scope: "topic",
+					todayIso,
+					found: detailed.length > 0,
+					topics: detailed,
+				};
+				summaryText = detailed.length > 0 ? `Tétel lekérve (${detailed.length} db)` : "Tétel nem található";
+			}
+
+			return {
+				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				details: {
+					scope: resolvedScope,
+					summary: summaryText,
+					linkedCount: currentLinked.length + currentLinkedPaths.length,
+					courseCount: state.courses.length,
+					learningPathCount: visiblePaths.length,
+					topicCount: state.topics.length,
+				},
+			};
+		},
+	};
+
+	// B1: propose_progress kizárólag teacher ágens ÉS >= 1 manuális kurzus esetén (0 idegen plugin írás!)
+	if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
+		return [getContextTool];
+	}
+
+	const proposeProgressTool: NativeTool = {
+		name: "exam_planner_propose_progress",
+		label: "Haladás frissítési javaslat",
+		description:
+			"Jóváhagyásra váró haladás-frissítési javaslatot készít egy vizsgatételhez (inline kártya a tanulónak). Nem módosítja a tervezőt jóváhagyás nélkül; fordulónként legfeljebb 1× hívd érdemi előrelépésnél vagy tanulói kérésre.",
+		parameters: PROPOSE_PROGRESS_SCHEMA as unknown as NativeTool["parameters"],
+		async execute(toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+			if (signal?.aborted) throw new Error("Művelet megszakítva.");
+			const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+				topicId?: unknown;
+				proposedStatus?: unknown;
+				proposedConfidence?: unknown;
+				reason?: unknown;
+				noteAppend?: unknown;
+				linkCurrentSession?: unknown;
+			};
+
+			if (typeof params.topicId !== "string" || !params.topicId.trim()) {
+				throw new Error("Hiányzó topicId.");
+			}
+			if (
+				typeof params.proposedStatus !== "string" ||
+				!(TOPIC_STATUSES as readonly string[]).includes(params.proposedStatus)
+			) {
+				throw new Error("Érvénytelen proposedStatus.");
+			}
+			if (
+				typeof params.proposedConfidence !== "number" ||
+				!Number.isInteger(params.proposedConfidence) ||
+				params.proposedConfidence < 1 ||
+				params.proposedConfidence > 5
+			) {
+				throw new Error("A proposedConfidence 1 és 5 közötti egész szám legyen.");
+			}
+			if (typeof params.reason !== "string" || !params.reason.trim()) {
+				throw new Error("Hiányzó indoklás (reason).");
+			}
+			const noteAppend = params.noteAppend === undefined ? "" : String(params.noteAppend);
+			const linkCurrentSession = params.linkCurrentSession === undefined ? true : Boolean(params.linkCurrentSession);
+
+			const proposal = await deps.createProposal({
+				chatId: context.chatId,
+				toolCallId,
+				topicId: params.topicId.trim(),
+				proposedStatus: params.proposedStatus as TopicStatus,
+				proposedConfidence: params.proposedConfidence as ConfidenceLevel,
+				reason: params.reason.trim(),
+				noteAppend,
+				linkCurrentSession,
+			});
+
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Javaslat rögzítve jóváhagyásra (${proposal.id}). A tétel („${proposal.topicTitleSnapshot}”) még NEM módosult; a tanuló az inline kártyán tudja jóváhagyni, szerkeszteni vagy elvetni.`,
+					},
+				],
+				details: {
+					proposalId: proposal.id,
+					topicId: proposal.topicId,
+					topicTitle: proposal.topicTitleSnapshot,
+					courseName: proposal.courseNameSnapshot,
+					beforeStatus: proposal.beforeStatus,
+					beforeConfidence: proposal.beforeConfidence,
+					proposedStatus: proposal.proposedStatus,
+					proposedConfidence: proposal.proposedConfidence,
+					reason: proposal.reason,
+				},
+			};
+		},
+	};
+
+	return [getContextTool, proposeProgressTool];
+}
