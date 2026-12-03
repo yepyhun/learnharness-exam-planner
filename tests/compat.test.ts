@@ -97,6 +97,8 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 			"'/api/chats'",
 			'"/api/plugins/learning-path/call"',
 			"'/api/plugins/learning-path/call'",
+			'"/api/plugins/image-occlusion/call"',
+			"'/api/plugins/image-occlusion/call'",
 		]);
 
 		const forbiddenUniversalPattern =
@@ -120,7 +122,16 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 					assert.equal(
 						ALLOWED_FRONTEND_FETCH_ARGS.has(arg),
 						true,
-						`Csak same-origin "/api/chats" vagy "/api/plugins/learning-path/call" fetch engedélyezett src/session-launcher.ts-ben, kapott: ${arg}`,
+						`Csak engedélyezett same-origin fetch használható src/session-launcher.ts-ben, kapott: ${arg}`,
+					);
+				}
+			} else if (file === "view.ts") {
+				const fetchArgs = extractFetchCalls(content);
+				for (const arg of fetchArgs) {
+					assert.equal(
+						arg === '"/api/plugins/image-occlusion/call"' || arg === "'/api/plugins/image-occlusion/call'",
+						true,
+						`src/view.ts kizárólag "/api/plugins/image-occlusion/call" fetch-et hívhat, kapott: ${arg}`,
 					);
 				}
 			} else {
