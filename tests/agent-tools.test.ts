@@ -226,16 +226,16 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			);
 			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
 
-			// Teacher: mindkét tool elérhető; Practice: v3 zajmentesség -> kizárólag exam_planner_get_context (0 propose_progress!)
+			// Teacher: get_context + sample_questions + propose_progress; Practice: get_context + sample_questions (0 propose_progress!)
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((tool) => tool.name),
-				["exam_planner_get_context", "exam_planner_propose_progress"],
+				["exam_planner_get_context", "exam_planner_sample_questions", "exam_planner_propose_progress"],
 			);
 			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice" });
 			assert.deepEqual(
 				practiceTools.map((tool) => tool.name),
-				["exam_planner_get_context"],
+				["exam_planner_get_context", "exam_planner_sample_questions"],
 			);
 			assert.doesNotMatch(practiceTools[0]!.description, /Aktív kötés:/);
 
@@ -539,12 +539,12 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				todayIso: "2026-06-01",
 			});
 
-			// 0 manuális kurzus mellett is regisztrálódik exam_planner_get_context, de teacher-nél sincs propose_progress!
+			// 0 manuális kurzus mellett is regisztrálódik exam_planner_get_context + sample_questions (read-only), de teacher-nél sincs propose_progress!
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((t) => t.name),
-				["exam_planner_get_context"],
-				"Path-only esetben kizárólag exam_planner_get_context jelenhet meg (0 propose_progress)!",
+				["exam_planner_get_context", "exam_planner_sample_questions"],
+				"Path-only esetben csak read-only toolok jelenhetnek meg (0 propose_progress)!",
 			);
 			assert.match(
 				teacherTools[0]!.description,

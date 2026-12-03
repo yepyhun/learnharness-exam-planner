@@ -20,23 +20,31 @@ import {
 	buildStudyPrompt,
 	buildTodayFocus,
 	calculateCourseMetrics,
+	computeDefaultBufferDays,
 	diffCalendarDays,
 	isValidCalendarDate,
 	localTodayIso,
 	parseBulkTopicLines,
+	resolveDefaultBufferDaysForExamDate,
 	resolveTodayIso,
 } from "./planner.ts";
 import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
 import {
+	MAX_LAUNCH_SAMPLES,
 	QuestionBankStore,
+	buildPluginAssetUri,
 	computeCourseExamYieldMultiplier,
 	extractExamQuestions,
+	formatExamReferenceSamplesWithIds,
 	pruneQuestionBankForDeletedCourse,
 	pruneQuestionBankForDeletedTopic,
+	sanitizeReferenceText,
+	selectRotatedReferenceSamples,
 	summarizeQuestionBank,
 	validateQuestionBankBackupPayload,
 	validateQuestionItem,
 } from "./question-bank.ts";
+import { QuestionUsageStore } from "./question-usage.ts";
 import { generateStrategyPlan, roundEffortWeight } from "./roadmap-strategist.ts";
 import {
 	SessionTelemetryCache,
@@ -52,6 +60,7 @@ import {
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
+	isForbiddenKey,
 	isPlainObject,
 	pruneProposals,
 	pruneRoadmapOverlay,
@@ -91,6 +100,7 @@ import {
 	MAX_GRAPH_CONTEXT_PICKS,
 	MAX_PATH_CONFIGS,
 	MAX_QUESTIONS_PER_CONTAINER,
+	MAX_STYLE_PROFILE_LEN,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TOPICS,
 	QUESTION_BANK_BACKUP_FORMAT,
@@ -743,6 +753,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
+	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const loaded = store.load();
 	let state: ExamPlannerState = loaded.state;
 	let recoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
@@ -895,6 +906,47 @@ export function activate(ctx: PluginBackendContext): () => void {
 						getState: () => state,
 						learning: ctx.learning,
 						createProposal,
+						sampleQuestions: (req) => {
+							const excludeSet = new Set(req.excludeIds ?? []);
+							const wantedType = req.questionType ? req.questionType.trim().toLowerCase() : null;
+							const matching = qBankState.questions.filter((q) => {
+								if (q.targetKey !== req.targetKey) return false;
+								if (excludeSet.has(q.id)) return false;
+								if (wantedType && q.questionType.trim().toLowerCase() !== wantedType) return false;
+								return true;
+							});
+							const usageState = questionUsageStore.load();
+							const selected = selectRotatedReferenceSamples(matching, usageState.entries, req.count);
+							if (selected.length > 0) {
+								questionUsageStore.recordServed(selected.map((q) => q.id));
+							}
+
+							let containerId = selected[0]?.containerId ?? "";
+							if (!containerId && req.targetKey.startsWith("topic:")) {
+								const topicId = req.targetKey.slice("topic:".length);
+								containerId = state.topics.find((t) => t.id === topicId)?.courseId ?? "";
+							} else if (!containerId && req.targetKey.startsWith("lp:")) {
+								const parts = req.targetKey.split(":");
+								containerId = parts[1] ?? "";
+							}
+							const rawProfile = containerId ? qBankState.styleProfileByContainer[containerId] : undefined;
+							const cleanProfile = rawProfile ? sanitizeReferenceText(rawProfile, MAX_STYLE_PROFILE_LEN) : undefined;
+
+							return {
+								targetKey: req.targetKey,
+								totalMatching: matching.length,
+								returnedCount: selected.length,
+								...(cleanProfile ? { styleProfile: cleanProfile } : {}),
+								questions: selected.map((q) => ({
+									id: q.id,
+									type: q.questionType,
+									difficulty: q.difficulty,
+									prompt: sanitizeReferenceText(q.text, 2000),
+									...(q.sourceName ? { sourceName: q.sourceName } : {}),
+									...(q.imageRef ? { imageRef: q.imageRef, showImageUri: buildPluginAssetUri(q.imageRef) } : {}),
+								})),
+							};
+						},
 						getRoadmapContext: (todayIsoArg) => {
 							const snap = snapshotFor(todayIsoArg ?? localTodayIso());
 							const gpsByContainer = new Map<
@@ -937,8 +989,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (!isValidCalendarDate(input.examDate)) {
 					throw new Error("Érvénytelen vizsgadátum (valós YYYY-MM-DD szükséges).");
 				}
-				const bufferDays =
-					input.bufferDays === undefined ? DEFAULT_BUFFER_DAYS : validateBufferDays(input.bufferDays);
 				const dailyTarget =
 					input.dailyTarget === undefined ? DEFAULT_DAILY_TARGET : validateDailyTarget(input.dailyTarget);
 
@@ -952,6 +1002,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 						throw new Error(`Nem található tantárgy: "${existingId}".`);
 					}
 					const prev = state.courses[idx]!;
+					const bufferDays =
+						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
 					const updated: Course = {
 						...prev,
 						name,
@@ -967,6 +1019,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (state.courses.length >= MAX_COURSES) {
 						throw new Error(`Elérted a maximális tantárgyszámot (${MAX_COURSES}).`);
 					}
+					const bufferDays =
+						input.bufferDays === undefined
+							? computeDefaultBufferDays(diffCalendarDays(todayIso, input.examDate))
+							: validateBufferDays(input.bufferDays);
 					const created: Course = {
 						id: `course_${randomUUID()}`,
 						name,
@@ -1680,7 +1736,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 							? null
 							: input.examDate;
 				const bufferDays =
-					input.bufferDays === undefined ? (prev?.bufferDays ?? DEFAULT_BUFFER_DAYS) : input.bufferDays;
+					input.bufferDays === undefined
+						? (prev?.bufferDays ?? resolveDefaultBufferDaysForExamDate(typeof examDate === "string" ? examDate : null, todayIso))
+						: input.bufferDays;
 				const dailyTarget =
 					input.dailyTarget === undefined ? (prev?.dailyTarget ?? DEFAULT_DAILY_TARGET) : input.dailyTarget;
 				const hidden = input.hidden === undefined ? (prev?.hidden ?? false) : input.hidden;
@@ -1807,16 +1865,20 @@ export function activate(ctx: PluginBackendContext): () => void {
 				target.kind === "topic"
 					? (state.topics.find((t) => t.id === target.topicId)?.courseId ?? "")
 					: target.pathId;
-			const referenceQuestions =
+			const matchingQuestions =
 				sessionKind === "practice"
 					? qBankState.questions.filter((q) => q.targetKey === targetKey)
-					: undefined;
+					: [];
 			const containerStyleProfile =
 				sessionKind === "practice" && containerId
 					? (qBankState.styleProfileByContainer[containerId] ?? null)
 					: null;
+			const rotatedSamples =
+				sessionKind === "practice" && matchingQuestions.length > 0
+					? selectRotatedReferenceSamples(matchingQuestions, questionUsageStore.load().entries, MAX_LAUNCH_SAMPLES)
+					: undefined;
 
-			return prepareSmartPracticeLaunch({
+			const launchResult = prepareSmartPracticeLaunch({
 				state,
 				todayIso,
 				sessions,
@@ -1829,9 +1891,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 				sessionKind,
 				propositionMap,
 				propIdsByChatId,
-				referenceQuestions,
+				referenceQuestions: rotatedSamples,
 				containerStyleProfile,
 			});
+
+			if (sessionKind === "practice" && rotatedSamples && rotatedSamples.length > 0) {
+				const { includedIds } = formatExamReferenceSamplesWithIds(rotatedSamples, containerStyleProfile);
+				if (includedIds.length > 0) {
+					questionUsageStore.recordServed(includedIds);
+				}
+			}
+
+			return launchResult;
 		}),
 	);
 
@@ -2217,8 +2288,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 			enqueue(() => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.containerId !== "string" || !input.containerId.trim()) {
-					throw new Error("Hiányzó containerId.");
+				if (
+					typeof input.containerId !== "string" ||
+					!input.containerId.trim() ||
+					input.containerId.trim().length > 128 ||
+					isForbiddenKey(input.containerId.trim())
+				) {
+					throw new Error("Hiányzó vagy érvénytelen containerId.");
 				}
 				const containerId = input.containerId.trim();
 				if (!Array.isArray(input.items) || input.items.length === 0) {
@@ -2252,13 +2328,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 						questionType: raw.questionType ?? "egyéb",
 						difficulty: raw.difficulty ?? "medium",
 						sourceName: raw.sourceName ?? sourceName,
+						...(raw.imageRef !== undefined ? { imageRef: raw.imageRef } : {}),
 						createdAt: nowIso,
 					});
 				});
 
 				const nextProfiles = { ...qBankState.styleProfileByContainer };
 				if (typeof input.styleProfile === "string" && input.styleProfile.trim()) {
-					nextProfiles[containerId] = input.styleProfile.trim().slice(0, 1000);
+					nextProfiles[containerId] = input.styleProfile.trim().slice(0, MAX_STYLE_PROFILE_LEN);
 				}
 
 				const nextQBank: QuestionBankState = {
@@ -2268,6 +2345,44 @@ export function activate(ctx: PluginBackendContext): () => void {
 					styleProfileByContainer: nextProfiles,
 				};
 				commitQuestionBank(nextQBank);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("update-style-profile", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (
+					typeof input.containerId !== "string" ||
+					!input.containerId.trim() ||
+					input.containerId.trim().length > 128 ||
+					isForbiddenKey(input.containerId.trim())
+				) {
+					throw new Error("Hiányzó vagy érvénytelen containerId.");
+				}
+				if (typeof input.styleProfile !== "string") {
+					throw new Error("A vizsgastílus profil szöveg kell legyen.");
+				}
+				const containerId = input.containerId.trim();
+				const trimmed = input.styleProfile.trim();
+				if (trimmed.length > MAX_STYLE_PROFILE_LEN) {
+					throw new Error(`A vizsgastílus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakter lehet.`);
+				}
+				const nextProfiles = { ...qBankState.styleProfileByContainer };
+				if (trimmed) {
+					nextProfiles[containerId] = trimmed;
+				} else {
+					delete nextProfiles[containerId];
+				}
+				commitQuestionBank({
+					version: 1,
+					revision: qBankState.revision + 1,
+					questions: qBankState.questions,
+					styleProfileByContainer: nextProfiles,
+				});
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2325,6 +2440,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error("Hiányzó rawJson kérdésbank tartalom.");
 				}
 				const imported = validateQuestionBankBackupPayload(input.rawJson);
+				if (imported.recoveryWarning && !recoveryWarning) {
+					recoveryWarning = imported.recoveryWarning;
+				}
 				let nextQuestions: ExamQuestionItem[];
 				let nextProfiles: Record<string, string>;
 				if (mode === "replace") {

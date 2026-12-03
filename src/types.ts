@@ -29,6 +29,10 @@ export const MAX_ROADMAP_OVERLAY_TEXT_LEN = 2000;
 export const MAX_TRIGGER_KEY_LEN = 256;
 export const MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
 export const MAX_QUESTIONS_PER_CONTAINER = 1000;
+export const MAX_STYLE_PROFILE_LEN = 800;
+export const LEGACY_MAX_STYLE_PROFILE_LEN = 1000;
+export const MAX_QUESTION_IMAGE_REF_LEN = 256;
+export const MAX_QUESTION_USAGE_BYTES = 2 * 1024 * 1024;
 export const QUESTION_BANK_BACKUP_FORMAT = "learnharness-exam-planner-question-bank" as const;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
@@ -802,7 +806,18 @@ export interface ExamQuestionItem {
 	questionType: string;
 	difficulty: QuestionDifficulty;
 	sourceName: string | null;
+	imageRef?: string;
 	createdAt: string;
+}
+
+export interface QuestionUsageEntry {
+	servedCount: number;
+	lastServedAt: string;
+}
+
+export interface QuestionUsageState {
+	version: 1;
+	entries: Record<string, QuestionUsageEntry>;
 }
 
 export interface QuestionBankState {
@@ -823,6 +838,7 @@ export interface ExtractedQuestionCandidate {
 	targetKey: string | null;
 	questionType: string;
 	difficulty: QuestionDifficulty;
+	imageRef?: string;
 }
 
 export interface ExtractExamQuestionsResult {

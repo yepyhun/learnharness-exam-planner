@@ -53,6 +53,10 @@ const STATE_FILENAME = "exam-planner.json";
 const BACKUP_FILENAME = "exam-planner.json.bak";
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isForbiddenKey(key: string): boolean {
+	return FORBIDDEN_KEYS.has(key);
+}
 const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const MAX_JSON_DEPTH = 32;
 
