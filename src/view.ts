@@ -28,6 +28,7 @@ import {
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
 	type ExtractSyllabusTopicsResult,
+	type ImageOcclusionHandoffResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
 	type ReadCourseAssetsBatchResult,
@@ -249,13 +250,7 @@ export async function downloadExamBundleZip(
 	};
 }
 
-export interface ImageOcclusionHandoffResult {
-	status: "ok" | "unavailable" | "error";
-	createdCount: number;
-	skippedCount: number;
-	batchesSent: number;
-	message: string;
-}
+export type { ImageOcclusionHandoffResult };
 
 export async function handoffCourseAssetsToImageOcclusion(
 	deps: PluginCallLike & { fetchFn?: HandoffFetchLike; signal?: AbortSignal },
@@ -272,6 +267,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 		return {
 			status: "ok",
 			createdCount: 0,
+			updatedCount: 0,
 			skippedCount: 0,
 			batchesSent: 0,
 			message: "Nincs átadható ábra a vizsgacsomagban.",
@@ -284,6 +280,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 	}
 
 	let createdCount = 0;
+	let updatedCount = 0;
 	let skippedCount = 0;
 	let batchesSent = 0;
 	let processedAssets = 0;
@@ -294,6 +291,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 			return {
 				status: "error",
 				createdCount,
+				updatedCount,
 				skippedCount,
 				batchesSent,
 				message: "Az ábrák átadása megszakítva.",
@@ -317,6 +315,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 			return {
 				status: "error",
 				createdCount,
+				updatedCount,
 				skippedCount,
 				batchesSent,
 				message: `Ábrák kiolvasása sikertelen: ${formatErrorMessage(error)}`,
@@ -329,12 +328,24 @@ export async function handoffCourseAssetsToImageOcclusion(
 			continue;
 		}
 
+		const items = batchRes.items.map((item) => ({
+			externalKey: item.externalKey,
+			title: item.title,
+			mimeType: item.mimeType,
+			dataBase64: item.dataBase64,
+			...(item.note ? { note: item.note } : {}),
+			...(item.recognitionFields && item.recognitionFields.length > 0
+				? { recognitionFields: item.recognitionFields }
+				: {}),
+		}));
+
 		const body = JSON.stringify({
 			operation: "cards.importBatch",
 			input: {
 				deckName: opts.deckName,
 				cardMode,
-				items: batchRes.items,
+				updateExisting: true,
+				items,
 			},
 		});
 
@@ -358,6 +369,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 				return {
 					status: "error",
 					createdCount,
+					updatedCount,
 					skippedCount,
 					batchesSent,
 					message: "Az ábrák átadása megszakítva.",
@@ -366,6 +378,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 			return {
 				status: "unavailable",
 				createdCount,
+				updatedCount,
 				skippedCount,
 				batchesSent,
 				message: `A Képkitakarás (image-occlusion) plugin jelenleg nem érhető el (${formatErrorMessage(error)}). A vizsgacsomag importja ettől függetlenül sikeres.`,
@@ -378,6 +391,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 			return {
 				status: unavailable ? "unavailable" : "error",
 				createdCount,
+				updatedCount,
 				skippedCount,
 				batchesSent,
 				message: unavailable
@@ -397,6 +411,7 @@ export async function handoffCourseAssetsToImageOcclusion(
 			// treat empty/non-JSON 200 gracefully
 		}
 		if (typeof parsed.createdCount === "number") createdCount += parsed.createdCount;
+		if (typeof parsed.updatedCount === "number") updatedCount += parsed.updatedCount;
 		if (typeof parsed.skippedCount === "number") skippedCount += parsed.skippedCount;
 		batchesSent += 1;
 		processedAssets += batch.length;
@@ -404,12 +419,20 @@ export async function handoffCourseAssetsToImageOcclusion(
 	}
 
 	const skipText = skippedCount > 0 ? ` (${skippedCount} már létezett)` : "";
+	const message =
+		updatedCount > 0 && createdCount > 0
+			? `Kész: ${createdCount} új és ${updatedCount} frissített felismerési ábrakártya átadva a Képkitakarásba${skipText}.`
+			: updatedCount > 0
+				? `Kész: ${updatedCount} meglévő felismerési ábrakártya frissítve a Képkitakarásban${skipText}.`
+				: `Kész: ${createdCount} új felismerési ábrakártya átadva a Képkitakarásba${skipText}.`;
+
 	return {
 		status: "ok",
 		createdCount,
+		updatedCount,
 		skippedCount,
 		batchesSent,
-		message: `Kész: ${createdCount} új felismerési ábrakártya átadva a Képkitakarásba${skipText}.`,
+		message,
 	};
 }
 

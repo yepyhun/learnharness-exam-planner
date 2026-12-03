@@ -61,7 +61,13 @@ import {
 	targetKeyOf,
 } from "./smart-practice.ts";
 import { HARD_SECTION_MAX_CHARS, readIndexedSection, searchSourceIndex } from "./source-index.ts";
-import { SourceStore, decodeBase64Strict } from "./source-store.ts";
+import {
+	SourceStore,
+	buildAssetCardMetadata,
+	decodeBase64Strict,
+	type AssetCardMetadata,
+	type IndexedSourceContent,
+} from "./source-store.ts";
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
@@ -103,6 +109,7 @@ import {
 	BACKUP_FORMAT,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	MAX_ASSET_BATCH_ITEMS,
 	MAX_COURSES,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
@@ -2991,13 +2998,47 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (!Array.isArray(input.assetRefs) || input.assetRefs.some((r) => typeof r !== "string")) {
 				throw new Error("Az assetRefs mező karakterlánc-tömb kell legyen.");
 			}
-			const titleByRef = new Map<string, string>();
-			for (const q of qBankState.questions) {
-				if (q.containerId === courseId && q.imageRef && !titleByRef.has(q.imageRef)) {
-					titleByRef.set(q.imageRef, sanitizeReferenceText(q.text, 120));
+			const requestedRefs = input.assetRefs as string[];
+			const metadataByRef = new Map<string, AssetCardMetadata>();
+			if (requestedRefs.length > 0 && requestedRefs.length <= MAX_ASSET_BATCH_ITEMS) {
+				const questionsByRef = new Map<string, ExamQuestionItem[]>();
+				for (const q of qBankState.questions) {
+					if (q.containerId === courseId && q.imageRef) {
+						let list = questionsByRef.get(q.imageRef);
+						if (!list) {
+							list = [];
+							questionsByRef.set(q.imageRef, list);
+						}
+						list.push(q);
+					}
+				}
+				const courseIndexedSources: IndexedSourceContent[] = [];
+				for (const srcRef of course.sources ?? []) {
+					if (!srcRef.indexed) continue;
+					try {
+						const loadedSrc = sourceStore.loadIndexedSource(courseId, srcRef);
+						if (loadedSrc) {
+							courseIndexedSources.push({
+								index: loadedSrc.index,
+								rawText: loadedSrc.rawText,
+								title: srcRef.title,
+							});
+						}
+					} catch {
+						// sérült/hiányzó forrásindex nem blokkolhatja az ábra-átadást
+					}
+				}
+				const seenRefs = new Set<string>();
+				for (const ref of requestedRefs) {
+					if (!ref.startsWith(`${courseId}/`) || seenRefs.has(ref)) continue;
+					seenRefs.add(ref);
+					metadataByRef.set(
+						ref,
+						buildAssetCardMetadata(ref, questionsByRef.get(ref) ?? [], courseIndexedSources),
+					);
 				}
 			}
-			return sourceStore.readCourseAssetsBatch(courseId, input.assetRefs as string[], titleByRef);
+			return sourceStore.readCourseAssetsBatch(courseId, requestedRefs, metadataByRef);
 		}),
 	);
 

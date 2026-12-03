@@ -1026,10 +1026,16 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 			assert.equal(calls.length, 2);
 			assert.equal(calls[0]!.url, "/api/plugins/image-occlusion/call");
 			assert.equal(calls[0]!.body.operation, "cards.importBatch");
-			const firstInput = calls[0]!.body.input as { deckName: string; cardMode: string; items: Array<Record<string, unknown>> };
+			const firstInput = calls[0]!.body.input as {
+				deckName: string;
+				cardMode: string;
+				updateExisting?: boolean;
+				items: Array<Record<string, unknown>>;
+			};
 			const secondInput = calls[1]!.body.input as { items: Array<Record<string, unknown>> };
 			assert.equal(firstInput.deckName, "Műszaki rajz");
 			assert.equal(firstInput.cardMode, "recognition");
+			assert.equal(firstInput.updateExisting, true);
 			assert.equal(firstInput.items.length, 10);
 			assert.equal(secondInput.items.length, 2);
 			assert.equal(firstInput.items[0]!.mimeType, "image/png");
