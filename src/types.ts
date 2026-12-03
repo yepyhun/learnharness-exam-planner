@@ -1005,6 +1005,11 @@ export interface BundleExportChunkResult {
 
 export type CourseAssetMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
+export interface AssetRecognitionField {
+	label: string;
+	value: string;
+}
+
 export interface ReadCourseAssetsBatchInput {
 	courseId: string;
 	assetRefs: string[];
@@ -1015,8 +1020,21 @@ export interface CourseAssetBatchItem {
 	title: string;
 	mimeType: CourseAssetMime;
 	dataBase64: string;
+	note?: string;
+	recognitionFields?: AssetRecognitionField[];
 }
+
+export type ReadCourseAssetItem = CourseAssetBatchItem;
 
 export interface ReadCourseAssetsBatchResult {
 	items: CourseAssetBatchItem[];
+}
+
+export interface ImageOcclusionHandoffResult {
+	status: "ok" | "unavailable" | "error";
+	createdCount: number;
+	updatedCount?: number;
+	skippedCount: number;
+	batchesSent: number;
+	message: string;
 }
