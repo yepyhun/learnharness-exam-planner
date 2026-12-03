@@ -77,6 +77,7 @@ const FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
 const ATX_HEADING_RE = /^[ \t]{0,3}(#{1,4})[ \t]+(.+)$/;
 const HTML_PAGE_MARKER_RE = /<!--\s*page\s*:?\s*(\d+)\s*-->/i;
 const BRACKET_PAGE_MARKER_RE = /^[ \t]*\[page\s*:?\s*(\d+)\][ \t]*$/i;
+const DASH_PAGE_MARKER_RE = /^[ \t]*---[ \t]*page[ \t]*:?[ \t]*(\d+)[ \t]*---[ \t]*$/i;
 const HEADING_PAGE_MARKER_RE = /^[ \t]{0,3}#{1,4}[ \t]+page[ \t]+(\d+)\b/i;
 
 function foldText(input: string): string {
@@ -129,6 +130,11 @@ function extractPageNumber(lineContent: string): number | undefined {
 		const n = Number.parseInt(mBracket[1], 10);
 		if (Number.isSafeInteger(n) && n >= 1) return n;
 	}
+	const mDash = DASH_PAGE_MARKER_RE.exec(lineContent);
+	if (mDash?.[1]) {
+		const n = Number.parseInt(mDash[1], 10);
+		if (Number.isSafeInteger(n) && n >= 1) return n;
+	}
 	const mHeading = HEADING_PAGE_MARKER_RE.exec(lineContent);
 	if (mHeading?.[1]) {
 		const n = Number.parseInt(mHeading[1], 10);
@@ -141,6 +147,7 @@ function isPurePageMarkerLine(lineContent: string): boolean {
 	const trimmed = lineContent.trim();
 	if (trimmed.length === 0) return true;
 	if (BRACKET_PAGE_MARKER_RE.test(trimmed)) return true;
+	if (DASH_PAGE_MARKER_RE.test(trimmed)) return true;
 	const strippedHtml = trimmed.replace(/<!--\s*page\s*:?\s*\d+\s*-->/gi, "").trim();
 	return strippedHtml.length === 0;
 }
@@ -205,6 +212,7 @@ function computeSectionPages(
 	startOffset: number,
 	endOffset: number,
 	pageMarkers: PageMarker[],
+	text: string,
 ): { pageStart?: number; pageEnd?: number } {
 	if (pageMarkers.length === 0) return {};
 
@@ -216,6 +224,10 @@ function computeSectionPages(
 		if (marker.startOffset <= startOffset) {
 			activeAtStart = marker.page;
 		} else if (marker.startOffset < endOffset) {
+			// A trailing page marker with no substantive content before the next heading belongs to the next section
+			if (!hasSubstantiveContent(text.slice(marker.endOffset, endOffset))) {
+				continue;
+			}
 			if (minInside === undefined || marker.page < minInside) minInside = marker.page;
 			if (maxInside === undefined || marker.page > maxInside) maxInside = marker.page;
 		} else {
@@ -318,7 +330,7 @@ export function buildMarkdownSourceIndex(
 	}
 
 	const sections: IndexedSection[] = rawSections.map((sec, idx) => {
-		const pages = computeSectionPages(sec.startOffset, sec.endOffset, pageMarkers);
+		const pages = computeSectionPages(sec.startOffset, sec.endOffset, pageMarkers, text);
 		const item: IndexedSection = {
 			id: `sec_${idx + 1}`,
 			heading: sec.heading,

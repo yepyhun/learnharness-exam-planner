@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	HARD_SECTION_MAX_CHARS,
 	buildMarkdownSourceIndex,
 	readIndexedSection,
 	searchSourceIndex,
@@ -216,5 +217,154 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 		assert.equal(missing.content, "");
 		assert.equal(missing.truncated, false);
 		assert.equal(missing.totalMatchedChars, 0);
+	});
+
+	it("BLOCKER-2 regression: recognizes real host PDF-to-Markdown '--- Page N ---' markers (standalone and with headings)", () => {
+		const hostPdfStandalone = [
+			"--- Page 1 ---",
+			"Első oldal: vektorterek definíciója.",
+			"--- Page 2 ---",
+			"Második oldal: bázis és dimenzió tételei.",
+			"--- Page 3 ---",
+			"Harmadik oldal: lineáris leképezések mátrixa.",
+		].join("\n");
+
+		const idx = buildMarkdownSourceIndex("host_pdf_1", "pdf", hostPdfStandalone);
+		assert.equal(idx.totalPages, 3);
+		assert.equal(idx.sections.length, 3);
+		assert.equal(idx.sections[0]!.heading, "Page 1");
+		assert.equal(idx.sections[1]!.heading, "Page 2");
+		assert.equal(idx.sections[2]!.heading, "Page 3");
+		assert.ok(idx.sections.every((s) => s.heading !== "Document"), "must not fall back to Document section");
+
+		const p2 = readIndexedSection(idx, hostPdfStandalone, { pageStart: 2, pageEnd: 2 });
+		assert.equal(p2.pageStart, 2);
+		assert.equal(p2.pageEnd, 2);
+		assert.ok(p2.content.includes("bázis és dimenzió"));
+		assert.ok(!p2.content.includes("vektorterek"));
+		assert.ok(!p2.content.includes("lineáris leképezések"));
+
+		// Mixed with ATX headings and pure leading marker (no spurious Document preamble)
+		const hostPdfHeadings = [
+			"--- Page 1 ---",
+			"# Első témakör",
+			"Bevezető sorok.",
+			"--- Page 2 ---",
+			"Folytatás a második oldalon.",
+			"```",
+			"--- Page 99 ---",
+			"```",
+			"--- Page 3 ---",
+			"## Második témakör",
+			"Záró gondolatok.",
+		].join("\n");
+		const idxH = buildMarkdownSourceIndex("host_pdf_2", "pdf", hostPdfHeadings);
+		assert.equal(idxH.totalPages, 3, "fenced --- Page 99 --- must be ignored");
+		assert.equal(idxH.sections.length, 2);
+		assert.equal(idxH.sections[0]!.heading, "Első témakör");
+		assert.equal(idxH.sections[0]!.pageStart, 1);
+		assert.equal(idxH.sections[0]!.pageEnd, 2);
+		assert.equal(idxH.sections[1]!.heading, "Második témakör");
+		assert.equal(idxH.sections[1]!.pageStart, 3);
+		assert.equal(idxH.sections[1]!.pageEnd, 3);
+	});
+
+	it("property: 60 deterministic generated Markdown/PDF-marker docs preserve hardCap <= 12000, maxChars, and offset invariants", () => {
+		let seed = 0x51a7c3d1;
+		const nextU32 = (): number => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return seed;
+		};
+		const randInt = (max: number): number => nextU32() % max;
+		const words = [
+			"analízis",
+			"függvény",
+			"határérték",
+			"sorozat",
+			"mátrix",
+			"vektor",
+			"gráf",
+			"polinom",
+			"integrál",
+			"derivált",
+			"összetett",
+			"hullámfüggvény",
+		];
+		const maxCharSamples = [120, 500, 3500, 8000, 12000, 30000];
+
+		for (let docIdx = 0; docIdx < 60; docIdx += 1) {
+			const lines: string[] = [];
+			const numBlocks = 3 + randInt(10);
+			let pageNo = 1;
+			const createdHeadings: string[] = [];
+
+			for (let b = 0; b < numBlocks; b += 1) {
+				if (randInt(2) === 0) {
+					const markerKind = randInt(3);
+					if (markerKind === 0) lines.push(`--- Page ${pageNo} ---`);
+					else if (markerKind === 1) lines.push(`<!-- page: ${pageNo} -->`);
+					else lines.push(`[Page ${pageNo}]`);
+					pageNo += 1;
+				}
+				if (randInt(3) !== 0) {
+					const level = 1 + randInt(4);
+					const title = `Fejezet ${b + 1} ${words[randInt(words.length)]!}`;
+					createdHeadings.push(title);
+					lines.push(`${"#".repeat(level)} ${title}`);
+				}
+				if (randInt(4) === 0) {
+					lines.push("```md", "# Hamis címsor", "--- Page 999 ---", "```");
+				}
+				const paraCount = 1 + randInt(5);
+				for (let p = 0; p < paraCount; p += 1) {
+					const sentLen = 20 + randInt(120);
+					const chunk: string[] = [];
+					for (let w = 0; w < sentLen; w += 1) {
+						chunk.push(words[randInt(words.length)]!);
+					}
+					lines.push(chunk.join(" "));
+					lines.push("");
+				}
+			}
+
+			const doc = lines.join("\n");
+			const kind: "md" | "pdf" = docIdx % 2 === 0 ? "pdf" : "md";
+			const idx = buildMarkdownSourceIndex(`prop_${docIdx}`, kind, doc);
+
+			assert.equal(idx.totalChars, doc.length);
+			assert.ok(idx.sections.length >= 1, `doc ${docIdx} must have >=1 section`);
+			for (const sec of idx.sections) {
+				assert.ok(sec.startOffset >= 0 && sec.endOffset <= doc.length && sec.startOffset <= sec.endOffset);
+				assert.equal(sec.charLength, sec.endOffset - sec.startOffset);
+			}
+
+			const requestedMax = maxCharSamples[docIdx % maxCharSamples.length]!;
+			const effectiveCap = Math.min(requestedMax, HARD_SECTION_MAX_CHARS);
+
+			// Full/default read invariant
+			const fullRead = readIndexedSection(idx, doc, { maxChars: requestedMax });
+			assert.ok(fullRead.content.length <= HARD_SECTION_MAX_CHARS);
+			assert.ok(fullRead.content.length <= effectiveCap);
+			assert.equal(fullRead.truncated, fullRead.totalMatchedChars > effectiveCap);
+
+			// Heading read invariant
+			if (createdHeadings.length > 0) {
+				const h = createdHeadings[randInt(createdHeadings.length)]!;
+				const hRead = readIndexedSection(idx, doc, { heading: h, maxChars: requestedMax });
+				assert.ok(hRead.content.length <= HARD_SECTION_MAX_CHARS);
+				assert.ok(hRead.content.length <= effectiveCap);
+				assert.ok(hRead.totalMatchedChars >= hRead.content.length);
+			}
+
+			// Page read invariant
+			if (idx.totalPages !== undefined && idx.totalPages >= 1) {
+				const pStart = 1 + randInt(idx.totalPages);
+				const pEnd = Math.min(idx.totalPages, pStart + randInt(2));
+				const pRead = readIndexedSection(idx, doc, { pageStart: pStart, pageEnd: pEnd, maxChars: requestedMax });
+				assert.ok(pRead.content.length <= HARD_SECTION_MAX_CHARS);
+				assert.ok(pRead.content.length <= effectiveCap);
+				assert.ok(pRead.totalMatchedChars >= pRead.content.length);
+			}
+		}
 	});
 });

@@ -352,4 +352,234 @@ describe("bundle-io: constants, pure node:zlib ZIP I/O, security guards, and Bun
 		);
 		assert.throws(() => manager.begin({ totalBytes: 10, sha256: "not-hex", mode: "merge" }), /sha-?256/i);
 	});
+
+	it("BLOCKER-1 regression: rejects split-file aggregate compression-ratio zip-bomb (100x <1 MiB DEFLATE files)", () => {
+		const chunkPayload = Buffer.alloc(1024 * 1024 - 1, 0x41); // 1,048,575 B (< 1 MiB threshold per file)
+		const entries = Array.from({ length: 100 }, (_, i) => ({
+			path: `sources/part_${String(i).padStart(3, "0")}.md`,
+			data: chunkPayload,
+			compress: true,
+		}));
+		const splitBombZip = createZipBuffer(entries);
+		assert.ok(splitBombZip.length < 256 * 1024, `expected tightly compressed archive, got ${splitBombZip.length}`);
+		assert.throws(() => extractExamBundleZip(splitBombZip), /aggregate|ratio|zip-bomb/i);
+	});
+
+	it("W1/W2/W3/W4 regressions: 26 MiB header-lying DEFLATE bomb hits maxOutputLength, 0-byte DEFLATE succeeds, Windows illegal chars & LH encrypted flag rejected", () => {
+		// W4: 26 MiB DEFLATE payload with spoofed LH+CD uncompressedSize = 100 bytes
+		// Bypasses header size/ratio checks and must hit zlib.inflateRawSync({ maxOutputLength }) -> ERR_BUFFER_TOO_LARGE
+		const hugePayload = Buffer.alloc(26 * 1024 * 1024, 0x42);
+		const rawHugeZip = createZipBuffer([{ path: "sources/lying.md", data: hugePayload, compress: true }]);
+		const lyingZip = patchFirstEntryUncompressedSize(rawHugeZip, 100);
+		assert.throws(
+			() => extractExamBundleZip(lyingZip),
+			/DEFLATE inflation|size limit|zip-bomb/i,
+		);
+
+		// W1: 0-byte DEFLATE entry extracts cleanly (never passes maxOutputLength: 0)
+		const zeroDeflateZip = createZipBuffer([
+			{ path: "sources/empty.md", data: Buffer.alloc(0), compress: true },
+		]);
+		const zeroExtracted = extractExamBundleZip(zeroDeflateZip);
+		assert.equal(zeroExtracted.entryCount, 1);
+		assert.equal(zeroExtracted.files.get("sources/empty.md")?.length, 0);
+
+		// W2: Windows-forbidden characters < > " | ? * rejected
+		for (const bad of [
+			'sources/a<b.md',
+			'sources/a>b.md',
+			'sources/a"b.md',
+			'sources/a|b.md',
+			'sources/a?b.md',
+			'sources/a*b.md',
+		]) {
+			const zip = createZipBuffer([{ path: bad, data: Buffer.from("x", "utf8") }]);
+			assert.throws(() => extractExamBundleZip(zip), /forbidden|invalid|path/i, `Expected rejection for ${bad}`);
+		}
+
+		// W3: Local Header encrypted bit rejected even when Central Directory flags = 0
+		const normalZip = createZipBuffer([{ path: "sources/enc.md", data: Buffer.from("secret", "utf8") }]);
+		const lhEncZip = Buffer.from(normalZip);
+		const lhPos = lhEncZip.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+		assert.ok(lhPos >= 0);
+		const origLhFlags = lhEncZip.readUInt16LE(lhPos + 6);
+		lhEncZip.writeUInt16LE(origLhFlags | 0x0001, lhPos + 6);
+		assert.throws(() => extractExamBundleZip(lhEncZip), /encrypted/i);
+	});
+
+	it("BLOCKER-3 regression: EBUSY/EPERM unlink never traps activeSession, never drops commit result or masks errors, and sweeps later", () => {
+		const dir = makeTempDir();
+		let fakeNow = 5_000_000;
+		let failUnlink = true;
+		let unlinkAttempts = 0;
+
+		const customUnlink = (p: string): void => {
+			unlinkAttempts += 1;
+			if (failUnlink) {
+				const err = new Error(`EBUSY: resource busy or locked, unlink '${p}'`) as NodeJS.ErrnoException;
+				err.code = "EBUSY";
+				throw err;
+			}
+			fs.unlinkSync(p);
+		};
+
+		const manager = new BundleUploadManager(dir, {
+			now: () => fakeNow,
+			unlinkSync: customUnlink,
+		});
+		const stagingDir = path.join(dir, ".bundle-uploads");
+
+		const validZip = createZipBuffer([
+			{ path: "manifest.json", data: Buffer.from(JSON.stringify({ schemaVersion: 1 }), "utf8") },
+			{ path: "sources/ok.md", data: Buffer.from("# Ok", "utf8") },
+		]);
+		const goodSha = sha256Hex(validZip);
+
+		// 1. Successful commit under persistent EBUSY still returns result and frees activeSession
+		const u1 = manager.begin({ totalBytes: validZip.length, sha256: goodSha, mode: "merge" });
+		manager.appendChunk({ uploadId: u1.uploadId, seq: 0, base64: validZip.toString("base64") });
+		const committed = manager.commit({ uploadId: u1.uploadId });
+		assert.equal(committed.sha256, goodSha);
+		assert.equal(committed.extracted.entryCount, 2);
+		assert.ok(unlinkAttempts >= 3, "must retry EBUSY before falling back to best-effort");
+
+		// 2. Failed commit (SHA mismatch) under persistent EBUSY preserves original SHA error and frees activeSession
+		const u2 = manager.begin({ totalBytes: validZip.length, sha256: "f".repeat(64), mode: "replace" });
+		manager.appendChunk({ uploadId: u2.uploadId, seq: 0, base64: validZip.toString("base64") });
+		assert.throws(() => manager.commit({ uploadId: u2.uploadId }), /SHA-256 mismatch/i);
+
+		// 3. abort() under EBUSY frees activeSession
+		const u3 = manager.begin({ totalBytes: validZip.length, sha256: goodSha, mode: "merge" });
+		assert.equal(manager.abort({ uploadId: u3.uploadId }).aborted, true);
+
+		// 4. TTL expiration under EBUSY frees activeSession
+		const u4 = manager.begin({ totalBytes: validZip.length, sha256: goodSha, mode: "merge" });
+		fakeNow += UPLOAD_TTL_MS + 10;
+		const u5 = manager.begin({ totalBytes: validZip.length, sha256: goodSha, mode: "replace" });
+		assert.notEqual(u5.uploadId, u4.uploadId);
+
+		// 5. Once EBUSY clears, pending stale files are swept cleanly on next operation
+		failUnlink = false;
+		manager.abort({ uploadId: u5.uploadId });
+		assert.equal(fs.readdirSync(stagingDir).length, 0, "all stale staging files must be cleaned once EBUSY clears");
+	});
+
+	it("property: 120+ deterministic pathological paths rejected & 20 random valid bundles round-trip losslessly", () => {
+		let seed = 0x9e3779b9;
+		const nextU32 = (): number => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return seed;
+		};
+		const randInt = (max: number): number => nextU32() % max;
+
+		const badGenerators: Array<(i: number) => string> = [
+			(i) => `../escape_${i}.md`,
+			(i) => `sources/../../escape_${i}.md`,
+			(i) => `/sources/abs_${i}.md`,
+			(i) => `sources\\win_${i}.md`,
+			(i) => `C:/drive_${i}.md`,
+			(i) => `sources/file<${i}>.md`,
+			(i) => `sources/file|${i}.md`,
+			(i) => `sources/file?${i}.md`,
+			(i) => `sources/file*${i}.md`,
+			(i) => `sources/file"${i}".md`,
+			(i) => `sources/ctrl\x01_${i}.md`,
+			(i) => `sources/./dot_${i}.md`,
+			(i) => `sources/trail_${i}.md.`,
+			(i) => `sources/CON.md`,
+			(i) => `unknown/dir_${i}.md`,
+			(i) => `sources/script_${i}.js`,
+			(i) => `assets/vec_${i}.svg`,
+			(i) => `extra_${i}.json`,
+			(i) => `sources/a//b_${i}.md`,
+			(i) => `sources/unicode_\u0000_${i}.md`,
+		];
+
+		// 120 pathological single-entry paths
+		for (let i = 0; i < 120; i += 1) {
+			const badPath = badGenerators[i % badGenerators.length]!(i);
+			const zip = createZipBuffer([{ path: badPath, data: Buffer.from("x", "utf8") }]);
+			assert.throws(
+				() => extractExamBundleZip(zip),
+				/invalid|disallowed|forbidden|path|traversal/i,
+				`Path #${i} (${JSON.stringify(badPath)}) must be rejected`,
+			);
+		}
+
+		// Mixed-case duplicates across 10 deterministic pairs
+		for (let i = 0; i < 10; i += 1) {
+			const zip = createZipBuffer([
+				{ path: `sources/Tétel_${i}.md`, data: Buffer.from("a", "utf8") },
+				{ path: `sources/tétel_${i}.md`, data: Buffer.from("b", "utf8") },
+			]);
+			assert.throws(() => extractExamBundleZip(zip), /duplicate/i);
+		}
+
+		// 20 deterministic valid bundle round-trips with SHA-256 & byte-for-byte integrity
+		const assetSamples = [
+			{ ext: ".png", data: VALID_PNG },
+			{ ext: ".jpg", data: VALID_JPG },
+			{ ext: ".gif", data: VALID_GIF },
+			{ ext: ".webp", data: VALID_WEBP },
+		];
+
+		for (let b = 0; b < 20; b += 1) {
+			const entries: Array<{ path: string; data: Buffer; compress: boolean }> = [
+				{
+					path: "manifest.json",
+					data: Buffer.from(JSON.stringify({ schemaVersion: 1, bundleIndex: b }), "utf8"),
+					compress: randInt(2) === 0,
+				},
+				{
+					path: "topics.json",
+					data: Buffer.from(JSON.stringify([{ id: `t_${b}`, title: `Téma ${b}` }]), "utf8"),
+					compress: randInt(2) === 0,
+				},
+			];
+			if (randInt(2) === 0) {
+				entries.push({
+					path: "questions.json",
+					data: Buffer.from(JSON.stringify([{ id: `q_${b}`, text: `Kérdés ${b}?` }]), "utf8"),
+					compress: randInt(2) === 0,
+				});
+			}
+
+			const numSources = 1 + randInt(4);
+			for (let s = 0; s < numSources; s += 1) {
+				const isPdf = randInt(2) === 0;
+				const contentLen = 16 + randInt(2048);
+				const payload = Buffer.alloc(contentLen);
+				for (let k = 0; k < contentLen; k += 1) {
+					payload[k] = 32 + (nextU32() % 90);
+				}
+				entries.push({
+					path: `sources/jegyzet_${b}_${s}${isPdf ? ".pdf" : ".md"}`,
+					data: payload,
+					compress: randInt(2) === 0,
+				});
+			}
+
+			const numAssets = 1 + randInt(3);
+			for (let a = 0; a < numAssets; a += 1) {
+				const sample = assetSamples[(b + a) % assetSamples.length]!;
+				const tail = Buffer.alloc(16 + randInt(128));
+				for (let k = 0; k < tail.length; k += 1) tail[k] = nextU32() & 0xff;
+				entries.push({
+					path: `assets/abra_${b}_${a}${sample.ext}`,
+					data: Buffer.concat([sample.data, tail]),
+					compress: randInt(2) === 0,
+				});
+			}
+
+			const zip = createZipBuffer(entries);
+			const extracted = extractExamBundleZip(zip);
+			assert.equal(extracted.entryCount, entries.length);
+			for (const entry of entries) {
+				const out = extracted.files.get(entry.path);
+				assert.ok(out, `missing extracted entry ${entry.path}`);
+				assert.equal(sha256Hex(out), sha256Hex(entry.data), `SHA mismatch for ${entry.path}`);
+				assert.deepEqual(out, entry.data);
+			}
+		}
+	});
 });

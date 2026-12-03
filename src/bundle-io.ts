@@ -35,7 +35,9 @@ const ALLOWED_SOURCE_EXTS = new Set([".md", ".pdf"]);
 const ALLOWED_ASSET_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const WINDOWS_RESERVED_BASENAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const WINDOWS_ILLEGAL_CHARS_RE = /[<>:"|?*]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const RETRYABLE_UNLINK_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
@@ -100,6 +102,7 @@ export interface BundleUploadCommitResult {
 export interface BundleUploadManagerOptions {
 	now?: () => number;
 	ttlMs?: number;
+	unlinkSync?: (filePath: string) => void;
 }
 
 interface ActiveUploadSession {
@@ -252,8 +255,10 @@ function validateBundleEntryPath(rawName: string): ValidatedEntryPath {
 	if (rawName.includes("\\")) {
 		throw new Error(`Invalid bundle entry path (backslash forbidden): ${JSON.stringify(rawName)}`);
 	}
-	if (rawName.includes(":")) {
-		throw new Error(`Invalid bundle entry path (colon/drive letter forbidden): ${JSON.stringify(rawName)}`);
+	if (WINDOWS_ILLEGAL_CHARS_RE.test(rawName)) {
+		throw new Error(
+			`Invalid bundle entry path (forbidden Windows/colon/drive char): ${JSON.stringify(rawName)}`,
+		);
 	}
 	if (rawName.startsWith("/")) {
 		throw new Error(`Invalid bundle entry path (leading slash forbidden): ${JSON.stringify(rawName)}`);
@@ -410,6 +415,16 @@ function checkCompressionRatio(uncompressedSize: number, compressedSize: number,
 	}
 }
 
+function checkAggregateCompressionRatio(totalUncompressed: number, archiveRawBytes: number): void {
+	if (totalUncompressed >= RATIO_ENFORCEMENT_THRESHOLD_BYTES) {
+		if (archiveRawBytes <= 0 || totalUncompressed / archiveRawBytes > MAX_BUNDLE_COMPRESSION_RATIO) {
+			throw new Error(
+				`Zip-bomb detected: aggregate compression ratio exceeds ${MAX_BUNDLE_COMPRESSION_RATIO}x (${totalUncompressed} / ${archiveRawBytes})`,
+			);
+		}
+	}
+}
+
 /**
  * Central-Directory-based ExamBundle v1 ZIP extractor with strict Zip Slip, symlink,
  * zip-bomb, CRC-32, magic-byte, and prototype-pollution defenses.
@@ -528,6 +543,7 @@ export function extractExamBundleZip(zipBuffer: Buffer): ExtractedBundleEntries 
 			);
 		}
 		checkCompressionRatio(cdUncompressedSize, cdCompressedSize, validated.normalized);
+		checkAggregateCompressionRatio(totalUncompressedBytes + cdUncompressedSize, zipBuffer.length);
 
 		// Cross-check Local File Header
 		if (localHeaderOffset + 30 > cdOffset) {
@@ -538,6 +554,9 @@ export function extractExamBundleZip(zipBuffer: Buffer): ExtractedBundleEntries 
 		}
 
 		const lhFlags = zipBuffer.readUInt16LE(localHeaderOffset + 6);
+		if ((lhFlags & ZIP_ENCRYPTED_FLAG) !== 0) {
+			throw new Error(`Encrypted ZIP entry is not supported (local header): ${validated.normalized}`);
+		}
 		const lhMethod = zipBuffer.readUInt16LE(localHeaderOffset + 8);
 		const lhCrc32 = zipBuffer.readUInt32LE(localHeaderOffset + 14);
 		const lhCompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 18);
@@ -584,8 +603,12 @@ export function extractExamBundleZip(zipBuffer: Buffer): ExtractedBundleEntries 
 			}
 			rawData = Buffer.from(compressedSlice);
 		} else {
+			if (cdUncompressedSize > 0 && remainingBudget <= 0) {
+				throw new Error(`Bundle uncompressed budget exceeded for ${validated.normalized}`);
+			}
+			const maxInflateLength = cdUncompressedSize === 0 ? 1 : remainingBudget;
 			try {
-				rawData = zlib.inflateRawSync(compressedSlice, { maxOutputLength: remainingBudget });
+				rawData = zlib.inflateRawSync(compressedSlice, { maxOutputLength: maxInflateLength });
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException | undefined)?.code;
 				if (code === "ERR_BUFFER_TOO_LARGE") {
@@ -616,6 +639,7 @@ export function extractExamBundleZip(zipBuffer: Buffer): ExtractedBundleEntries 
 		if (totalUncompressedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
 			throw new Error(`Bundle uncompressed total exceeds limit (${MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)`);
 		}
+		checkAggregateCompressionRatio(totalUncompressedBytes, zipBuffer.length);
 
 		if (validated.category === "json") {
 			const parsed = parseJsonSafe(rawData.toString("utf8"), validated.normalized);
@@ -657,6 +681,8 @@ export function extractExamBundleZip(zipBuffer: Buffer): ExtractedBundleEntries 
 		files.set(validated.normalized, rawData);
 	}
 
+	checkAggregateCompressionRatio(totalUncompressedBytes, zipBuffer.length);
+
 	return {
 		manifest,
 		topics,
@@ -682,14 +708,22 @@ function assertNotSymlinkIfExists(targetPath: string, label: string): void {
 	}
 }
 
-function safeUnlink(filePath: string): void {
-	try {
-		fs.unlinkSync(filePath);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
-			throw error;
+function unlinkBestEffort(filePath: string, unlinkFn: (p: string) => void): boolean {
+	const maxAttempts = 3;
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		try {
+			unlinkFn(filePath);
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "ENOENT") return true;
+			if (code && RETRYABLE_UNLINK_CODES.has(code) && attempt < maxAttempts) {
+				continue;
+			}
+			return false;
 		}
 	}
+	return false;
 }
 
 /**
@@ -702,6 +736,8 @@ export class BundleUploadManager {
 	private readonly stagingDirectory: string;
 	private readonly now: () => number;
 	private readonly ttlMs: number;
+	private readonly unlinkFn: (filePath: string) => void;
+	private readonly pendingUnlinks = new Set<string>();
 	private activeSession: ActiveUploadSession | null = null;
 
 	constructor(dataDirectory: string, options?: BundleUploadManagerOptions) {
@@ -709,6 +745,15 @@ export class BundleUploadManager {
 		this.stagingDirectory = path.join(this.dataDirectory, ".bundle-uploads");
 		this.now = options?.now ?? (() => Date.now());
 		this.ttlMs = options?.ttlMs ?? UPLOAD_TTL_MS;
+		this.unlinkFn = options?.unlinkSync ?? fs.unlinkSync;
+	}
+
+	private tryUnlink(filePath: string): void {
+		if (unlinkBestEffort(filePath, this.unlinkFn)) {
+			this.pendingUnlinks.delete(filePath);
+		} else {
+			this.pendingUnlinks.add(filePath);
+		}
 	}
 
 	private ensureSafeStagingDir(): void {
@@ -724,8 +769,14 @@ export class BundleUploadManager {
 
 	private cleanupExpired(): void {
 		if (this.activeSession && this.isExpired(this.activeSession)) {
-			safeUnlink(this.activeSession.filePath);
+			const expiredPath = this.activeSession.filePath;
 			this.activeSession = null;
+			this.tryUnlink(expiredPath);
+		}
+
+		for (const stalePath of Array.from(this.pendingUnlinks)) {
+			if (this.activeSession && stalePath === this.activeSession.filePath) continue;
+			this.tryUnlink(stalePath);
 		}
 
 		try {
@@ -739,7 +790,7 @@ export class BundleUploadManager {
 				try {
 					const st = fs.lstatSync(full);
 					if (st.isSymbolicLink() || nowMs - st.mtimeMs >= this.ttlMs) {
-						safeUnlink(full);
+						this.tryUnlink(full);
 					}
 				} catch {
 					// ignore transient races
@@ -913,18 +964,19 @@ export class BundleUploadManager {
 				extracted,
 			};
 		} finally {
-			safeUnlink(session.filePath);
 			if (this.activeSession?.uploadId === session.uploadId) {
 				this.activeSession = null;
 			}
+			this.tryUnlink(session.filePath);
 		}
 	}
 
 	abort(opts: { uploadId: string }): { aborted: boolean } {
 		this.cleanupExpired();
 		if (this.activeSession && this.activeSession.uploadId === opts.uploadId) {
-			safeUnlink(this.activeSession.filePath);
+			const filePath = this.activeSession.filePath;
 			this.activeSession = null;
+			this.tryUnlink(filePath);
 			return { aborted: true };
 		}
 		return { aborted: false };
