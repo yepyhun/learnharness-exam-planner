@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const out = path.join(root, "dist");
 
-const ALLOWED_NODE_BUILTINS = new Set(["node:fs", "node:path", "node:crypto"]);
+const ALLOWED_NODE_BUILTINS = new Set(["node:fs", "node:path", "node:crypto", "node:zlib"]);
 
 function assertZeroExternalDeps(metafile, label) {
 	if (!metafile || !metafile.inputs) throw new Error(`[${label}] missing esbuild metafile`);
