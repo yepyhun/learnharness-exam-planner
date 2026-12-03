@@ -31,6 +31,7 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
+	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
 ].join("\n");
 
 const STATUS_HU: Record<TopicStatus, string> = {
@@ -53,10 +54,36 @@ export interface CreateProposalRequest {
 	linkCurrentSession: boolean;
 }
 
+export interface SampleQuestionsRequest {
+	targetKey: string;
+	count: number;
+	questionType?: string;
+	excludeIds?: string[];
+}
+
+export interface SampledExamQuestion {
+	id: string;
+	type: string;
+	difficulty: string;
+	prompt: string;
+	sourceName?: string;
+	imageRef?: string;
+	showImageUri?: string;
+}
+
+export interface SampleQuestionsResult {
+	targetKey: string;
+	totalMatching: number;
+	returnedCount: number;
+	styleProfile?: string;
+	questions: SampledExamQuestion[];
+}
+
 export interface AgentToolDeps {
 	getState: () => ExamPlannerState;
 	learning: PluginBackendContext["learning"];
 	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
+	sampleQuestions?: (req: SampleQuestionsRequest) => SampleQuestionsResult;
 	getTodayIso?: () => string;
 	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
 	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
@@ -95,6 +122,38 @@ const GET_CONTEXT_SCHEMA = {
 		includeNotes: {
 			type: "boolean",
 			description: "Teljes jegyzetek beolvasása (alapértelmezett: true).",
+		},
+	},
+} as const;
+
+const SAMPLE_QUESTIONS_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["targetKey"],
+	properties: {
+		targetKey: {
+			type: "string",
+			minLength: 1,
+			maxLength: 256,
+			description: 'A vizsgatétel vagy csomópont kulcsa (pl. "topic:<topicId>" vagy "lp:<pathId>:<nodeId>").',
+		},
+		count: {
+			type: "integer",
+			minimum: 1,
+			maximum: 6,
+			description: "Kért mintakérdések száma (1..6, alapértelmezett: 3).",
+		},
+		questionType: {
+			type: "string",
+			minLength: 1,
+			maxLength: 80,
+			description: "Opcionális kérdéstípus-szűrő (pl. definíció, számítás, bizonyítás, ábraelemzés).",
+		},
+		excludeIds: {
+			type: "array",
+			items: { type: "string", minLength: 1, maxLength: 128 },
+			maxItems: 200,
+			description: "Már feltett kérdés-azonosítók listája, amelyeket ki kell hagyni.",
 		},
 	},
 } as const;
@@ -561,9 +620,75 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		},
 	};
 
+	const tools: NativeTool[] = [getContextTool];
+
+	if ((context.agent === "practice" || context.agent === "teacher") && deps.sampleQuestions) {
+		const sampleFn = deps.sampleQuestions;
+		const sampleQuestionsTool: NativeTool = {
+			name: "exam_planner_sample_questions",
+			label: "Vizsgakérdés-minták lekérése",
+			description:
+				"További rotált valódi vizsgakérdés-mintákat ad vissza egy tételhez (targetKey: topic:<id> vagy lp:<pathId>:<nodeId>), opcionális kérdéstípus-szűréssel és excludeIds kihagyással. Ha a kérdéshez kép tartozik, visszaadja a show_image eszközzel megjeleníthető showImageUri mezőt is.",
+			parameters: SAMPLE_QUESTIONS_SCHEMA as unknown as NativeTool["parameters"],
+			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+				if (signal?.aborted) throw new Error("Művelet megszakítva.");
+				const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+					targetKey?: unknown;
+					count?: unknown;
+					questionType?: unknown;
+					excludeIds?: unknown;
+				};
+				if (typeof params.targetKey !== "string" || !params.targetKey.trim() || params.targetKey.trim().length > 256) {
+					throw new Error("Hiányzó vagy érvénytelen targetKey.");
+				}
+				let count = 3;
+				if (params.count !== undefined) {
+					if (typeof params.count !== "number" || !Number.isInteger(params.count) || params.count < 1 || params.count > 6) {
+						throw new Error("A count paraméter 1 és 6 közötti egész szám legyen.");
+					}
+					count = params.count;
+				}
+				let questionType: string | undefined;
+				if (params.questionType !== undefined) {
+					if (typeof params.questionType !== "string" || !params.questionType.trim()) {
+						throw new Error("Érvénytelen questionType.");
+					}
+					questionType = params.questionType.trim().slice(0, 80);
+				}
+				let excludeIds: string[] | undefined;
+				if (params.excludeIds !== undefined) {
+					if (!Array.isArray(params.excludeIds) || params.excludeIds.some((id) => typeof id !== "string")) {
+						throw new Error("Az excludeIds karakterlánc-tömb kell legyen.");
+					}
+					excludeIds = params.excludeIds
+						.map((id) => id.trim())
+						.filter((id) => id.length > 0 && id.length <= 128)
+						.slice(0, 200);
+				}
+
+				const result = sampleFn({
+					targetKey: params.targetKey.trim(),
+					count,
+					...(questionType ? { questionType } : {}),
+					...(excludeIds && excludeIds.length > 0 ? { excludeIds } : {}),
+				});
+
+				return {
+					content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+					details: {
+						targetKey: result.targetKey,
+						returnedCount: result.returnedCount,
+						totalMatching: result.totalMatching,
+					},
+				};
+			},
+		};
+		tools.push(sampleQuestionsTool);
+	}
+
 	// B1: propose_progress kizárólag teacher ágens ÉS >= 1 manuális kurzus esetén (0 idegen plugin írás!)
 	if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
-		return [getContextTool];
+		return tools;
 	}
 
 	const proposeProgressTool: NativeTool = {
@@ -639,5 +764,6 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		},
 	};
 
-	return [getContextTool, proposeProgressTool];
+	tools.push(proposeProgressTool);
+	return tools;
 }

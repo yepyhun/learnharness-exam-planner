@@ -1,14 +1,15 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { localTodayIso } from "./planner.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
-import type {
-	ExamQuestionItem,
-	ExportQuestionBankResult,
-	ExtractExamQuestionsResult,
-	ExtractedQuestionCandidate,
-	GetQuestionBankResult,
-	PlannerSnapshot,
-	QuestionDifficulty,
+import {
+	MAX_STYLE_PROFILE_LEN,
+	type ExamQuestionItem,
+	type ExportQuestionBankResult,
+	type ExtractExamQuestionsResult,
+	type ExtractedQuestionCandidate,
+	type GetQuestionBankResult,
+	type PlannerSnapshot,
+	type QuestionDifficulty,
 } from "./types.ts";
 import {
 	STATIC_EXPORT_SVG,
@@ -52,6 +53,8 @@ export function renderQuestionBankPanel(
 	let loading = true;
 	let extracting = false;
 	let saving = false;
+	let savingStyleProfile = false;
+	let styleProfileDraft = "";
 	let rawPaperText = "";
 	let sourceName: string | null = null;
 	let localError: string | null = null;
@@ -77,6 +80,7 @@ export function renderQuestionBankPanel(
 			const res = await ctx.call<GetQuestionBankResult>("get-question-bank", { containerId });
 			if (signal.aborted) return;
 			loadedData = res;
+			styleProfileDraft = res.styleProfile;
 			localError = null;
 		} catch (err) {
 			if (signal.aborted) return;
@@ -116,6 +120,10 @@ export function renderQuestionBankPanel(
 						if (d === "medium") opt.selected = true;
 						diffSelect.appendChild(opt);
 					}
+					const imageRefInput = createEl("input", {
+						className: "ep-input",
+						attrs: { type: "text", maxlength: "256", placeholder: "pl. abra/diagram.png (opcionális)" },
+					});
 
 					const errEl = createEl("div", { className: "ep-inline-error" });
 					errEl.hidden = true;
@@ -127,6 +135,7 @@ export function renderQuestionBankPanel(
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Kapcsolt tétel / csomópont" }), targetSelect),
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Kérdéstípus" }), typeInput),
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Nehézség" }), diffSelect),
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Kép hivatkozás (assets/ alól, opcionális)" }), imageRefInput),
 					);
 					box.appendChild(form);
 
@@ -158,6 +167,7 @@ export function renderQuestionBankPanel(
 												targetKey: targetSelect.value || null,
 												questionType: typeInput.value.trim() || "egyéb",
 												difficulty: diffSelect.value,
+												...(imageRefInput.value.trim() ? { imageRef: imageRefInput.value.trim() } : {}),
 											},
 										],
 										todayIso: localTodayIso(),
@@ -494,20 +504,89 @@ export function renderQuestionBankPanel(
 			innerHost.appendChild(prevBox);
 		}
 
-		// Mentett kérdések listája
+		// Mentett kérdések listája + szerkeszthető kurzus vizsgastílus-profil (tiszta DOM API)
 		if (loading && !loadedData) {
 			innerHost.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Kérdésbank betöltése..." }));
 			return;
 		}
 		const savedQuestions: ExamQuestionItem[] = loadedData?.questions ?? [];
-		if (loadedData?.styleProfile) {
-			innerHost.appendChild(
-				createEl("div", {
-					className: "ep-triage-note ep-small",
-					text: `Kurzus vizsgastílus-profil: ${loadedData.styleProfile}`,
-				}),
-			);
-		}
+
+		const styleCard = createEl("div", { className: "ep-qbank-upload-card" });
+		const styleHead = createEl("div", { className: "ep-hero-head" });
+		styleHead.appendChild(
+			createEl("span", { className: "ep-small", text: "Kurzus vizsgastílus-profil" }),
+		);
+		const styleCounter = createEl("span", {
+			className: "ep-small ep-muted",
+			text: `${styleProfileDraft.length} / ${MAX_STYLE_PROFILE_LEN}`,
+		});
+		styleHead.appendChild(styleCounter);
+		styleCard.appendChild(styleHead);
+
+		const styleArea = createEl("textarea", {
+			className: "ep-textarea",
+			attrs: {
+				rows: "3",
+				maxlength: String(MAX_STYLE_PROFILE_LEN),
+				placeholder: "Írd le röviden a tantárgy vizsgastílusát (pl. rövid definíciók + 2 bizonyítási/számítási feladat, szigorú jelölés)...",
+			},
+		});
+		styleArea.value = styleProfileDraft;
+		styleCard.appendChild(styleArea);
+
+		const styleActions = createEl("div", { className: "ep-action-group" });
+		const styleSaveSlot = createEl("span");
+		styleActions.appendChild(styleSaveSlot);
+		const styleSaveBtn = ctx.ui.mountButton(
+			styleSaveSlot,
+			{
+				label: savingStyleProfile ? "Mentés..." : "Mentés",
+				variant: "outline",
+				size: "xs",
+				disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN,
+				onClick: async () => {
+					if (savingStyleProfile) return;
+					savingStyleProfile = true;
+					localError = null;
+					renderInner();
+					try {
+						const next = await ctx.call<PlannerSnapshot>("update-style-profile", {
+							containerId,
+							styleProfile: styleProfileDraft,
+							todayIso: localTodayIso(),
+						});
+						if (signal.aborted) return;
+						savingStyleProfile = false;
+						callbacks.onSnapshotUpdated(next, "Vizsgastílus-profil elmentve.");
+						await loadQuestions();
+					} catch (err) {
+						if (!signal.aborted) {
+							localError = formatErrorMessage(err);
+						}
+					} finally {
+						savingStyleProfile = false;
+						if (!signal.aborted) {
+							renderInner();
+						}
+					}
+				},
+			},
+			{ signal: s },
+		);
+		styleArea.addEventListener(
+			"input",
+			() => {
+				styleProfileDraft = styleArea.value;
+				styleCounter.textContent = `${styleProfileDraft.length} / ${MAX_STYLE_PROFILE_LEN}`;
+				styleSaveBtn.update({
+					disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN,
+				});
+			},
+			{ signal: s },
+		);
+		styleCard.appendChild(styleActions);
+		innerHost.appendChild(styleCard);
+
 		if (savedQuestions.length === 0) {
 			innerHost.appendChild(
 				createEl("div", {
@@ -533,6 +612,15 @@ export function renderQuestionBankPanel(
 					createEl("span", {
 						className: "ep-source-tag",
 						text: targetTitleByKey.get(q.targetKey) ?? q.targetKey,
+					}),
+				);
+			}
+			if (q.imageRef) {
+				meta.appendChild(
+					createEl("span", {
+						className: "ep-source-tag",
+						text: `Kép: ${q.imageRef}`,
+						title: `plugin-asset://exam-planner/assets/${q.imageRef}`,
 					}),
 				);
 			}

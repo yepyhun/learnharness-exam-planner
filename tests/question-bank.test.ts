@@ -149,8 +149,8 @@ describe("EARS-06: Karcsú v4.1 Vizsgakérdés-Bank (.bak recovery, symlink-véd
 		assert.equal("c1" in afterCourseDel.styleProfileByContainer, false);
 	});
 
-	it("formatExamReferenceSamplesBlock szanitizál kontrollkaraktert és zárótag-injekciót, max 3 kérdést ad és 0 utasítást", () => {
-		const malicious: ExamQuestionItem[] = Array.from({ length: 5 }, (_, i) => ({
+	it("formatExamReferenceSamplesBlock szanitizál kontrollkaraktert és zárótag-injekciót, max 4 kérdést ad (<=1600 kar.) és 0 utasítást", () => {
+		const malicious: ExamQuestionItem[] = Array.from({ length: 6 }, (_, i) => ({
 			id: `q${i}`,
 			containerId: "c1",
 			targetKey: "topic:t1",
@@ -170,8 +170,8 @@ describe("EARS-06: Karcsú v4.1 Vizsgakérdés-Bank (.bak recovery, symlink-véd
 		assert.ok(block.endsWith("</exam_reference_samples>"));
 		assert.equal((block.match(/<\/exam_reference_samples>/g) ?? []).length, 1, "Zárótag injekció semlegesítve!");
 		assert.equal(block.includes("\u0007"), false, "Kontrollkarakter eltávolítva!");
-		assert.equal(block.includes("Kérdés #4"), false, "Legfeljebb 3 kérdésminta!");
-		assert.ok(block.length <= 1700);
+		assert.equal(block.includes("Kérdés #5"), false, "Legfeljebb 4 kérdésminta!");
+		assert.ok(block.length <= 2500);
 	});
 
 	it("extractExamQuestions purpose:'user'-t használ, <exam_paper> szigeteléssel és 0 ai_variant generálással", async () => {

@@ -1,5 +1,11 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { buildPracticePrompt, buildStudyPrompt, localTodayIso, parseBulkTopicLines } from "./planner.ts";
+import {
+	bindAdaptiveBufferDaysInputs,
+	buildPracticePrompt,
+	buildStudyPrompt,
+	localTodayIso,
+	parseBulkTopicLines,
+} from "./planner.ts";
 import { renderQuestionBankPanel } from "./question-bank-view.ts";
 import { renderRoadmapView } from "./roadmap-view.ts";
 import { launchSmartSession } from "./session-launcher.ts";
@@ -305,7 +311,11 @@ export function mountPlannerView(
 						className: "ep-input",
 						attrs: { type: "number", min: "0", max: "365", step: "1" },
 					});
-					bufferInput.value = String(editing?.bufferDays ?? DEFAULT_BUFFER_DAYS);
+					bindAdaptiveBufferDaysInputs(dateInput, bufferInput, {
+						todayIso: localTodayIso(),
+						...(editing ? { editingBufferDays: editing.bufferDays } : {}),
+						signal: dialogSignal,
+					});
 
 					const initialDailyTarget = editing?.dailyTarget ?? DEFAULT_DAILY_TARGET;
 					const autoTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
@@ -2587,13 +2597,18 @@ export function mountPlannerView(
 			const warn = snapshot.recoveryWarning;
 			const banner = createEl("div", { className: "ep-banner ep-banner-warning" });
 			const textBox = createEl("div");
+			const hasCorruptFile = Boolean(warn.corruptBackupFile);
 			textBox.appendChild(
-				createEl("strong", { text: "Sérült adatfájl helyreállítva" }),
+				createEl("strong", {
+					text: hasCorruptFile ? "Sérült adatfájl helyreállítva" : "Adatformátum-figyelmeztetés",
+				}),
 			);
 			textBox.appendChild(
 				createEl("div", {
 					className: "ep-small",
-					text: `Az előző adatfájl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss üres állapot indult.`,
+					text: hasCorruptFile
+						? `Az előző adatfájl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss üres állapot indult.`
+						: warn.reason,
 				}),
 			);
 			const dismissSlot = createEl("span");

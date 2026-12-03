@@ -899,7 +899,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		lines.push("", "Aktív hibák / buktatók (belső diagnosztika):", ...mistakeLines);
 	}
 
-	// v4.1: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 3 kérdés + stílusprofil, 0 utasítás!)
+	// v4.1+: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 4 rotált kérdés + <=800 kar. stílusprofil, 0 utasítás!)
 	if (input.referenceQuestions || input.containerStyleProfile) {
 		const refBlock = formatExamReferenceSamplesBlock(
 			input.referenceQuestions ?? [],
