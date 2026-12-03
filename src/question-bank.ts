@@ -6,6 +6,7 @@ import {
 	assertNoForbiddenKeys,
 	assertNotSymlinkDirectory,
 	assertSafeChildFile,
+	isForbiddenKey,
 	isPlainObject,
 	renameWithRetrySync,
 	writeFileAtomicSync,
@@ -16,8 +17,11 @@ import {
 	resolveExtractorModel,
 } from "./syllabus-extractor.ts";
 import {
+	LEGACY_MAX_STYLE_PROFILE_LEN,
 	MAX_QUESTION_BANK_BYTES,
+	MAX_QUESTION_IMAGE_REF_LEN,
 	MAX_QUESTIONS_PER_CONTAINER,
+	MAX_STYLE_PROFILE_LEN,
 	QUESTION_BANK_BACKUP_FORMAT,
 	type ExamPlannerAiSettings,
 	type ExamQuestionItem,
@@ -26,16 +30,23 @@ import {
 	type QuestionBankState,
 	type QuestionBankSummary,
 	type QuestionDifficulty,
+	type QuestionUsageEntry,
 	type RecoveryWarning,
 } from "./types.ts";
+
+export { MAX_STYLE_PROFILE_LEN };
 
 const QBANK_FILENAME = "question-bank.json";
 const QBANK_BACKUP_FILENAME = "question-bank.json.bak";
 const VALID_DIFFICULTIES = new Set<string>(["easy", "medium", "hard"]);
 const MAX_QUESTION_TEXT_LEN = 2000;
 const MAX_QUESTION_TYPE_LEN = 80;
-const MAX_STYLE_PROFILE_LEN = 1000;
 const MAX_RAW_PAPER_CHARS = 180_000;
+export const MAX_LAUNCH_SAMPLES = 4;
+export const MAX_LAUNCH_SAMPLE_CHARS = 1600;
+export const PLUGIN_ASSET_URI_PREFIX = "plugin-asset://exam-planner/assets/";
+const IMAGE_REF_CHAR_RE = /^[A-Za-z0-9._/-]+$/;
+const IMAGE_REF_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
 function clamp(v: number, min: number, max: number): number {
 	return Math.min(Math.max(v, min), max);
@@ -82,28 +93,151 @@ export function sanitizeReferenceText(raw: string, maxLen: number): string {
 		.trim();
 }
 
-/** Szanitizált Practice referencia-adatblokk: max 3 kérdés (<=350 kar./db, <=1200 kar. összesen) + styleProfile (<=300 kar.), 0 utasítás. */
-export function formatExamReferenceSamplesBlock(
+/** Szigorú relatív kép-hivatkozás validátor (0 traversal, 0 drive/scheme, csak engedélyezett képkiterjesztés). */
+export function validateQuestionImageRef(raw: unknown): string | undefined {
+	if (raw === undefined || raw === null || raw === "") {
+		return undefined;
+	}
+	if (typeof raw !== "string") {
+		throw new Error("A kérdés imageRef mezője szöveg kell legyen.");
+	}
+	if (raw.length > MAX_QUESTION_IMAGE_REF_LEN) {
+		throw new Error(`A kérdés imageRef legfeljebb ${MAX_QUESTION_IMAGE_REF_LEN} karakter lehet.`);
+	}
+	if (
+		raw.includes("\0") ||
+		raw.includes("\\") ||
+		raw.includes(":") ||
+		raw.includes("..") ||
+		raw.startsWith("/") ||
+		raw.endsWith("/") ||
+		raw.includes("//") ||
+		!IMAGE_REF_CHAR_RE.test(raw)
+	) {
+		throw new Error("Érvénytelen imageRef útvonal (csak biztonságos relatív fájlnév engedélyezett).");
+	}
+	const segments = raw.split("/");
+	for (const seg of segments) {
+		if (!seg || seg === "." || seg === "..") {
+			throw new Error("Érvénytelen imageRef útvonalszegmens.");
+		}
+	}
+	const lastSegment = segments[segments.length - 1]!;
+	const dotIdx = lastSegment.lastIndexOf(".");
+	if (dotIdx <= 0 || !IMAGE_REF_EXT_RE.test(lastSegment)) {
+		throw new Error("Az imageRef csak .png, .jpg, .jpeg, .webp vagy .gif kép lehet.");
+	}
+	return raw;
+}
+
+export function buildPluginAssetUri(imageRef: string): string {
+	const validated = validateQuestionImageRef(imageRef);
+	if (!validated) {
+		throw new Error("Hiányzó imageRef.");
+	}
+	return `${PLUGIN_ASSET_URI_PREFIX}${validated}`;
+}
+
+/**
+ * Determinisztikus LRU + típus-stratified mintakérdés-rotátor:
+ * 1. Rendezés: servedCount ASC -> lastServedAt ASC (null/hiányzó elöl) -> id ASC.
+ * 2. 1. menet: minden elérhető questionType-ból max 1 kérdés (típus-diverzitás).
+ * 3. 2. menet: feltöltés `limit` (alapértelmezett 4) mintáig a maradék legkevésbé használtakból.
+ */
+export function selectRotatedReferenceSamples(
+	questions: readonly ExamQuestionItem[],
+	usageMap: Readonly<Record<string, QuestionUsageEntry>>,
+	limit = MAX_LAUNCH_SAMPLES,
+): ExamQuestionItem[] {
+	const cap = Math.max(0, Math.floor(limit));
+	if (cap === 0 || questions.length === 0) return [];
+
+	const sorted = [...questions].sort((a, b) => {
+		const ua = usageMap[a.id];
+		const ub = usageMap[b.id];
+		const countA = ua ? ua.servedCount : 0;
+		const countB = ub ? ub.servedCount : 0;
+		if (countA !== countB) return countA - countB;
+
+		const timeA = ua?.lastServedAt ?? "";
+		const timeB = ub?.lastServedAt ?? "";
+		if (timeA !== timeB) {
+			if (!timeA) return -1;
+			if (!timeB) return 1;
+			return timeA < timeB ? -1 : 1;
+		}
+
+		if (a.id === b.id) return 0;
+		return a.id < b.id ? -1 : 1;
+	});
+
+	const selected: ExamQuestionItem[] = [];
+	const selectedIds = new Set<string>();
+
+	// Tier-enként (servedCount ASC) választunk: előbb típus-diverz (1. menet), majd feltöltés (2. menet),
+	// így 0 éhezés (minden kérdés sorra kerül ceil(N/limit) körben) és tier-en belül maximális típus-diverzitás.
+	let idx = 0;
+	while (idx < sorted.length && selected.length < cap) {
+		const tierCount = usageMap[sorted[idx]!.id]?.servedCount ?? 0;
+		const tierStart = idx;
+		while (idx < sorted.length && (usageMap[sorted[idx]!.id]?.servedCount ?? 0) === tierCount) {
+			idx += 1;
+		}
+		const tier = sorted.slice(tierStart, idx);
+		const seenTypes = new Set<string>();
+
+		// 1. menet (tier-en belül): típusonként legfeljebb 1 kérdés
+		for (const q of tier) {
+			if (selected.length >= cap) break;
+			const typeKey = q.questionType.trim().toLowerCase() || "egyéb";
+			if (seenTypes.has(typeKey)) continue;
+			seenTypes.add(typeKey);
+			selected.push(q);
+			selectedIds.add(q.id);
+		}
+
+		// 2. menet (tier-en belül): feltöltés cap-ig
+		if (selected.length < cap) {
+			for (const q of tier) {
+				if (selected.length >= cap) break;
+				if (selectedIds.has(q.id)) continue;
+				selected.push(q);
+				selectedIds.add(q.id);
+			}
+		}
+	}
+
+	return selected;
+}
+
+/** Szanitizált Practice referencia-adatblokk + ténylegesen beillesztett kérdés-azonosítók: max 4 kérdés (<=350 kar./db, <=1600 kar. összesen) + styleProfile (<=800 kar.), 0 utasítás. */
+export function formatExamReferenceSamplesWithIds(
 	questions: readonly ExamQuestionItem[],
 	styleProfile?: string | null,
-): string | null {
-	const cleanProfile = styleProfile ? sanitizeReferenceText(styleProfile, 300) : "";
+): { block: string | null; includedIds: string[] } {
+	const cleanProfile = styleProfile ? sanitizeReferenceText(styleProfile, MAX_STYLE_PROFILE_LEN) : "";
 	const sampleLines: string[] = [];
+	const includedIds: string[] = [];
 	let totalChars = 0;
 
 	for (const q of questions) {
-		if (sampleLines.length >= 3) break;
+		if (sampleLines.length >= MAX_LAUNCH_SAMPLES) break;
 		const cleanQ = sanitizeReferenceText(q.text, 350);
 		if (!cleanQ) continue;
 		const metaParts = [q.questionType ? sanitizeReferenceText(q.questionType, 40) : "", q.difficulty].filter(Boolean);
-		const line = metaParts.length > 0 ? `- [${metaParts.join(", ")}] ${cleanQ}` : `- ${cleanQ}`;
-		if (totalChars + line.length > 1200 && sampleLines.length > 0) break;
-		const finalLine = totalChars + line.length > 1200 ? line.slice(0, Math.max(20, 1200 - totalChars)) : line;
+		const imgSuffix = q.imageRef ? ` (kép: ${PLUGIN_ASSET_URI_PREFIX}${q.imageRef})` : "";
+		const line = metaParts.length > 0 ? `- [${metaParts.join(", ")}] ${cleanQ}${imgSuffix}` : `- ${cleanQ}${imgSuffix}`;
+		if (totalChars + line.length > MAX_LAUNCH_SAMPLE_CHARS && sampleLines.length > 0) break;
+		const finalLine =
+			totalChars + line.length > MAX_LAUNCH_SAMPLE_CHARS
+				? line.slice(0, Math.max(20, MAX_LAUNCH_SAMPLE_CHARS - totalChars))
+				: line;
 		sampleLines.push(finalLine);
+		includedIds.push(q.id);
 		totalChars += finalLine.length;
 	}
 
-	if (sampleLines.length === 0 && !cleanProfile) return null;
+	if (sampleLines.length === 0 && !cleanProfile) return { block: null, includedIds: [] };
 
 	const lines: string[] = ["<exam_reference_samples>"];
 	if (cleanProfile) {
@@ -113,7 +247,15 @@ export function formatExamReferenceSamplesBlock(
 		lines.push(l);
 	}
 	lines.push("</exam_reference_samples>");
-	return lines.join("\n");
+	return { block: lines.join("\n"), includedIds };
+}
+
+/** Szanitizált Practice referencia-adatblokk: max 4 kérdés (<=350 kar./db, <=1600 kar. összesen) + styleProfile (<=800 kar.), 0 utasítás. */
+export function formatExamReferenceSamplesBlock(
+	questions: readonly ExamQuestionItem[],
+	styleProfile?: string | null,
+): string | null {
+	return formatExamReferenceSamplesWithIds(questions, styleProfile).block;
 }
 
 export function createEmptyQuestionBankState(): QuestionBankState {
@@ -129,10 +271,15 @@ export function validateQuestionItem(raw: unknown): ExamQuestionItem {
 	if (!isPlainObject(raw)) {
 		throw new Error("A vizsgakérdés rekord objektum kell legyen.");
 	}
-	if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 128) {
+	if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 128 || isForbiddenKey(raw.id.trim())) {
 		throw new Error("Érvénytelen kérdés azonosító.");
 	}
-	if (typeof raw.containerId !== "string" || !raw.containerId.trim() || raw.containerId.length > 128) {
+	if (
+		typeof raw.containerId !== "string" ||
+		!raw.containerId.trim() ||
+		raw.containerId.length > 128 ||
+		isForbiddenKey(raw.containerId.trim())
+	) {
 		throw new Error("Érvénytelen kérdés containerId.");
 	}
 	let targetKey: string | null = null;
@@ -160,6 +307,7 @@ export function validateQuestionItem(raw: unknown): ExamQuestionItem {
 			: typeof raw.sourceName === "string" && raw.sourceName.trim()
 				? raw.sourceName.trim().slice(0, 200)
 				: null;
+	const imageRef = validateQuestionImageRef(raw.imageRef);
 	if (typeof raw.createdAt !== "string" || !raw.createdAt.trim() || raw.createdAt.length > 64) {
 		throw new Error("Érvénytelen kérdés createdAt időbélyeg.");
 	}
@@ -171,11 +319,32 @@ export function validateQuestionItem(raw: unknown): ExamQuestionItem {
 		questionType,
 		difficulty,
 		sourceName,
+		...(imageRef ? { imageRef } : {}),
 		createdAt: raw.createdAt,
 	};
 }
 
-export function validateQuestionBankState(raw: unknown): QuestionBankState {
+interface ValidateQuestionBankOptions {
+	allowLegacyStyleProfileClamp?: boolean;
+}
+
+interface ValidateQuestionBankDetailedResult {
+	state: QuestionBankState;
+	clampedStyleProfileContainers: string[];
+}
+
+function buildLegacyStyleProfileWarning(clampedContainers: readonly string[]): RecoveryWarning {
+	return {
+		corruptBackupFile: "",
+		reason: `Régi (v4.0.0) 801–1000 karakteres vizsgastílus-profil automatikusan ${MAX_STYLE_PROFILE_LEN} karakterre rövidítve (${clampedContainers.length} tantárgy).`,
+		recoveredAt: new Date().toISOString(),
+	};
+}
+
+function validateQuestionBankStateDetailed(
+	raw: unknown,
+	options: ValidateQuestionBankOptions = {},
+): ValidateQuestionBankDetailedResult {
 	if (!isPlainObject(raw)) {
 		throw new Error("A question-bank gyökere objektum kell legyen.");
 	}
@@ -208,16 +377,28 @@ export function validateQuestionBankState(raw: unknown): QuestionBankState {
 	}
 
 	const styleProfileByContainer: Record<string, string> = {};
+	const clampedStyleProfileContainers: string[] = [];
 	if (raw.styleProfileByContainer !== undefined) {
 		if (!isPlainObject(raw.styleProfileByContainer)) {
 			throw new Error("A styleProfileByContainer objektum kell legyen.");
 		}
 		for (const [cid, profile] of Object.entries(raw.styleProfileByContainer)) {
 			const cleanCid = cid.trim();
-			if (!cleanCid || cleanCid.length > 128) {
+			if (!cleanCid || cleanCid.length > 128 || isForbiddenKey(cleanCid)) {
 				throw new Error("Érvénytelen containerId a styleProfileByContainer térképben.");
 			}
-			if (typeof profile !== "string" || profile.length > MAX_STYLE_PROFILE_LEN) {
+			if (typeof profile !== "string") {
+				throw new Error(`A vizsgastílus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakteres szöveg lehet.`);
+			}
+			if (profile.length > MAX_STYLE_PROFILE_LEN) {
+				if (options.allowLegacyStyleProfileClamp && profile.length <= LEGACY_MAX_STYLE_PROFILE_LEN) {
+					const clamped = profile.trim().slice(0, MAX_STYLE_PROFILE_LEN).trim();
+					if (clamped) {
+						styleProfileByContainer[cleanCid] = clamped;
+					}
+					clampedStyleProfileContainers.push(cleanCid);
+					continue;
+				}
 				throw new Error(`A vizsgastílus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakter lehet.`);
 			}
 			if (profile.trim()) {
@@ -227,11 +408,18 @@ export function validateQuestionBankState(raw: unknown): QuestionBankState {
 	}
 
 	return {
-		version: 1,
-		revision: raw.revision,
-		questions,
-		styleProfileByContainer,
+		state: {
+			version: 1,
+			revision: raw.revision,
+			questions,
+			styleProfileByContainer,
+		},
+		clampedStyleProfileContainers,
 	};
+}
+
+export function validateQuestionBankState(raw: unknown): QuestionBankState {
+	return validateQuestionBankStateDetailed(raw).state;
 }
 
 export interface QuestionBankLoadResult {
@@ -285,8 +473,12 @@ export class QuestionBankStore {
 
 		try {
 			assertNoForbiddenKeys(parsed);
-			const state = validateQuestionBankState(parsed);
-			return { state, recoveryWarning: null };
+			const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+			const recoveryWarning =
+				detailed.clampedStyleProfileContainers.length > 0
+					? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers)
+					: null;
+			return { state: detailed.state, recoveryWarning };
 		} catch (error) {
 			return this.recoverCorruptFile(
 				error instanceof Error ? error.message : "Érvénytelen v1 kérdésbank adatstruktúra.",
@@ -316,7 +508,7 @@ export class QuestionBankStore {
 		}
 		try {
 			assertNoForbiddenKeys(parsed);
-			return validateQuestionBankState(parsed);
+			return validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true }).state;
 		} catch {
 			return null;
 		}
@@ -359,6 +551,7 @@ export class QuestionBankStore {
 
 	save(state: QuestionBankState): void {
 		const validated = validateQuestionBankState(state);
+		assertNoForbiddenKeys(validated);
 		const serialized = JSON.stringify(validated, null, "\t") + "\n";
 		if (Buffer.byteLength(serialized, "utf8") > MAX_QUESTION_BANK_BYTES) {
 			throw new Error("A kérdésbank meghaladja a 4 MiB méretkorlátot.");
@@ -447,6 +640,7 @@ export function pruneQuestionBankForDeletedTopic(
 export function validateQuestionBankBackupPayload(rawJson: string): {
 	questions: ExamQuestionItem[];
 	styleProfileByContainer: Record<string, string>;
+	recoveryWarning: RecoveryWarning | null;
 } {
 	if (typeof rawJson !== "string") {
 		throw new Error("A kérdésbank backup JSON szöveg kell legyen.");
@@ -467,15 +661,22 @@ export function validateQuestionBankBackupPayload(rawJson: string): {
 	if (parsed.format !== QUESTION_BANK_BACKUP_FORMAT || parsed.version !== 1) {
 		throw new Error(`Érvénytelen kérdésbank backup formátum vagy verzió.`);
 	}
-	const validated = validateQuestionBankState({
-		version: 1,
-		revision: 0,
-		questions: parsed.questions,
-		styleProfileByContainer: parsed.styleProfileByContainer ?? {},
-	});
+	const detailed = validateQuestionBankStateDetailed(
+		{
+			version: 1,
+			revision: 0,
+			questions: parsed.questions,
+			styleProfileByContainer: parsed.styleProfileByContainer ?? {},
+		},
+		{ allowLegacyStyleProfileClamp: true },
+	);
 	return {
-		questions: validated.questions,
-		styleProfileByContainer: validated.styleProfileByContainer,
+		questions: detailed.state.questions,
+		styleProfileByContainer: detailed.state.styleProfileByContainer,
+		recoveryWarning:
+			detailed.clampedStyleProfileContainers.length > 0
+				? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers)
+				: null,
 	};
 }
 

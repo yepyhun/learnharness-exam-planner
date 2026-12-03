@@ -218,24 +218,35 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			});
 			const topicId = t.state.topics[0]!.id;
 
-			// Prober: kizárólag exam_planner_get_context (0 propose_progress!)
+			// Prober: csak read-only toolok (0 propose_progress!)
 			const proberTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "prober" });
 			assert.deepEqual(
 				proberTools.map((tool) => tool.name),
-				["exam_planner_get_context"],
+				["exam_planner_get_context", "exam_planner_search_source", "exam_planner_read_section"],
 			);
 			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
 
-			// Teacher: mindkét tool elérhető; Practice: v3 zajmentesség -> kizárólag exam_planner_get_context (0 propose_progress!)
+			// Teacher: get_context + sample_questions + source tools + propose_progress; Practice: 0 propose_progress!
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((tool) => tool.name),
-				["exam_planner_get_context", "exam_planner_propose_progress"],
+				[
+					"exam_planner_get_context",
+					"exam_planner_sample_questions",
+					"exam_planner_search_source",
+					"exam_planner_read_section",
+					"exam_planner_propose_progress",
+				],
 			);
 			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice" });
 			assert.deepEqual(
 				practiceTools.map((tool) => tool.name),
-				["exam_planner_get_context"],
+				[
+					"exam_planner_get_context",
+					"exam_planner_sample_questions",
+					"exam_planner_search_source",
+					"exam_planner_read_section",
+				],
 			);
 			assert.doesNotMatch(practiceTools[0]!.description, /Aktív kötés:/);
 
@@ -539,12 +550,17 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				todayIso: "2026-06-01",
 			});
 
-			// 0 manuális kurzus mellett is regisztrálódik exam_planner_get_context, de teacher-nél sincs propose_progress!
+			// 0 manuális kurzus mellett is regisztrálódnak a read-only toolok, de teacher-nél sincs propose_progress!
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((t) => t.name),
-				["exam_planner_get_context"],
-				"Path-only esetben kizárólag exam_planner_get_context jelenhet meg (0 propose_progress)!",
+				[
+					"exam_planner_get_context",
+					"exam_planner_sample_questions",
+					"exam_planner_search_source",
+					"exam_planner_read_section",
+				],
+				"Path-only esetben csak read-only toolok jelenhetnek meg (0 propose_progress)!",
 			);
 			assert.match(
 				teacherTools[0]!.description,

@@ -48,14 +48,14 @@ afterEach(() => {
 	}
 });
 
-describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
-	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t (v4.0.0)", async () => {
+describe("EARS-07: Host kompatibilitás, v4.2.0 manifest, biztonsági szkenner, built dist/backend.cjs & installPluginLocal smoke", () => {
+	it("valódi host parsePluginManifest(v0.7.0) elfogadja manifest.json-t és dist/manifest.json-t (v4.2.0)", async () => {
 		const srcManifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
 		const distManifestPath = path.join(PROJECT_ROOT, "dist", "manifest.json");
 		assert.equal(fs.existsSync(distManifestPath), true, "dist/manifest.json hiányzik — futtasd előbb: npm run build");
 		const distManifest = JSON.parse(fs.readFileSync(distManifestPath, "utf8"));
 		assert.deepEqual(distManifest, srcManifest);
-		assert.equal(srcManifest.version, "4.0.0");
+		assert.equal(srcManifest.version, "4.2.0");
 
 		const contractPath = resolveHostPluginsContract();
 		if (contractPath) {
@@ -68,7 +68,7 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 
 			const parsedSrc = parsePluginManifest(srcManifest, "exam-planner", "0.7.0");
 			assert.equal(parsedSrc.id, "exam-planner");
-			assert.equal(parsedSrc.version, "4.0.0");
+			assert.equal(parsedSrc.version, "4.2.0");
 			assert.equal(parsedSrc.apiVersion, 1);
 			assert.equal(parsedSrc.main, "main.js");
 			assert.equal(parsedSrc.backend, "backend.cjs");
@@ -79,7 +79,7 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 		} else {
 			assert.equal(distManifest.apiVersion, 1);
 			assert.equal(distManifest.id, "exam-planner");
-			assert.equal(distManifest.version, "4.0.0");
+			assert.equal(distManifest.version, "4.2.0");
 			assert.equal(distManifest.minAppVersion, "0.7.0");
 			assert.equal(distManifest.main, "main.js");
 			assert.equal(distManifest.backend, "backend.cjs");
@@ -90,13 +90,15 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 	it("statikus biztonsági & privacy szkenner: 0 tiltott sink, backendben 0 fetch, frontendben csak same-origin /api/chats és /api/plugins/learning-path/call, 0 runtime dep, 0 @earendil-works/typebox import", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		assert.deepEqual(pkg.dependencies ?? {}, {});
-		assert.equal(pkg.version, "4.0.0");
+		assert.equal(pkg.version, "4.2.0");
 
 		const ALLOWED_FRONTEND_FETCH_ARGS = new Set([
 			'"/api/chats"',
 			"'/api/chats'",
 			'"/api/plugins/learning-path/call"',
 			"'/api/plugins/learning-path/call'",
+			'"/api/plugins/image-occlusion/call"',
+			"'/api/plugins/image-occlusion/call'",
 		]);
 
 		const forbiddenUniversalPattern =
@@ -120,7 +122,16 @@ describe("EARS-07: Host kompatibilitás, v4.0.0 manifest, biztonsági szkenner, 
 					assert.equal(
 						ALLOWED_FRONTEND_FETCH_ARGS.has(arg),
 						true,
-						`Csak same-origin "/api/chats" vagy "/api/plugins/learning-path/call" fetch engedélyezett src/session-launcher.ts-ben, kapott: ${arg}`,
+						`Csak engedélyezett same-origin fetch használható src/session-launcher.ts-ben, kapott: ${arg}`,
+					);
+				}
+			} else if (file === "view.ts") {
+				const fetchArgs = extractFetchCalls(content);
+				for (const arg of fetchArgs) {
+					assert.equal(
+						arg === '"/api/plugins/image-occlusion/call"' || arg === "'/api/plugins/image-occlusion/call'",
+						true,
+						`src/view.ts kizárólag "/api/plugins/image-occlusion/call" fetch-et hívhat, kapott: ${arg}`,
 					);
 				}
 			} else {

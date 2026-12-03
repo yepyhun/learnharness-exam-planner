@@ -7,12 +7,14 @@ import type {
 	PluginTools,
 } from "learnharness-plugin-api";
 import { buildTodayFocus, calculateCourseMetrics, localTodayIso } from "./planner.ts";
+import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
 import {
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_PROPOSAL_REASON_LEN,
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type CourseMetrics,
+	type CourseSourceRef,
 	type ExamPlannerState,
 	type SyncedLearningPath,
 	type SyncedLearningPathNode,
@@ -31,6 +33,8 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
+	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
+	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
 ].join("\n");
 
 const STATUS_HU: Record<TopicStatus, string> = {
@@ -53,10 +57,83 @@ export interface CreateProposalRequest {
 	linkCurrentSession: boolean;
 }
 
+export interface SampleQuestionsRequest {
+	targetKey: string;
+	count: number;
+	questionType?: string;
+	excludeIds?: string[];
+}
+
+export interface SampledExamQuestion {
+	id: string;
+	type: string;
+	difficulty: string;
+	prompt: string;
+	sourceName?: string;
+	imageRef?: string;
+	showImageUri?: string;
+}
+
+export interface SampleQuestionsResult {
+	targetKey: string;
+	totalMatching: number;
+	returnedCount: number;
+	styleProfile?: string;
+	questions: SampledExamQuestion[];
+}
+
+export interface SearchSourceRequest {
+	chatId: string;
+	containerId?: string;
+	sourceId?: string;
+	query: string;
+	limit: number;
+}
+
+export interface SearchSourceHitItem {
+	sourceId: string;
+	sourceTitle: string;
+	courseId: string;
+	heading: string;
+	pageStart?: number;
+	pageEnd?: number;
+	snippet: string;
+}
+
+export interface SearchSourceResult {
+	query: string;
+	searchedSourceCount: number;
+	hits: SearchSourceHitItem[];
+	unindexedSourceTitles?: string[];
+}
+
+export interface ReadSectionRequest {
+	sourceId: string;
+	heading?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	maxChars: number;
+}
+
+export interface ReadSectionResult {
+	sourceId: string;
+	sourceTitle: string;
+	kind: "md" | "pdf";
+	heading?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	content: string;
+	truncated: boolean;
+	totalMatchedChars: number;
+}
+
 export interface AgentToolDeps {
 	getState: () => ExamPlannerState;
 	learning: PluginBackendContext["learning"];
 	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
+	sampleQuestions?: (req: SampleQuestionsRequest) => SampleQuestionsResult;
+	searchSource?: (req: SearchSourceRequest) => SearchSourceResult;
+	readSection?: (req: ReadSectionRequest) => ReadSectionResult;
 	getTodayIso?: () => string;
 	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
 	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
@@ -95,6 +172,108 @@ const GET_CONTEXT_SCHEMA = {
 		includeNotes: {
 			type: "boolean",
 			description: "Teljes jegyzetek beolvasása (alapértelmezett: true).",
+		},
+	},
+} as const;
+
+const SAMPLE_QUESTIONS_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["targetKey"],
+	properties: {
+		targetKey: {
+			type: "string",
+			minLength: 1,
+			maxLength: 256,
+			description: 'A vizsgatétel vagy csomópont kulcsa (pl. "topic:<topicId>" vagy "lp:<pathId>:<nodeId>").',
+		},
+		count: {
+			type: "integer",
+			minimum: 1,
+			maximum: 6,
+			description: "Kért mintakérdések száma (1..6, alapértelmezett: 3).",
+		},
+		questionType: {
+			type: "string",
+			minLength: 1,
+			maxLength: 80,
+			description: "Opcionális kérdéstípus-szűrő (pl. definíció, számítás, bizonyítás, ábraelemzés).",
+		},
+		excludeIds: {
+			type: "array",
+			items: { type: "string", minLength: 1, maxLength: 128 },
+			maxItems: 200,
+			description: "Már feltett kérdés-azonosítók listája, amelyeket ki kell hagyni.",
+		},
+	},
+} as const;
+
+const SEARCH_SOURCE_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["query"],
+	properties: {
+		containerId: {
+			type: "string",
+			minLength: 1,
+			maxLength: 128,
+			description: "Opcionális tantárgy azonosító (courseId). Hiányában az aktív csatolt tantárgy forrásaiban keres.",
+		},
+		sourceId: {
+			type: "string",
+			minLength: 1,
+			maxLength: 128,
+			description: "Opcionális konkrét forrás azonosító (sourceId).",
+		},
+		query: {
+			type: "string",
+			minLength: 1,
+			maxLength: 300,
+			description: "Keresőkifejezés a kanonikus tananyag fejezeteiben és szövegében.",
+		},
+		limit: {
+			type: "integer",
+			minimum: 1,
+			maximum: 5,
+			description: "Találatok maximális száma (1..5, alapértelmezett: 5).",
+		},
+	},
+} as const;
+
+const READ_SECTION_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["sourceId"],
+	properties: {
+		sourceId: {
+			type: "string",
+			minLength: 1,
+			maxLength: 128,
+			description: "A kanonikus forrás azonosítója (exam_planner_get_context vagy exam_planner_search_source válaszából).",
+		},
+		heading: {
+			type: "string",
+			minLength: 1,
+			maxLength: 300,
+			description: "A kiolvasandó fejezet címsora (pontos vagy ékezet-független részlet).",
+		},
+		pageStart: {
+			type: "integer",
+			minimum: 1,
+			maximum: 100000,
+			description: "Kezdő oldalszám (oldalszámozott forrásnál).",
+		},
+		pageEnd: {
+			type: "integer",
+			minimum: 1,
+			maximum: 100000,
+			description: "Záró oldalszám (opcionális; alapértelmezett: pageStart).",
+		},
+		maxChars: {
+			type: "integer",
+			minimum: 1,
+			maximum: HARD_SECTION_MAX_CHARS,
+			description: `Maximális visszaadott karakterszám (alapértelmezett: ${DEFAULT_SECTION_MAX_CHARS}, kemény plafon: ${HARD_SECTION_MAX_CHARS}).`,
 		},
 	},
 } as const;
@@ -173,6 +352,18 @@ function buildPropositionLookup(learning: PluginBackendContext["learning"]) {
 	return { propMap, propIdsByChat };
 }
 
+function summarizeCourseSources(sources: readonly CourseSourceRef[] | undefined) {
+	if (!sources || sources.length === 0) return undefined;
+	return sources.map((s) => ({
+		id: s.id,
+		title: s.title,
+		kind: s.kind,
+		indexed: s.indexed,
+		...(s.totalPages !== undefined ? { totalPages: s.totalPages } : {}),
+		...(s.sectionCount !== undefined ? { sectionCount: s.sectionCount } : {}),
+	}));
+}
+
 function buildDetailedTopicView(
 	topic: Topic,
 	courseName: string,
@@ -182,6 +373,7 @@ function buildDetailedTopicView(
 	propMap: Map<string, GraphNode>,
 	propIdsByChat: Map<string, Set<string>>,
 	includeNotes: boolean,
+	courseSources?: readonly CourseSourceRef[],
 ) {
 	const linkedSessions = topic.linkedSessionIds.map((id) => {
 		const s = sessionMap.get(id);
@@ -212,6 +404,8 @@ function buildDetailedTopicView(
 		return { id: p.id, name: p.name, statement: p.statement };
 	});
 
+	const compactSources = summarizeCourseSources(courseSources);
+
 	return {
 		topicId: topic.id,
 		courseId: topic.courseId,
@@ -224,6 +418,8 @@ function buildDetailedTopicView(
 		confidence: topic.confidence,
 		lastReviewedAt: topic.lastReviewedAt,
 		...(includeNotes ? { notes: topic.notes } : {}),
+		...(topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {}),
+		...(compactSources ? { courseSources: compactSources } : {}),
 		linkedSessions,
 		propositions,
 	};
@@ -358,6 +554,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const courseOverview = state.courses.map((c) => {
 				const m = metricsByCourse[c.id]!;
 				const gps = gpsByContainer.get(c.id) ?? null;
+				const compactSources = summarizeCourseSources(c.sources);
 				return {
 					courseId: c.id,
 					name: c.name,
@@ -368,6 +565,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					totalTopics: m.totalTopics,
 					dailyQuota: m.dailyQuota,
 					progressPct: m.progressPct,
+					...(compactSources ? { sources: compactSources } : {}),
 					...(gps ? { gpsStatus: gps } : {}),
 				};
 			});
@@ -405,6 +603,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						propMap,
 						propIdsByChat,
 						includeNotes,
+						c?.sources,
 					);
 				});
 				const detailedPathNodes = currentLinkedPaths.map((m) => {
@@ -499,6 +698,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								propMap,
 								propIdsByChat,
 								includeNotes,
+								targetCourse.sources,
 							),
 						);
 					payload = {
@@ -536,6 +736,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						propMap,
 						propIdsByChat,
 						includeNotes,
+						c?.sources,
 					);
 				});
 				payload = {
@@ -561,9 +762,215 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		},
 	};
 
+	const tools: NativeTool[] = [getContextTool];
+
+	if ((context.agent === "practice" || context.agent === "teacher") && deps.sampleQuestions) {
+		const sampleFn = deps.sampleQuestions;
+		const sampleQuestionsTool: NativeTool = {
+			name: "exam_planner_sample_questions",
+			label: "Vizsgakérdés-minták lekérése",
+			description:
+				"További rotált valódi vizsgakérdés-mintákat ad vissza egy tételhez (targetKey: topic:<id> vagy lp:<pathId>:<nodeId>), opcionális kérdéstípus-szűréssel és excludeIds kihagyással. Ha a kérdéshez kép tartozik, visszaadja a show_image eszközzel megjeleníthető showImageUri mezőt is.",
+			parameters: SAMPLE_QUESTIONS_SCHEMA as unknown as NativeTool["parameters"],
+			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+				if (signal?.aborted) throw new Error("Művelet megszakítva.");
+				const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+					targetKey?: unknown;
+					count?: unknown;
+					questionType?: unknown;
+					excludeIds?: unknown;
+				};
+				if (typeof params.targetKey !== "string" || !params.targetKey.trim() || params.targetKey.trim().length > 256) {
+					throw new Error("Hiányzó vagy érvénytelen targetKey.");
+				}
+				let count = 3;
+				if (params.count !== undefined) {
+					if (typeof params.count !== "number" || !Number.isInteger(params.count) || params.count < 1 || params.count > 6) {
+						throw new Error("A count paraméter 1 és 6 közötti egész szám legyen.");
+					}
+					count = params.count;
+				}
+				let questionType: string | undefined;
+				if (params.questionType !== undefined) {
+					if (typeof params.questionType !== "string" || !params.questionType.trim()) {
+						throw new Error("Érvénytelen questionType.");
+					}
+					questionType = params.questionType.trim().slice(0, 80);
+				}
+				let excludeIds: string[] | undefined;
+				if (params.excludeIds !== undefined) {
+					if (!Array.isArray(params.excludeIds) || params.excludeIds.some((id) => typeof id !== "string")) {
+						throw new Error("Az excludeIds karakterlánc-tömb kell legyen.");
+					}
+					excludeIds = params.excludeIds
+						.map((id) => id.trim())
+						.filter((id) => id.length > 0 && id.length <= 128)
+						.slice(0, 200);
+				}
+
+				const result = sampleFn({
+					targetKey: params.targetKey.trim(),
+					count,
+					...(questionType ? { questionType } : {}),
+					...(excludeIds && excludeIds.length > 0 ? { excludeIds } : {}),
+				});
+
+				return {
+					content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+					details: {
+						targetKey: result.targetKey,
+						returnedCount: result.returnedCount,
+						totalMatching: result.totalMatching,
+					},
+				};
+			},
+		};
+		tools.push(sampleQuestionsTool);
+	}
+
+	if (deps.searchSource) {
+		const searchFn = deps.searchSource;
+		const searchSourceTool: NativeTool = {
+			name: "exam_planner_search_source",
+			label: "Forrás keresése",
+			description:
+				"Keres a tantárgy kanonikus, indexelt forrásaiban (jegyzetek, PDF-ek). Legfeljebb 5 tömör találatot ad vissza fejezet/oldalszám hivatkozással és max. 300 karakteres részlettel. Ha nincs megadva containerId vagy sourceId, az aktív csatolt kurzus forrásaiban keres.",
+			parameters: SEARCH_SOURCE_SCHEMA as unknown as NativeTool["parameters"],
+			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+				if (signal?.aborted) throw new Error("Művelet megszakítva.");
+				const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+					containerId?: unknown;
+					sourceId?: unknown;
+					query?: unknown;
+					limit?: unknown;
+				};
+				if (typeof params.query !== "string" || !params.query.trim() || params.query.trim().length > 300) {
+					throw new Error("Hiányzó vagy érvénytelen query (1..300 karakter).");
+				}
+				let containerId: string | undefined;
+				if (params.containerId !== undefined) {
+					if (typeof params.containerId !== "string" || !params.containerId.trim() || params.containerId.trim().length > 128) {
+						throw new Error("Érvénytelen containerId.");
+					}
+					containerId = params.containerId.trim();
+				}
+				let sourceId: string | undefined;
+				if (params.sourceId !== undefined) {
+					if (typeof params.sourceId !== "string" || !params.sourceId.trim() || params.sourceId.trim().length > 128) {
+						throw new Error("Érvénytelen sourceId.");
+					}
+					sourceId = params.sourceId.trim();
+				}
+				let limit = 5;
+				if (params.limit !== undefined) {
+					if (typeof params.limit !== "number" || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 5) {
+						throw new Error("A limit 1 és 5 közötti egész szám legyen.");
+					}
+					limit = params.limit;
+				}
+
+				const result = searchFn({
+					chatId: context.chatId,
+					...(containerId ? { containerId } : {}),
+					...(sourceId ? { sourceId } : {}),
+					query: params.query.trim(),
+					limit,
+				});
+
+				return {
+					content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+					details: {
+						query: result.query,
+						hitCount: result.hits.length,
+						searchedSourceCount: result.searchedSourceCount,
+					},
+				};
+			},
+		};
+		tools.push(searchSourceTool);
+	}
+
+	if (deps.readSection) {
+		const readFn = deps.readSection;
+		const readSectionTool: NativeTool = {
+			name: "exam_planner_read_section",
+			label: "Forrásszakasz olvasása",
+			description:
+				"Egy konkrét kanonikus forrás megadott fejezetét (heading) vagy oldaltartományát (pageStart..pageEnd) olvassa be egyetlen célzott hívással (alapértelmezett 8000, kemény plafon 12000 karakter).",
+			parameters: READ_SECTION_SCHEMA as unknown as NativeTool["parameters"],
+			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
+				if (signal?.aborted) throw new Error("Művelet megszakítva.");
+				const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as {
+					sourceId?: unknown;
+					heading?: unknown;
+					pageStart?: unknown;
+					pageEnd?: unknown;
+					maxChars?: unknown;
+				};
+				if (typeof params.sourceId !== "string" || !params.sourceId.trim() || params.sourceId.trim().length > 128) {
+					throw new Error("Hiányzó vagy érvénytelen sourceId.");
+				}
+				let heading: string | undefined;
+				if (params.heading !== undefined) {
+					if (typeof params.heading !== "string" || !params.heading.trim() || params.heading.trim().length > 300) {
+						throw new Error("Érvénytelen heading.");
+					}
+					heading = params.heading.trim();
+				}
+				let pageStart: number | undefined;
+				if (params.pageStart !== undefined) {
+					if (typeof params.pageStart !== "number" || !Number.isInteger(params.pageStart) || params.pageStart < 1) {
+						throw new Error("A pageStart pozitív egész szám legyen.");
+					}
+					pageStart = params.pageStart;
+				}
+				let pageEnd: number | undefined;
+				if (params.pageEnd !== undefined) {
+					if (typeof params.pageEnd !== "number" || !Number.isInteger(params.pageEnd) || params.pageEnd < 1) {
+						throw new Error("A pageEnd pozitív egész szám legyen.");
+					}
+					pageEnd = params.pageEnd;
+				}
+				if (pageStart !== undefined && pageEnd !== undefined && pageEnd < pageStart) {
+					throw new Error("A pageEnd nem lehet kisebb, mint a pageStart.");
+				}
+				let maxChars = DEFAULT_SECTION_MAX_CHARS;
+				if (params.maxChars !== undefined) {
+					if (typeof params.maxChars !== "number" || !Number.isInteger(params.maxChars) || params.maxChars < 1) {
+						throw new Error("A maxChars pozitív egész szám legyen.");
+					}
+					maxChars = Math.min(HARD_SECTION_MAX_CHARS, params.maxChars);
+				}
+
+				const result = readFn({
+					sourceId: params.sourceId.trim(),
+					...(heading ? { heading } : {}),
+					...(pageStart !== undefined ? { pageStart } : {}),
+					...(pageEnd !== undefined ? { pageEnd } : {}),
+					maxChars,
+				});
+
+				return {
+					content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+					details: {
+						sourceId: result.sourceId,
+						sourceTitle: result.sourceTitle,
+						...(result.heading ? { heading: result.heading } : {}),
+						...(result.pageStart !== undefined ? { pageStart: result.pageStart } : {}),
+						...(result.pageEnd !== undefined ? { pageEnd: result.pageEnd } : {}),
+						truncated: result.truncated,
+						returnedChars: result.content.length,
+						totalMatchedChars: result.totalMatchedChars,
+					},
+				};
+			},
+		};
+		tools.push(readSectionTool);
+	}
+
 	// B1: propose_progress kizárólag teacher ágens ÉS >= 1 manuális kurzus esetén (0 idegen plugin írás!)
 	if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
-		return [getContextTool];
+		return tools;
 	}
 
 	const proposeProgressTool: NativeTool = {
@@ -639,5 +1046,6 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		},
 	};
 
-	return [getContextTool, proposeProgressTool];
+	tools.push(proposeProgressTool);
+	return tools;
 }

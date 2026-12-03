@@ -1,5 +1,11 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { buildPracticePrompt, buildStudyPrompt, localTodayIso, parseBulkTopicLines } from "./planner.ts";
+import {
+	bindAdaptiveBufferDaysInputs,
+	buildPracticePrompt,
+	buildStudyPrompt,
+	localTodayIso,
+	parseBulkTopicLines,
+} from "./planner.ts";
 import { renderQuestionBankPanel } from "./question-bank-view.ts";
 import { renderRoadmapView } from "./roadmap-view.ts";
 import { launchSmartSession } from "./session-launcher.ts";
@@ -10,15 +16,22 @@ import {
 	COURSE_COLOR_PALETTE,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	MAX_ASSET_BATCH_ITEMS,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
+	type BundleExportBeginResult,
+	type BundleExportChunkResult,
+	type BundleImportCommitResult,
 	type ConfidenceLevel,
 	type Course,
+	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
 	type ExtractSyllabusTopicsResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type ReadCourseAssetsBatchResult,
+	type ReadCourseSourceRawResult,
 	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
@@ -45,6 +58,360 @@ import {
 type ActiveTab = "today" | "roadmap" | "courses";
 type CourseSubTab = "topics" | "questions";
 type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
+
+const MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB nyers PDF (<26 MiB Proxy limit)
+
+export interface PluginCallLike {
+	call: <T = unknown>(operation: string, input?: unknown) => Promise<T>;
+}
+
+export interface HandoffFetchResponseLike {
+	ok: boolean;
+	status: number;
+	json(): Promise<unknown>;
+}
+
+export type HandoffFetchLike = (
+	input: string,
+	init?: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string;
+		signal?: AbortSignal;
+	},
+) => Promise<HandoffFetchResponseLike>;
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+	const block = 0x8000;
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += block) {
+		const slice = bytes.subarray(i, Math.min(i + block, bytes.length));
+		binary += String.fromCharCode(...slice);
+	}
+	return btoa(binary);
+}
+
+export function base64ToUint8(b64: string): Uint8Array {
+	const binary = atob(b64);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) {
+		out[i] = binary.charCodeAt(i);
+	}
+	return out;
+}
+
+export async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
+	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+	const copy = new Uint8Array(bytes.byteLength);
+	copy.set(bytes);
+	const digest = await globalThis.crypto.subtle.digest("SHA-256", copy.buffer);
+	const arr = new Uint8Array(digest);
+	let hex = "";
+	for (let i = 0; i < arr.length; i += 1) {
+		hex += arr[i]!.toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+export interface BundleUploadProgress {
+	phase: "hashing" | "uploading" | "committing";
+	sentBytes: number;
+	totalBytes: number;
+	chunkIndex: number;
+	totalChunks: number;
+}
+
+export async function uploadExamBundleZip(
+	deps: PluginCallLike & { signal?: AbortSignal; todayIso?: string },
+	opts: {
+		bytes: Uint8Array;
+		mode: "merge" | "replace";
+		onProgress?: (p: BundleUploadProgress) => void;
+		onUploadStarted?: (uploadId: string) => void;
+	},
+): Promise<BundleImportCommitResult> {
+	const totalBytes = opts.bytes.byteLength;
+	if (totalBytes <= 0) {
+		throw new Error("A kiválasztott vizsgacsomag (.zip) üres.");
+	}
+	opts.onProgress?.({ phase: "hashing", sentBytes: 0, totalBytes, chunkIndex: 0, totalChunks: 1 });
+	const sha256 = await computeSha256Hex(opts.bytes);
+	if (deps.signal?.aborted) {
+		throw new Error("A feltöltés megszakítva.");
+	}
+
+	const begin = await deps.call<{ uploadId: string; maxChunkBytes: number }>("bundle-import-begin", {
+		totalBytes,
+		sha256,
+		mode: opts.mode,
+	});
+	const uploadId = begin.uploadId;
+	opts.onUploadStarted?.(uploadId);
+
+	const maxChunk = Math.max(1, begin.maxChunkBytes);
+	const totalChunks = Math.ceil(totalBytes / maxChunk);
+	let committed = false;
+
+	try {
+		for (let seq = 0; seq < totalChunks; seq += 1) {
+			if (deps.signal?.aborted) {
+				throw new Error("A feltöltés megszakítva.");
+			}
+			const start = seq * maxChunk;
+			const end = Math.min(start + maxChunk, totalBytes);
+			const slice = opts.bytes.subarray(start, end);
+			const base64 = uint8ToBase64(slice);
+			const chunkRes = await deps.call<{ uploadId: string; receivedBytes: number }>("bundle-import-chunk", {
+				uploadId,
+				seq,
+				base64,
+			});
+			opts.onProgress?.({
+				phase: "uploading",
+				sentBytes: chunkRes.receivedBytes,
+				totalBytes,
+				chunkIndex: seq + 1,
+				totalChunks,
+			});
+		}
+
+		if (deps.signal?.aborted) {
+			throw new Error("A feltöltés megszakítva.");
+		}
+		opts.onProgress?.({
+			phase: "committing",
+			sentBytes: totalBytes,
+			totalBytes,
+			chunkIndex: totalChunks,
+			totalChunks,
+		});
+		const result = await deps.call<BundleImportCommitResult>("bundle-import-commit", {
+			uploadId,
+			todayIso: deps.todayIso ?? localTodayIso(),
+		});
+		committed = true;
+		return result;
+	} catch (error) {
+		if (!committed) {
+			try {
+				await deps.call("bundle-import-abort", { uploadId });
+			} catch {
+				// best-effort staging cleanup
+			}
+		}
+		throw error;
+	}
+}
+
+export async function downloadExamBundleZip(
+	deps: PluginCallLike & { signal?: AbortSignal },
+	opts: {
+		courseId: string;
+		includeSources?: boolean;
+		includeAssets?: boolean;
+		onProgress?: (p: { chunkIndex: number; totalChunks: number; receivedBytes: number; totalBytes: number }) => void;
+	},
+): Promise<{ bytes: Uint8Array; filename: string; totalBytes: number; sha256: string }> {
+	const begin = await deps.call<BundleExportBeginResult>("bundle-export-begin", {
+		courseId: opts.courseId,
+		includeSources: opts.includeSources ?? true,
+		includeAssets: opts.includeAssets ?? true,
+	});
+	const out = new Uint8Array(begin.totalBytes);
+	let offset = 0;
+	for (let seq = 0; seq < begin.chunkCount; seq += 1) {
+		if (deps.signal?.aborted) {
+			throw new Error("Az exportálás megszakítva.");
+		}
+		const chunk = await deps.call<BundleExportChunkResult>("bundle-export-chunk", {
+			exportId: begin.exportId,
+			seq,
+		});
+		const decoded = base64ToUint8(chunk.base64);
+		out.set(decoded, offset);
+		offset += decoded.byteLength;
+		opts.onProgress?.({
+			chunkIndex: seq + 1,
+			totalChunks: begin.chunkCount,
+			receivedBytes: offset,
+			totalBytes: begin.totalBytes,
+		});
+	}
+	const actualSha = await computeSha256Hex(out);
+	if (actualSha !== begin.sha256.toLowerCase()) {
+		throw new Error("Az exportált vizsgacsomag SHA-256 ellenőrzése sikertelen.");
+	}
+	return {
+		bytes: out,
+		filename: begin.filename,
+		totalBytes: begin.totalBytes,
+		sha256: actualSha,
+	};
+}
+
+export interface ImageOcclusionHandoffResult {
+	status: "ok" | "unavailable" | "error";
+	createdCount: number;
+	skippedCount: number;
+	batchesSent: number;
+	message: string;
+}
+
+export async function handoffCourseAssetsToImageOcclusion(
+	deps: PluginCallLike & { fetchFn?: HandoffFetchLike; signal?: AbortSignal },
+	opts: {
+		courseId: string;
+		deckName: string;
+		assetRefs: readonly string[];
+		cardMode?: "recognition" | "occlusion";
+		onProgress?: (sentAssets: number, totalAssets: number) => void;
+	},
+): Promise<ImageOcclusionHandoffResult> {
+	const uniqueRefs = [...new Set(opts.assetRefs.filter((r) => typeof r === "string" && r.trim().length > 0))];
+	if (uniqueRefs.length === 0) {
+		return {
+			status: "ok",
+			createdCount: 0,
+			skippedCount: 0,
+			batchesSent: 0,
+			message: "Nincs átadható ábra a vizsgacsomagban.",
+		};
+	}
+
+	const queue: string[][] = [];
+	for (let i = 0; i < uniqueRefs.length; i += MAX_ASSET_BATCH_ITEMS) {
+		queue.push(uniqueRefs.slice(i, i + MAX_ASSET_BATCH_ITEMS));
+	}
+
+	let createdCount = 0;
+	let skippedCount = 0;
+	let batchesSent = 0;
+	let processedAssets = 0;
+	const cardMode = opts.cardMode ?? "recognition";
+
+	while (queue.length > 0) {
+		if (deps.signal?.aborted) {
+			return {
+				status: "error",
+				createdCount,
+				skippedCount,
+				batchesSent,
+				message: "Az ábrák átadása megszakítva.",
+			};
+		}
+		const batch = queue.shift()!;
+		let batchRes: ReadCourseAssetsBatchResult;
+		try {
+			batchRes = await deps.call<ReadCourseAssetsBatchResult>("read-course-assets-batch", {
+				courseId: opts.courseId,
+				assetRefs: batch,
+			});
+		} catch (error) {
+			// Ha egy 10-es adag meghaladta a 10 MiB-ot, felezzük dinamikusan!
+			if (batch.length > 1 && /10 MiB|méret|korlát/i.test(formatErrorMessage(error))) {
+				const mid = Math.ceil(batch.length / 2);
+				queue.unshift(batch.slice(mid));
+				queue.unshift(batch.slice(0, mid));
+				continue;
+			}
+			return {
+				status: "error",
+				createdCount,
+				skippedCount,
+				batchesSent,
+				message: `Ábrák kiolvasása sikertelen: ${formatErrorMessage(error)}`,
+			};
+		}
+
+		if (!batchRes.items || batchRes.items.length === 0) {
+			processedAssets += batch.length;
+			opts.onProgress?.(processedAssets, uniqueRefs.length);
+			continue;
+		}
+
+		const body = JSON.stringify({
+			operation: "cards.importBatch",
+			input: {
+				deckName: opts.deckName,
+				cardMode,
+				items: batchRes.items,
+			},
+		});
+
+		let res: HandoffFetchResponseLike;
+		try {
+			res = deps.fetchFn
+				? await deps.fetchFn("/api/plugins/image-occlusion/call", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body,
+						...(deps.signal ? { signal: deps.signal } : {}),
+					})
+				: await fetch("/api/plugins/image-occlusion/call", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body,
+						...(deps.signal ? { signal: deps.signal } : {}),
+					});
+		} catch (error) {
+			if (deps.signal?.aborted) {
+				return {
+					status: "error",
+					createdCount,
+					skippedCount,
+					batchesSent,
+					message: "Az ábrák átadása megszakítva.",
+				};
+			}
+			return {
+				status: "unavailable",
+				createdCount,
+				skippedCount,
+				batchesSent,
+				message: `A Képkitakarás (image-occlusion) plugin jelenleg nem érhető el (${formatErrorMessage(error)}). A vizsgacsomag importja ettől függetlenül sikeres.`,
+			};
+		}
+
+		if (!res.ok) {
+			const unavailable =
+				res.status === 404 || res.status === 403 || res.status === 409 || res.status === 501 || res.status === 503;
+			return {
+				status: unavailable ? "unavailable" : "error",
+				createdCount,
+				skippedCount,
+				batchesSent,
+				message: unavailable
+					? "A Képkitakarás (image-occlusion) plugin nincs telepítve vagy engedélyezve. Engedélyezd a bővítmények között az ábrák kártyásításához."
+					: `A Képkitakarás plugin hibát adott vissza (HTTP ${res.status}).`,
+			};
+		}
+
+		let parsed: Record<string, unknown> = {};
+		try {
+			const rawJson = (await res.json()) as Record<string, unknown> | null;
+			if (rawJson && typeof rawJson === "object") {
+				const inner = rawJson.result;
+				parsed = inner && typeof inner === "object" ? (inner as Record<string, unknown>) : rawJson;
+			}
+		} catch {
+			// treat empty/non-JSON 200 gracefully
+		}
+		if (typeof parsed.createdCount === "number") createdCount += parsed.createdCount;
+		if (typeof parsed.skippedCount === "number") skippedCount += parsed.skippedCount;
+		batchesSent += 1;
+		processedAssets += batch.length;
+		opts.onProgress?.(processedAssets, uniqueRefs.length);
+	}
+
+	const skipText = skippedCount > 0 ? ` (${skippedCount} már létezett)` : "";
+	return {
+		status: "ok",
+		createdCount,
+		skippedCount,
+		batchesSent,
+		message: `Kész: ${createdCount} új felismerési ábrakártya átadva a Képkitakarásba${skipText}.`,
+	};
+}
 
 export function mountPlannerView(
 	ctx: PluginFrontendContext,
@@ -73,6 +440,624 @@ export function mountPlannerView(
 	let infoTimer: ReturnType<typeof setTimeout> | null = null;
 	const launchingKeys = new Set<string>();
 	const busyProposalIds = new Set<string>();
+	let attachingSourceCourseId: string | null = null;
+	let indexingSourceId: string | null = null;
+
+	async function handleAttachSourceFile(course: Course, file: File): Promise<void> {
+		if (mountSignal.aborted || attachingSourceCourseId) return;
+		attachingSourceCourseId = course.id;
+		errorBanner = null;
+		render();
+		try {
+			const lowerName = file.name.toLowerCase();
+			const isPdf = lowerName.endsWith(".pdf") || file.type === "application/pdf";
+			const stem = file.name.replace(/\.[^.]+$/, "").trim() || file.name;
+			if (isPdf) {
+				const converted = await ctx.documents.toMarkdown(file, { signal: mountSignal });
+				if (mountSignal.aborted) return;
+				let dataBase64: string | undefined;
+				if (file.size > 0 && file.size <= MAX_INLINE_PDF_UPLOAD_BYTES) {
+					const ab = await file.arrayBuffer();
+					dataBase64 = uint8ToBase64(new Uint8Array(ab));
+				}
+				const next = await ctx.call<PlannerSnapshot>("save-course-source", {
+					courseId: course.id,
+					title: stem,
+					kind: "pdf",
+					markdown: converted.markdown,
+					...(dataBase64 ? { dataBase64 } : {}),
+					todayIso: localTodayIso(),
+				});
+				if (!mountSignal.aborted) {
+					adoptSnapshot(next);
+					showInfo(`PDF forrás mentve és indexelve: ${stem}`);
+				}
+			} else {
+				const text = await file.text();
+				if (mountSignal.aborted) return;
+				const next = await ctx.call<PlannerSnapshot>("save-course-source", {
+					courseId: course.id,
+					title: stem,
+					kind: "md",
+					text,
+					todayIso: localTodayIso(),
+				});
+				if (!mountSignal.aborted) {
+					adoptSnapshot(next);
+					showInfo(`Markdown forrás mentve és indexelve: ${stem}`);
+				}
+			}
+		} catch (error) {
+			if (!mountSignal.aborted) {
+				setError(formatDocumentExtractionError(error));
+			}
+		} finally {
+			attachingSourceCourseId = null;
+			if (!mountSignal.aborted) render();
+		}
+	}
+
+	async function handleIndexUnindexedPdf(courseId: string, source: CourseSourceRef): Promise<boolean> {
+		if (mountSignal.aborted || indexingSourceId) return false;
+		indexingSourceId = source.id;
+		errorBanner = null;
+		render();
+		try {
+			const raw = await ctx.call<ReadCourseSourceRawResult>("read-course-source-raw", {
+				courseId,
+				sourceId: source.id,
+			});
+			if (mountSignal.aborted) return false;
+			const bytes = base64ToUint8(raw.dataBase64);
+			const copy = new Uint8Array(bytes.byteLength);
+			copy.set(bytes);
+			const pdfFile = new File([copy.buffer], raw.filename, { type: "application/pdf" });
+			const converted = await ctx.documents.toMarkdown(pdfFile, { signal: mountSignal });
+			if (mountSignal.aborted) return false;
+			const next = await ctx.call<PlannerSnapshot>("save-course-source-index", {
+				courseId,
+				sourceId: source.id,
+				markdown: converted.markdown,
+				todayIso: localTodayIso(),
+			});
+			if (!mountSignal.aborted) {
+				adoptSnapshot(next);
+				showInfo(`PDF forrás sikeresen indexelve: ${source.title}`);
+			}
+			return true;
+		} catch (error) {
+			if (!mountSignal.aborted) {
+				setError(formatDocumentExtractionError(error));
+			}
+			return false;
+		} finally {
+			indexingSourceId = null;
+			if (!mountSignal.aborted) render();
+		}
+	}
+
+	function openBundleImportDialog(): void {
+		if (mountSignal.aborted) return;
+		const dialogHandle = ctx.ui.openDialog(
+			{
+				title: "Vizsgacsomag importálása (.zip)",
+				content: (dialogContainer, dialogSignal) => {
+					let mode: "merge" | "replace" = "merge";
+					let selectedFile: File | null = null;
+					let uploading = false;
+					let progressPct = 0;
+					let progressText = "";
+					let inlineErrorText: string | null = null;
+					let activeUploadAbort: AbortController | null = null;
+					let importResult: BundleImportCommitResult | null = null;
+					let handoffBusy = false;
+					let handoffStatusText: string | null = null;
+					let handoffIsWarn = false;
+					let indexingPdfsBusy = false;
+					let remainingUnindexedIds: string[] = [];
+					let dRenderAbort: AbortController | null = null;
+
+					const renderDialog = (): void => {
+						if (dialogSignal.aborted) return;
+						dRenderAbort?.abort();
+						dRenderAbort = new AbortController();
+						const rSignal = dRenderAbort.signal;
+
+						const root = createEl("div", { className: "ep-dialog ep-dialog-wide" });
+						root.appendChild(createEl("h2", { className: "ep-dialog-title", text: "Vizsgacsomag importálása (.zip)" }));
+
+						if (inlineErrorText) {
+							root.appendChild(createEl("div", { className: "ep-inline-error", text: inlineErrorText }));
+						}
+
+						if (!importResult) {
+							root.appendChild(
+								createEl("p", {
+									className: "ep-muted ep-small",
+									text: "ExamBundle v1 (.zip) importálása 4 MiB-os darabokban SHA-256 ellenőrzéssel (max. 100 MiB). Az összefésülés (merge) megőrzi a meglévő FSRS-6 előzményeket és munkamenet-linkeket.",
+								}),
+							);
+
+							const modeBox = createEl("div", { className: "ep-bundle-mode-row" });
+							const mergeRadio = createEl("input", {
+								attrs: { type: "radio", name: "ep-bundle-mode", value: "merge" },
+							});
+							mergeRadio.checked = mode === "merge";
+							mergeRadio.disabled = uploading;
+							mergeRadio.addEventListener(
+								"change",
+								() => {
+									if (mergeRadio.checked) mode = "merge";
+								},
+								{ signal: rSignal },
+							);
+							const replaceRadio = createEl("input", {
+								attrs: { type: "radio", name: "ep-bundle-mode", value: "replace" },
+							});
+							replaceRadio.checked = mode === "replace";
+							replaceRadio.disabled = uploading;
+							replaceRadio.addEventListener(
+								"change",
+								() => {
+									if (replaceRadio.checked) mode = "replace";
+								},
+								{ signal: rSignal },
+							);
+							modeBox.append(
+								createEl(
+									"label",
+									{ className: "ep-check-row ep-small" },
+									mergeRadio,
+									createEl("span", { text: "Összefésülés (merge — FSRS & linkek megőrzése)" }),
+								),
+								createEl(
+									"label",
+									{ className: "ep-check-row ep-small" },
+									replaceRadio,
+									createEl("span", { text: "Csere (replace — kurzus tartalmának frissítése)" }),
+								),
+							);
+							root.appendChild(modeBox);
+
+							const fileInput = createEl("input", {
+								className: "ep-input",
+								attrs: { type: "file", accept: ".zip,application/zip" },
+							});
+							fileInput.disabled = uploading;
+							fileInput.addEventListener(
+								"change",
+								() => {
+									selectedFile = fileInput.files?.[0] ?? null;
+									inlineErrorText = null;
+									renderDialog();
+								},
+								{ signal: rSignal },
+							);
+							root.appendChild(
+								createEl(
+									"label",
+									{ className: "ep-field" },
+									createEl("span", {
+										text: selectedFile
+											? `Kiválasztott fájl: ${selectedFile.name} (${(selectedFile.size / (1024 * 1024)).toFixed(2)} MiB)`
+											: "Vizsgacsomag fájl (.zip)",
+									}),
+									fileInput,
+								),
+							);
+
+							if (uploading || progressText) {
+								const progBox = createEl("div", { className: "ep-bundle-progress" });
+								const track = createEl("div", { className: "ep-progress-track" });
+								const fill = createEl("div", { className: "ep-progress-fill" });
+								fill.style.width = `${progressPct}%`;
+								fill.style.backgroundColor = "var(--lh-accent, #3b82f6)";
+								track.appendChild(fill);
+								progBox.append(track, createEl("div", { className: "ep-muted ep-small", text: progressText }));
+								root.appendChild(progBox);
+							}
+
+							const footer = createEl("div", { className: "ep-dialog-footer" });
+							const cancelSlot = createEl("span");
+							const importSlot = createEl("span");
+							footer.append(cancelSlot, importSlot);
+							root.appendChild(footer);
+
+							ctx.ui.mountButton(
+								cancelSlot,
+								{
+									label: "Mégse",
+									variant: "ghost",
+									onClick: () => {
+										activeUploadAbort?.abort();
+										dialogHandle.dispose();
+									},
+								},
+								{ signal: rSignal },
+							);
+							ctx.ui.mountButton(
+								importSlot,
+								{
+									label: uploading ? "Importálás..." : "Importálás (.zip)",
+									icon: STATIC_IMPORT_SVG,
+									variant: "default",
+									disabled: uploading || !selectedFile,
+									onClick: async () => {
+										if (uploading || !selectedFile) return;
+										uploading = true;
+										inlineErrorText = null;
+										progressPct = 5;
+										progressText = "Fájl beolvasása és SHA-256 ellenőrzés...";
+										activeUploadAbort = new AbortController();
+										renderDialog();
+										try {
+											const ab = await selectedFile.arrayBuffer();
+											const res = await uploadExamBundleZip(
+												{
+													call: (op, inp) => ctx.call(op, inp),
+													signal: activeUploadAbort.signal,
+													todayIso: localTodayIso(),
+												},
+												{
+													bytes: new Uint8Array(ab),
+													mode,
+													onProgress: (p) => {
+														if (dialogSignal.aborted) return;
+														if (p.phase === "hashing") {
+															progressPct = 5;
+															progressText = "SHA-256 lenyomat számítása...";
+														} else if (p.phase === "uploading") {
+															progressPct = Math.min(90, Math.round(10 + (p.sentBytes / p.totalBytes) * 80));
+															progressText = `Feltöltés: ${p.chunkIndex} / ${p.totalChunks} darab (${progressPct}%)`;
+														} else {
+															progressPct = 95;
+															progressText = "Kicsomagolás és atomi mentés...";
+														}
+														renderDialog();
+													},
+												},
+											);
+											if (dialogSignal.aborted) return;
+											importResult = res;
+											remainingUnindexedIds = [...res.unindexedPdfSourceIds];
+											progressPct = 100;
+											progressText = "";
+											selected = { kind: "course", id: res.courseId };
+											activeTab = "courses";
+											await refreshState();
+										} catch (error) {
+											if (!dialogSignal.aborted) {
+												inlineErrorText = formatErrorMessage(error);
+											}
+										} finally {
+											uploading = false;
+											activeUploadAbort = null;
+											if (!dialogSignal.aborted) renderDialog();
+										}
+									},
+								},
+								{ signal: rSignal },
+							);
+						} else {
+							const res = importResult;
+							const summaryCard = createEl("div", { className: "ep-bundle-summary" });
+							summaryCard.appendChild(
+								createEl("strong", { text: "Vizsgacsomag sikeresen importálva!" }),
+							);
+							summaryCard.appendChild(
+								createEl("div", {
+									className: "ep-small ep-muted",
+									text: `Tételek: ${res.topicsUpserted} · Vizsgakérdések: ${res.questionsUpserted} · Források: ${res.sourcesImported} · Ábrák: ${res.assetsImported}`,
+								}),
+							);
+							root.appendChild(summaryCard);
+
+							if (remainingUnindexedIds.length > 0) {
+								const pdfBox = createEl("div", { className: "ep-banner ep-banner-warning ep-small" });
+								pdfBox.appendChild(
+									createEl("span", {
+										text: `${remainingUnindexedIds.length} PDF forrás elő-indexelt szöveg nélkül érkezett.`,
+									}),
+								);
+								const idxSlot = createEl("span");
+								ctx.ui.mountButton(
+									idxSlot,
+									{
+										label: indexingPdfsBusy ? "Indexelés..." : `PDF-ek indexelése (${remainingUnindexedIds.length})`,
+										variant: "secondary",
+										size: "xs",
+										disabled: indexingPdfsBusy,
+										onClick: async () => {
+											if (indexingPdfsBusy) return;
+											indexingPdfsBusy = true;
+											renderDialog();
+											const stillRemaining: string[] = [];
+											try {
+												const course = snapshot?.state.courses.find((c) => c.id === res.courseId);
+												for (const sid of remainingUnindexedIds) {
+													const src = course?.sources?.find((s) => s.id === sid);
+													if (!src) continue;
+													const ok = await handleIndexUnindexedPdf(res.courseId, src);
+													if (!ok) stillRemaining.push(sid);
+												}
+												remainingUnindexedIds = stillRemaining;
+											} finally {
+												indexingPdfsBusy = false;
+												if (!dialogSignal.aborted) renderDialog();
+											}
+										},
+									},
+									{ signal: rSignal },
+								);
+								pdfBox.appendChild(idxSlot);
+								root.appendChild(pdfBox);
+							}
+
+							if (res.assetRefs.length > 0) {
+								const handoffBox = createEl("div", { className: "ep-bundle-handoff" });
+								handoffBox.appendChild(
+									createEl("div", {
+										className: "ep-small",
+										text: `A csomag ${res.assetRefs.length} vizsgaábrát tartalmaz. Egyetlen kattintással felismerési kártyaként átadhatod őket a Képkitakarás pluginnak:`,
+									}),
+								);
+								const handoffSlot = createEl("span");
+								ctx.ui.mountButton(
+									handoffSlot,
+									{
+										label: handoffBusy
+											? "Ábrák átadása..."
+											: `Ábrák átadása Képkitakarásba (${res.assetRefs.length})`,
+										variant: "secondary",
+										size: "sm",
+										disabled: handoffBusy,
+										onClick: async () => {
+											if (handoffBusy) return;
+											handoffBusy = true;
+											handoffStatusText = "Ábrák küldése folyamatban...";
+											handoffIsWarn = false;
+											renderDialog();
+											try {
+												const courseName =
+													snapshot?.state.courses.find((c) => c.id === res.courseId)?.name ?? res.courseId;
+												const out = await handoffCourseAssetsToImageOcclusion(
+													{
+														call: (op, inp) => ctx.call(op, inp),
+														signal: dialogSignal,
+													},
+													{
+														courseId: res.courseId,
+														deckName: courseName,
+														assetRefs: res.assetRefs,
+														cardMode: "recognition",
+														onProgress: (sent, total) => {
+															if (!dialogSignal.aborted) {
+																handoffStatusText = `Ábrák átadása: ${sent} / ${total}...`;
+																renderDialog();
+															}
+														},
+													},
+												);
+												if (!dialogSignal.aborted) {
+													handoffStatusText = out.message;
+													handoffIsWarn = out.status !== "ok";
+												}
+											} finally {
+												handoffBusy = false;
+												if (!dialogSignal.aborted) renderDialog();
+											}
+										},
+									},
+									{ signal: rSignal },
+								);
+								handoffBox.appendChild(handoffSlot);
+								if (handoffStatusText) {
+									handoffBox.appendChild(
+										createEl("div", {
+											className: `ep-small ${handoffIsWarn ? "ep-banner ep-banner-warning" : "ep-muted"}`,
+											text: handoffStatusText,
+										}),
+									);
+								}
+								root.appendChild(handoffBox);
+							}
+
+							const footer = createEl("div", { className: "ep-dialog-footer" });
+							const closeSlot = createEl("span");
+							footer.appendChild(closeSlot);
+							root.appendChild(footer);
+							ctx.ui.mountButton(
+								closeSlot,
+								{ label: "Bezárás", variant: "default", onClick: () => dialogHandle.dispose() },
+								{ signal: rSignal },
+							);
+						}
+
+						dialogContainer.replaceChildren(root);
+					};
+
+					dialogSignal.addEventListener(
+						"abort",
+						() => {
+							activeUploadAbort?.abort();
+							dRenderAbort?.abort();
+							dRenderAbort = null;
+						},
+						{ once: true },
+					);
+					renderDialog();
+				},
+			},
+			{ signal: mountSignal },
+		);
+	}
+
+	function openBundleExportDialog(initialCourseId?: string): void {
+		if (mountSignal.aborted || !snapshot) return;
+		const courses = snapshot.state.courses;
+		if (courses.length === 0) {
+			showInfo("Nincs exportálható tantárgy.");
+			return;
+		}
+		const dialogHandle = ctx.ui.openDialog(
+			{
+				title: "Vizsgacsomag exportálása (.zip)",
+				content: (dialogContainer, dialogSignal) => {
+					let selectedCourseId =
+						initialCourseId && courses.some((c) => c.id === initialCourseId)
+							? initialCourseId
+							: selected?.kind === "course" && courses.some((c) => c.id === selected!.id)
+								? selected.id
+								: courses[0]!.id;
+					let includeSources = true;
+					let includeAssets = true;
+					let exporting = false;
+					let progressText = "";
+					let inlineErrorText: string | null = null;
+					let dRenderAbort: AbortController | null = null;
+
+					const renderDialog = (): void => {
+						if (dialogSignal.aborted) return;
+						dRenderAbort?.abort();
+						dRenderAbort = new AbortController();
+						const rSignal = dRenderAbort.signal;
+
+						const root = createEl("div", { className: "ep-dialog" });
+						root.appendChild(createEl("h2", { className: "ep-dialog-title", text: "Vizsgacsomag exportálása (.zip)" }));
+						root.appendChild(
+							createEl("p", {
+								className: "ep-muted ep-small",
+								text: "Hordozható ExamBundle v1 (.zip) csomag létrehozása tételekkel, kérdésbankkal, kanonikus forrásokkal és ábrákkal (max. 100 MiB).",
+							}),
+						);
+
+						if (inlineErrorText) {
+							root.appendChild(createEl("div", { className: "ep-inline-error", text: inlineErrorText }));
+						}
+
+						const courseSelect = createEl("select", { className: "ep-select" });
+						courseSelect.disabled = exporting;
+						for (const c of courses) {
+							const opt = createEl("option", { text: c.name, attrs: { value: c.id } });
+							if (c.id === selectedCourseId) opt.selected = true;
+							courseSelect.appendChild(opt);
+						}
+						courseSelect.addEventListener(
+							"change",
+							() => {
+								selectedCourseId = courseSelect.value;
+							},
+							{ signal: rSignal },
+						);
+
+						const srcCheck = createEl("input", { attrs: { type: "checkbox" } });
+						srcCheck.checked = includeSources;
+						srcCheck.disabled = exporting;
+						srcCheck.addEventListener("change", () => {
+							includeSources = srcCheck.checked;
+						}, { signal: rSignal });
+
+						const assetCheck = createEl("input", { attrs: { type: "checkbox" } });
+						assetCheck.checked = includeAssets;
+						assetCheck.disabled = exporting;
+						assetCheck.addEventListener("change", () => {
+							includeAssets = assetCheck.checked;
+						}, { signal: rSignal });
+
+						const form = createEl("div", { className: "ep-form" });
+						form.append(
+							createEl("label", { className: "ep-field" }, createEl("span", { text: "Tantárgy" }), courseSelect),
+							createEl("label", { className: "ep-check-row ep-small" }, srcCheck, createEl("span", { text: "Kanonikus források (.md / .pdf + index) belefoglalása" })),
+							createEl("label", { className: "ep-check-row ep-small" }, assetCheck, createEl("span", { text: "Vizsgaábrák (assets/) belefoglalása" })),
+						);
+						root.appendChild(form);
+
+						if (progressText) {
+							root.appendChild(createEl("div", { className: "ep-muted ep-small", text: progressText }));
+						}
+
+						const footer = createEl("div", { className: "ep-dialog-footer" });
+						const cancelSlot = createEl("span");
+						const exportSlot = createEl("span");
+						footer.append(cancelSlot, exportSlot);
+						root.appendChild(footer);
+
+						ctx.ui.mountButton(
+							cancelSlot,
+							{ label: "Mégse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+							{ signal: rSignal },
+						);
+						ctx.ui.mountButton(
+							exportSlot,
+							{
+								label: exporting ? "Exportálás..." : "Letöltés (.zip)",
+								icon: STATIC_EXPORT_SVG,
+								variant: "default",
+								disabled: exporting,
+								onClick: async () => {
+									if (exporting) return;
+									exporting = true;
+									inlineErrorText = null;
+									progressText = "Vizsgacsomag összeállítása...";
+									renderDialog();
+									try {
+										const out = await downloadExamBundleZip(
+											{ call: (op, inp) => ctx.call(op, inp), signal: dialogSignal },
+											{
+												courseId: selectedCourseId,
+												includeSources,
+												includeAssets,
+												onProgress: (p) => {
+													if (!dialogSignal.aborted) {
+														progressText = `Letöltés: ${p.chunkIndex} / ${p.totalChunks} darab...`;
+														renderDialog();
+													}
+												},
+											},
+										);
+										if (dialogSignal.aborted) return;
+										const copy = new Uint8Array(out.bytes.byteLength);
+										copy.set(out.bytes);
+										const blob = new Blob([copy.buffer], { type: "application/zip" });
+										const url = URL.createObjectURL(blob);
+										const link = document.createElement("a");
+										link.href = url;
+										link.download = out.filename;
+										link.click();
+										setTimeout(() => URL.revokeObjectURL(url), 1000);
+										showInfo(`Vizsgacsomag letöltve: ${out.filename}`);
+										dialogHandle.dispose();
+									} catch (error) {
+										if (!dialogSignal.aborted) {
+											inlineErrorText = formatErrorMessage(error);
+											progressText = "";
+										}
+									} finally {
+										exporting = false;
+										if (!dialogSignal.aborted) renderDialog();
+									}
+								},
+							},
+							{ signal: rSignal },
+						);
+
+						dialogContainer.replaceChildren(root);
+					};
+
+					dialogSignal.addEventListener(
+						"abort",
+						() => {
+							dRenderAbort?.abort();
+							dRenderAbort = null;
+						},
+						{ once: true },
+					);
+					renderDialog();
+				},
+			},
+			{ signal: mountSignal },
+		);
+	}
 
 	async function handleGenerateStrategy(): Promise<void> {
 		if (mountSignal.aborted || generatingStrategy) return;
@@ -305,7 +1290,11 @@ export function mountPlannerView(
 						className: "ep-input",
 						attrs: { type: "number", min: "0", max: "365", step: "1" },
 					});
-					bufferInput.value = String(editing?.bufferDays ?? DEFAULT_BUFFER_DAYS);
+					bindAdaptiveBufferDaysInputs(dateInput, bufferInput, {
+						todayIso: localTodayIso(),
+						...(editing ? { editingBufferDays: editing.bufferDays } : {}),
+						signal: dialogSignal,
+					});
 
 					const initialDailyTarget = editing?.dailyTarget ?? DEFAULT_DAILY_TARGET;
 					const autoTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
@@ -370,6 +1359,44 @@ export function mountPlannerView(
 					);
 					paletteRow.appendChild(hexInput);
 
+					// Fázis 4: Opcionális összekapcsolt Learning Path (konténer-egyesítés, 0 dupla vizsga!)
+					const availablePaths = snapshot?.smartDashboard.availableLearningPaths ?? [];
+					const linkedPathSelect = createEl("select", { className: "ep-select" });
+					linkedPathSelect.appendChild(createEl("option", { text: "Nincs összekapcsolva", attrs: { value: "" } }));
+					let foundCurrentPath = !editing?.linkedPathId;
+					for (const lpOpt of availablePaths) {
+						const usedByOther = Boolean(lpOpt.linkedCourseId && lpOpt.linkedCourseId !== editing?.id);
+						const opt = createEl("option", {
+							text: usedByOther ? `${lpOpt.title} (más tárgyhoz kötve)` : lpOpt.title,
+							attrs: { value: lpOpt.id },
+						});
+						if (usedByOther) opt.disabled = true;
+						if (editing?.linkedPathId === lpOpt.id) {
+							opt.selected = true;
+							foundCurrentPath = true;
+						}
+						linkedPathSelect.appendChild(opt);
+					}
+					if (!foundCurrentPath && editing?.linkedPathId) {
+						const missingOpt = createEl("option", {
+							text: `${editing.linkedPathId} (nem található)`,
+							attrs: { value: editing.linkedPathId },
+						});
+						missingOpt.selected = true;
+						linkedPathSelect.appendChild(missingOpt);
+					}
+
+					// Fázis 4 (W4): Opcionális Mistracker tárgynév-aliasok (vesszővel elválasztva)
+					const aliasesInput = createEl("input", {
+						className: "ep-input",
+						attrs: {
+							type: "text",
+							maxlength: "900",
+							placeholder: "pl. Fizika I., Műszaki fizika (vesszővel elválasztva)",
+						},
+					});
+					aliasesInput.value = (editing?.subjectAliases ?? []).join(", ");
+
 					const form = createEl("div", { className: "ep-form" });
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tantárgy neve" }), nameInput));
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga dátuma" }), dateInput));
@@ -394,6 +1421,24 @@ export function mountPlannerView(
 					);
 					form.appendChild(twoCol);
 					form.appendChild(createEl("div", { className: "ep-field" }, createEl("span", { text: "Szín" }), paletteRow));
+					if (availablePaths.length > 0 || editing?.linkedPathId) {
+						form.appendChild(
+							createEl(
+								"label",
+								{ className: "ep-field" },
+								createEl("span", { text: "Összekapcsolt Learning Path (opcionális)" }),
+								linkedPathSelect,
+							),
+						);
+					}
+					form.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Mistracker tárgynév-aliasok (opcionális)" }),
+							aliasesInput,
+						),
+					);
 					root.appendChild(form);
 
 					const footer = createEl("div", { className: "ep-dialog-footer" });
@@ -424,6 +1469,11 @@ export function mountPlannerView(
 								saveBtn.update({ disabled: true });
 								requestSeq += 1;
 								try {
+									const parsedAliases = aliasesInput.value
+										.split(",")
+										.map((s) => s.trim())
+										.filter((s) => s.length > 0);
+									const linkedPathVal = linkedPathSelect.value.trim();
 									const next = await ctx.call<PlannerSnapshot>("save-course", {
 										...(editing ? { id: editing.id } : {}),
 										name: nameInput.value,
@@ -431,6 +1481,8 @@ export function mountPlannerView(
 										examDate: dateInput.value,
 										bufferDays,
 										dailyTarget,
+										linkedPathId: linkedPathVal || null,
+										subjectAliases: parsedAliases,
 										todayIso: localTodayIso(),
 									});
 									if (!mountSignal.aborted) {
@@ -2125,6 +3177,11 @@ export function mountPlannerView(
 										onSelect: () => openSyllabusImportDialog(course, "manual"),
 									},
 									{
+										key: "export-bundle",
+										label: "Vizsgacsomag export (.zip)",
+										onSelect: () => openBundleExportDialog(course.id),
+									},
+									{
 										key: "delete",
 										label: "Tantárgy törlése",
 										onSelect: () =>
@@ -2396,6 +3453,116 @@ export function mountPlannerView(
 			.filter((t) => t.courseId === selectedCourse.id)
 			.sort((a, b) => a.order - b.order);
 		const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
+
+		// Kompakt Kanonikus Források szekció (.md / .pdf csatolás, PDF indexelés, törlés)
+		const courseSources = selectedCourse.sources ?? [];
+		const sourcesBox = createEl("section", { className: "ep-sources-card" });
+		const sourcesHead = createEl("div", { className: "ep-sources-head" });
+		sourcesHead.appendChild(
+			createEl("div", {
+				className: "ep-sources-title",
+				text: `Források (${courseSources.length})`,
+			}),
+		);
+		const isAttachingHere = attachingSourceCourseId === selectedCourse.id;
+		const sourceFileInput = createEl("input", {
+			className: "ep-sr-only",
+			attrs: { type: "file", accept: ".md,.markdown,.pdf,text/markdown,application/pdf" },
+		});
+		sourceFileInput.disabled = isAttachingHere || indexingSourceId !== null;
+		sourceFileInput.addEventListener(
+			"change",
+			() => {
+				const f = sourceFileInput.files?.[0];
+				sourceFileInput.value = "";
+				if (f) void handleAttachSourceFile(selectedCourse, f);
+			},
+			{ signal },
+		);
+		const attachLabel = createEl(
+			"label",
+			{ className: "ep-file-picker-btn" },
+			sourceFileInput,
+			createEl("span", { text: isAttachingHere ? "Feldolgozás..." : "+ Forrás (.md / .pdf)" }),
+		);
+		sourcesHead.appendChild(attachLabel);
+		sourcesBox.appendChild(sourcesHead);
+
+		if (courseSources.length === 0) {
+			sourcesBox.appendChild(
+				createEl("div", {
+					className: "ep-muted ep-small",
+					text: "Csatolj .md vagy .pdf tananyagot, hogy az ágens fejezet vagy oldal alapján tudjon pontosan olvasni belőle.",
+				}),
+			);
+		} else {
+			const srcList = createEl("div", { className: "ep-sources-list" });
+			for (const src of courseSources) {
+				const row = createEl("div", { className: "ep-source-row" });
+				const info = createEl("div", { className: "ep-source-info" });
+				info.appendChild(createEl("span", { className: "ep-source-tag", text: src.kind.toUpperCase() }));
+				info.appendChild(createEl("span", { className: "ep-small ep-source-name", text: src.title }));
+				const metaParts: string[] = [];
+				if (src.indexed) {
+					metaParts.push(
+						src.sectionCount !== undefined ? `${src.sectionCount} szakasz` : "Indexelt",
+					);
+					if (src.totalPages !== undefined) metaParts.push(`${src.totalPages} oldal`);
+				} else {
+					metaParts.push("Nincs indexelve");
+				}
+				info.appendChild(createEl("span", { className: "ep-muted ep-small", text: metaParts.join(" · ") }));
+				row.appendChild(info);
+
+				const rowActions = createEl("div", { className: "ep-action-group" });
+				if (src.kind === "pdf" && !src.indexed) {
+					const idxSlot = createEl("span");
+					const isIdxBusy = indexingSourceId === src.id;
+					ctx.ui.mountButton(
+						idxSlot,
+						{
+							label: isIdxBusy ? "Indexelés..." : "Indexelés",
+							variant: "secondary",
+							size: "xs",
+							disabled: isIdxBusy || indexingSourceId !== null,
+							onClick: () => {
+								void handleIndexUnindexedPdf(selectedCourse.id, src);
+							},
+						},
+						{ signal },
+					);
+					rowActions.appendChild(idxSlot);
+				}
+				const delSlot = createEl("span");
+				ctx.ui.mountButton(
+					delSlot,
+					{
+						label: "Törlés",
+						variant: "ghost",
+						size: "xs",
+						onClick: () =>
+							openConfirmDeleteDialog(
+								"Forrás törlése",
+								`Biztosan törlöd ezt a forrást: „${src.title}”?`,
+								async () => {
+									await runMutation("delete-course-source", {
+										courseId: selectedCourse.id,
+										sourceId: src.id,
+									});
+									showInfo(`Forrás törölve: ${src.title}`);
+								},
+							),
+					},
+					{ signal },
+				);
+				rowActions.appendChild(delSlot);
+				row.appendChild(rowActions);
+				srcList.appendChild(row);
+			}
+			sourcesBox.appendChild(srcList);
+		}
+		detail.appendChild(sourcesBox);
+
 		detail.appendChild(renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal));
 
 		if (courseSubTab === "questions") {
@@ -2551,6 +3718,16 @@ export function mountPlannerView(
 									label: "Import (.json)",
 									onSelect: () => openImportDialog(),
 								},
+								{
+									key: "export-bundle",
+									label: "Vizsgacsomag export (.zip)",
+									onSelect: () => openBundleExportDialog(),
+								},
+								{
+									key: "import-bundle",
+									label: "Vizsgacsomag import (.zip)",
+									onSelect: () => openBundleImportDialog(),
+								},
 							],
 						},
 						{ signal },
@@ -2587,13 +3764,18 @@ export function mountPlannerView(
 			const warn = snapshot.recoveryWarning;
 			const banner = createEl("div", { className: "ep-banner ep-banner-warning" });
 			const textBox = createEl("div");
+			const hasCorruptFile = Boolean(warn.corruptBackupFile);
 			textBox.appendChild(
-				createEl("strong", { text: "Sérült adatfájl helyreállítva" }),
+				createEl("strong", {
+					text: hasCorruptFile ? "Sérült adatfájl helyreállítva" : "Adatformátum-figyelmeztetés",
+				}),
 			);
 			textBox.appendChild(
 				createEl("div", {
 					className: "ep-small",
-					text: `Az előző adatfájl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss üres állapot indult.`,
+					text: hasCorruptFile
+						? `Az előző adatfájl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss üres állapot indult.`
+						: warn.reason,
 				}),
 			);
 			const dismissSlot = createEl("span");

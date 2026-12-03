@@ -570,7 +570,7 @@ export function classifyErrorNeed(cause: string): "discrimination" | "structural
 	return null;
 }
 
-function normalizeMatchText(value: string): string {
+export function normalizeMatchText(value: string): string {
 	return value
 		.toLowerCase()
 		.normalize("NFD")
@@ -584,7 +584,7 @@ function tokenize(norm: string): Set<string> {
 	return new Set(norm.split(" ").filter((tok) => tok.length >= 2));
 }
 
-function textMatchesNormalized(aNorm: string, bNorm: string): boolean {
+export function textMatchesNormalized(aNorm: string, bNorm: string): boolean {
 	if (!aNorm || !bNorm) return false;
 	if (aNorm === bNorm) return true;
 	if (aNorm.length >= 3 && bNorm.length >= 3 && (aNorm.includes(bNorm) || bNorm.includes(aNorm))) {
@@ -604,11 +604,12 @@ function textMatchesNormalized(aNorm: string, bNorm: string): boolean {
 export interface MatchableTarget {
 	targetKey: string;
 	containerName: string;
+	containerAliases?: readonly string[];
 	title: string;
 	sessionIds: readonly string[];
 }
 
-/** 3-szintű Mistracker kötés: (1) exact chatId -> (2) subject + concept -> (3) párosítatlan. */
+/** 3-szintű Mistracker kötés: (1) exact chatId -> (2) subject/alias + concept -> (3) párosítatlan. */
 export function matchMistrackerEntries(
 	entries: readonly ParsedMistrackerEntry[],
 	targets: readonly MatchableTarget[],
@@ -629,9 +630,18 @@ export function matchMistrackerEntries(
 			}
 			if (!list.includes(t.targetKey)) list.push(t.targetKey);
 		}
+		const containerNorms: string[] = [];
+		const primaryNorm = normalizeMatchText(t.containerName);
+		if (primaryNorm) containerNorms.push(primaryNorm);
+		for (const alias of t.containerAliases ?? []) {
+			const aliasNorm = normalizeMatchText(alias);
+			if (aliasNorm && !containerNorms.includes(aliasNorm)) {
+				containerNorms.push(aliasNorm);
+			}
+		}
 		return {
 			targetKey: t.targetKey,
-			containerNorm: normalizeMatchText(t.containerName),
+			containerNorms,
 			titleNorm: normalizeMatchText(t.title),
 		};
 	});
@@ -655,13 +665,14 @@ export function matchMistrackerEntries(
 			}
 		}
 
-		// 2. szint: normalizált subject + concept egyezés
+		// 2. szint: normalizált subject (vagy subjectAliases) + concept egyezés
 		const subjNorm = normalizeMatchText(entry.subject);
 		const conceptNorm = normalizeMatchText(entry.concept);
 		let matchedAny = false;
 		if (subjNorm && conceptNorm) {
 			for (const nt of normalizedTargets) {
-				if (textMatchesNormalized(subjNorm, nt.containerNorm) && textMatchesNormalized(conceptNorm, nt.titleNorm)) {
+				const subjectMatches = nt.containerNorms.some((cNorm) => textMatchesNormalized(subjNorm, cNorm));
+				if (subjectMatches && textMatchesNormalized(conceptNorm, nt.titleNorm)) {
 					addMatch(nt.targetKey, entry);
 					matchedAny = true;
 				}

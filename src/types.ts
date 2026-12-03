@@ -29,7 +29,24 @@ export const MAX_ROADMAP_OVERLAY_TEXT_LEN = 2000;
 export const MAX_TRIGGER_KEY_LEN = 256;
 export const MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
 export const MAX_QUESTIONS_PER_CONTAINER = 1000;
+export const MAX_STYLE_PROFILE_LEN = 800;
+export const LEGACY_MAX_STYLE_PROFILE_LEN = 1000;
+export const MAX_QUESTION_IMAGE_REF_LEN = 256;
+export const MAX_QUESTION_USAGE_BYTES = 2 * 1024 * 1024;
 export const QUESTION_BANK_BACKUP_FORMAT = "learnharness-exam-planner-question-bank" as const;
+
+export const MAX_SOURCES_PER_COURSE = 50;
+export const MAX_SOURCE_ANCHORS_PER_TOPIC = 20;
+export const MAX_SOURCE_TITLE_LEN = 200;
+export const MAX_SOURCE_REL_PATH_LEN = 256;
+export const MAX_SOURCE_ANCHOR_HEADING_LEN = 300;
+export const MAX_SOURCE_ANCHOR_NOTE_LEN = 500;
+export const MAX_SOURCE_RAW_BYTES = 25 * 1024 * 1024;
+export const MAX_RAW_SOURCE_READ_BYTES = 16 * 1024 * 1024;
+export const MAX_ASSET_BATCH_ITEMS = 10;
+export const MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
+export const MAX_SUBJECT_ALIASES = 10;
+export const MAX_SUBJECT_ALIAS_LEN = 80;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
 export const MAX_PROPOSAL_NOTE_APPEND_LEN = 2000;
@@ -144,6 +161,29 @@ export const COURSE_COLOR_PALETTE: readonly string[] = [
 	"#14b8a6",
 ] as const;
 
+export type CourseSourceKind = "md" | "pdf";
+
+export interface CourseSourceRef {
+	id: string;
+	title: string;
+	relPath: string;
+	indexRelPath: string;
+	kind: CourseSourceKind;
+	sha256: string;
+	indexed: boolean;
+	totalPages?: number;
+	sectionCount?: number;
+	addedAt: string;
+}
+
+export interface SourceAnchor {
+	sourceId: string;
+	heading?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	note?: string;
+}
+
 export interface Course {
 	id: string;
 	name: string;
@@ -151,6 +191,9 @@ export interface Course {
 	examDate: string;
 	bufferDays: number;
 	dailyTarget: number;
+	sources?: CourseSourceRef[];
+	linkedPathId?: string;
+	subjectAliases?: string[];
 	createdAt: string;
 	updatedAt: string;
 }
@@ -166,6 +209,7 @@ export interface Topic {
 	lastReviewedAt: string | null;
 	linkedSessionIds: string[];
 	linkedNodeIds: string[];
+	sourceAnchors?: SourceAnchor[];
 	createdAt: string;
 	updatedAt: string;
 }
@@ -332,6 +376,8 @@ export interface SaveCourseInput {
 	examDate: string;
 	bufferDays?: number;
 	dailyTarget?: number;
+	linkedPathId?: string | null;
+	subjectAliases?: string[];
 	todayIso?: string;
 }
 
@@ -351,6 +397,7 @@ export interface SaveTopicInput {
 	lastReviewedAt?: string | null;
 	linkedSessionIds?: string[];
 	linkedNodeIds?: string[];
+	sourceAnchors?: SourceAnchor[];
 	todayIso?: string;
 }
 
@@ -627,6 +674,27 @@ export interface ExternalSyncStatus {
 	warnings: string[];
 }
 
+export interface PluginCardLoadCount {
+	status: "ok" | "unavailable" | "error";
+	dueReviewCount: number;
+	dueNewCount: number;
+	totalDueToday: number;
+	totalCards: number;
+	warnings: string[];
+}
+
+export interface ExternalCardLoadSummary {
+	imageOcclusion: PluginCardLoadCount;
+	flashcards: PluginCardLoadCount;
+	totalDueToday: number;
+}
+
+export interface AvailableLearningPathOption {
+	id: string;
+	title: string;
+	linkedCourseId?: string;
+}
+
 export interface SmartDashboardSnapshot {
 	summary: TodaySummaryLine;
 	practiceSettings: PracticeFsrsSettings;
@@ -639,6 +707,8 @@ export interface SmartDashboardSnapshot {
 	unboundMistakeTotal: number;
 	projectionsByKey: Record<string, PracticeTopicProjection>;
 	syncedPaths: SyncedLearningPath[];
+	availableLearningPaths?: AvailableLearningPathOption[];
+	externalCardLoad?: ExternalCardLoadSummary;
 	syncStatus: ExternalSyncStatus;
 }
 
@@ -802,7 +872,18 @@ export interface ExamQuestionItem {
 	questionType: string;
 	difficulty: QuestionDifficulty;
 	sourceName: string | null;
+	imageRef?: string;
 	createdAt: string;
+}
+
+export interface QuestionUsageEntry {
+	servedCount: number;
+	lastServedAt: string;
+}
+
+export interface QuestionUsageState {
+	version: 1;
+	entries: Record<string, QuestionUsageEntry>;
 }
 
 export interface QuestionBankState {
@@ -823,6 +904,7 @@ export interface ExtractedQuestionCandidate {
 	targetKey: string | null;
 	questionType: string;
 	difficulty: QuestionDifficulty;
+	imageRef?: string;
 }
 
 export interface ExtractExamQuestionsResult {
@@ -843,4 +925,98 @@ export interface GetQuestionBankResult {
 export interface ExportQuestionBankResult {
 	json: string;
 	count: number;
+}
+
+export interface SaveCourseSourceInput {
+	courseId: string;
+	sourceId?: string;
+	title: string;
+	kind: CourseSourceKind;
+	text?: string;
+	dataBase64?: string;
+	markdown?: string;
+	todayIso?: string;
+}
+
+export interface DeleteCourseSourceInput {
+	courseId: string;
+	sourceId: string;
+	todayIso?: string;
+}
+
+export interface SaveCourseSourceIndexInput {
+	courseId: string;
+	sourceId: string;
+	markdown: string;
+	todayIso?: string;
+}
+
+export interface ReadCourseSourceRawInput {
+	courseId: string;
+	sourceId: string;
+}
+
+export interface ReadCourseSourceRawResult {
+	sourceId: string;
+	filename: string;
+	mimeType: string;
+	dataBase64: string;
+	byteLength: number;
+}
+
+export interface BundleImportCommitResult {
+	courseId: string;
+	bundleId: string;
+	topicsUpserted: number;
+	questionsUpserted: number;
+	sourcesImported: number;
+	assetsImported: number;
+	assetRefs: string[];
+	unindexedPdfSourceIds: string[];
+}
+
+export interface BundleExportBeginInput {
+	courseId: string;
+	includeSources?: boolean;
+	includeAssets?: boolean;
+}
+
+export interface BundleExportBeginResult {
+	exportId: string;
+	totalBytes: number;
+	sha256: string;
+	chunkCount: number;
+	maxChunkBytes: number;
+	filename: string;
+}
+
+export interface BundleExportChunkInput {
+	exportId: string;
+	seq: number;
+}
+
+export interface BundleExportChunkResult {
+	exportId: string;
+	seq: number;
+	base64: string;
+	byteLength: number;
+	done: boolean;
+}
+
+export type CourseAssetMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface ReadCourseAssetsBatchInput {
+	courseId: string;
+	assetRefs: string[];
+}
+
+export interface CourseAssetBatchItem {
+	externalKey: string;
+	title: string;
+	mimeType: CourseAssetMime;
+	dataBase64: string;
+}
+
+export interface ReadCourseAssetsBatchResult {
+	items: CourseAssetBatchItem[];
 }

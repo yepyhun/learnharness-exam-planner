@@ -1,4 +1,5 @@
 import {
+	DEFAULT_BUFFER_DAYS,
 	MAX_SESSION_TITLE_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	type Course,
@@ -71,6 +72,69 @@ export function resolveTodayIso(clientTodayIso: unknown, now: Date = new Date())
 		throw new Error("Érvénytelen todayIso dátumformátum (valós YYYY-MM-DD szükséges).");
 	}
 	return clientTodayIso;
+}
+
+/** Adaptív alapértelmezett puffernapok a vizsgáig hátralévő napokból: <=0 -> 0, különben min(3, floor(daysLeft / 4)). */
+export function computeDefaultBufferDays(daysLeft: number): number {
+	if (!Number.isFinite(daysLeft) || daysLeft <= 0) return 0;
+	return Math.min(DEFAULT_BUFFER_DAYS, Math.floor(daysLeft / 4));
+}
+
+/** Vizsgadátumból számított adaptív alapértelmezett puffernap; hiányzó/érvénytelen dátumnál DEFAULT_BUFFER_DAYS (3). */
+export function resolveDefaultBufferDaysForExamDate(
+	examDate: string | null | undefined,
+	todayIso: string,
+): number {
+	if (!examDate || !isValidCalendarDate(examDate)) {
+		return DEFAULT_BUFFER_DAYS;
+	}
+	return computeDefaultBufferDays(diffCalendarDays(todayIso, examDate));
+}
+
+export interface AdaptiveBufferInputLike {
+	value: string;
+	addEventListener(
+		type: string,
+		listener: () => void,
+		options?: { signal?: AbortSignal },
+	): void;
+}
+
+export interface BindAdaptiveBufferOptions {
+	todayIso: string;
+	editingBufferDays?: number;
+	signal?: AbortSignal;
+}
+
+/**
+ * Kurzus-űrlap adaptív bufferDays UI-állapotgép:
+ * - Meglévő kurzus szerkesztésekor (`editingBufferDays !== undefined`): megőrzi a mentett értéket és kézinek tekinti.
+ * - Új kurzusnál: követi a `dateInput` változásait, amíg a felhasználó kézzel bele nem ír a `bufferInput`-ba.
+ */
+export function bindAdaptiveBufferDaysInputs(
+	dateInput: AdaptiveBufferInputLike,
+	bufferInput: AdaptiveBufferInputLike,
+	options: BindAdaptiveBufferOptions,
+): void {
+	let bufferManuallyEdited = options.editingBufferDays !== undefined;
+	if (options.editingBufferDays !== undefined) {
+		bufferInput.value = String(options.editingBufferDays);
+	} else {
+		bufferInput.value = String(resolveDefaultBufferDaysForExamDate(dateInput.value, options.todayIso));
+	}
+
+	const listenerOpts = options.signal ? { signal: options.signal } : undefined;
+	const markManual = () => {
+		bufferManuallyEdited = true;
+	};
+	bufferInput.addEventListener("input", markManual, listenerOpts);
+	bufferInput.addEventListener("change", markManual, listenerOpts);
+	const syncFromDate = () => {
+		if (bufferManuallyEdited) return;
+		bufferInput.value = String(resolveDefaultBufferDaysForExamDate(dateInput.value, options.todayIso));
+	};
+	dateInput.addEventListener("input", syncFromDate, listenerOpts);
+	dateInput.addEventListener("change", syncFromDate, listenerOpts);
 }
 
 export function calculateCourseMetrics(

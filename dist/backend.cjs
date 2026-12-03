@@ -33,7 +33,7 @@ __export(backend_exports, {
   activate: () => activate
 });
 module.exports = __toCommonJS(backend_exports);
-var import_node_crypto4 = require("node:crypto");
+var import_node_crypto8 = require("node:crypto");
 
 // src/types.ts
 var TOPIC_STATUSES = [
@@ -61,7 +61,23 @@ var MAX_ROADMAP_OVERLAY_TEXT_LEN = 2e3;
 var MAX_TRIGGER_KEY_LEN = 256;
 var MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
 var MAX_QUESTIONS_PER_CONTAINER = 1e3;
+var MAX_STYLE_PROFILE_LEN = 800;
+var LEGACY_MAX_STYLE_PROFILE_LEN = 1e3;
+var MAX_QUESTION_IMAGE_REF_LEN = 256;
+var MAX_QUESTION_USAGE_BYTES = 2 * 1024 * 1024;
 var QUESTION_BANK_BACKUP_FORMAT = "learnharness-exam-planner-question-bank";
+var MAX_SOURCES_PER_COURSE = 50;
+var MAX_SOURCE_ANCHORS_PER_TOPIC = 20;
+var MAX_SOURCE_TITLE_LEN = 200;
+var MAX_SOURCE_REL_PATH_LEN = 256;
+var MAX_SOURCE_ANCHOR_HEADING_LEN = 300;
+var MAX_SOURCE_ANCHOR_NOTE_LEN = 500;
+var MAX_SOURCE_RAW_BYTES = 25 * 1024 * 1024;
+var MAX_RAW_SOURCE_READ_BYTES = 16 * 1024 * 1024;
+var MAX_ASSET_BATCH_ITEMS = 10;
+var MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
+var MAX_SUBJECT_ALIASES = 10;
+var MAX_SUBJECT_ALIAS_LEN = 80;
 var MAX_PROPOSAL_REASON_LEN = 500;
 var MAX_PROPOSAL_NOTE_APPEND_LEN = 2e3;
 var MAX_PENDING_PROPOSALS = 50;
@@ -145,6 +161,16 @@ function resolveTodayIso(clientTodayIso, now = /* @__PURE__ */ new Date()) {
     throw new Error("\xC9rv\xE9nytelen todayIso d\xE1tumform\xE1tum (val\xF3s YYYY-MM-DD sz\xFCks\xE9ges).");
   }
   return clientTodayIso;
+}
+function computeDefaultBufferDays(daysLeft) {
+  if (!Number.isFinite(daysLeft) || daysLeft <= 0) return 0;
+  return Math.min(DEFAULT_BUFFER_DAYS, Math.floor(daysLeft / 4));
+}
+function resolveDefaultBufferDaysForExamDate(examDate, todayIso) {
+  if (!examDate || !isValidCalendarDate(examDate)) {
+    return DEFAULT_BUFFER_DAYS;
+  }
+  return computeDefaultBufferDays(diffCalendarDays(todayIso, examDate));
 }
 function calculateCourseMetrics(course, courseTopics, todayIso, gpsHint) {
   const daysUntilExam = diffCalendarDays(todayIso, course.examDate);
@@ -1230,6 +1256,588 @@ function selectAntiStarvationNewMaterialRows(candidates, slotAllocation, maxRows
   return picked.map(({ containerId: _c, orderIdx: _o, ...row }) => row);
 }
 
+// src/source-index.ts
+var import_node_crypto = require("node:crypto");
+var DEFAULT_SEARCH_LIMIT = 5;
+var MAX_SEARCH_LIMIT = 10;
+var MAX_SNIPPET_CHARS = 300;
+var DEFAULT_SECTION_MAX_CHARS = 8e3;
+var HARD_SECTION_MAX_CHARS = 12e3;
+var FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+var FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
+var ATX_HEADING_RE = /^[ \t]{0,3}(#{1,4})[ \t]+(.+)$/;
+var HTML_PAGE_MARKER_RE = /<!--\s*page\s*:?\s*(\d+)\s*-->/i;
+var BRACKET_PAGE_MARKER_RE = /^[ \t]*\[page\s*:?\s*(\d+)\][ \t]*$/i;
+var DASH_PAGE_MARKER_RE = /^[ \t]*---[ \t]*page[ \t]*:?[ \t]*(\d+)[ \t]*---[ \t]*$/i;
+var HEADING_PAGE_MARKER_RE = /^[ \t]{0,3}#{1,4}[ \t]+page[ \t]+(\d+)\b/i;
+function foldText(input) {
+  return input.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function tokenizeQuery(query) {
+  const folded = foldText(query);
+  const raw = folded.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 0);
+  const seen = /* @__PURE__ */ new Set();
+  const unique = [];
+  for (const token of raw) {
+    if (!seen.has(token)) {
+      seen.add(token);
+      unique.push(token);
+    }
+  }
+  return unique;
+}
+function scanLines(text) {
+  const lines = [];
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) {
+      const content = text.endsWith("\r") ? text.slice(pos, len - 1) : text.slice(pos, len);
+      lines.push({ start: pos, end: len, content });
+      break;
+    }
+    const contentEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    lines.push({ start: pos, end: nl + 1, content: text.slice(pos, contentEnd) });
+    pos = nl + 1;
+  }
+  return lines;
+}
+function extractPageNumber(lineContent) {
+  const mHtml = HTML_PAGE_MARKER_RE.exec(lineContent);
+  if (mHtml?.[1]) {
+    const n = Number.parseInt(mHtml[1], 10);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  const mBracket = BRACKET_PAGE_MARKER_RE.exec(lineContent);
+  if (mBracket?.[1]) {
+    const n = Number.parseInt(mBracket[1], 10);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  const mDash = DASH_PAGE_MARKER_RE.exec(lineContent);
+  if (mDash?.[1]) {
+    const n = Number.parseInt(mDash[1], 10);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  const mHeading = HEADING_PAGE_MARKER_RE.exec(lineContent);
+  if (mHeading?.[1]) {
+    const n = Number.parseInt(mHeading[1], 10);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  return void 0;
+}
+function isPurePageMarkerLine(lineContent) {
+  const trimmed = lineContent.trim();
+  if (trimmed.length === 0) return true;
+  if (BRACKET_PAGE_MARKER_RE.test(trimmed)) return true;
+  if (DASH_PAGE_MARKER_RE.test(trimmed)) return true;
+  const strippedHtml = trimmed.replace(/<!--\s*page\s*:?\s*\d+\s*-->/gi, "").trim();
+  return strippedHtml.length === 0;
+}
+function scanStructure(text) {
+  const lines = scanLines(text);
+  const headings = [];
+  const pageMarkers = [];
+  let maxPage;
+  let fence = null;
+  for (const line of lines) {
+    if (fence !== null) {
+      const closeMatch = FENCE_CLOSE_RE.exec(line.content);
+      if (closeMatch?.[1] && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) {
+        fence = null;
+      }
+      continue;
+    }
+    const openMatch = FENCE_OPEN_RE.exec(line.content);
+    if (openMatch?.[1]) {
+      const marker = openMatch[1];
+      const info = openMatch[2] ?? "";
+      const ch = marker[0];
+      if (!(ch === "`" && info.includes("`"))) {
+        fence = { char: ch, len: marker.length };
+        continue;
+      }
+    }
+    const pageNum = extractPageNumber(line.content);
+    if (pageNum !== void 0) {
+      pageMarkers.push({ page: pageNum, startOffset: line.start, endOffset: line.end });
+      if (maxPage === void 0 || pageNum > maxPage) {
+        maxPage = pageNum;
+      }
+    }
+    const headingMatch = ATX_HEADING_RE.exec(line.content);
+    if (headingMatch?.[1] && headingMatch[2]) {
+      const level = headingMatch[1].length;
+      const cleaned = headingMatch[2].replace(/[ \t]+#+[ \t]*$/, "").trim();
+      if (cleaned.length > 0) {
+        headings.push({
+          level,
+          heading: cleaned,
+          startOffset: line.start
+        });
+      }
+    }
+  }
+  return { headings, pageMarkers, maxPage };
+}
+function computeSectionPages(startOffset, endOffset, pageMarkers, text) {
+  if (pageMarkers.length === 0) return {};
+  let activeAtStart;
+  let minInside;
+  let maxInside;
+  for (const marker of pageMarkers) {
+    if (marker.startOffset <= startOffset) {
+      activeAtStart = marker.page;
+    } else if (marker.startOffset < endOffset) {
+      if (!hasSubstantiveContent(text.slice(marker.endOffset, endOffset))) {
+        continue;
+      }
+      if (minInside === void 0 || marker.page < minInside) minInside = marker.page;
+      if (maxInside === void 0 || marker.page > maxInside) maxInside = marker.page;
+    } else {
+      break;
+    }
+  }
+  const pageStart = activeAtStart ?? minInside;
+  if (pageStart === void 0) return {};
+  let pageEnd = pageStart;
+  if (maxInside !== void 0 && maxInside > pageEnd) {
+    pageEnd = maxInside;
+  }
+  return { pageStart, pageEnd };
+}
+function hasSubstantiveContent(slice) {
+  for (const line of scanLines(slice)) {
+    if (!isPurePageMarkerLine(line.content)) {
+      return true;
+    }
+  }
+  return false;
+}
+function buildMarkdownSourceIndex(sourceId, kind, text) {
+  const sha256 = (0, import_node_crypto.createHash)("sha256").update(text, "utf8").digest("hex");
+  const totalChars = text.length;
+  if (totalChars === 0) {
+    return {
+      version: 1,
+      sourceId,
+      kind,
+      sha256,
+      totalChars: 0,
+      sections: []
+    };
+  }
+  const { headings, pageMarkers, maxPage } = scanStructure(text);
+  const rawSections = [];
+  if (headings.length > 0) {
+    const firstStart = headings[0].startOffset;
+    if (firstStart > 0 && hasSubstantiveContent(text.slice(0, firstStart))) {
+      rawSections.push({
+        heading: "Document",
+        level: 1,
+        startOffset: 0,
+        endOffset: firstStart
+      });
+    }
+    for (let i = 0; i < headings.length; i += 1) {
+      const curr = headings[i];
+      const nextStart = i + 1 < headings.length ? headings[i + 1].startOffset : totalChars;
+      rawSections.push({
+        heading: curr.heading,
+        level: curr.level,
+        startOffset: curr.startOffset,
+        endOffset: nextStart
+      });
+    }
+  } else if (pageMarkers.length > 0) {
+    const firstStart = pageMarkers[0].startOffset;
+    if (firstStart > 0 && hasSubstantiveContent(text.slice(0, firstStart))) {
+      rawSections.push({
+        heading: "Document",
+        level: 1,
+        startOffset: 0,
+        endOffset: firstStart
+      });
+    }
+    for (let i = 0; i < pageMarkers.length; i += 1) {
+      const curr = pageMarkers[i];
+      const nextStart = i + 1 < pageMarkers.length ? pageMarkers[i + 1].startOffset : totalChars;
+      rawSections.push({
+        heading: `Page ${curr.page}`,
+        level: 1,
+        startOffset: curr.startOffset,
+        endOffset: nextStart
+      });
+    }
+  } else {
+    rawSections.push({
+      heading: "Document",
+      level: 1,
+      startOffset: 0,
+      endOffset: totalChars
+    });
+  }
+  const sections = rawSections.map((sec, idx) => {
+    const pages = computeSectionPages(sec.startOffset, sec.endOffset, pageMarkers, text);
+    const item = {
+      id: `sec_${idx + 1}`,
+      heading: sec.heading,
+      level: sec.level,
+      startOffset: sec.startOffset,
+      endOffset: sec.endOffset,
+      charLength: sec.endOffset - sec.startOffset
+    };
+    if (pages.pageStart !== void 0) item.pageStart = pages.pageStart;
+    if (pages.pageEnd !== void 0) item.pageEnd = pages.pageEnd;
+    return item;
+  });
+  const index = {
+    version: 1,
+    sourceId,
+    kind,
+    sha256,
+    totalChars,
+    sections
+  };
+  if (maxPage !== void 0) {
+    index.totalPages = maxPage;
+  }
+  return index;
+}
+function buildFoldMap(text) {
+  let folded = "";
+  const origIndex = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const f = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    for (let j = 0; j < f.length; j += 1) {
+      folded += f[j];
+      origIndex.push(i);
+    }
+  }
+  return { folded, origIndex };
+}
+function countOccurrences(haystack, needle, maxCount) {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let pos = 0;
+  while (count < maxCount) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+function isWordBoundaryChar(ch) {
+  if (!ch) return true;
+  return !/[\p{L}\p{N}]/u.test(ch);
+}
+function hasWholeWord(haystack, needle) {
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) return false;
+    const before = idx > 0 ? haystack[idx - 1] : void 0;
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : void 0;
+    if (isWordBoundaryChar(before) && isWordBoundaryChar(after)) {
+      return true;
+    }
+    pos = idx + 1;
+  }
+  return false;
+}
+function buildSnippet(sectionText, tokens, phrase) {
+  const cleaned = sectionText.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= MAX_SNIPPET_CHARS) {
+    return cleaned;
+  }
+  const { folded, origIndex } = buildFoldMap(cleaned);
+  let matchFoldPos = -1;
+  if (tokens.length > 1) {
+    matchFoldPos = folded.indexOf(phrase);
+  }
+  if (matchFoldPos === -1) {
+    for (const token of tokens) {
+      const idx = folded.indexOf(token);
+      if (idx !== -1 && (matchFoldPos === -1 || idx < matchFoldPos)) {
+        matchFoldPos = idx;
+      }
+    }
+  }
+  const origPos = matchFoldPos >= 0 ? origIndex[matchFoldPos] ?? 0 : 0;
+  const leadContext = 80;
+  const rawStart = Math.max(0, origPos - leadContext);
+  const needPrefix = rawStart > 0;
+  const prefix = needPrefix ? "..." : "";
+  const maxBodyWithSuffix = MAX_SNIPPET_CHARS - prefix.length - 3;
+  let start = rawStart;
+  if (needPrefix) {
+    const spaceAfter = cleaned.indexOf(" ", start);
+    if (spaceAfter !== -1 && spaceAfter - start < 20 && spaceAfter < origPos) {
+      start = spaceAfter + 1;
+    }
+  }
+  if (cleaned.length - start <= MAX_SNIPPET_CHARS - prefix.length) {
+    return `${prefix}${cleaned.slice(start)}`.slice(0, MAX_SNIPPET_CHARS);
+  }
+  let end = Math.min(cleaned.length, start + maxBodyWithSuffix);
+  const lastSpace = cleaned.lastIndexOf(" ", end);
+  if (lastSpace > start + Math.floor(maxBodyWithSuffix * 0.6)) {
+    end = lastSpace;
+  }
+  const snippet = `${prefix}${cleaned.slice(start, end).trimEnd()}...`;
+  return snippet.length <= MAX_SNIPPET_CHARS ? snippet : snippet.slice(0, MAX_SNIPPET_CHARS);
+}
+function searchSourceIndex(index, rawText, query, limit = DEFAULT_SEARCH_LIMIT) {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.floor(limit))) : DEFAULT_SEARCH_LIMIT;
+  const tokens = tokenizeQuery(query);
+  if (tokens.length === 0 || index.sections.length === 0) {
+    return [];
+  }
+  const phrase = tokens.join(" ");
+  const scored = [];
+  for (const sec of index.sections) {
+    const sectionText = rawText.slice(sec.startOffset, sec.endOffset);
+    const foldedHeading = foldText(sec.heading);
+    const foldedBody = foldText(sectionText);
+    let score = 0;
+    let matchedTokens = 0;
+    if (tokens.length > 1) {
+      if (foldedHeading.includes(phrase)) score += 16;
+      if (foldedBody.includes(phrase)) score += 5;
+    }
+    for (const token of tokens) {
+      let tokenHit = false;
+      if (foldedHeading.includes(token)) {
+        score += 10;
+        if (hasWholeWord(foldedHeading, token)) {
+          score += 4;
+        }
+        tokenHit = true;
+      }
+      const bodyCount = countOccurrences(foldedBody, token, 5);
+      if (bodyCount > 0) {
+        score += 3 + (bodyCount - 1);
+        tokenHit = true;
+      }
+      if (tokenHit) {
+        matchedTokens += 1;
+      }
+    }
+    if (score <= 0) continue;
+    if (matchedTokens > 1) {
+      score += matchedTokens * 3;
+    }
+    if (matchedTokens === tokens.length && tokens.length > 1) {
+      score += 6;
+    }
+    const hit = {
+      sourceId: index.sourceId,
+      sectionId: sec.id,
+      heading: sec.heading,
+      score,
+      snippet: buildSnippet(sectionText, tokens, phrase)
+    };
+    if (sec.pageStart !== void 0) hit.pageStart = sec.pageStart;
+    if (sec.pageEnd !== void 0) hit.pageEnd = sec.pageEnd;
+    scored.push({ hit, startOffset: sec.startOffset });
+  }
+  scored.sort((a, b) => {
+    if (b.hit.score !== a.hit.score) return b.hit.score - a.hit.score;
+    return a.startOffset - b.startOffset;
+  });
+  return scored.slice(0, safeLimit).map((item) => item.hit);
+}
+function truncateCleanly(text, maxChars) {
+  const totalMatchedChars = text.length;
+  if (totalMatchedChars <= maxChars) {
+    return { content: text, truncated: false, totalMatchedChars };
+  }
+  const candidate = text.slice(0, maxChars);
+  const minCut = Math.floor(maxChars * 0.5);
+  const paraBreak = candidate.lastIndexOf("\n\n");
+  if (paraBreak >= minCut) {
+    return {
+      content: candidate.slice(0, paraBreak).trimEnd(),
+      truncated: true,
+      totalMatchedChars
+    };
+  }
+  const lineBreak = candidate.lastIndexOf("\n");
+  if (lineBreak >= minCut) {
+    return {
+      content: candidate.slice(0, lineBreak).trimEnd(),
+      truncated: true,
+      totalMatchedChars
+    };
+  }
+  const wordBreak = candidate.lastIndexOf(" ");
+  if (wordBreak >= Math.floor(maxChars * 0.7)) {
+    return {
+      content: candidate.slice(0, wordBreak).trimEnd(),
+      truncated: true,
+      totalMatchedChars
+    };
+  }
+  return {
+    content: candidate,
+    truncated: true,
+    totalMatchedChars
+  };
+}
+function findHeadingSectionIndex(sections, queryHeading) {
+  const target = queryHeading.trim();
+  if (target.length === 0) return -1;
+  for (let i = 0; i < sections.length; i += 1) {
+    if (sections[i].heading.trim() === target) return i;
+  }
+  const targetLower = target.toLowerCase();
+  for (let i = 0; i < sections.length; i += 1) {
+    if (sections[i].heading.trim().toLowerCase() === targetLower) return i;
+  }
+  const targetFolded = foldText(target);
+  for (let i = 0; i < sections.length; i += 1) {
+    if (foldText(sections[i].heading.trim()) === targetFolded) return i;
+  }
+  for (let i = 0; i < sections.length; i += 1) {
+    if (foldText(sections[i].heading).includes(targetFolded)) return i;
+  }
+  return -1;
+}
+function readIndexedSection(index, rawText, opts) {
+  const maxChars = opts.maxChars !== void 0 && Number.isFinite(opts.maxChars) ? Math.max(1, Math.min(HARD_SECTION_MAX_CHARS, Math.floor(opts.maxChars))) : DEFAULT_SECTION_MAX_CHARS;
+  const headingQuery = opts.heading?.trim();
+  if (headingQuery) {
+    const matchIdx = findHeadingSectionIndex(index.sections, headingQuery);
+    if (matchIdx === -1) {
+      return {
+        sourceId: index.sourceId,
+        content: "",
+        truncated: false,
+        totalMatchedChars: 0
+      };
+    }
+    const rootSec = index.sections[matchIdx];
+    let endOffset = rootSec.endOffset;
+    let pageStart = rootSec.pageStart;
+    let pageEnd = rootSec.pageEnd;
+    for (let i = matchIdx + 1; i < index.sections.length; i += 1) {
+      const nextSec = index.sections[i];
+      if (nextSec.level <= rootSec.level) break;
+      endOffset = nextSec.endOffset;
+      if (pageStart === void 0 && nextSec.pageStart !== void 0) {
+        pageStart = nextSec.pageStart;
+      }
+      if (nextSec.pageEnd !== void 0) {
+        pageEnd = pageEnd === void 0 ? nextSec.pageEnd : Math.max(pageEnd, nextSec.pageEnd);
+      }
+    }
+    const slice = rawText.slice(rootSec.startOffset, endOffset);
+    const trimmed2 = truncateCleanly(slice, maxChars);
+    const result2 = {
+      sourceId: index.sourceId,
+      heading: rootSec.heading,
+      content: trimmed2.content,
+      truncated: trimmed2.truncated,
+      totalMatchedChars: trimmed2.totalMatchedChars
+    };
+    if (pageStart !== void 0) result2.pageStart = pageStart;
+    if (pageEnd !== void 0) result2.pageEnd = pageEnd;
+    return result2;
+  }
+  if (opts.pageStart !== void 0 || opts.pageEnd !== void 0) {
+    const reqStart = Math.max(1, Math.floor(opts.pageStart ?? opts.pageEnd ?? 1));
+    const reqEnd = Math.max(reqStart, Math.floor(opts.pageEnd ?? opts.pageStart ?? reqStart));
+    const { pageMarkers } = scanStructure(rawText);
+    if (pageMarkers.length > 0) {
+      let startIdx = -1;
+      let lastIncludedIdx = -1;
+      for (let i = 0; i < pageMarkers.length; i += 1) {
+        const p = pageMarkers[i].page;
+        if (p >= reqStart && p <= reqEnd) {
+          if (startIdx === -1) startIdx = i;
+          lastIncludedIdx = i;
+        }
+      }
+      if (startIdx !== -1 && lastIncludedIdx !== -1) {
+        const sliceStart2 = pageMarkers[startIdx].startOffset;
+        let sliceEnd2 = rawText.length;
+        for (let i = lastIncludedIdx + 1; i < pageMarkers.length; i += 1) {
+          if (pageMarkers[i].page > reqEnd) {
+            sliceEnd2 = pageMarkers[i].startOffset;
+            break;
+          }
+        }
+        const slice2 = rawText.slice(sliceStart2, sliceEnd2);
+        const trimmed3 = truncateCleanly(slice2, maxChars);
+        const overlapping = index.sections.filter(
+          (s) => s.endOffset > sliceStart2 && s.startOffset < sliceEnd2
+        );
+        const result3 = {
+          sourceId: index.sourceId,
+          pageStart: pageMarkers[startIdx].page,
+          pageEnd: pageMarkers[lastIncludedIdx].page,
+          content: trimmed3.content,
+          truncated: trimmed3.truncated,
+          totalMatchedChars: trimmed3.totalMatchedChars
+        };
+        if (overlapping.length === 1) {
+          result3.heading = overlapping[0].heading;
+        }
+        return result3;
+      }
+    }
+    const matched = index.sections.filter((sec) => {
+      if (sec.pageStart === void 0) return false;
+      const secEnd = sec.pageEnd ?? sec.pageStart;
+      return secEnd >= reqStart && sec.pageStart <= reqEnd;
+    });
+    if (matched.length === 0) {
+      return {
+        sourceId: index.sourceId,
+        content: "",
+        truncated: false,
+        totalMatchedChars: 0
+      };
+    }
+    const sliceStart = matched[0].startOffset;
+    const sliceEnd = matched[matched.length - 1].endOffset;
+    const slice = rawText.slice(sliceStart, sliceEnd);
+    const trimmed2 = truncateCleanly(slice, maxChars);
+    const result2 = {
+      sourceId: index.sourceId,
+      pageStart: matched[0].pageStart,
+      pageEnd: matched[matched.length - 1].pageEnd ?? matched[matched.length - 1].pageStart,
+      content: trimmed2.content,
+      truncated: trimmed2.truncated,
+      totalMatchedChars: trimmed2.totalMatchedChars
+    };
+    if (matched.length === 1) {
+      result2.heading = matched[0].heading;
+    }
+    return result2;
+  }
+  const trimmed = truncateCleanly(rawText, maxChars);
+  const result = {
+    sourceId: index.sourceId,
+    content: trimmed.content,
+    truncated: trimmed.truncated,
+    totalMatchedChars: trimmed.totalMatchedChars
+  };
+  if (index.sections.length === 1) {
+    result.heading = index.sections[0].heading;
+  }
+  if (index.sections[0]?.pageStart !== void 0) {
+    result.pageStart = index.sections[0].pageStart;
+  }
+  const lastSec = index.sections[index.sections.length - 1];
+  if (lastSec?.pageEnd !== void 0) {
+    result.pageEnd = lastSec.pageEnd;
+  }
+  return result;
+}
+
 // src/agent-tools.ts
 var EXAM_PLANNER_AGENT_KINDS = ["prober", "teacher", "practice"];
 var EXAM_PLANNER_INSTRUCTIONS = [
@@ -1239,7 +1847,9 @@ var EXAM_PLANNER_INSTRUCTIONS = [
   "3. Nem k\xF6t\xF6tt chatben ne hozd fel magadt\xF3l a vizsgatervez\u0151t; csak akkor h\xEDvd meg az exam_planner_get_context eszk\xF6zt, ha a tanul\xF3 a vizsgaterv\xE9re, mai penzum\xE1ra, hat\xE1rid\u0151ire vagy t\xE9telsor\xE1ra k\xE9rdez r\xE1.",
   "4. Ha az exam_planner_propose_progress eszk\xF6z el\xE9rhet\u0151 (teacher), soha ne \xE1ll\xEDtsd, hogy m\xE1r m\xF3dos\xEDtottad a tervez\u0151t: \xE9rdemi szakasz v\xE9g\xE9n vagy tanul\xF3i k\xE9r\xE9sre h\xEDvd meg fordul\xF3nk\xE9nt legfeljebb 1\xD7.",
   "5. A javaslat csak j\xF3v\xE1hagy\xE1sra v\xE1r\xF3 k\xE1rty\xE1t hoz l\xE9tre \u2014 a tanul\xF3 fogja az inline k\xE1rty\xE1n j\xF3v\xE1hagyni, szerkeszteni vagy elvetni.",
-  "6. Soha ne tal\xE1lj ki topicId-t: mindig az exam_planner_get_context v\xE1lasz\xE1b\xF3l vagy az akt\xEDv k\xF6t\xE9si sorb\xF3l vett val\xF3di topicId-t haszn\xE1ld."
+  "6. Soha ne tal\xE1lj ki topicId-t: mindig az exam_planner_get_context v\xE1lasz\xE1b\xF3l vagy az akt\xEDv k\xF6t\xE9si sorb\xF3l vett val\xF3di topicId-t haszn\xE1ld.",
+  "7. Ha az exam_planner_sample_questions eszk\xF6z el\xE9rhet\u0151 (practice, teacher), k\xE9rhetsz vele tov\xE1bbi val\xF3di vizsgak\xE9rd\xE9s-mint\xE1kat a t\xE9m\xE1hoz (excludeIds-szel elker\xFClve az ism\xE9tl\xE9st). Ha egy k\xE9rd\xE9sn\xE9l showImageUri szerepel, a show_image eszk\xF6zzel megmutathatod a vizsgak\xE9pet a tanul\xF3nak.",
+  "8. Ha a kurzusnak vagy t\xE9telnek kanonikus forr\xE1sai (sources / sourceAnchors) vannak, a tananyag ellen\u0151rz\xE9s\xE9hez haszn\xE1ld az exam_planner_search_source \xE9s exam_planner_read_section eszk\xF6z\xF6ket c\xE9lzott fejezet-/oldalolvas\xE1sra."
 ].join("\n");
 var STATUS_HU = {
   not_started: "Nincs elkezdve",
@@ -1276,6 +1886,105 @@ var GET_CONTEXT_SCHEMA = {
     includeNotes: {
       type: "boolean",
       description: "Teljes jegyzetek beolvas\xE1sa (alap\xE9rtelmezett: true)."
+    }
+  }
+};
+var SAMPLE_QUESTIONS_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["targetKey"],
+  properties: {
+    targetKey: {
+      type: "string",
+      minLength: 1,
+      maxLength: 256,
+      description: 'A vizsgat\xE9tel vagy csom\xF3pont kulcsa (pl. "topic:<topicId>" vagy "lp:<pathId>:<nodeId>").'
+    },
+    count: {
+      type: "integer",
+      minimum: 1,
+      maximum: 6,
+      description: "K\xE9rt mintak\xE9rd\xE9sek sz\xE1ma (1..6, alap\xE9rtelmezett: 3)."
+    },
+    questionType: {
+      type: "string",
+      minLength: 1,
+      maxLength: 80,
+      description: "Opcion\xE1lis k\xE9rd\xE9st\xEDpus-sz\u0171r\u0151 (pl. defin\xEDci\xF3, sz\xE1m\xEDt\xE1s, bizony\xEDt\xE1s, \xE1braelemz\xE9s)."
+    },
+    excludeIds: {
+      type: "array",
+      items: { type: "string", minLength: 1, maxLength: 128 },
+      maxItems: 200,
+      description: "M\xE1r feltett k\xE9rd\xE9s-azonos\xEDt\xF3k list\xE1ja, amelyeket ki kell hagyni."
+    }
+  }
+};
+var SEARCH_SOURCE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["query"],
+  properties: {
+    containerId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Opcion\xE1lis tant\xE1rgy azonos\xEDt\xF3 (courseId). Hi\xE1ny\xE1ban az akt\xEDv csatolt tant\xE1rgy forr\xE1saiban keres."
+    },
+    sourceId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Opcion\xE1lis konkr\xE9t forr\xE1s azonos\xEDt\xF3 (sourceId)."
+    },
+    query: {
+      type: "string",
+      minLength: 1,
+      maxLength: 300,
+      description: "Keres\u0151kifejez\xE9s a kanonikus tananyag fejezeteiben \xE9s sz\xF6veg\xE9ben."
+    },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 5,
+      description: "Tal\xE1latok maxim\xE1lis sz\xE1ma (1..5, alap\xE9rtelmezett: 5)."
+    }
+  }
+};
+var READ_SECTION_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["sourceId"],
+  properties: {
+    sourceId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "A kanonikus forr\xE1s azonos\xEDt\xF3ja (exam_planner_get_context vagy exam_planner_search_source v\xE1lasz\xE1b\xF3l)."
+    },
+    heading: {
+      type: "string",
+      minLength: 1,
+      maxLength: 300,
+      description: "A kiolvasand\xF3 fejezet c\xEDmsora (pontos vagy \xE9kezet-f\xFCggetlen r\xE9szlet)."
+    },
+    pageStart: {
+      type: "integer",
+      minimum: 1,
+      maximum: 1e5,
+      description: "Kezd\u0151 oldalsz\xE1m (oldalsz\xE1mozott forr\xE1sn\xE1l)."
+    },
+    pageEnd: {
+      type: "integer",
+      minimum: 1,
+      maximum: 1e5,
+      description: "Z\xE1r\xF3 oldalsz\xE1m (opcion\xE1lis; alap\xE9rtelmezett: pageStart)."
+    },
+    maxChars: {
+      type: "integer",
+      minimum: 1,
+      maximum: HARD_SECTION_MAX_CHARS,
+      description: `Maxim\xE1lis visszaadott karaktersz\xE1m (alap\xE9rtelmezett: ${DEFAULT_SECTION_MAX_CHARS}, kem\xE9ny plafon: ${HARD_SECTION_MAX_CHARS}).`
     }
   }
 };
@@ -1349,7 +2058,18 @@ function buildPropositionLookup(learning) {
   }
   return { propMap, propIdsByChat };
 }
-function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sessionMap, propMap, propIdsByChat, includeNotes) {
+function summarizeCourseSources(sources) {
+  if (!sources || sources.length === 0) return void 0;
+  return sources.map((s) => ({
+    id: s.id,
+    title: s.title,
+    kind: s.kind,
+    indexed: s.indexed,
+    ...s.totalPages !== void 0 ? { totalPages: s.totalPages } : {},
+    ...s.sectionCount !== void 0 ? { sectionCount: s.sectionCount } : {}
+  }));
+}
+function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sessionMap, propMap, propIdsByChat, includeNotes, courseSources) {
   const linkedSessions = topic.linkedSessionIds.map((id) => {
     const s = sessionMap.get(id);
     if (!s) return { id, missing: true };
@@ -1377,6 +2097,7 @@ function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sess
     const p = propMap.get(id);
     return { id: p.id, name: p.name, statement: p.statement };
   });
+  const compactSources = summarizeCourseSources(courseSources);
   return {
     topicId: topic.id,
     courseId: topic.courseId,
@@ -1389,6 +2110,8 @@ function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sess
     confidence: topic.confidence,
     lastReviewedAt: topic.lastReviewedAt,
     ...includeNotes ? { notes: topic.notes } : {},
+    ...topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {},
+    ...compactSources ? { courseSources: compactSources } : {},
     linkedSessions,
     propositions
   };
@@ -1485,6 +2208,7 @@ function createExamPlannerTools(deps, context) {
       const courseOverview = state.courses.map((c) => {
         const m = metricsByCourse[c.id];
         const gps = gpsByContainer.get(c.id) ?? null;
+        const compactSources = summarizeCourseSources(c.sources);
         return {
           courseId: c.id,
           name: c.name,
@@ -1495,6 +2219,7 @@ function createExamPlannerTools(deps, context) {
           totalTopics: m.totalTopics,
           dailyQuota: m.dailyQuota,
           progressPct: m.progressPct,
+          ...compactSources ? { sources: compactSources } : {},
           ...gps ? { gpsStatus: gps } : {}
         };
       });
@@ -1528,7 +2253,8 @@ function createExamPlannerTools(deps, context) {
             sessionMap,
             propMap,
             propIdsByChat,
-            includeNotes
+            includeNotes,
+            c?.sources
           );
         });
         const detailedPathNodes = currentLinkedPaths.map((m) => {
@@ -1613,7 +2339,8 @@ function createExamPlannerTools(deps, context) {
               sessionMap,
               propMap,
               propIdsByChat,
-              includeNotes
+              includeNotes,
+              targetCourse.sources
             )
           );
           payload = {
@@ -1647,7 +2374,8 @@ function createExamPlannerTools(deps, context) {
             sessionMap,
             propMap,
             propIdsByChat,
-            includeNotes
+            includeNotes,
+            c?.sources
           );
         });
         payload = {
@@ -1671,8 +2399,182 @@ function createExamPlannerTools(deps, context) {
       };
     }
   };
+  const tools = [getContextTool];
+  if ((context.agent === "practice" || context.agent === "teacher") && deps.sampleQuestions) {
+    const sampleFn = deps.sampleQuestions;
+    const sampleQuestionsTool = {
+      name: "exam_planner_sample_questions",
+      label: "Vizsgak\xE9rd\xE9s-mint\xE1k lek\xE9r\xE9se",
+      description: "Tov\xE1bbi rot\xE1lt val\xF3di vizsgak\xE9rd\xE9s-mint\xE1kat ad vissza egy t\xE9telhez (targetKey: topic:<id> vagy lp:<pathId>:<nodeId>), opcion\xE1lis k\xE9rd\xE9st\xEDpus-sz\u0171r\xE9ssel \xE9s excludeIds kihagy\xE1ssal. Ha a k\xE9rd\xE9shez k\xE9p tartozik, visszaadja a show_image eszk\xF6zzel megjelen\xEDthet\u0151 showImageUri mez\u0151t is.",
+      parameters: SAMPLE_QUESTIONS_SCHEMA,
+      async execute(_toolCallId, rawParams, signal) {
+        if (signal?.aborted) throw new Error("M\u0171velet megszak\xEDtva.");
+        const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+        if (typeof params.targetKey !== "string" || !params.targetKey.trim() || params.targetKey.trim().length > 256) {
+          throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen targetKey.");
+        }
+        let count = 3;
+        if (params.count !== void 0) {
+          if (typeof params.count !== "number" || !Number.isInteger(params.count) || params.count < 1 || params.count > 6) {
+            throw new Error("A count param\xE9ter 1 \xE9s 6 k\xF6z\xF6tti eg\xE9sz sz\xE1m legyen.");
+          }
+          count = params.count;
+        }
+        let questionType;
+        if (params.questionType !== void 0) {
+          if (typeof params.questionType !== "string" || !params.questionType.trim()) {
+            throw new Error("\xC9rv\xE9nytelen questionType.");
+          }
+          questionType = params.questionType.trim().slice(0, 80);
+        }
+        let excludeIds;
+        if (params.excludeIds !== void 0) {
+          if (!Array.isArray(params.excludeIds) || params.excludeIds.some((id) => typeof id !== "string")) {
+            throw new Error("Az excludeIds karakterl\xE1nc-t\xF6mb kell legyen.");
+          }
+          excludeIds = params.excludeIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 128).slice(0, 200);
+        }
+        const result = sampleFn({
+          targetKey: params.targetKey.trim(),
+          count,
+          ...questionType ? { questionType } : {},
+          ...excludeIds && excludeIds.length > 0 ? { excludeIds } : {}
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          details: {
+            targetKey: result.targetKey,
+            returnedCount: result.returnedCount,
+            totalMatching: result.totalMatching
+          }
+        };
+      }
+    };
+    tools.push(sampleQuestionsTool);
+  }
+  if (deps.searchSource) {
+    const searchFn = deps.searchSource;
+    const searchSourceTool = {
+      name: "exam_planner_search_source",
+      label: "Forr\xE1s keres\xE9se",
+      description: "Keres a tant\xE1rgy kanonikus, indexelt forr\xE1saiban (jegyzetek, PDF-ek). Legfeljebb 5 t\xF6m\xF6r tal\xE1latot ad vissza fejezet/oldalsz\xE1m hivatkoz\xE1ssal \xE9s max. 300 karakteres r\xE9szlettel. Ha nincs megadva containerId vagy sourceId, az akt\xEDv csatolt kurzus forr\xE1saiban keres.",
+      parameters: SEARCH_SOURCE_SCHEMA,
+      async execute(_toolCallId, rawParams, signal) {
+        if (signal?.aborted) throw new Error("M\u0171velet megszak\xEDtva.");
+        const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+        if (typeof params.query !== "string" || !params.query.trim() || params.query.trim().length > 300) {
+          throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen query (1..300 karakter).");
+        }
+        let containerId;
+        if (params.containerId !== void 0) {
+          if (typeof params.containerId !== "string" || !params.containerId.trim() || params.containerId.trim().length > 128) {
+            throw new Error("\xC9rv\xE9nytelen containerId.");
+          }
+          containerId = params.containerId.trim();
+        }
+        let sourceId;
+        if (params.sourceId !== void 0) {
+          if (typeof params.sourceId !== "string" || !params.sourceId.trim() || params.sourceId.trim().length > 128) {
+            throw new Error("\xC9rv\xE9nytelen sourceId.");
+          }
+          sourceId = params.sourceId.trim();
+        }
+        let limit = 5;
+        if (params.limit !== void 0) {
+          if (typeof params.limit !== "number" || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 5) {
+            throw new Error("A limit 1 \xE9s 5 k\xF6z\xF6tti eg\xE9sz sz\xE1m legyen.");
+          }
+          limit = params.limit;
+        }
+        const result = searchFn({
+          chatId: context.chatId,
+          ...containerId ? { containerId } : {},
+          ...sourceId ? { sourceId } : {},
+          query: params.query.trim(),
+          limit
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          details: {
+            query: result.query,
+            hitCount: result.hits.length,
+            searchedSourceCount: result.searchedSourceCount
+          }
+        };
+      }
+    };
+    tools.push(searchSourceTool);
+  }
+  if (deps.readSection) {
+    const readFn = deps.readSection;
+    const readSectionTool = {
+      name: "exam_planner_read_section",
+      label: "Forr\xE1sszakasz olvas\xE1sa",
+      description: "Egy konkr\xE9t kanonikus forr\xE1s megadott fejezet\xE9t (heading) vagy oldaltartom\xE1ny\xE1t (pageStart..pageEnd) olvassa be egyetlen c\xE9lzott h\xEDv\xE1ssal (alap\xE9rtelmezett 8000, kem\xE9ny plafon 12000 karakter).",
+      parameters: READ_SECTION_SCHEMA,
+      async execute(_toolCallId, rawParams, signal) {
+        if (signal?.aborted) throw new Error("M\u0171velet megszak\xEDtva.");
+        const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+        if (typeof params.sourceId !== "string" || !params.sourceId.trim() || params.sourceId.trim().length > 128) {
+          throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen sourceId.");
+        }
+        let heading;
+        if (params.heading !== void 0) {
+          if (typeof params.heading !== "string" || !params.heading.trim() || params.heading.trim().length > 300) {
+            throw new Error("\xC9rv\xE9nytelen heading.");
+          }
+          heading = params.heading.trim();
+        }
+        let pageStart;
+        if (params.pageStart !== void 0) {
+          if (typeof params.pageStart !== "number" || !Number.isInteger(params.pageStart) || params.pageStart < 1) {
+            throw new Error("A pageStart pozit\xEDv eg\xE9sz sz\xE1m legyen.");
+          }
+          pageStart = params.pageStart;
+        }
+        let pageEnd;
+        if (params.pageEnd !== void 0) {
+          if (typeof params.pageEnd !== "number" || !Number.isInteger(params.pageEnd) || params.pageEnd < 1) {
+            throw new Error("A pageEnd pozit\xEDv eg\xE9sz sz\xE1m legyen.");
+          }
+          pageEnd = params.pageEnd;
+        }
+        if (pageStart !== void 0 && pageEnd !== void 0 && pageEnd < pageStart) {
+          throw new Error("A pageEnd nem lehet kisebb, mint a pageStart.");
+        }
+        let maxChars = DEFAULT_SECTION_MAX_CHARS;
+        if (params.maxChars !== void 0) {
+          if (typeof params.maxChars !== "number" || !Number.isInteger(params.maxChars) || params.maxChars < 1) {
+            throw new Error("A maxChars pozit\xEDv eg\xE9sz sz\xE1m legyen.");
+          }
+          maxChars = Math.min(HARD_SECTION_MAX_CHARS, params.maxChars);
+        }
+        const result = readFn({
+          sourceId: params.sourceId.trim(),
+          ...heading ? { heading } : {},
+          ...pageStart !== void 0 ? { pageStart } : {},
+          ...pageEnd !== void 0 ? { pageEnd } : {},
+          maxChars
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          details: {
+            sourceId: result.sourceId,
+            sourceTitle: result.sourceTitle,
+            ...result.heading ? { heading: result.heading } : {},
+            ...result.pageStart !== void 0 ? { pageStart: result.pageStart } : {},
+            ...result.pageEnd !== void 0 ? { pageEnd: result.pageEnd } : {},
+            truncated: result.truncated,
+            returnedChars: result.content.length,
+            totalMatchedChars: result.totalMatchedChars
+          }
+        };
+      }
+    };
+    tools.push(readSectionTool);
+  }
   if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
-    return [getContextTool];
+    return tools;
   }
   const proposeProgressTool = {
     name: "exam_planner_propose_progress",
@@ -1727,21 +2629,801 @@ function createExamPlannerTools(deps, context) {
       };
     }
   };
-  return [getContextTool, proposeProgressTool];
+  tools.push(proposeProgressTool);
+  return tools;
 }
 
-// src/external-sync.ts
-var fs2 = __toESM(require("node:fs"), 1);
-var path2 = __toESM(require("node:path"), 1);
+// src/bundle-service.ts
+var import_node_crypto6 = require("node:crypto");
+var fs5 = __toESM(require("node:fs"), 1);
+var path5 = __toESM(require("node:path"), 1);
 
-// src/store.ts
-var import_node_crypto = require("node:crypto");
+// src/bundle-io.ts
+var import_node_crypto2 = require("node:crypto");
 var fs = __toESM(require("node:fs"), 1);
 var path = __toESM(require("node:path"), 1);
+var zlib = __toESM(require("node:zlib"), 1);
+var BUNDLE_SCHEMA_VERSION = 1;
+var MAX_BUNDLE_RAW_BYTES = 100 * 1024 * 1024;
+var MAX_BUNDLE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+var MAX_BUNDLE_SINGLE_FILE_BYTES = 25 * 1024 * 1024;
+var MAX_BUNDLE_FILE_COUNT = 500;
+var MAX_BUNDLE_COMPRESSION_RATIO = 100;
+var MAX_CHUNK_RAW_BYTES = 4 * 1024 * 1024;
+var UPLOAD_TTL_MS = 15 * 60 * 1e3;
+var RATIO_ENFORCEMENT_THRESHOLD_BYTES = 1024 * 1024;
+var MAX_PATH_LENGTH = 255;
+var MAX_PATH_DEPTH = 8;
+var ZIP_LOCAL_FILE_HEADER_SIG = 67324752;
+var ZIP_CENTRAL_DIR_HEADER_SIG = 33639248;
+var ZIP_EOCD_SIG = 101010256;
+var ZIP_METHOD_STORE = 0;
+var ZIP_METHOD_DEFLATE = 8;
+var ZIP_UTF8_FLAG = 2048;
+var ZIP_ENCRYPTED_FLAG = 1;
+var ZIP_DATA_DESCRIPTOR_FLAG = 8;
+var UNIX_FILE_TYPE_MASK = 61440;
+var UNIX_REGULAR_FILE_MODE = 32768;
+var UNIX_DIR_MODE = 16384;
+var UNIX_DEFAULT_REGULAR_ATTRS = 33188 << 16 >>> 0;
+var ALLOWED_TOP_LEVEL_JSON = /* @__PURE__ */ new Set(["manifest.json", "topics.json", "questions.json"]);
+var ALLOWED_SOURCE_EXTS = /* @__PURE__ */ new Set([".md", ".pdf"]);
+var ALLOWED_ASSET_EXTS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+var FORBIDDEN_JSON_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var WINDOWS_RESERVED_BASENAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+var WINDOWS_ILLEGAL_CHARS_RE = /[<>:"|?*]/;
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+var RETRYABLE_UNLINK_CODES = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "EACCES"]);
+var SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+var BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+var CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+function computeCrc32(buf) {
+  let crc = 4294967295;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 255] ^ crc >>> 8;
+  }
+  return (crc ^ 4294967295) >>> 0;
+}
+function sha256Hex(buf) {
+  return (0, import_node_crypto2.createHash)("sha256").update(buf).digest("hex");
+}
+function createZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const rawData = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    const nameBuf = Buffer.from(entry.path, "utf8");
+    const crc = computeCrc32(rawData);
+    let method = ZIP_METHOD_STORE;
+    let payload = rawData;
+    if (entry.compress === true) {
+      method = ZIP_METHOD_DEFLATE;
+      payload = zlib.deflateRawSync(rawData);
+    } else if (entry.compress === void 0 && rawData.length > 0) {
+      const deflated = zlib.deflateRawSync(rawData);
+      if (deflated.length < rawData.length) {
+        method = ZIP_METHOD_DEFLATE;
+        payload = deflated;
+      }
+    }
+    const localHeader = Buffer.alloc(30 + nameBuf.length);
+    localHeader.writeUInt32LE(ZIP_LOCAL_FILE_HEADER_SIG, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(ZIP_UTF8_FLAG, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(33, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(rawData.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    nameBuf.copy(localHeader, 30);
+    localParts.push(localHeader, payload);
+    const centralHeader = Buffer.alloc(46 + nameBuf.length);
+    centralHeader.writeUInt32LE(ZIP_CENTRAL_DIR_HEADER_SIG, 0);
+    centralHeader.writeUInt16LE(3 << 8 | 20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(ZIP_UTF8_FLAG, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(33, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(rawData.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(UNIX_DEFAULT_REGULAR_ATTRS, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    nameBuf.copy(centralHeader, 46);
+    centralParts.push(centralHeader);
+    offset += localHeader.length + payload.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(ZIP_EOCD_SIG, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+function findEocdOffset(buf) {
+  const minOffset = Math.max(0, buf.length - 22 - 65535);
+  for (let pos = buf.length - 22; pos >= minOffset; pos -= 1) {
+    if (buf.readUInt32LE(pos) === ZIP_EOCD_SIG) {
+      const commentLen = buf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === buf.length) {
+        return pos;
+      }
+    }
+  }
+  return -1;
+}
+function validateBundleEntryPath(rawName) {
+  if (rawName.length === 0 || rawName.length > MAX_PATH_LENGTH) {
+    throw new Error(`Invalid bundle entry path length: ${JSON.stringify(rawName)}`);
+  }
+  if (CONTROL_CHAR_RE.test(rawName)) {
+    throw new Error(`Invalid bundle entry path (control/NUL char): ${JSON.stringify(rawName)}`);
+  }
+  if (rawName.includes("\\")) {
+    throw new Error(`Invalid bundle entry path (backslash forbidden): ${JSON.stringify(rawName)}`);
+  }
+  if (WINDOWS_ILLEGAL_CHARS_RE.test(rawName)) {
+    throw new Error(
+      `Invalid bundle entry path (forbidden Windows/colon/drive char): ${JSON.stringify(rawName)}`
+    );
+  }
+  if (rawName.startsWith("/")) {
+    throw new Error(`Invalid bundle entry path (leading slash forbidden): ${JSON.stringify(rawName)}`);
+  }
+  const isDir = rawName.endsWith("/");
+  const trimmed = isDir ? rawName.slice(0, -1) : rawName;
+  if (trimmed.length === 0) {
+    throw new Error(`Invalid bundle entry path: ${JSON.stringify(rawName)}`);
+  }
+  const segments = trimmed.split("/");
+  if (segments.length > MAX_PATH_DEPTH) {
+    throw new Error(`Invalid bundle entry path (depth > ${MAX_PATH_DEPTH}): ${rawName}`);
+  }
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      throw new Error(`Invalid bundle entry path traversal segment: ${rawName}`);
+    }
+    if (seg.endsWith(" ") || seg.endsWith(".")) {
+      throw new Error(`Invalid bundle entry path segment trailing dot/space: ${rawName}`);
+    }
+    const baseName = seg.split(".")[0] ?? seg;
+    if (WINDOWS_RESERVED_BASENAMES.test(baseName)) {
+      throw new Error(`Invalid bundle entry path (reserved filename): ${rawName}`);
+    }
+  }
+  const normalized = segments.join("/");
+  if (isDir) {
+    if (segments[0] !== "sources" && segments[0] !== "assets") {
+      throw new Error(`Disallowed bundle directory path (not whitelisted): ${rawName}`);
+    }
+    return { normalized: `${normalized}/`, category: "dir", ext: "" };
+  }
+  if (segments.length === 1) {
+    if (!ALLOWED_TOP_LEVEL_JSON.has(normalized)) {
+      throw new Error(`Disallowed top-level bundle path (not whitelisted): ${normalized}`);
+    }
+    return { normalized, category: "json", ext: ".json" };
+  }
+  const top = segments[0];
+  const leaf = segments[segments.length - 1];
+  const dotIdx = leaf.lastIndexOf(".");
+  const ext = dotIdx > 0 ? leaf.slice(dotIdx).toLowerCase() : "";
+  if (top === "sources") {
+    if (!ALLOWED_SOURCE_EXTS.has(ext)) {
+      throw new Error(`Disallowed source extension (not whitelisted): ${normalized}`);
+    }
+    return { normalized, category: "source", ext };
+  }
+  if (top === "assets") {
+    if (!ALLOWED_ASSET_EXTS.has(ext)) {
+      throw new Error(`Disallowed asset extension (not whitelisted): ${normalized}`);
+    }
+    return { normalized, category: "asset", ext };
+  }
+  throw new Error(`Disallowed bundle path (not whitelisted): ${normalized}`);
+}
+function validateUnixExternalAttrs(extAttr, isDir, entryPath) {
+  const unixType = extAttr >>> 16 & UNIX_FILE_TYPE_MASK;
+  if (unixType === 0) return;
+  if (isDir) {
+    if (unixType !== UNIX_DIR_MODE) {
+      throw new Error(
+        `Refusing non-directory Unix mode (0o${unixType.toString(8)}) for directory entry: ${entryPath}`
+      );
+    }
+    return;
+  }
+  if (unixType !== UNIX_REGULAR_FILE_MODE) {
+    throw new Error(
+      `Refusing disallowed Unix file mode (symlink/FIFO/device 0o${unixType.toString(8)}): ${entryPath}`
+    );
+  }
+}
+function validateImageMagicBytes(ext, data, entryPath) {
+  switch (ext) {
+    case ".png": {
+      const ok = data.length >= 8 && data[0] === 137 && data[1] === 80 && data[2] === 78 && data[3] === 71 && data[4] === 13 && data[5] === 10 && data[6] === 26 && data[7] === 10;
+      if (!ok) throw new Error(`Invalid PNG magic bytes for asset: ${entryPath}`);
+      return;
+    }
+    case ".jpg":
+    case ".jpeg": {
+      const ok = data.length >= 3 && data[0] === 255 && data[1] === 216 && data[2] === 255;
+      if (!ok) throw new Error(`Invalid JPEG magic bytes for asset: ${entryPath}`);
+      return;
+    }
+    case ".gif": {
+      const header = data.length >= 6 ? data.subarray(0, 6).toString("ascii") : "";
+      if (header !== "GIF87a" && header !== "GIF89a") {
+        throw new Error(`Invalid GIF magic bytes for asset: ${entryPath}`);
+      }
+      return;
+    }
+    case ".webp": {
+      const riff = data.length >= 12 ? data.subarray(0, 4).toString("ascii") : "";
+      const webp = data.length >= 12 ? data.subarray(8, 12).toString("ascii") : "";
+      if (riff !== "RIFF" || webp !== "WEBP") {
+        throw new Error(`Invalid WEBP magic bytes for asset: ${entryPath}`);
+      }
+      return;
+    }
+    default:
+      throw new Error(`Unsupported image asset extension: ${entryPath}`);
+  }
+}
+function parseJsonSafe(rawText, entryPath) {
+  try {
+    return JSON.parse(rawText, (key, value) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        throw new Error(`Forbidden prototype-pollution key "${key}" in ${entryPath}`);
+      }
+      return value;
+    });
+  } catch (error) {
+    if (error instanceof Error && /prototype-pollution|Forbidden/i.test(error.message)) {
+      throw error;
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid JSON in ${entryPath}: ${msg}`);
+  }
+}
+function checkCompressionRatio(uncompressedSize, compressedSize, entryPath) {
+  if (uncompressedSize >= RATIO_ENFORCEMENT_THRESHOLD_BYTES) {
+    if (compressedSize <= 0 || uncompressedSize / compressedSize > MAX_BUNDLE_COMPRESSION_RATIO) {
+      throw new Error(
+        `Zip-bomb detected: compression ratio exceeds ${MAX_BUNDLE_COMPRESSION_RATIO}x for ${entryPath}`
+      );
+    }
+  }
+}
+function checkAggregateCompressionRatio(totalUncompressed, archiveRawBytes) {
+  if (totalUncompressed >= RATIO_ENFORCEMENT_THRESHOLD_BYTES) {
+    if (archiveRawBytes <= 0 || totalUncompressed / archiveRawBytes > MAX_BUNDLE_COMPRESSION_RATIO) {
+      throw new Error(
+        `Zip-bomb detected: aggregate compression ratio exceeds ${MAX_BUNDLE_COMPRESSION_RATIO}x (${totalUncompressed} / ${archiveRawBytes})`
+      );
+    }
+  }
+}
+function extractExamBundleZip(zipBuffer) {
+  if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
+    throw new Error("Invalid ZIP archive: buffer too small");
+  }
+  if (zipBuffer.length > MAX_BUNDLE_RAW_BYTES) {
+    throw new Error(`ZIP archive exceeds maximum raw size (${MAX_BUNDLE_RAW_BYTES} bytes)`);
+  }
+  const eocdOffset = findEocdOffset(zipBuffer);
+  if (eocdOffset === -1) {
+    throw new Error("Invalid ZIP archive: End of Central Directory record not found");
+  }
+  const diskNumber = zipBuffer.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = zipBuffer.readUInt16LE(eocdOffset + 6);
+  const entriesOnDisk = zipBuffer.readUInt16LE(eocdOffset + 8);
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+  if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
+    throw new Error("Unsupported multi-disk ZIP archive");
+  }
+  if (totalEntries === 65535 || cdSize === 4294967295 || cdOffset === 4294967295) {
+    throw new Error("Unsupported ZIP64 archive");
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error("Invalid ZIP archive: Central Directory out of bounds");
+  }
+  if (totalEntries > MAX_BUNDLE_FILE_COUNT + 64) {
+    throw new Error(`Bundle entry count exceeds limit (${MAX_BUNDLE_FILE_COUNT})`);
+  }
+  const seenLowerPaths = /* @__PURE__ */ new Set();
+  const files = /* @__PURE__ */ new Map();
+  const jsonFiles = {};
+  const sources = [];
+  const assets = [];
+  let manifest = null;
+  let topics = null;
+  let questions = null;
+  let totalUncompressedBytes = 0;
+  let fileCount = 0;
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > cdEnd) {
+      throw new Error("Invalid ZIP archive: truncated Central Directory entry");
+    }
+    if (zipBuffer.readUInt32LE(cursor) !== ZIP_CENTRAL_DIR_HEADER_SIG) {
+      throw new Error("Invalid ZIP archive: bad Central Directory signature");
+    }
+    const flags = zipBuffer.readUInt16LE(cursor + 8);
+    const method = zipBuffer.readUInt16LE(cursor + 10);
+    const cdCrc32 = zipBuffer.readUInt32LE(cursor + 16);
+    const cdCompressedSize = zipBuffer.readUInt32LE(cursor + 20);
+    const cdUncompressedSize = zipBuffer.readUInt32LE(cursor + 24);
+    const nameLen = zipBuffer.readUInt16LE(cursor + 28);
+    const extraLen = zipBuffer.readUInt16LE(cursor + 30);
+    const commentLen = zipBuffer.readUInt16LE(cursor + 32);
+    const extAttr = zipBuffer.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42);
+    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen;
+    if (nextCursor > cdEnd) {
+      throw new Error("Invalid ZIP archive: Central Directory entry exceeds bounds");
+    }
+    const rawName = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    cursor = nextCursor;
+    if ((flags & ZIP_ENCRYPTED_FLAG) !== 0) {
+      throw new Error(`Encrypted ZIP entry is not supported: ${rawName}`);
+    }
+    if (method !== ZIP_METHOD_STORE && method !== ZIP_METHOD_DEFLATE) {
+      throw new Error(`Unsupported ZIP compression method (${method}) for ${rawName}`);
+    }
+    const validated = validateBundleEntryPath(rawName);
+    validateUnixExternalAttrs(extAttr, validated.category === "dir", validated.normalized);
+    if (validated.category === "dir") {
+      if (cdCompressedSize !== 0 || cdUncompressedSize !== 0) {
+        throw new Error(`Directory entry must have zero size: ${validated.normalized}`);
+      }
+      continue;
+    }
+    fileCount += 1;
+    if (fileCount > MAX_BUNDLE_FILE_COUNT) {
+      throw new Error(`Bundle file count exceeds limit (${MAX_BUNDLE_FILE_COUNT})`);
+    }
+    const lowerKey = validated.normalized.toLowerCase();
+    if (seenLowerPaths.has(lowerKey)) {
+      throw new Error(`Duplicate bundle path (case-insensitive collision): ${validated.normalized}`);
+    }
+    seenLowerPaths.add(lowerKey);
+    if (cdUncompressedSize > MAX_BUNDLE_SINGLE_FILE_BYTES) {
+      throw new Error(
+        `Bundle file exceeds single-file limit (${MAX_BUNDLE_SINGLE_FILE_BYTES} bytes): ${validated.normalized}`
+      );
+    }
+    if (totalUncompressedBytes + cdUncompressedSize > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+      throw new Error(
+        `Bundle uncompressed total exceeds limit (${MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)`
+      );
+    }
+    checkCompressionRatio(cdUncompressedSize, cdCompressedSize, validated.normalized);
+    checkAggregateCompressionRatio(totalUncompressedBytes + cdUncompressedSize, zipBuffer.length);
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(`Invalid local header offset for ${validated.normalized}`);
+    }
+    if (zipBuffer.readUInt32LE(localHeaderOffset) !== ZIP_LOCAL_FILE_HEADER_SIG) {
+      throw new Error(`Invalid local file header signature for ${validated.normalized}`);
+    }
+    const lhFlags = zipBuffer.readUInt16LE(localHeaderOffset + 6);
+    if ((lhFlags & ZIP_ENCRYPTED_FLAG) !== 0) {
+      throw new Error(`Encrypted ZIP entry is not supported (local header): ${validated.normalized}`);
+    }
+    const lhMethod = zipBuffer.readUInt16LE(localHeaderOffset + 8);
+    const lhCrc32 = zipBuffer.readUInt32LE(localHeaderOffset + 14);
+    const lhCompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 18);
+    const lhUncompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 22);
+    const lhNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+    const lhExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
+    if (lhMethod !== method) {
+      throw new Error(`Local/Central compression method mismatch for ${validated.normalized}`);
+    }
+    const lhNameEnd = localHeaderOffset + 30 + lhNameLen;
+    const dataStart = lhNameEnd + lhExtraLen;
+    const dataEnd = dataStart + cdCompressedSize;
+    if (dataEnd > cdOffset) {
+      throw new Error(`Compressed entry payload out of bounds for ${validated.normalized}`);
+    }
+    const lhName = zipBuffer.subarray(localHeaderOffset + 30, lhNameEnd).toString("utf8");
+    if (lhName !== rawName) {
+      throw new Error(`Local/Central filename mismatch for ${validated.normalized}`);
+    }
+    if ((lhFlags & ZIP_DATA_DESCRIPTOR_FLAG) === 0) {
+      if (lhCompressedSize !== cdCompressedSize || lhUncompressedSize !== cdUncompressedSize || lhCrc32 !== cdCrc32) {
+        throw new Error(`Local/Central header metadata mismatch for ${validated.normalized}`);
+      }
+    }
+    const remainingBudget = Math.min(
+      MAX_BUNDLE_SINGLE_FILE_BYTES,
+      MAX_BUNDLE_UNCOMPRESSED_BYTES - totalUncompressedBytes
+    );
+    const compressedSlice = zipBuffer.subarray(dataStart, dataEnd);
+    let rawData;
+    if (method === ZIP_METHOD_STORE) {
+      if (cdCompressedSize !== cdUncompressedSize) {
+        throw new Error(`STORE entry size mismatch for ${validated.normalized}`);
+      }
+      if (cdCompressedSize > remainingBudget) {
+        throw new Error(`Bundle uncompressed budget exceeded for ${validated.normalized}`);
+      }
+      rawData = Buffer.from(compressedSlice);
+    } else {
+      if (cdUncompressedSize > 0 && remainingBudget <= 0) {
+        throw new Error(`Bundle uncompressed budget exceeded for ${validated.normalized}`);
+      }
+      const maxInflateLength = cdUncompressedSize === 0 ? 1 : remainingBudget;
+      try {
+        rawData = zlib.inflateRawSync(compressedSlice, { maxOutputLength: maxInflateLength });
+      } catch (error) {
+        const code = error?.code;
+        if (code === "ERR_BUFFER_TOO_LARGE") {
+          throw new Error(
+            `Zip-bomb / size limit exceeded during DEFLATE inflation of ${validated.normalized}`
+          );
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`DEFLATE inflation failed for ${validated.normalized}: ${msg}`);
+      }
+    }
+    if (rawData.length !== cdUncompressedSize) {
+      throw new Error(
+        `Uncompressed size mismatch for ${validated.normalized}: header=${cdUncompressedSize}, actual=${rawData.length}`
+      );
+    }
+    checkCompressionRatio(rawData.length, cdCompressedSize, validated.normalized);
+    const actualCrc = computeCrc32(rawData);
+    if (actualCrc !== cdCrc32) {
+      throw new Error(
+        `CRC32 mismatch for ${validated.normalized}: expected=0x${cdCrc32.toString(16)}, actual=0x${actualCrc.toString(16)}`
+      );
+    }
+    totalUncompressedBytes += rawData.length;
+    if (totalUncompressedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+      throw new Error(`Bundle uncompressed total exceeds limit (${MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)`);
+    }
+    checkAggregateCompressionRatio(totalUncompressedBytes, zipBuffer.length);
+    if (validated.category === "json") {
+      const parsed = parseJsonSafe(rawData.toString("utf8"), validated.normalized);
+      jsonFiles[validated.normalized] = parsed;
+      if (validated.normalized === "manifest.json") {
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("manifest.json must be a JSON object");
+        }
+        const obj = parsed;
+        if (obj.schemaVersion !== void 0 && obj.schemaVersion !== BUNDLE_SCHEMA_VERSION) {
+          throw new Error(`Unsupported bundle schemaVersion: ${String(obj.schemaVersion)}`);
+        }
+        if (obj.version !== void 0 && obj.version !== BUNDLE_SCHEMA_VERSION) {
+          throw new Error(`Unsupported bundle version: ${String(obj.version)}`);
+        }
+        manifest = obj;
+      } else if (validated.normalized === "topics.json") {
+        topics = parsed;
+      } else if (validated.normalized === "questions.json") {
+        questions = parsed;
+      }
+    } else if (validated.category === "asset") {
+      validateImageMagicBytes(validated.ext, rawData, validated.normalized);
+      assets.push({
+        path: validated.normalized,
+        data: rawData,
+        size: rawData.length,
+        sha256: sha256Hex(rawData)
+      });
+    } else if (validated.category === "source") {
+      sources.push({
+        path: validated.normalized,
+        data: rawData,
+        size: rawData.length,
+        sha256: sha256Hex(rawData)
+      });
+    }
+    files.set(validated.normalized, rawData);
+  }
+  checkAggregateCompressionRatio(totalUncompressedBytes, zipBuffer.length);
+  return {
+    manifest,
+    topics,
+    questions,
+    jsonFiles,
+    sources,
+    assets,
+    files,
+    totalUncompressedBytes,
+    entryCount: fileCount
+  };
+}
+function assertNotSymlinkIfExists(targetPath, label) {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink for ${label}: ${targetPath}`);
+    }
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+}
+function unlinkBestEffort(filePath, unlinkFn) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      unlinkFn(filePath);
+      return true;
+    } catch (error) {
+      const code = error?.code;
+      if (code === "ENOENT") return true;
+      if (code && RETRYABLE_UNLINK_CODES.has(code) && attempt < maxAttempts) {
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+var BundleUploadManager = class {
+  dataDirectory;
+  stagingDirectory;
+  now;
+  ttlMs;
+  unlinkFn;
+  pendingUnlinks = /* @__PURE__ */ new Set();
+  activeSession = null;
+  constructor(dataDirectory, options) {
+    this.dataDirectory = path.resolve(dataDirectory);
+    this.stagingDirectory = path.join(this.dataDirectory, ".bundle-uploads");
+    this.now = options?.now ?? (() => Date.now());
+    this.ttlMs = options?.ttlMs ?? UPLOAD_TTL_MS;
+    this.unlinkFn = options?.unlinkSync ?? fs.unlinkSync;
+  }
+  tryUnlink(filePath) {
+    if (unlinkBestEffort(filePath, this.unlinkFn)) {
+      this.pendingUnlinks.delete(filePath);
+    } else {
+      this.pendingUnlinks.add(filePath);
+    }
+  }
+  ensureSafeStagingDir() {
+    assertNotSymlinkIfExists(this.dataDirectory, "dataDirectory");
+    assertNotSymlinkIfExists(this.stagingDirectory, "stagingDirectory");
+    fs.mkdirSync(this.stagingDirectory, { recursive: true });
+    assertNotSymlinkIfExists(this.stagingDirectory, "stagingDirectory");
+  }
+  isExpired(session) {
+    return this.now() - session.updatedAt >= this.ttlMs;
+  }
+  cleanupExpired() {
+    if (this.activeSession && this.isExpired(this.activeSession)) {
+      const expiredPath = this.activeSession.filePath;
+      this.activeSession = null;
+      this.tryUnlink(expiredPath);
+    }
+    for (const stalePath of Array.from(this.pendingUnlinks)) {
+      if (this.activeSession && stalePath === this.activeSession.filePath) continue;
+      this.tryUnlink(stalePath);
+    }
+    try {
+      const stat = fs.lstatSync(this.stagingDirectory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+      const activeName = this.activeSession ? path.basename(this.activeSession.filePath) : null;
+      const nowMs = this.now();
+      for (const name of fs.readdirSync(this.stagingDirectory)) {
+        if (name === activeName || !name.endsWith(".part")) continue;
+        const full = path.join(this.stagingDirectory, name);
+        try {
+          const st = fs.lstatSync(full);
+          if (st.isSymbolicLink() || nowMs - st.mtimeMs >= this.ttlMs) {
+            this.tryUnlink(full);
+          }
+        } catch {
+        }
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+  begin(opts) {
+    this.cleanupExpired();
+    if (this.activeSession !== null) {
+      throw new Error(`An active bundle upload already exists (${this.activeSession.uploadId})`);
+    }
+    if (!Number.isInteger(opts.totalBytes) || opts.totalBytes < 1 || opts.totalBytes > MAX_BUNDLE_RAW_BYTES) {
+      throw new Error(
+        `Invalid totalBytes: must be an integer in 1..${MAX_BUNDLE_RAW_BYTES}`
+      );
+    }
+    if (typeof opts.sha256 !== "string" || !SHA256_HEX_RE.test(opts.sha256)) {
+      throw new Error("Invalid sha256: expected 64-character hexadecimal digest");
+    }
+    if (opts.mode !== "merge" && opts.mode !== "replace") {
+      throw new Error(`Invalid bundle upload mode: ${String(opts.mode)}`);
+    }
+    this.ensureSafeStagingDir();
+    const uploadId = `upl_${(0, import_node_crypto2.randomBytes)(16).toString("hex")}`;
+    const filePath = path.join(this.stagingDirectory, `${uploadId}.part`);
+    const rel = path.relative(this.stagingDirectory, filePath);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error("Staging file path escaped staging directory");
+    }
+    const fd = fs.openSync(filePath, "wx", 384);
+    fs.closeSync(fd);
+    const ts = this.now();
+    this.activeSession = {
+      uploadId,
+      filePath,
+      totalBytes: opts.totalBytes,
+      expectedSha256: opts.sha256.toLowerCase(),
+      mode: opts.mode,
+      nextSeq: 0,
+      receivedBytes: 0,
+      createdAt: ts,
+      updatedAt: ts
+    };
+    return {
+      uploadId,
+      maxChunkBytes: MAX_CHUNK_RAW_BYTES
+    };
+  }
+  appendChunk(opts) {
+    this.cleanupExpired();
+    const session = this.activeSession;
+    if (!session || session.uploadId !== opts.uploadId) {
+      throw new Error(`Unknown or expired bundle upload: ${opts.uploadId}`);
+    }
+    if (!Number.isInteger(opts.seq) || opts.seq !== session.nextSeq) {
+      throw new Error(
+        `Out-of-order chunk seq: expected ${session.nextSeq}, received ${String(opts.seq)}`
+      );
+    }
+    if (typeof opts.base64 !== "string") {
+      throw new Error("Chunk base64 payload must be a string");
+    }
+    const cleanB64 = opts.base64.replace(/\s+/g, "");
+    const maxEncodedLen = Math.ceil(MAX_CHUNK_RAW_BYTES / 3) * 4;
+    if (cleanB64.length === 0) {
+      throw new Error("Empty chunk payload is not allowed");
+    }
+    if (cleanB64.length > maxEncodedLen) {
+      throw new Error(`Chunk exceeds maximum chunk size (${MAX_CHUNK_RAW_BYTES} raw bytes)`);
+    }
+    if (cleanB64.length % 4 !== 0 || !BASE64_RE.test(cleanB64)) {
+      throw new Error("Invalid base64 chunk payload");
+    }
+    const chunk = Buffer.from(cleanB64, "base64");
+    if (chunk.length === 0) {
+      throw new Error("Empty chunk payload is not allowed");
+    }
+    if (chunk.length > MAX_CHUNK_RAW_BYTES) {
+      throw new Error(`Chunk exceeds maximum chunk size (${MAX_CHUNK_RAW_BYTES} bytes)`);
+    }
+    if (session.receivedBytes + chunk.length > session.totalBytes) {
+      throw new Error(
+        `Cumulative upload size (${session.receivedBytes + chunk.length}) exceeds declared totalBytes (${session.totalBytes})`
+      );
+    }
+    const stat = fs.lstatSync(session.filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error("Refusing to write to non-regular staging file");
+    }
+    fs.appendFileSync(session.filePath, chunk);
+    session.receivedBytes += chunk.length;
+    session.nextSeq += 1;
+    session.updatedAt = this.now();
+    return {
+      uploadId: session.uploadId,
+      seq: opts.seq,
+      receivedBytes: session.receivedBytes,
+      totalBytes: session.totalBytes
+    };
+  }
+  commit(opts) {
+    this.cleanupExpired();
+    const session = this.activeSession;
+    if (!session || session.uploadId !== opts.uploadId) {
+      throw new Error(`Unknown or expired bundle upload: ${opts.uploadId}`);
+    }
+    try {
+      if (session.receivedBytes !== session.totalBytes) {
+        throw new Error(
+          `Incomplete bundle upload: received ${session.receivedBytes} of ${session.totalBytes} bytes`
+        );
+      }
+      const stat = fs.lstatSync(session.filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error("Refusing to read non-regular staging file");
+      }
+      if (stat.size !== session.totalBytes) {
+        throw new Error(
+          `Staging file size mismatch: disk=${stat.size}, expected=${session.totalBytes}`
+        );
+      }
+      const zipBuffer = fs.readFileSync(session.filePath);
+      const actualSha = sha256Hex(zipBuffer);
+      const expectedBuf = Buffer.from(session.expectedSha256, "hex");
+      const actualBuf = Buffer.from(actualSha, "hex");
+      if (expectedBuf.length !== actualBuf.length || !(0, import_node_crypto2.timingSafeEqual)(expectedBuf, actualBuf)) {
+        throw new Error(
+          `Bundle SHA-256 mismatch: expected ${session.expectedSha256}, actual ${actualSha}`
+        );
+      }
+      const extracted = extractExamBundleZip(zipBuffer);
+      return {
+        mode: session.mode,
+        sha256: actualSha,
+        totalBytes: zipBuffer.length,
+        extracted
+      };
+    } finally {
+      if (this.activeSession?.uploadId === session.uploadId) {
+        this.activeSession = null;
+      }
+      this.tryUnlink(session.filePath);
+    }
+  }
+  abort(opts) {
+    this.cleanupExpired();
+    if (this.activeSession && this.activeSession.uploadId === opts.uploadId) {
+      const filePath = this.activeSession.filePath;
+      this.activeSession = null;
+      this.tryUnlink(filePath);
+      return { aborted: true };
+    }
+    return { aborted: false };
+  }
+};
+
+// src/question-bank.ts
+var import_node_crypto4 = require("node:crypto");
+var fs3 = __toESM(require("node:fs"), 1);
+var path3 = __toESM(require("node:path"), 1);
+
+// src/store.ts
+var import_node_crypto3 = require("node:crypto");
+var fs2 = __toESM(require("node:fs"), 1);
+var path2 = __toESM(require("node:path"), 1);
 var STATE_FILENAME = "exam-planner.json";
 var BACKUP_FILENAME = "exam-planner.json.bak";
 var HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+var SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+var SAFE_SOURCE_REL_CHAR_RE = /^[A-Za-z0-9._/-]+$/;
+var SHA256_HEX_RE2 = /^[0-9a-f]{64}$/i;
+var WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 var FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function isForbiddenKey(key) {
+  return FORBIDDEN_KEYS.has(key);
+}
 var RETRYABLE_RENAME_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
 var MAX_JSON_DEPTH = 32;
 function sleepSync(delayMs) {
@@ -1758,7 +3440,7 @@ function sleepSync(delayMs) {
 function renameWithRetrySync(fromPath, toPath, options = {}) {
   const maxRetries = options.maxRetries ?? 5;
   const baseDelayMs = options.baseDelayMs ?? 15;
-  const renameFn = options.renameFn ?? fs.renameSync;
+  const renameFn = options.renameFn ?? fs2.renameSync;
   for (let attempt = 0; ; attempt += 1) {
     try {
       renameFn(fromPath, toPath);
@@ -1876,6 +3558,201 @@ function validateIsoTimestamp(value, label) {
   }
   return value;
 }
+function validateSafePathSegment(value, label) {
+  if (typeof value !== "string" || !value.trim() || value.length > 128) {
+    throw new Error(`\xC9rv\xE9nytelen ${label} \xFAtvonalszegmens.`);
+  }
+  const trimmed = value.trim();
+  if (isForbiddenKey(trimmed) || trimmed === "." || trimmed === ".." || trimmed.endsWith(".") || trimmed.endsWith(" ") || !SAFE_SEGMENT_RE.test(trimmed)) {
+    throw new Error(`\xC9rv\xE9nytelen ${label} azonos\xEDt\xF3 (tiltott \xFAtvonalkarakter).`);
+  }
+  const baseName = trimmed.split(".")[0] ?? trimmed;
+  if (WINDOWS_RESERVED_BASENAME_RE.test(baseName)) {
+    throw new Error(`Tiltott fenntartott f\xE1jln\xE9v (${label}): "${trimmed}".`);
+  }
+  return trimmed;
+}
+function validateSourceRelPath(value, courseId, label) {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_SOURCE_REL_PATH_LEN) {
+    throw new Error(`\xC9rv\xE9nytelen ${label} forr\xE1s \xFAtvonal.`);
+  }
+  if (value.includes("\0") || value.includes("\\") || value.includes(":") || value.includes("..") || value.startsWith("/") || value.endsWith("/") || value.includes("//") || !SAFE_SOURCE_REL_CHAR_RE.test(value)) {
+    throw new Error(`Tiltott ${label} forr\xE1s \xFAtvonal (kiz\xE1r\xF3lag biztons\xE1gos relat\xEDv sources/<courseId>/... enged\xE9lyezett).`);
+  }
+  const safeCourseId = validateSafePathSegment(courseId, "courseId");
+  const segments = value.split("/");
+  if (segments.length < 3 || segments[0] !== "sources" || segments[1] !== safeCourseId) {
+    throw new Error(`A(z) ${label} \xFAtvonalnak a "sources/${safeCourseId}/" k\xF6nyvt\xE1r alatt kell lennie.`);
+  }
+  for (let i = 2; i < segments.length; i += 1) {
+    validateSafePathSegment(segments[i], label);
+  }
+  return value;
+}
+function validateCourseSourceRef(raw, courseId) {
+  if (!isPlainObject(raw)) {
+    throw new Error("A forr\xE1s rekord (CourseSourceRef) objektum kell legyen.");
+  }
+  const id = validateSafePathSegment(raw.id, "forr\xE1s id");
+  if (typeof raw.title !== "string") {
+    throw new Error("A forr\xE1s c\xEDme sz\xF6veg kell legyen.");
+  }
+  const title = raw.title.trim();
+  if (title.length < 1 || title.length > MAX_SOURCE_TITLE_LEN) {
+    throw new Error(`A forr\xE1s c\xEDme 1 \xE9s ${MAX_SOURCE_TITLE_LEN} karakter k\xF6z\xF6tt legyen.`);
+  }
+  if (raw.kind !== "md" && raw.kind !== "pdf") {
+    throw new Error('\xC9rv\xE9nytelen forr\xE1st\xEDpus (elv\xE1rt: "md" vagy "pdf").');
+  }
+  const kind = raw.kind;
+  const relPath = validateSourceRelPath(raw.relPath, courseId, "relPath");
+  const expectedExt = kind === "md" ? ".md" : ".pdf";
+  if (!relPath.toLowerCase().endsWith(expectedExt)) {
+    throw new Error(`A forr\xE1s relPath kiterjeszt\xE9se "${expectedExt}" kell legyen.`);
+  }
+  const indexRelPath = validateSourceRelPath(raw.indexRelPath, courseId, "indexRelPath");
+  if (!indexRelPath.toLowerCase().endsWith(".index.json")) {
+    throw new Error('A forr\xE1s indexRelPath v\xE9gz\u0151d\xE9se ".index.json" kell legyen.');
+  }
+  if (typeof raw.sha256 !== "string" || !SHA256_HEX_RE2.test(raw.sha256)) {
+    throw new Error("\xC9rv\xE9nytelen forr\xE1s sha256 lenyomat (64 hex karakter sz\xFCks\xE9ges).");
+  }
+  if (typeof raw.indexed !== "boolean") {
+    throw new Error("A forr\xE1s indexed mez\u0151je logikai \xE9rt\xE9k (boolean) kell legyen.");
+  }
+  const addedAt = validateIsoTimestamp(raw.addedAt, "addedAt");
+  const record = {
+    id,
+    title,
+    relPath,
+    indexRelPath,
+    kind,
+    sha256: raw.sha256.toLowerCase(),
+    indexed: raw.indexed,
+    addedAt
+  };
+  if (raw.totalPages !== void 0) {
+    if (typeof raw.totalPages !== "number" || !Number.isInteger(raw.totalPages) || raw.totalPages < 1) {
+      throw new Error("A totalPages pozit\xEDv eg\xE9sz sz\xE1m kell legyen.");
+    }
+    record.totalPages = raw.totalPages;
+  }
+  if (raw.sectionCount !== void 0) {
+    if (typeof raw.sectionCount !== "number" || !Number.isInteger(raw.sectionCount) || raw.sectionCount < 0) {
+      throw new Error("A sectionCount nemnegat\xEDv eg\xE9sz sz\xE1m kell legyen.");
+    }
+    record.sectionCount = raw.sectionCount;
+  }
+  return record;
+}
+function validateCourseSources(raw, courseId) {
+  if (!Array.isArray(raw)) {
+    throw new Error("A course.sources mez\u0151 t\xF6mb kell legyen.");
+  }
+  if (raw.length > MAX_SOURCES_PER_COURSE) {
+    throw new Error(`Egy tant\xE1rgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forr\xE1s csatolhat\xF3.`);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    const source = validateCourseSourceRef(item, courseId);
+    if (seen.has(source.id)) {
+      throw new Error(`Duplik\xE1lt forr\xE1s azonos\xEDt\xF3: "${source.id}".`);
+    }
+    seen.add(source.id);
+    out.push(source);
+  }
+  return out;
+}
+function validateSourceAnchor(raw) {
+  if (!isPlainObject(raw)) {
+    throw new Error("A sourceAnchor rekord objektum kell legyen.");
+  }
+  const sourceId = validateNonEmptyId(raw.sourceId, "sourceAnchor.sourceId");
+  if (isForbiddenKey(sourceId)) {
+    throw new Error(`Tiltott sourceAnchor.sourceId: "${sourceId}".`);
+  }
+  const anchor = { sourceId };
+  if (raw.heading !== void 0) {
+    if (typeof raw.heading !== "string" || !raw.heading.trim() || raw.heading.trim().length > MAX_SOURCE_ANCHOR_HEADING_LEN) {
+      throw new Error(`A sourceAnchor.heading 1 \xE9s ${MAX_SOURCE_ANCHOR_HEADING_LEN} karakter k\xF6z\xF6tti sz\xF6veg legyen.`);
+    }
+    anchor.heading = raw.heading.trim();
+  }
+  if (raw.pageStart !== void 0) {
+    if (typeof raw.pageStart !== "number" || !Number.isInteger(raw.pageStart) || raw.pageStart < 1) {
+      throw new Error("A sourceAnchor.pageStart pozit\xEDv eg\xE9sz sz\xE1m kell legyen.");
+    }
+    anchor.pageStart = raw.pageStart;
+  }
+  if (raw.pageEnd !== void 0) {
+    if (typeof raw.pageEnd !== "number" || !Number.isInteger(raw.pageEnd) || raw.pageEnd < 1) {
+      throw new Error("A sourceAnchor.pageEnd pozit\xEDv eg\xE9sz sz\xE1m kell legyen.");
+    }
+    anchor.pageEnd = raw.pageEnd;
+  }
+  if (anchor.pageStart !== void 0 && anchor.pageEnd !== void 0 && anchor.pageEnd < anchor.pageStart) {
+    throw new Error("A sourceAnchor.pageEnd nem lehet kisebb, mint a pageStart.");
+  }
+  if (raw.note !== void 0) {
+    if (typeof raw.note !== "string" || raw.note.trim().length > MAX_SOURCE_ANCHOR_NOTE_LEN) {
+      throw new Error(`A sourceAnchor.note legfeljebb ${MAX_SOURCE_ANCHOR_NOTE_LEN} karakter lehet.`);
+    }
+    const trimmedNote = raw.note.trim();
+    if (trimmedNote) {
+      anchor.note = trimmedNote;
+    }
+  }
+  return anchor;
+}
+function validateTopicSourceAnchors(raw) {
+  if (!Array.isArray(raw)) {
+    throw new Error("A topic.sourceAnchors mez\u0151 t\xF6mb kell legyen.");
+  }
+  if (raw.length > MAX_SOURCE_ANCHORS_PER_TOPIC) {
+    throw new Error(`Egy t\xE9telhez legfeljebb ${MAX_SOURCE_ANCHORS_PER_TOPIC} forr\xE1s-horgony tartozhat.`);
+  }
+  return raw.map((item) => validateSourceAnchor(item));
+}
+function validateLinkedPathId(raw) {
+  if (raw === void 0 || raw === null || raw === "") {
+    return void 0;
+  }
+  if (typeof raw !== "string") {
+    throw new Error("A linkedPathId sz\xF6veg kell legyen.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (trimmed.length > 128 || isForbiddenKey(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("\xC9rv\xE9nytelen linkedPathId azonos\xEDt\xF3 (1..128 nyomtathat\xF3 karakter).");
+  }
+  return trimmed;
+}
+function validateSubjectAliases(raw) {
+  if (!Array.isArray(raw)) {
+    throw new Error("A subjectAliases mez\u0151 sz\xF6vegt\xF6mb kell legyen.");
+  }
+  if (raw.length > MAX_SUBJECT_ALIASES) {
+    throw new Error(`Egy tant\xE1rgyhoz legfeljebb ${MAX_SUBJECT_ALIASES} alias adhat\xF3 meg.`);
+  }
+  const seenLower = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new Error("Minden t\xE1rgyn\xE9v-alias sz\xF6veg kell legyen.");
+    }
+    const trimmed = item.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_SUBJECT_ALIAS_LEN || /[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new Error(`Minden t\xE1rgyn\xE9v-alias 1 \xE9s ${MAX_SUBJECT_ALIAS_LEN} karakter k\xF6z\xF6tt legyen.`);
+    }
+    const lower = trimmed.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
 function validateCourseRecord(raw) {
   if (!isPlainObject(raw)) throw new Error("A tant\xE1rgy rekord objektum kell legyen.");
   const id = validateNonEmptyId(raw.id, "tant\xE1rgy");
@@ -1888,7 +3765,23 @@ function validateCourseRecord(raw) {
   const dailyTarget = validateDailyTarget(raw.dailyTarget);
   const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
   const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
-  return { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+  const course = { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+  if (raw.sources !== void 0) {
+    course.sources = validateCourseSources(raw.sources, id);
+  }
+  if (raw.linkedPathId !== void 0) {
+    const linkedPathId = validateLinkedPathId(raw.linkedPathId);
+    if (linkedPathId !== void 0) {
+      course.linkedPathId = linkedPathId;
+    }
+  }
+  if (raw.subjectAliases !== void 0) {
+    const aliases = validateSubjectAliases(raw.subjectAliases);
+    if (aliases.length > 0) {
+      course.subjectAliases = aliases;
+    }
+  }
+  return course;
 }
 function validateTopicRecord(raw) {
   if (!isPlainObject(raw)) throw new Error("A t\xE9tel rekord objektum kell legyen.");
@@ -1913,7 +3806,7 @@ function validateTopicRecord(raw) {
   const linkedNodeIds = validateIdArray(raw.linkedNodeIds, "linkedNodeIds");
   const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
   const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
-  return {
+  const topic = {
     id,
     courseId,
     order: raw.order,
@@ -1927,6 +3820,10 @@ function validateTopicRecord(raw) {
     createdAt,
     updatedAt
   };
+  if (raw.sourceAnchors !== void 0) {
+    topic.sourceAnchors = validateTopicSourceAnchors(raw.sourceAnchors);
+  }
+  return topic;
 }
 function validateCoursesAndTopics(rawCourses, rawTopics) {
   if (!Array.isArray(rawCourses)) throw new Error("A courses mez\u0151 t\xF6mb kell legyen.");
@@ -1938,11 +3835,18 @@ function validateCoursesAndTopics(rawCourses, rawTopics) {
     throw new Error(`T\xFAl sok t\xE9tel: legfeljebb ${MAX_TOPICS} enged\xE9lyezett.`);
   }
   const courseIds = /* @__PURE__ */ new Set();
+  const linkedPathIds = /* @__PURE__ */ new Set();
   const courses = [];
   for (const item of rawCourses) {
     const course = validateCourseRecord(item);
     if (courseIds.has(course.id)) {
       throw new Error(`Duplik\xE1lt tant\xE1rgy azonos\xEDt\xF3: "${course.id}".`);
+    }
+    if (course.linkedPathId) {
+      if (linkedPathIds.has(course.linkedPathId)) {
+        throw new Error(`T\xF6bb tant\xE1rgy nem hivatkozhat ugyanarra a linkedPathId-ra: "${course.linkedPathId}".`);
+      }
+      linkedPathIds.add(course.linkedPathId);
     }
     courseIds.add(course.id);
     courses.push(course);
@@ -2378,21 +4282,21 @@ function createEmptyState() {
   };
 }
 function assertNotSymlinkDirectory(dirPath) {
-  const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+  const stat = fs2.lstatSync(dirPath, { throwIfNoEntry: false });
   if (!stat) return;
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`Symlink vagy nem-k\xF6nyvt\xE1r adatk\xF6nyvt\xE1r elutas\xEDtva: ${dirPath}`);
   }
 }
 function assertSafeChildFile(rootDir, filePath) {
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedFile = path.resolve(filePath);
-  const rel = path.relative(resolvedRoot, resolvedFile);
-  if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+  const resolvedRoot = path2.resolve(rootDir);
+  const resolvedFile = path2.resolve(filePath);
+  const rel = path2.relative(resolvedRoot, resolvedFile);
+  if (!rel || rel === ".." || rel.startsWith(".." + path2.sep) || path2.isAbsolute(rel)) {
     throw new Error(`K\xF6nyvt\xE1ron k\xEDv\xFCli f\xE1jlel\xE9r\xE9s elutas\xEDtva: ${filePath}`);
   }
   assertNotSymlinkDirectory(resolvedRoot);
-  const stat = fs.lstatSync(resolvedFile, { throwIfNoEntry: false });
+  const stat = fs2.lstatSync(resolvedFile, { throwIfNoEntry: false });
   if (!stat) return;
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new Error(`Symlink vagy nem-f\xE1jl \xE1llapot\xFAtvonal elutas\xEDtva: ${filePath}`);
@@ -2400,28 +4304,28 @@ function assertSafeChildFile(rootDir, filePath) {
 }
 function writeFileAtomicSync(dataDirectory, targetPath, serialized) {
   assertSafeChildFile(dataDirectory, targetPath);
-  const tmpPath = path.join(dataDirectory, `.exam-planner.${(0, import_node_crypto.randomUUID)()}.tmp`);
+  const tmpPath = path2.join(dataDirectory, `.exam-planner.${(0, import_node_crypto3.randomUUID)()}.tmp`);
   assertSafeChildFile(dataDirectory, tmpPath);
   let fd = null;
   let renamed = false;
   try {
-    fd = fs.openSync(tmpPath, "wx", 384);
-    fs.writeFileSync(fd, serialized, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
+    fd = fs2.openSync(tmpPath, "wx", 384);
+    fs2.writeFileSync(fd, serialized, "utf8");
+    fs2.fsyncSync(fd);
+    fs2.closeSync(fd);
     fd = null;
     renameWithRetrySync(tmpPath, targetPath);
     renamed = true;
   } finally {
     if (fd !== null) {
       try {
-        fs.closeSync(fd);
+        fs2.closeSync(fd);
       } catch {
       }
     }
     if (!renamed) {
       try {
-        fs.unlinkSync(tmpPath);
+        fs2.unlinkSync(tmpPath);
       } catch {
       }
     }
@@ -2432,18 +4336,18 @@ var ExamPlannerStore = class {
   statePath;
   backupPath;
   constructor(dataDirectory) {
-    this.dataDirectory = path.resolve(dataDirectory);
-    this.statePath = path.join(this.dataDirectory, STATE_FILENAME);
-    this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
+    this.dataDirectory = path2.resolve(dataDirectory);
+    this.statePath = path2.join(this.dataDirectory, STATE_FILENAME);
+    this.backupPath = path2.join(this.dataDirectory, BACKUP_FILENAME);
   }
   load() {
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.statePath);
-    const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+    const stat = fs2.lstatSync(this.statePath, { throwIfNoEntry: false });
     if (!stat) {
       return { state: createEmptyState(), recoveryWarning: null };
     }
-    const rawText = fs.readFileSync(this.statePath, "utf8");
+    const rawText = fs2.readFileSync(this.statePath, "utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawText);
@@ -2472,9 +4376,9 @@ var ExamPlannerStore = class {
   }
   tryLoadLastKnownGoodBackup() {
     assertSafeChildFile(this.dataDirectory, this.backupPath);
-    const bakStat = fs.lstatSync(this.backupPath, { throwIfNoEntry: false });
+    const bakStat = fs2.lstatSync(this.backupPath, { throwIfNoEntry: false });
     if (!bakStat) return null;
-    const rawBak = fs.readFileSync(this.backupPath, "utf8");
+    const rawBak = fs2.readFileSync(this.backupPath, "utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawBak);
@@ -2498,9 +4402,9 @@ var ExamPlannerStore = class {
   }
   recoverCorruptFile(reason) {
     const timestamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-    const shortId = (0, import_node_crypto.randomUUID)().slice(0, 8);
+    const shortId = (0, import_node_crypto3.randomUUID)().slice(0, 8);
     const backupName = `exam-planner.corrupt-${timestamp}-${shortId}.json`;
-    const corruptPath = path.join(this.dataDirectory, backupName);
+    const corruptPath = path2.join(this.dataDirectory, backupName);
     assertSafeChildFile(this.dataDirectory, this.statePath);
     assertSafeChildFile(this.dataDirectory, corruptPath);
     renameWithRetrySync(this.statePath, corruptPath);
@@ -2530,15 +4434,15 @@ var ExamPlannerStore = class {
   save(state) {
     const validated = validateStateRecords(state);
     assertNotSymlinkDirectory(this.dataDirectory);
-    fs.mkdirSync(this.dataDirectory, { recursive: true });
+    fs2.mkdirSync(this.dataDirectory, { recursive: true });
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.statePath);
     assertSafeChildFile(this.dataDirectory, this.backupPath);
     const serialized = JSON.stringify(validated, null, "	") + "\n";
-    const existingStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+    const existingStat = fs2.lstatSync(this.statePath, { throwIfNoEntry: false });
     if (existingStat) {
       try {
-        const prevRaw = fs.readFileSync(this.statePath, "utf8");
+        const prevRaw = fs2.readFileSync(this.statePath, "utf8");
         const prevParsed = JSON.parse(prevRaw);
         assertNoForbiddenKeys(prevParsed);
         validateStateRecords(prevParsed);
@@ -2550,907 +4454,6 @@ var ExamPlannerStore = class {
     writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
   }
 };
-
-// src/external-sync.ts
-var MAX_EXTERNAL_FILE_BYTES = 5 * 1024 * 1024;
-var MAX_LEARNING_PATH_FILES = 100;
-var RETRYABLE_READ_CODES = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "EACCES"]);
-var READ_RETRY_DELAYS_MS = [30, 90];
-function sleepSync2(delayMs) {
-  if (delayMs <= 0) return;
-  try {
-    const sab = new SharedArrayBuffer(4);
-    Atomics.wait(new Int32Array(sab), 0, 0, delayMs);
-  } catch {
-    const deadline = Date.now() + delayMs;
-    while (Date.now() < deadline) {
-    }
-  }
-}
-function isInsideRoot(realRoot, realTarget) {
-  const rel = path2.relative(realRoot, realTarget);
-  return rel === "" || rel !== ".." && !rel.startsWith(".." + path2.sep) && !path2.isAbsolute(rel);
-}
-function resolveSafeSegments(rootDir, segments, expectedKind) {
-  try {
-    const absRoot = path2.resolve(rootDir);
-    const rootStat = fs2.lstatSync(absRoot, { throwIfNoEntry: false });
-    if (!rootStat) return { ok: false, reason: "enoent" };
-    if (rootStat.isSymbolicLink()) return { ok: false, reason: "symlink" };
-    if (!rootStat.isDirectory()) return { ok: false, reason: "type_mismatch" };
-    const realRoot = fs2.realpathSync(absRoot);
-    let current = absRoot;
-    for (let i = 0; i < segments.length; i += 1) {
-      const seg = segments[i];
-      if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
-        return { ok: false, reason: "escape" };
-      }
-      current = path2.join(current, seg);
-      const st = fs2.lstatSync(current, { throwIfNoEntry: false });
-      if (!st) return { ok: false, reason: "enoent" };
-      if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
-      const isLast = i === segments.length - 1;
-      if (!isLast || expectedKind === "directory") {
-        if (!st.isDirectory()) return { ok: false, reason: "type_mismatch" };
-      } else if (!st.isFile()) {
-        return { ok: false, reason: "type_mismatch" };
-      }
-      if (isLast) {
-        const realTarget = fs2.realpathSync(current);
-        if (!isInsideRoot(realRoot, realTarget)) {
-          return { ok: false, reason: "escape" };
-        }
-        return { ok: true, fullPath: current, stat: st };
-      }
-    }
-    return { ok: true, fullPath: absRoot, stat: rootStat };
-  } catch {
-    return { ok: false, reason: "error" };
-  }
-}
-function readTextWithRetry(filePath) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return fs2.readFileSync(filePath, "utf8");
-    } catch (error) {
-      const code = error?.code;
-      if (code && RETRYABLE_READ_CODES.has(code) && attempt < READ_RETRY_DELAYS_MS.length) {
-        sleepSync2(READ_RETRY_DELAYS_MS[attempt]);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-function parseSourceAnchor(raw) {
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    return trimmed || null;
-  }
-  if (isPlainObject(raw)) {
-    const parts = [raw.reference, raw.chapter, raw.section, raw.pages].map((v) => typeof v === "string" ? v.trim() : "").filter(Boolean);
-    return parts.length > 0 ? parts.join(" \xB7 ") : null;
-  }
-  return null;
-}
-function parseNodeErrors(rawErrors, nodeId, nodeTitle) {
-  const activeErrors = [];
-  if (!Array.isArray(rawErrors)) return activeErrors;
-  for (const errRaw of rawErrors) {
-    if (!isPlainObject(errRaw)) continue;
-    if (errRaw.resolved === true) continue;
-    const category = typeof errRaw.category === "string" ? errRaw.category.trim() : "";
-    const legacyCause = typeof errRaw.cause === "string" ? errRaw.cause.trim() : "";
-    const summary = typeof errRaw.summary === "string" ? errRaw.summary.trim() : "";
-    const legacyDesc = typeof errRaw.description === "string" ? errRaw.description.trim() : "";
-    const concept = typeof errRaw.concept === "string" && errRaw.concept.trim() ? errRaw.concept.trim() : nodeTitle;
-    activeErrors.push({
-      id: typeof errRaw.id === "string" && errRaw.id ? errRaw.id : `${nodeId}_err_${activeErrors.length}`,
-      concept,
-      description: summary || legacyDesc,
-      cause: category || legacyCause || "Misconception",
-      resolved: false
-    });
-  }
-  return activeErrors;
-}
-function parseLearningPathFile(rawText, fileName) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return { path: null, warning: `S\xE9r\xFClt JSON a learning-path f\xE1jlban (${fileName}).` };
-  }
-  try {
-    assertNoForbiddenKeys(parsed);
-  } catch {
-    return { path: null, warning: `Tiltott kulcs a learning-path f\xE1jlban (${fileName}).` };
-  }
-  if (!isPlainObject(parsed)) {
-    return { path: null, warning: `\xC9rv\xE9nytelen learning-path form\xE1tum (${fileName}).` };
-  }
-  if (parsed.schemaVersion !== 1) {
-    return {
-      path: null,
-      warning: `Nem t\xE1mogatott learning-path schemaVersion (${String(parsed.schemaVersion)}) itt: ${fileName} (status: incompatible).`
-    };
-  }
-  const pathObj = parsed.path;
-  if (!isPlainObject(pathObj) || typeof pathObj.id !== "string" || !pathObj.id.trim() || typeof pathObj.title !== "string") {
-    return { path: null, warning: `Hi\xE1nyos path objektum a learning-path f\xE1jlban (${fileName}).` };
-  }
-  const rawModules = Array.isArray(pathObj.modules) ? pathObj.modules : [];
-  const modules = [];
-  for (const modRaw of rawModules) {
-    if (!isPlainObject(modRaw) || typeof modRaw.id !== "string" || typeof modRaw.title !== "string") continue;
-    const rawNodes = Array.isArray(modRaw.nodes) ? modRaw.nodes : [];
-    const nodes = [];
-    for (const nodeRaw of rawNodes) {
-      if (!isPlainObject(nodeRaw) || typeof nodeRaw.id !== "string" || typeof nodeRaw.title !== "string") continue;
-      const childSessions = [];
-      if (Array.isArray(nodeRaw.childSessions)) {
-        for (const cs of nodeRaw.childSessions) {
-          if (!isPlainObject(cs)) continue;
-          const chatId = typeof cs.chatId === "string" && cs.chatId.trim() ? cs.chatId.trim() : typeof cs.id === "string" && cs.id.trim() ? cs.id.trim() : "";
-          if (!chatId) continue;
-          const rawKind = typeof cs.kind === "string" ? cs.kind : "teaching";
-          const normalizedKind = rawKind === "practice" ? "practice" : "teaching";
-          childSessions.push({ chatId, kind: normalizedKind });
-        }
-      }
-      const activeErrors = parseNodeErrors(nodeRaw.errors, nodeRaw.id, nodeRaw.title);
-      const interleavesNodeIds = Array.isArray(nodeRaw.interleavesNodeIds) ? nodeRaw.interleavesNodeIds.filter((id) => typeof id === "string" && id.trim().length > 0) : [];
-      nodes.push({
-        id: nodeRaw.id,
-        type: typeof nodeRaw.type === "string" ? nodeRaw.type : "concept",
-        title: nodeRaw.title.trim() || nodeRaw.id,
-        goal: typeof nodeRaw.goal === "string" ? nodeRaw.goal : "",
-        sourceAnchor: parseSourceAnchor(nodeRaw.sourceAnchor),
-        interleavesNodeIds,
-        progression: typeof nodeRaw.progression === "string" ? nodeRaw.progression : "unstarted",
-        childSessions,
-        activeErrors
-      });
-    }
-    modules.push({
-      id: modRaw.id,
-      title: modRaw.title.trim() || modRaw.id,
-      nodes
-    });
-  }
-  return {
-    path: {
-      id: pathObj.id.trim(),
-      title: pathObj.title.trim() || pathObj.id.trim(),
-      goal: typeof pathObj.goal === "string" ? pathObj.goal : "",
-      revision: typeof parsed.revision === "number" && Number.isFinite(parsed.revision) ? parsed.revision : 0,
-      modules
-    },
-    warning: null
-  };
-}
-function parseMistrackerFile(rawText) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return { entries: [], warning: "S\xE9r\xFClt JSON a mistracker.json f\xE1jlban." };
-  }
-  try {
-    assertNoForbiddenKeys(parsed);
-  } catch {
-    return { entries: [], warning: "Tiltott kulcs a mistracker.json f\xE1jlban." };
-  }
-  let rawPairs;
-  if (Array.isArray(parsed)) {
-    rawPairs = parsed.map((item) => ({ keyId: null, item }));
-  } else if (isPlainObject(parsed) && Array.isArray(parsed.entries)) {
-    rawPairs = parsed.entries.map((item) => ({ keyId: null, item }));
-  } else if (isPlainObject(parsed) && isPlainObject(parsed.entries)) {
-    rawPairs = Object.entries(parsed.entries).map(([key, item]) => ({
-      keyId: key.trim() || null,
-      item
-    }));
-  } else if (isPlainObject(parsed) && Array.isArray(parsed.mistakes)) {
-    rawPairs = parsed.mistakes.map((item) => ({ keyId: null, item }));
-  } else {
-    return { entries: [], warning: "Ismeretlen mistracker.json form\xE1tum." };
-  }
-  const entries = [];
-  for (let i = 0; i < rawPairs.length; i += 1) {
-    const { keyId, item } = rawPairs[i];
-    if (!isPlainObject(item)) continue;
-    if (item.status !== "saved") continue;
-    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : keyId ?? `mt_${i}`;
-    const chatId = typeof item.chatId === "string" && item.chatId.trim() ? item.chatId.trim() : null;
-    const subject = typeof item.subject === "string" ? item.subject.trim() : "";
-    const concept = typeof item.concept === "string" ? item.concept.trim() : "";
-    const cause = typeof item.cause === "string" ? item.cause.trim() : "";
-    const whyHappened = typeof item.whyHappened === "string" ? item.whyHappened.trim() : "";
-    const howToAvoid = typeof item.howToAvoid === "string" ? item.howToAvoid.trim() : "";
-    const createdAt = typeof item.createdAt === "string" ? item.createdAt.trim() : "";
-    entries.push({
-      id,
-      status: "saved",
-      chatId,
-      subject,
-      concept,
-      cause,
-      whyHappened,
-      howToAvoid,
-      createdAt
-    });
-  }
-  return { entries, warning: null };
-}
-var ExternalSyncReader = class {
-  learningDirectory;
-  lpCache = /* @__PURE__ */ new Map();
-  mtCache = null;
-  constructor(learningDirectory) {
-    this.learningDirectory = path2.resolve(learningDirectory);
-  }
-  readLearningPaths() {
-    const dirCheck = resolveSafeSegments(
-      this.learningDirectory,
-      ["plugins", "learning-path", "data", "paths"],
-      "directory"
-    );
-    if (!dirCheck.ok) {
-      if (dirCheck.reason === "enoent") {
-        return { status: "unavailable", paths: [], warnings: [] };
-      }
-      return {
-        status: "unavailable",
-        paths: [],
-        warnings: [`learning-path k\xF6nyvt\xE1r kihagyva biztons\xE1gi okb\xF3l (${dirCheck.reason}).`]
-      };
-    }
-    let fileNames;
-    try {
-      fileNames = fs2.readdirSync(dirCheck.fullPath).filter((name) => name.endsWith(".json")).sort();
-    } catch {
-      return { status: "unavailable", paths: [], warnings: ["learning-path k\xF6nyvt\xE1r nem olvashat\xF3."] };
-    }
-    const warnings = [];
-    if (fileNames.length > MAX_LEARNING_PATH_FILES) {
-      warnings.push(`T\xFAl sok learning-path f\xE1jl (${fileNames.length}); az els\u0151 ${MAX_LEARNING_PATH_FILES} feldolgozva.`);
-      fileNames = fileNames.slice(0, MAX_LEARNING_PATH_FILES);
-    }
-    const seenKeys = /* @__PURE__ */ new Set();
-    const paths = [];
-    let hadPartialFailure = false;
-    for (const fileName of fileNames) {
-      const fileCheck = resolveSafeSegments(
-        this.learningDirectory,
-        ["plugins", "learning-path", "data", "paths", fileName],
-        "file"
-      );
-      if (!fileCheck.ok) {
-        if (fileCheck.reason !== "enoent") {
-          hadPartialFailure = true;
-          warnings.push(`learning-path f\xE1jl elutas\xEDtva (${fileName}: ${fileCheck.reason}).`);
-        }
-        continue;
-      }
-      if (fileCheck.stat.size > MAX_EXTERNAL_FILE_BYTES) {
-        hadPartialFailure = true;
-        warnings.push(`learning-path f\xE1jl meghaladja az 5 MiB korl\xE1tot (${fileName}).`);
-        continue;
-      }
-      const cacheKey = fileCheck.fullPath;
-      seenKeys.add(cacheKey);
-      const cached = this.lpCache.get(cacheKey);
-      if (cached && cached.mtimeMs === fileCheck.stat.mtimeMs && cached.size === fileCheck.stat.size) {
-        if (cached.value.path) paths.push(cached.value.path);
-        if (cached.value.warning) {
-          hadPartialFailure = true;
-          warnings.push(cached.value.warning);
-        }
-        continue;
-      }
-      try {
-        const rawText = readTextWithRetry(fileCheck.fullPath);
-        const parsed = parseLearningPathFile(rawText, fileName);
-        this.lpCache.set(cacheKey, {
-          mtimeMs: fileCheck.stat.mtimeMs,
-          size: fileCheck.stat.size,
-          value: parsed
-        });
-        if (parsed.path) paths.push(parsed.path);
-        if (parsed.warning) {
-          hadPartialFailure = true;
-          warnings.push(parsed.warning);
-        }
-      } catch {
-        hadPartialFailure = true;
-        if (cached?.value.path) {
-          paths.push(cached.value.path);
-          warnings.push(`learning-path \xE1tmeneti olvas\xE1si hiba (${fileName}) \u2014 kor\xE1bbi gyors\xEDt\xF3t\xE1r haszn\xE1lva.`);
-        } else {
-          warnings.push(`learning-path f\xE1jl nem olvashat\xF3 (${fileName}).`);
-        }
-      }
-    }
-    for (const key of [...this.lpCache.keys()]) {
-      if (!seenKeys.has(key)) this.lpCache.delete(key);
-    }
-    return {
-      status: hadPartialFailure ? "partial" : "ok",
-      paths,
-      warnings
-    };
-  }
-  readMistracker() {
-    const fileCheck = resolveSafeSegments(
-      this.learningDirectory,
-      ["plugins", "mistracker", "data", "mistracker.json"],
-      "file"
-    );
-    if (!fileCheck.ok) {
-      if (fileCheck.reason === "enoent") {
-        return { status: "unavailable", entries: [], warnings: [] };
-      }
-      return {
-        status: "error",
-        entries: [],
-        warnings: [`mistracker.json kihagyva biztons\xE1gi okb\xF3l (${fileCheck.reason}).`]
-      };
-    }
-    if (fileCheck.stat.size > MAX_EXTERNAL_FILE_BYTES) {
-      return {
-        status: "error",
-        entries: [],
-        warnings: ["mistracker.json meghaladja az 5 MiB korl\xE1tot."]
-      };
-    }
-    if (this.mtCache && this.mtCache.mtimeMs === fileCheck.stat.mtimeMs && this.mtCache.size === fileCheck.stat.size) {
-      return {
-        status: this.mtCache.value.warning ? "error" : "ok",
-        entries: this.mtCache.value.entries,
-        warnings: this.mtCache.value.warning ? [this.mtCache.value.warning] : []
-      };
-    }
-    try {
-      const rawText = readTextWithRetry(fileCheck.fullPath);
-      const parsed = parseMistrackerFile(rawText);
-      this.mtCache = {
-        mtimeMs: fileCheck.stat.mtimeMs,
-        size: fileCheck.stat.size,
-        value: parsed
-      };
-      return {
-        status: parsed.warning ? "error" : "ok",
-        entries: parsed.entries,
-        warnings: parsed.warning ? [parsed.warning] : []
-      };
-    } catch {
-      if (this.mtCache) {
-        return {
-          status: "ok",
-          entries: this.mtCache.value.entries,
-          warnings: ["mistracker.json \xE1tmeneti olvas\xE1si hiba \u2014 kor\xE1bbi gyors\xEDt\xF3t\xE1r haszn\xE1lva."]
-        };
-      }
-      return {
-        status: "error",
-        entries: [],
-        warnings: ["mistracker.json nem olvashat\xF3."]
-      };
-    }
-  }
-};
-function isMistakeActive(entry, lastCleanPractice, dayStartHour = DEFAULT_DAY_START_HOUR) {
-  if (!lastCleanPractice) return true;
-  if (entry.chatId && lastCleanPractice.chatIds.has(entry.chatId)) return true;
-  if (typeof entry.createdAt !== "string" || !entry.createdAt.trim()) return true;
-  const parsedMs = Date.parse(entry.createdAt);
-  if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) return true;
-  const entryDay = studyDay(parsedMs, dayStartHour);
-  return entryDay >= lastCleanPractice.studyDay;
-}
-var SEVERE_CAUSES = /* @__PURE__ */ new Set([
-  "misconception",
-  "mix-up",
-  "mixup",
-  "never learned",
-  "prerequisite_gap",
-  "discrimination_error"
-]);
-var MEDIUM_CAUSES = /* @__PURE__ */ new Set([
-  "forgot",
-  "didn't apply",
-  "didnt apply",
-  "wrong steps",
-  "procedural_slip",
-  "cue_failure"
-]);
-var LOW_CAUSES = /* @__PURE__ */ new Set(["better method"]);
-function mistakeCauseWeight(cause) {
-  const norm = cause.trim().toLowerCase();
-  if (SEVERE_CAUSES.has(norm)) return { boost: 0.25, isSevere: true };
-  if (MEDIUM_CAUSES.has(norm)) return { boost: 0.15, isSevere: false };
-  if (LOW_CAUSES.has(norm)) return { boost: 0.05, isSevere: false };
-  return { boost: 0.1, isSevere: false };
-}
-function normalizeMatchText(value) {
-  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim();
-}
-function tokenize(norm) {
-  return new Set(norm.split(" ").filter((tok) => tok.length >= 2));
-}
-function textMatchesNormalized(aNorm, bNorm) {
-  if (!aNorm || !bNorm) return false;
-  if (aNorm === bNorm) return true;
-  if (aNorm.length >= 3 && bNorm.length >= 3 && (aNorm.includes(bNorm) || bNorm.includes(aNorm))) {
-    return true;
-  }
-  const aToks = tokenize(aNorm);
-  const bToks = tokenize(bNorm);
-  if (aToks.size === 0 || bToks.size === 0) return false;
-  let intersection = 0;
-  for (const t of aToks) {
-    if (bToks.has(t)) intersection += 1;
-  }
-  const union = aToks.size + bToks.size - intersection;
-  return union > 0 && intersection / union >= 0.6;
-}
-function matchMistrackerEntries(entries, targets) {
-  const byTargetKey = /* @__PURE__ */ new Map();
-  const unbound = [];
-  const targetsByChatId = /* @__PURE__ */ new Map();
-  const normalizedTargets = targets.map((t) => {
-    for (const sid of t.sessionIds) {
-      let list = targetsByChatId.get(sid);
-      if (!list) {
-        list = [];
-        targetsByChatId.set(sid, list);
-      }
-      if (!list.includes(t.targetKey)) list.push(t.targetKey);
-    }
-    return {
-      targetKey: t.targetKey,
-      containerNorm: normalizeMatchText(t.containerName),
-      titleNorm: normalizeMatchText(t.title)
-    };
-  });
-  const addMatch = (key, entry) => {
-    let list = byTargetKey.get(key);
-    if (!list) {
-      list = [];
-      byTargetKey.set(key, list);
-    }
-    list.push(entry);
-  };
-  for (const entry of entries) {
-    if (entry.chatId) {
-      const matchedKeys = targetsByChatId.get(entry.chatId);
-      if (matchedKeys && matchedKeys.length > 0) {
-        for (const key of matchedKeys) addMatch(key, entry);
-        continue;
-      }
-    }
-    const subjNorm = normalizeMatchText(entry.subject);
-    const conceptNorm = normalizeMatchText(entry.concept);
-    let matchedAny = false;
-    if (subjNorm && conceptNorm) {
-      for (const nt of normalizedTargets) {
-        if (textMatchesNormalized(subjNorm, nt.containerNorm) && textMatchesNormalized(conceptNorm, nt.titleNorm)) {
-          addMatch(nt.targetKey, entry);
-          matchedAny = true;
-        }
-      }
-    }
-    if (!matchedAny) {
-      unbound.push(entry);
-    }
-  }
-  return { byTargetKey, unbound };
-}
-
-// src/practice-extractor.ts
-var import_node_crypto2 = require("node:crypto");
-var fs3 = __toESM(require("node:fs"), 1);
-var path3 = __toESM(require("node:path"), 1);
-var CACHE_FILENAME = "practice-digest-cache.json";
-var VALID_OUTCOMES = /* @__PURE__ */ new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
-var VALID_RUNGS = /* @__PURE__ */ new Set(["R0", "R1", "R2", "R3", "R4", "R5"]);
-var VALID_MISS_CLASSES = /* @__PURE__ */ new Set(["cue", "discrimination", "execution", "careless", "structural"]);
-var RUNG_ORDER = { R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5 };
-function parseFiniteTimestamp(raw) {
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (typeof raw === "string") {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed) && Number.isFinite(parsed)) return parsed;
-  }
-  return null;
-}
-function collectCleanToolResults(messages) {
-  const cleanIds = /* @__PURE__ */ new Set();
-  const timestampsById = /* @__PURE__ */ new Map();
-  for (const raw of messages) {
-    if (!raw || typeof raw !== "object") continue;
-    const m = raw;
-    if (m.role !== "toolResult") continue;
-    if (m.isError === true) continue;
-    if (typeof m.toolCallId !== "string" || !m.toolCallId) continue;
-    cleanIds.add(m.toolCallId);
-    const ts = parseFiniteTimestamp(m.timestamp);
-    if (ts !== null) timestampsById.set(m.toolCallId, ts);
-  }
-  return { cleanIds, timestampsById };
-}
-function extractChatPracticeDigests(chatId, messages, dayStartHour = DEFAULT_DAY_START_HOUR) {
-  if (!Array.isArray(messages) || messages.length === 0) return [];
-  const { cleanIds, timestampsById } = collectCleanToolResults(messages);
-  const digests = [];
-  let lastPoseMode = null;
-  for (const raw of messages) {
-    if (!raw || typeof raw !== "object") continue;
-    const m = raw;
-    if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
-    const msgTs = parseFiniteTimestamp(m.timestamp);
-    for (const blockRaw of m.content) {
-      if (!blockRaw || typeof blockRaw !== "object") continue;
-      const block = blockRaw;
-      if (block.type !== "toolCall") continue;
-      const callId = typeof block.id === "string" ? block.id : "";
-      const name = typeof block.name === "string" ? block.name : "";
-      if (!callId || !cleanIds.has(callId)) continue;
-      const args = block.arguments && typeof block.arguments === "object" && !Array.isArray(block.arguments) ? block.arguments : null;
-      if (name === "problem") {
-        lastPoseMode = typeof args?.mode === "string" ? args.mode : null;
-        continue;
-      }
-      if (name === "conclude") {
-        const rawOutcome = typeof args?.outcome === "string" ? args.outcome : "";
-        if (!VALID_OUTCOMES.has(rawOutcome)) {
-          lastPoseMode = null;
-          continue;
-        }
-        const outcome = rawOutcome;
-        const rung = typeof args?.rung === "string" && VALID_RUNGS.has(args.rung) ? args.rung : null;
-        const missClass = typeof args?.missClass === "string" && VALID_MISS_CLASSES.has(args.missClass) ? args.missClass : null;
-        const retest = args?.retest === true;
-        const verdictSnippet = typeof args?.verdict === "string" ? args.verdict.trim().slice(0, 200) : "";
-        const ts = timestampsById.get(callId) ?? msgTs;
-        if (ts === null) {
-          lastPoseMode = null;
-          continue;
-        }
-        digests.push({
-          concludeCallId: callId,
-          chatId,
-          timestamp: ts,
-          studyDay: studyDay(ts, dayStartHour),
-          outcome,
-          rung,
-          missClass,
-          retest,
-          mode: lastPoseMode,
-          verdictSnippet
-        });
-        lastPoseMode = null;
-        continue;
-      }
-      if (args && typeof args.mode === "string") {
-        lastPoseMode = args.mode;
-      }
-    }
-  }
-  return digests;
-}
-function classifyProblemDigest(d) {
-  if (d.outcome === "surrendered" || d.outcome === "movedOn" || d.rung === "R3" || d.rung === "R4" || d.rung === "R5" || d.missClass === "structural") {
-    return 1;
-  }
-  if (d.outcome === "solvedWithHints" || d.missClass === "cue" || d.missClass === "discrimination" || d.missClass === "execution") {
-    return 2;
-  }
-  if (d.outcome === "solved" && (d.rung === null || d.rung === "R0") && (d.missClass === null || d.missClass === "careless") && d.retest === false) {
-    return 3;
-  }
-  return 2;
-}
-function collectResolvedCallIds(digests) {
-  const resolved = /* @__PURE__ */ new Set();
-  const byChat = /* @__PURE__ */ new Map();
-  for (const d of digests) {
-    let list = byChat.get(d.chatId);
-    if (!list) {
-      list = [];
-      byChat.set(d.chatId, list);
-    }
-    list.push(d);
-  }
-  for (const list of byChat.values()) {
-    const ordered = [...list].sort((a, b) => a.timestamp - b.timestamp || a.concludeCallId.localeCompare(b.concludeCallId));
-    let sawLaterClean = false;
-    for (let i = ordered.length - 1; i >= 0; i -= 1) {
-      const item = ordered[i];
-      const grade = classifyProblemDigest(item);
-      if (sawLaterClean && (grade === 1 || item.retest)) {
-        resolved.add(item.concludeCallId);
-      }
-      if (grade === 3) {
-        sawLaterClean = true;
-      }
-    }
-  }
-  return resolved;
-}
-function getOpenRetestDigests(digests) {
-  const resolved = collectResolvedCallIds(digests);
-  return digests.filter((d) => d.retest && !resolved.has(d.concludeCallId)).sort((a, b) => b.timestamp - a.timestamp);
-}
-function aggregateDailyRatings(digests, hasActiveMistakes) {
-  if (digests.length === 0) return [];
-  const resolvedIds = collectResolvedCallIds(digests);
-  const byDay = /* @__PURE__ */ new Map();
-  for (const d of digests) {
-    let list = byDay.get(d.studyDay);
-    if (!list) {
-      list = [];
-      byDay.set(d.studyDay, list);
-    }
-    list.push(d);
-  }
-  const days = [...byDay.keys()].sort((a, b) => a.localeCompare(b));
-  const results = [];
-  for (const day of days) {
-    const dayDigests = byDay.get(day);
-    const n = dayDigests.length;
-    let failCount = 0;
-    let hardOrFailCount = 0;
-    let hasUnresolvedFail = false;
-    let hasAnyFail = false;
-    let hasUnresolvedHintRetest = false;
-    let hasAnyOpenRetest = false;
-    let maxRungRank = -1;
-    let allPureSolved = true;
-    let hasHighOrderMode = false;
-    const chatIds = /* @__PURE__ */ new Set();
-    for (const d of dayDigests) {
-      chatIds.add(d.chatId);
-      const grade = classifyProblemDigest(d);
-      const isResolved = resolvedIds.has(d.concludeCallId);
-      if (d.retest && !isResolved) {
-        hasAnyOpenRetest = true;
-      }
-      if (grade === 1) {
-        failCount += 1;
-        hardOrFailCount += 1;
-        hasAnyFail = true;
-        if (!isResolved) hasUnresolvedFail = true;
-      } else if (grade === 2) {
-        hardOrFailCount += 1;
-        if (d.retest && !isResolved) {
-          hasUnresolvedHintRetest = true;
-        }
-      }
-      if (d.rung !== null) {
-        const rank = RUNG_ORDER[d.rung] ?? -1;
-        if (rank > maxRungRank) maxRungRank = rank;
-      }
-      if (!(d.outcome === "solved" && d.rung === null && d.missClass === null && d.retest === false)) {
-        allPureSolved = false;
-      }
-      if (d.mode === "discrimination" || d.mode === "composition") {
-        hasHighOrderMode = true;
-      }
-    }
-    let rating;
-    if (hasUnresolvedFail || failCount / n >= 0.5) {
-      rating = 1;
-    } else if (hasAnyFail || hasUnresolvedHintRetest || hardOrFailCount / n >= 0.4 || maxRungRank >= 2) {
-      rating = 2;
-    } else if (n >= 2 && allPureSolved && hasHighOrderMode && !hasActiveMistakes) {
-      rating = 4;
-    } else {
-      rating = 3;
-    }
-    results.push({
-      studyDay: day,
-      rating,
-      count: n,
-      chatIds: [...chatIds],
-      hasOpenRetest: hasAnyOpenRetest
-    });
-  }
-  return results;
-}
-function isSafeCachePath(dataDirectory, targetPath) {
-  const resolvedRoot = path3.resolve(dataDirectory);
-  const resolvedTarget = path3.resolve(targetPath);
-  const rel = path3.relative(resolvedRoot, resolvedTarget);
-  if (!rel || rel === ".." || rel.startsWith(".." + path3.sep) || path3.isAbsolute(rel)) return false;
-  const dirStat = fs3.lstatSync(resolvedRoot, { throwIfNoEntry: false });
-  if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return false;
-  const fileStat = fs3.lstatSync(resolvedTarget, { throwIfNoEntry: false });
-  if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return false;
-  return true;
-}
-function validateDigestRecord(raw) {
-  if (!isPlainObject(raw)) return null;
-  if (typeof raw.concludeCallId !== "string" || typeof raw.chatId !== "string" || typeof raw.timestamp !== "number" || !Number.isFinite(raw.timestamp) || typeof raw.studyDay !== "string" || typeof raw.outcome !== "string" || !VALID_OUTCOMES.has(raw.outcome) || typeof raw.retest !== "boolean" || typeof raw.verdictSnippet !== "string") {
-    return null;
-  }
-  const rung = raw.rung === null ? null : typeof raw.rung === "string" && VALID_RUNGS.has(raw.rung) ? raw.rung : null;
-  const missClass = raw.missClass === null ? null : typeof raw.missClass === "string" && VALID_MISS_CLASSES.has(raw.missClass) ? raw.missClass : null;
-  const mode = raw.mode === null ? null : typeof raw.mode === "string" ? raw.mode : null;
-  return {
-    concludeCallId: raw.concludeCallId,
-    chatId: raw.chatId,
-    timestamp: raw.timestamp,
-    studyDay: raw.studyDay,
-    outcome: raw.outcome,
-    rung,
-    missClass,
-    retest: raw.retest,
-    mode,
-    verdictSnippet: raw.verdictSnippet
-  };
-}
-var PracticeDigestCache = class {
-  dataDirectory;
-  cachePath;
-  dayStartHour = DEFAULT_DAY_START_HOUR;
-  entries = /* @__PURE__ */ new Map();
-  dirty = false;
-  saveTimer = null;
-  disposed = false;
-  constructor(dataDirectory) {
-    this.dataDirectory = path3.resolve(dataDirectory);
-    this.cachePath = path3.join(this.dataDirectory, CACHE_FILENAME);
-    this.loadFromDisk();
-  }
-  loadFromDisk() {
-    try {
-      if (!isSafeCachePath(this.dataDirectory, this.cachePath)) return;
-      const stat = fs3.lstatSync(this.cachePath, { throwIfNoEntry: false });
-      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return;
-      const rawText = fs3.readFileSync(this.cachePath, "utf8");
-      const parsed = JSON.parse(rawText);
-      assertNoForbiddenKeys(parsed);
-      if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.entries)) return;
-      if (typeof parsed.dayStartHour === "number" && Number.isInteger(parsed.dayStartHour) && parsed.dayStartHour >= 0 && parsed.dayStartHour <= 23) {
-        this.dayStartHour = parsed.dayStartHour;
-      }
-      for (const [chatId, entryRaw] of Object.entries(parsed.entries)) {
-        if (!isPlainObject(entryRaw)) continue;
-        if (typeof entryRaw.updatedAt !== "string" || typeof entryRaw.messageCount !== "number" || !Array.isArray(entryRaw.digests)) {
-          continue;
-        }
-        const validDigests = [];
-        let allValid = true;
-        for (const item of entryRaw.digests) {
-          const v = validateDigestRecord(item);
-          if (!v) {
-            allValid = false;
-            break;
-          }
-          validDigests.push(v);
-        }
-        if (allValid) {
-          this.entries.set(chatId, {
-            updatedAt: entryRaw.updatedAt,
-            messageCount: entryRaw.messageCount,
-            digests: validDigests
-          });
-        }
-      }
-    } catch {
-      this.entries.clear();
-    }
-  }
-  invalidateChat(chatId) {
-    if (this.entries.delete(chatId)) {
-      this.dirty = true;
-      this.scheduleSave();
-    }
-  }
-  /** Szigorúan csak releváns kind === "practice" chatekre hív getSession-t; cache hitnél 0 disk I/O! */
-  getDigestsForRelevantChats(sessions, relevantChatIds, getSession, dayStartHour = DEFAULT_DAY_START_HOUR) {
-    if (this.dayStartHour !== dayStartHour) {
-      this.entries.clear();
-      this.dayStartHour = dayStartHour;
-      this.dirty = true;
-    }
-    const liveSessionIds = new Set(sessions.map((s) => s.id));
-    for (const cachedId of [...this.entries.keys()]) {
-      if (!liveSessionIds.has(cachedId)) {
-        this.entries.delete(cachedId);
-        this.dirty = true;
-      }
-    }
-    const result = /* @__PURE__ */ new Map();
-    for (const session of sessions) {
-      if (session.kind !== "practice" || !relevantChatIds.has(session.id)) continue;
-      const cached = this.entries.get(session.id);
-      if (cached && cached.updatedAt === session.updatedAt && cached.messageCount === session.messageCount) {
-        result.set(session.id, cached.digests);
-        continue;
-      }
-      const record = getSession(session.id);
-      const digests = record ? extractChatPracticeDigests(session.id, record.messages, dayStartHour) : [];
-      this.entries.set(session.id, {
-        updatedAt: session.updatedAt,
-        messageCount: session.messageCount,
-        digests
-      });
-      this.dirty = true;
-      result.set(session.id, digests);
-    }
-    if (this.dirty) {
-      this.scheduleSave();
-    }
-    return result;
-  }
-  scheduleSave(delayMs = 500) {
-    if (this.disposed || !this.dirty) return;
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      this.flush();
-    }, delayMs);
-    if (typeof this.saveTimer.unref === "function") {
-      this.saveTimer.unref();
-    }
-  }
-  flush() {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
-    if (!this.dirty) return;
-    try {
-      fs3.mkdirSync(this.dataDirectory, { recursive: true });
-      if (!isSafeCachePath(this.dataDirectory, this.cachePath)) return;
-      const payload = {
-        version: 1,
-        dayStartHour: this.dayStartHour,
-        entries: Object.fromEntries(this.entries.entries())
-      };
-      const serialized = JSON.stringify(payload) + "\n";
-      const tmpPath = path3.join(this.dataDirectory, `.practice-digest.${(0, import_node_crypto2.randomUUID)()}.tmp`);
-      if (!isSafeCachePath(this.dataDirectory, tmpPath)) return;
-      let fd = null;
-      let renamed = false;
-      try {
-        fd = fs3.openSync(tmpPath, "wx", 384);
-        fs3.writeFileSync(fd, serialized, "utf8");
-        fs3.closeSync(fd);
-        fd = null;
-        renameWithRetrySync(tmpPath, this.cachePath);
-        renamed = true;
-        this.dirty = false;
-      } finally {
-        if (fd !== null) {
-          try {
-            fs3.closeSync(fd);
-          } catch {
-          }
-        }
-        if (!renamed) {
-          try {
-            fs3.unlinkSync(tmpPath);
-          } catch {
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  dispose() {
-    this.disposed = true;
-    this.flush();
-  }
-};
-
-// src/question-bank.ts
-var import_node_crypto3 = require("node:crypto");
-var fs4 = __toESM(require("node:fs"), 1);
-var path4 = __toESM(require("node:path"), 1);
 
 // src/syllabus-extractor.ts
 var CLAUDE_CODE_PROVIDER = "claude-code";
@@ -3831,8 +4834,12 @@ var QBANK_BACKUP_FILENAME = "question-bank.json.bak";
 var VALID_DIFFICULTIES = /* @__PURE__ */ new Set(["easy", "medium", "hard"]);
 var MAX_QUESTION_TEXT_LEN = 2e3;
 var MAX_QUESTION_TYPE_LEN = 80;
-var MAX_STYLE_PROFILE_LEN = 1e3;
 var MAX_RAW_PAPER_CHARS = 18e4;
+var MAX_LAUNCH_SAMPLES = 4;
+var MAX_LAUNCH_SAMPLE_CHARS = 1600;
+var PLUGIN_ASSET_URI_PREFIX = "plugin-asset://exam-planner/assets/";
+var IMAGE_REF_CHAR_RE = /^[A-Za-z0-9._/-]+$/;
+var IMAGE_REF_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 function clamp2(v, min, max) {
   return Math.min(Math.max(v, min), max);
 }
@@ -3862,22 +4869,107 @@ function computeCourseExamYieldMultiplier(topicBoosts) {
 function sanitizeReferenceText(raw, maxLen) {
   return raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/<\/?exam_reference_samples>/gi, "[exam_reference_samples]").replace(/<\/?exam_paper>/gi, "[exam_paper]").replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
 }
-function formatExamReferenceSamplesBlock(questions, styleProfile) {
-  const cleanProfile = styleProfile ? sanitizeReferenceText(styleProfile, 300) : "";
+function validateQuestionImageRef(raw) {
+  if (raw === void 0 || raw === null || raw === "") {
+    return void 0;
+  }
+  if (typeof raw !== "string") {
+    throw new Error("A k\xE9rd\xE9s imageRef mez\u0151je sz\xF6veg kell legyen.");
+  }
+  if (raw.length > MAX_QUESTION_IMAGE_REF_LEN) {
+    throw new Error(`A k\xE9rd\xE9s imageRef legfeljebb ${MAX_QUESTION_IMAGE_REF_LEN} karakter lehet.`);
+  }
+  if (raw.includes("\0") || raw.includes("\\") || raw.includes(":") || raw.includes("..") || raw.startsWith("/") || raw.endsWith("/") || raw.includes("//") || !IMAGE_REF_CHAR_RE.test(raw)) {
+    throw new Error("\xC9rv\xE9nytelen imageRef \xFAtvonal (csak biztons\xE1gos relat\xEDv f\xE1jln\xE9v enged\xE9lyezett).");
+  }
+  const segments = raw.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new Error("\xC9rv\xE9nytelen imageRef \xFAtvonalszegmens.");
+    }
+  }
+  const lastSegment = segments[segments.length - 1];
+  const dotIdx = lastSegment.lastIndexOf(".");
+  if (dotIdx <= 0 || !IMAGE_REF_EXT_RE.test(lastSegment)) {
+    throw new Error("Az imageRef csak .png, .jpg, .jpeg, .webp vagy .gif k\xE9p lehet.");
+  }
+  return raw;
+}
+function buildPluginAssetUri(imageRef) {
+  const validated = validateQuestionImageRef(imageRef);
+  if (!validated) {
+    throw new Error("Hi\xE1nyz\xF3 imageRef.");
+  }
+  return `${PLUGIN_ASSET_URI_PREFIX}${validated}`;
+}
+function selectRotatedReferenceSamples(questions, usageMap, limit = MAX_LAUNCH_SAMPLES) {
+  const cap = Math.max(0, Math.floor(limit));
+  if (cap === 0 || questions.length === 0) return [];
+  const sorted = [...questions].sort((a, b) => {
+    const ua = usageMap[a.id];
+    const ub = usageMap[b.id];
+    const countA = ua ? ua.servedCount : 0;
+    const countB = ub ? ub.servedCount : 0;
+    if (countA !== countB) return countA - countB;
+    const timeA = ua?.lastServedAt ?? "";
+    const timeB = ub?.lastServedAt ?? "";
+    if (timeA !== timeB) {
+      if (!timeA) return -1;
+      if (!timeB) return 1;
+      return timeA < timeB ? -1 : 1;
+    }
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? -1 : 1;
+  });
+  const selected = [];
+  const selectedIds = /* @__PURE__ */ new Set();
+  let idx = 0;
+  while (idx < sorted.length && selected.length < cap) {
+    const tierCount = usageMap[sorted[idx].id]?.servedCount ?? 0;
+    const tierStart = idx;
+    while (idx < sorted.length && (usageMap[sorted[idx].id]?.servedCount ?? 0) === tierCount) {
+      idx += 1;
+    }
+    const tier = sorted.slice(tierStart, idx);
+    const seenTypes = /* @__PURE__ */ new Set();
+    for (const q of tier) {
+      if (selected.length >= cap) break;
+      const typeKey = q.questionType.trim().toLowerCase() || "egy\xE9b";
+      if (seenTypes.has(typeKey)) continue;
+      seenTypes.add(typeKey);
+      selected.push(q);
+      selectedIds.add(q.id);
+    }
+    if (selected.length < cap) {
+      for (const q of tier) {
+        if (selected.length >= cap) break;
+        if (selectedIds.has(q.id)) continue;
+        selected.push(q);
+        selectedIds.add(q.id);
+      }
+    }
+  }
+  return selected;
+}
+function formatExamReferenceSamplesWithIds(questions, styleProfile) {
+  const cleanProfile = styleProfile ? sanitizeReferenceText(styleProfile, MAX_STYLE_PROFILE_LEN) : "";
   const sampleLines = [];
+  const includedIds = [];
   let totalChars = 0;
   for (const q of questions) {
-    if (sampleLines.length >= 3) break;
+    if (sampleLines.length >= MAX_LAUNCH_SAMPLES) break;
     const cleanQ = sanitizeReferenceText(q.text, 350);
     if (!cleanQ) continue;
     const metaParts = [q.questionType ? sanitizeReferenceText(q.questionType, 40) : "", q.difficulty].filter(Boolean);
-    const line = metaParts.length > 0 ? `- [${metaParts.join(", ")}] ${cleanQ}` : `- ${cleanQ}`;
-    if (totalChars + line.length > 1200 && sampleLines.length > 0) break;
-    const finalLine = totalChars + line.length > 1200 ? line.slice(0, Math.max(20, 1200 - totalChars)) : line;
+    const imgSuffix = q.imageRef ? ` (k\xE9p: ${PLUGIN_ASSET_URI_PREFIX}${q.imageRef})` : "";
+    const line = metaParts.length > 0 ? `- [${metaParts.join(", ")}] ${cleanQ}${imgSuffix}` : `- ${cleanQ}${imgSuffix}`;
+    if (totalChars + line.length > MAX_LAUNCH_SAMPLE_CHARS && sampleLines.length > 0) break;
+    const finalLine = totalChars + line.length > MAX_LAUNCH_SAMPLE_CHARS ? line.slice(0, Math.max(20, MAX_LAUNCH_SAMPLE_CHARS - totalChars)) : line;
     sampleLines.push(finalLine);
+    includedIds.push(q.id);
     totalChars += finalLine.length;
   }
-  if (sampleLines.length === 0 && !cleanProfile) return null;
+  if (sampleLines.length === 0 && !cleanProfile) return { block: null, includedIds: [] };
   const lines = ["<exam_reference_samples>"];
   if (cleanProfile) {
     lines.push(`Vizsgast\xEDlus: ${cleanProfile}`);
@@ -3886,7 +4978,10 @@ function formatExamReferenceSamplesBlock(questions, styleProfile) {
     lines.push(l);
   }
   lines.push("</exam_reference_samples>");
-  return lines.join("\n");
+  return { block: lines.join("\n"), includedIds };
+}
+function formatExamReferenceSamplesBlock(questions, styleProfile) {
+  return formatExamReferenceSamplesWithIds(questions, styleProfile).block;
 }
 function createEmptyQuestionBankState() {
   return {
@@ -3900,10 +4995,10 @@ function validateQuestionItem(raw) {
   if (!isPlainObject(raw)) {
     throw new Error("A vizsgak\xE9rd\xE9s rekord objektum kell legyen.");
   }
-  if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 128) {
+  if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 128 || isForbiddenKey(raw.id.trim())) {
     throw new Error("\xC9rv\xE9nytelen k\xE9rd\xE9s azonos\xEDt\xF3.");
   }
-  if (typeof raw.containerId !== "string" || !raw.containerId.trim() || raw.containerId.length > 128) {
+  if (typeof raw.containerId !== "string" || !raw.containerId.trim() || raw.containerId.length > 128 || isForbiddenKey(raw.containerId.trim())) {
     throw new Error("\xC9rv\xE9nytelen k\xE9rd\xE9s containerId.");
   }
   let targetKey = null;
@@ -3920,6 +5015,7 @@ function validateQuestionItem(raw) {
   const questionType = typeof raw.questionType === "string" && raw.questionType.trim() ? raw.questionType.trim().slice(0, MAX_QUESTION_TYPE_LEN) : "egy\xE9b";
   const difficulty = typeof raw.difficulty === "string" && VALID_DIFFICULTIES.has(raw.difficulty) ? raw.difficulty : "medium";
   const sourceName = raw.sourceName === null || raw.sourceName === void 0 ? null : typeof raw.sourceName === "string" && raw.sourceName.trim() ? raw.sourceName.trim().slice(0, 200) : null;
+  const imageRef = validateQuestionImageRef(raw.imageRef);
   if (typeof raw.createdAt !== "string" || !raw.createdAt.trim() || raw.createdAt.length > 64) {
     throw new Error("\xC9rv\xE9nytelen k\xE9rd\xE9s createdAt id\u0151b\xE9lyeg.");
   }
@@ -3931,10 +5027,18 @@ function validateQuestionItem(raw) {
     questionType,
     difficulty,
     sourceName,
+    ...imageRef ? { imageRef } : {},
     createdAt: raw.createdAt
   };
 }
-function validateQuestionBankState(raw) {
+function buildLegacyStyleProfileWarning(clampedContainers) {
+  return {
+    corruptBackupFile: "",
+    reason: `R\xE9gi (v4.0.0) 801\u20131000 karakteres vizsgast\xEDlus-profil automatikusan ${MAX_STYLE_PROFILE_LEN} karakterre r\xF6vid\xEDtve (${clampedContainers.length} tant\xE1rgy).`,
+    recoveredAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function validateQuestionBankStateDetailed(raw, options = {}) {
   if (!isPlainObject(raw)) {
     throw new Error("A question-bank gy\xF6kere objektum kell legyen.");
   }
@@ -3966,16 +5070,28 @@ function validateQuestionBankState(raw) {
     questions.push(validated);
   }
   const styleProfileByContainer = {};
+  const clampedStyleProfileContainers = [];
   if (raw.styleProfileByContainer !== void 0) {
     if (!isPlainObject(raw.styleProfileByContainer)) {
       throw new Error("A styleProfileByContainer objektum kell legyen.");
     }
     for (const [cid, profile] of Object.entries(raw.styleProfileByContainer)) {
       const cleanCid = cid.trim();
-      if (!cleanCid || cleanCid.length > 128) {
+      if (!cleanCid || cleanCid.length > 128 || isForbiddenKey(cleanCid)) {
         throw new Error("\xC9rv\xE9nytelen containerId a styleProfileByContainer t\xE9rk\xE9pben.");
       }
-      if (typeof profile !== "string" || profile.length > MAX_STYLE_PROFILE_LEN) {
+      if (typeof profile !== "string") {
+        throw new Error(`A vizsgast\xEDlus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakteres sz\xF6veg lehet.`);
+      }
+      if (profile.length > MAX_STYLE_PROFILE_LEN) {
+        if (options.allowLegacyStyleProfileClamp && profile.length <= LEGACY_MAX_STYLE_PROFILE_LEN) {
+          const clamped = profile.trim().slice(0, MAX_STYLE_PROFILE_LEN).trim();
+          if (clamped) {
+            styleProfileByContainer[cleanCid] = clamped;
+          }
+          clampedStyleProfileContainers.push(cleanCid);
+          continue;
+        }
         throw new Error(`A vizsgast\xEDlus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakter lehet.`);
       }
       if (profile.trim()) {
@@ -3984,32 +5100,38 @@ function validateQuestionBankState(raw) {
     }
   }
   return {
-    version: 1,
-    revision: raw.revision,
-    questions,
-    styleProfileByContainer
+    state: {
+      version: 1,
+      revision: raw.revision,
+      questions,
+      styleProfileByContainer
+    },
+    clampedStyleProfileContainers
   };
+}
+function validateQuestionBankState(raw) {
+  return validateQuestionBankStateDetailed(raw).state;
 }
 var QuestionBankStore = class {
   dataDirectory;
   filePath;
   backupPath;
   constructor(dataDirectory) {
-    this.dataDirectory = path4.resolve(dataDirectory);
-    this.filePath = path4.join(this.dataDirectory, QBANK_FILENAME);
-    this.backupPath = path4.join(this.dataDirectory, QBANK_BACKUP_FILENAME);
+    this.dataDirectory = path3.resolve(dataDirectory);
+    this.filePath = path3.join(this.dataDirectory, QBANK_FILENAME);
+    this.backupPath = path3.join(this.dataDirectory, QBANK_BACKUP_FILENAME);
   }
   load() {
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.filePath);
-    const stat = fs4.lstatSync(this.filePath, { throwIfNoEntry: false });
+    const stat = fs3.lstatSync(this.filePath, { throwIfNoEntry: false });
     if (!stat) {
       return { state: createEmptyQuestionBankState(), recoveryWarning: null };
     }
     if (stat.size > MAX_QUESTION_BANK_BYTES) {
       return this.recoverCorruptFile("A question-bank.json meghaladja a 4 MiB m\xE9retkorl\xE1tot.");
     }
-    const rawText = fs4.readFileSync(this.filePath, "utf8");
+    const rawText = fs3.readFileSync(this.filePath, "utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawText);
@@ -4028,8 +5150,9 @@ var QuestionBankStore = class {
     }
     try {
       assertNoForbiddenKeys(parsed);
-      const state = validateQuestionBankState(parsed);
-      return { state, recoveryWarning: null };
+      const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+      const recoveryWarning = detailed.clampedStyleProfileContainers.length > 0 ? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers) : null;
+      return { state: detailed.state, recoveryWarning };
     } catch (error) {
       return this.recoverCorruptFile(
         error instanceof Error ? error.message : "\xC9rv\xE9nytelen v1 k\xE9rd\xE9sbank adatstrukt\xFAra."
@@ -4038,9 +5161,9 @@ var QuestionBankStore = class {
   }
   tryLoadLastKnownGoodBackup() {
     assertSafeChildFile(this.dataDirectory, this.backupPath);
-    const bakStat = fs4.lstatSync(this.backupPath, { throwIfNoEntry: false });
+    const bakStat = fs3.lstatSync(this.backupPath, { throwIfNoEntry: false });
     if (!bakStat || bakStat.size > MAX_QUESTION_BANK_BYTES) return null;
-    const rawBak = fs4.readFileSync(this.backupPath, "utf8");
+    const rawBak = fs3.readFileSync(this.backupPath, "utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawBak);
@@ -4057,16 +5180,16 @@ var QuestionBankStore = class {
     }
     try {
       assertNoForbiddenKeys(parsed);
-      return validateQuestionBankState(parsed);
+      return validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true }).state;
     } catch {
       return null;
     }
   }
   recoverCorruptFile(reason) {
     const timestamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-    const shortId = (0, import_node_crypto3.randomUUID)().slice(0, 8);
+    const shortId = (0, import_node_crypto4.randomUUID)().slice(0, 8);
     const corruptName = `question-bank.corrupt-${timestamp}-${shortId}.json`;
-    const corruptPath = path4.join(this.dataDirectory, corruptName);
+    const corruptPath = path3.join(this.dataDirectory, corruptName);
     assertSafeChildFile(this.dataDirectory, this.filePath);
     assertSafeChildFile(this.dataDirectory, corruptPath);
     renameWithRetrySync(this.filePath, corruptPath);
@@ -4095,19 +5218,20 @@ var QuestionBankStore = class {
   }
   save(state) {
     const validated = validateQuestionBankState(state);
+    assertNoForbiddenKeys(validated);
     const serialized = JSON.stringify(validated, null, "	") + "\n";
     if (Buffer.byteLength(serialized, "utf8") > MAX_QUESTION_BANK_BYTES) {
       throw new Error("A k\xE9rd\xE9sbank meghaladja a 4 MiB m\xE9retkorl\xE1tot.");
     }
     assertNotSymlinkDirectory(this.dataDirectory);
-    fs4.mkdirSync(this.dataDirectory, { recursive: true });
+    fs3.mkdirSync(this.dataDirectory, { recursive: true });
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.filePath);
     assertSafeChildFile(this.dataDirectory, this.backupPath);
-    const existingStat = fs4.lstatSync(this.filePath, { throwIfNoEntry: false });
+    const existingStat = fs3.lstatSync(this.filePath, { throwIfNoEntry: false });
     if (existingStat && existingStat.size <= MAX_QUESTION_BANK_BYTES) {
       try {
-        const prevRaw = fs4.readFileSync(this.filePath, "utf8");
+        const prevRaw = fs3.readFileSync(this.filePath, "utf8");
         const prevParsed = JSON.parse(prevRaw);
         assertNoForbiddenKeys(prevParsed);
         validateQuestionBankState(prevParsed);
@@ -4186,15 +5310,19 @@ function validateQuestionBankBackupPayload(rawJson) {
   if (parsed.format !== QUESTION_BANK_BACKUP_FORMAT || parsed.version !== 1) {
     throw new Error(`\xC9rv\xE9nytelen k\xE9rd\xE9sbank backup form\xE1tum vagy verzi\xF3.`);
   }
-  const validated = validateQuestionBankState({
-    version: 1,
-    revision: 0,
-    questions: parsed.questions,
-    styleProfileByContainer: parsed.styleProfileByContainer ?? {}
-  });
+  const detailed = validateQuestionBankStateDetailed(
+    {
+      version: 1,
+      revision: 0,
+      questions: parsed.questions,
+      styleProfileByContainer: parsed.styleProfileByContainer ?? {}
+    },
+    { allowLegacyStyleProfileClamp: true }
+  );
   return {
-    questions: validated.questions,
-    styleProfileByContainer: validated.styleProfileByContainer
+    questions: detailed.state.questions,
+    styleProfileByContainer: detailed.state.styleProfileByContainer,
+    recoveryWarning: detailed.clampedStyleProfileContainers.length > 0 ? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers) : null
   };
 }
 function extractJsonCandidates2(text) {
@@ -4366,6 +5494,2753 @@ ${targetsText}` : "Nincsenek m\xE9g felvett t\xE9telek (minden targetKey legyen 
     warnings
   };
 }
+
+// src/source-store.ts
+var import_node_crypto5 = require("node:crypto");
+var fs4 = __toESM(require("node:fs"), 1);
+var path4 = __toESM(require("node:path"), 1);
+var PDF_MAGIC = Buffer.from("%PDF-", "ascii");
+var BASE64_RE2 = /^[A-Za-z0-9+/]*={0,2}$/;
+function sha256Hex2(data) {
+  return (0, import_node_crypto5.createHash)("sha256").update(data).digest("hex");
+}
+function isWithinResolved(parent, child) {
+  const rel = path4.relative(parent, child);
+  return rel.length > 0 && rel !== ".." && !rel.startsWith(".." + path4.sep) && !path4.isAbsolute(rel);
+}
+function isWithinOrEqualResolved(parent, child) {
+  const rel = path4.relative(parent, child);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + path4.sep) && !path4.isAbsolute(rel);
+}
+function assertRealpathWithin(rootDir, targetPath) {
+  let realRoot;
+  try {
+    realRoot = fs4.realpathSync.native(rootDir);
+  } catch {
+    return;
+  }
+  let checkPath = targetPath;
+  while (true) {
+    try {
+      const realTarget = fs4.realpathSync.native(checkPath);
+      if (!isWithinOrEqualResolved(realRoot, realTarget)) {
+        throw new Error(`Val\xF3di f\xE1jlrendszeri \xFAtvonal kisz\xF6k\xF6tt a t\xE1rol\xF3b\xF3l: ${targetPath}`);
+      }
+      return;
+    } catch (error) {
+      const code = error?.code;
+      if (code !== "ENOENT") throw error;
+      const parent = path4.dirname(checkPath);
+      if (parent === checkPath) return;
+      checkPath = parent;
+    }
+  }
+}
+function detectImageMimeFromBuffer(buf) {
+  if (buf.length >= 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf[4] === 13 && buf[5] === 10 && buf[6] === 26 && buf[7] === 10) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    return "image/jpeg";
+  }
+  if (buf.length >= 12 && buf[0] === 82 && buf[1] === 73 && buf[2] === 70 && buf[3] === 70 && buf[8] === 87 && buf[9] === 69 && buf[10] === 66 && buf[11] === 80) {
+    return "image/webp";
+  }
+  if (buf.length >= 6 && buf[0] === 71 && buf[1] === 73 && buf[2] === 70 && buf[3] === 56 && (buf[4] === 55 || buf[4] === 57) && buf[5] === 97) {
+    return "image/gif";
+  }
+  return null;
+}
+function decodeBase64Strict(raw, maxRawBytes, label) {
+  if (typeof raw !== "string") {
+    throw new Error(`A(z) ${label} base64 tartalom sz\xF6veg kell legyen.`);
+  }
+  const clean = raw.replace(/\s+/g, "");
+  if (clean.length === 0) {
+    throw new Error(`A(z) ${label} tartalom nem lehet \xFCres.`);
+  }
+  const maxEncodedLen = Math.ceil(maxRawBytes / 3) * 4;
+  if (clean.length > maxEncodedLen) {
+    throw new Error(`A(z) ${label} m\xE9rete meghaladja a megengedett korl\xE1tot (${maxRawBytes} b\xE1jt).`);
+  }
+  if (clean.length % 4 !== 0 || !BASE64_RE2.test(clean)) {
+    throw new Error(`\xC9rv\xE9nytelen base64 k\xF3dol\xE1s (${label}).`);
+  }
+  const buf = Buffer.from(clean, "base64");
+  if (buf.length === 0 || buf.length > maxRawBytes) {
+    throw new Error(`A(z) ${label} dek\xF3dolt m\xE9rete \xE9rv\xE9nytelen (1..${maxRawBytes} b\xE1jt).`);
+  }
+  return buf;
+}
+function isPdfBuffer(buf) {
+  return buf.length >= PDF_MAGIC.length && buf.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC);
+}
+function deriveAssetTitle(ref, lookupTitle) {
+  if (lookupTitle && lookupTitle.trim()) {
+    return lookupTitle.trim().slice(0, 120);
+  }
+  const base = path4.posix.basename(ref);
+  const dot = base.lastIndexOf(".");
+  const stem = (dot > 0 ? base.slice(0, dot) : base).replace(/[_-]+/g, " ").trim();
+  return (stem || "Vizsga\xE1bra").slice(0, 120);
+}
+var SourceStore = class {
+  dataDirectory;
+  sourcesRoot;
+  assetsRoot;
+  constructor(dataDirectory) {
+    this.dataDirectory = path4.resolve(dataDirectory);
+    this.sourcesRoot = path4.join(this.dataDirectory, "sources");
+    this.assetsRoot = path4.join(this.dataDirectory, "assets");
+  }
+  ensureSafeDirChain(baseRoot, segments) {
+    assertNotSymlinkDirectory(this.dataDirectory);
+    fs4.mkdirSync(this.dataDirectory, { recursive: true });
+    assertNotSymlinkDirectory(this.dataDirectory);
+    assertNotSymlinkDirectory(baseRoot);
+    fs4.mkdirSync(baseRoot, { recursive: true });
+    assertNotSymlinkDirectory(baseRoot);
+    assertRealpathWithin(this.dataDirectory, baseRoot);
+    let current = baseRoot;
+    for (const seg of segments) {
+      const safeSeg = validateSafePathSegment(seg, "k\xF6nyvt\xE1r");
+      current = path4.join(current, safeSeg);
+      if (!isWithinResolved(baseRoot, current)) {
+        throw new Error(`K\xF6nyvt\xE1ron k\xEDv\xFCli \xFAtvonal elutas\xEDtva: ${current}`);
+      }
+      assertNotSymlinkDirectory(current);
+      fs4.mkdirSync(current, { recursive: true });
+      assertNotSymlinkDirectory(current);
+      assertRealpathWithin(baseRoot, current);
+    }
+    return current;
+  }
+  resolveExistingContainedFile(baseRoot, relPosix) {
+    assertNotSymlinkDirectory(this.dataDirectory);
+    const rootStat = fs4.lstatSync(baseRoot, { throwIfNoEntry: false });
+    if (!rootStat) return null;
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Symlink vagy nem-k\xF6nyvt\xE1r gy\xF6k\xE9r elutas\xEDtva: ${baseRoot}`);
+    }
+    assertRealpathWithin(this.dataDirectory, baseRoot);
+    const segments = relPosix.split("/");
+    if (segments.length < 2) {
+      throw new Error(`\xC9rv\xE9nytelen relat\xEDv f\xE1jl\xFAtvonal: ${relPosix}`);
+    }
+    let current = baseRoot;
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const seg = validateSafePathSegment(segments[i], "\xFAtvonal");
+      current = path4.join(current, seg);
+      if (!isWithinResolved(baseRoot, current)) {
+        throw new Error(`K\xF6nyvt\xE1ron k\xEDv\xFCli f\xE1jlel\xE9r\xE9s elutas\xEDtva: ${relPosix}`);
+      }
+      const st = fs4.lstatSync(current, { throwIfNoEntry: false });
+      if (!st) return null;
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Symlink vagy nem-k\xF6nyvt\xE1r szegmens elutas\xEDtva: ${current}`);
+      }
+    }
+    const leaf = validateSafePathSegment(segments[segments.length - 1], "f\xE1jln\xE9v");
+    const filePath = path4.join(current, leaf);
+    if (!isWithinResolved(baseRoot, filePath)) {
+      throw new Error(`K\xF6nyvt\xE1ron k\xEDv\xFCli f\xE1jlel\xE9r\xE9s elutas\xEDtva: ${relPosix}`);
+    }
+    const fileStat = fs4.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!fileStat) return null;
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error(`Symlink vagy nem-f\xE1jl \xFAtvonal elutas\xEDtva: ${filePath}`);
+    }
+    assertRealpathWithin(baseRoot, filePath);
+    return filePath;
+  }
+  writeAtomicUnderRoot(baseRoot, dirSegments, fileName, data) {
+    const safeLeaf = validateSafePathSegment(fileName, "f\xE1jln\xE9v");
+    const targetDir = this.ensureSafeDirChain(baseRoot, dirSegments);
+    const targetPath = path4.join(targetDir, safeLeaf);
+    if (!isWithinResolved(baseRoot, targetPath)) {
+      throw new Error(`K\xF6nyvt\xE1ron k\xEDv\xFCli \xEDr\xE1s elutas\xEDtva: ${targetPath}`);
+    }
+    const existingStat = fs4.lstatSync(targetPath, { throwIfNoEntry: false });
+    if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+      throw new Error(`Symlink vagy nem-f\xE1jl c\xE9l elutas\xEDtva: ${targetPath}`);
+    }
+    assertRealpathWithin(baseRoot, targetPath);
+    const tmpPath = path4.join(targetDir, `.ep-src-${(0, import_node_crypto5.randomUUID)()}.tmp`);
+    let fd = null;
+    let renamed = false;
+    try {
+      fd = fs4.openSync(tmpPath, "wx", 384);
+      fs4.writeFileSync(fd, data);
+      fs4.fsyncSync(fd);
+      fs4.closeSync(fd);
+      fd = null;
+      renameWithRetrySync(tmpPath, targetPath);
+      renamed = true;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs4.closeSync(fd);
+        } catch {
+        }
+      }
+      if (!renamed) {
+        try {
+          fs4.unlinkSync(tmpPath);
+        } catch {
+        }
+      }
+    }
+    return targetPath;
+  }
+  validateTitle(title) {
+    if (typeof title !== "string") throw new Error("A forr\xE1s c\xEDme sz\xF6veg kell legyen.");
+    const trimmed = title.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_SOURCE_TITLE_LEN) {
+      throw new Error(`A forr\xE1s c\xEDme 1 \xE9s ${MAX_SOURCE_TITLE_LEN} karakter k\xF6z\xF6tt legyen.`);
+    }
+    return trimmed;
+  }
+  saveMarkdownSource(courseId, opts) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const sourceId = opts.sourceId ? validateSafePathSegment(opts.sourceId, "sourceId") : `src_${(0, import_node_crypto5.randomUUID)().replace(/-/g, "").slice(0, 16)}`;
+    const title = this.validateTitle(opts.title);
+    if (typeof opts.text !== "string") {
+      throw new Error("A Markdown forr\xE1s sz\xF6vege hi\xE1nyzik.");
+    }
+    const rawBuf = Buffer.from(opts.text, "utf8");
+    if (rawBuf.length === 0 || rawBuf.length > MAX_SOURCE_RAW_BYTES) {
+      throw new Error(`A Markdown forr\xE1s m\xE9rete 1 b\xE1jt \xE9s ${MAX_SOURCE_RAW_BYTES} b\xE1jt k\xF6z\xF6tt lehet.`);
+    }
+    const index = buildMarkdownSourceIndex(sourceId, "md", opts.text);
+    const indexBuf = Buffer.from(JSON.stringify(index, null, "	") + "\n", "utf8");
+    this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.md`, rawBuf);
+    this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.json`, indexBuf);
+    const ref = {
+      id: sourceId,
+      title,
+      relPath: `sources/${safeCourseId}/${sourceId}.md`,
+      indexRelPath: `sources/${safeCourseId}/${sourceId}.index.json`,
+      kind: "md",
+      sha256: sha256Hex2(rawBuf),
+      indexed: true,
+      sectionCount: index.sections.length,
+      addedAt: opts.addedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (index.totalPages !== void 0) {
+      ref.totalPages = index.totalPages;
+    }
+    return ref;
+  }
+  savePdfSource(courseId, opts) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const sourceId = opts.sourceId ? validateSafePathSegment(opts.sourceId, "sourceId") : `src_${(0, import_node_crypto5.randomUUID)().replace(/-/g, "").slice(0, 16)}`;
+    const title = this.validateTitle(opts.title);
+    const hasPdf = opts.pdfBuffer !== void 0;
+    const hasMd = typeof opts.markdown === "string" && opts.markdown.trim().length > 0;
+    if (!hasPdf && !hasMd) {
+      throw new Error("PDF forr\xE1s ment\xE9s\xE9hez legal\xE1bb a PDF tartalom vagy a kinyert Markdown sz\xF6veg sz\xFCks\xE9ges.");
+    }
+    let sha = "";
+    if (hasPdf) {
+      const pdfBuf = opts.pdfBuffer;
+      if (!Buffer.isBuffer(pdfBuf) || pdfBuf.length === 0 || pdfBuf.length > MAX_SOURCE_RAW_BYTES) {
+        throw new Error(`A PDF f\xE1jl m\xE9rete 1 b\xE1jt \xE9s ${MAX_SOURCE_RAW_BYTES} b\xE1jt k\xF6z\xF6tt lehet.`);
+      }
+      if (!isPdfBuffer(pdfBuf)) {
+        throw new Error("\xC9rv\xE9nytelen PDF f\xE1jlfejl\xE9c (hi\xE1nyz\xF3 %PDF- azonos\xEDt\xF3).");
+      }
+      this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.pdf`, pdfBuf);
+      sha = sha256Hex2(pdfBuf);
+    }
+    let indexed = false;
+    let totalPages;
+    let sectionCount;
+    if (hasMd) {
+      const mdText = opts.markdown;
+      const mdBuf = Buffer.from(mdText, "utf8");
+      if (mdBuf.length > MAX_SOURCE_RAW_BYTES) {
+        throw new Error(`A kinyert PDF sz\xF6veg meghaladja a m\xE9retkorl\xE1tot (${MAX_SOURCE_RAW_BYTES} b\xE1jt).`);
+      }
+      const index = buildMarkdownSourceIndex(sourceId, "pdf", mdText);
+      const indexBuf = Buffer.from(JSON.stringify(index, null, "	") + "\n", "utf8");
+      this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.md`, mdBuf);
+      this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.json`, indexBuf);
+      indexed = true;
+      totalPages = index.totalPages;
+      sectionCount = index.sections.length;
+      if (!sha) {
+        sha = sha256Hex2(mdBuf);
+      }
+    }
+    const ref = {
+      id: sourceId,
+      title,
+      relPath: `sources/${safeCourseId}/${sourceId}.pdf`,
+      indexRelPath: `sources/${safeCourseId}/${sourceId}.index.json`,
+      kind: "pdf",
+      sha256: sha,
+      indexed,
+      addedAt: opts.addedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (totalPages !== void 0) ref.totalPages = totalPages;
+    if (sectionCount !== void 0) ref.sectionCount = sectionCount;
+    return ref;
+  }
+  saveSourceIndex(courseId, sourceRef, markdown) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
+    validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
+    validateSourceRelPath(sourceRef.indexRelPath, safeCourseId, "indexRelPath");
+    if (typeof markdown !== "string" || markdown.trim().length === 0) {
+      throw new Error("Az indexelend\u0151 Markdown sz\xF6veg nem lehet \xFCres.");
+    }
+    const mdBuf = Buffer.from(markdown, "utf8");
+    if (mdBuf.length > MAX_SOURCE_RAW_BYTES) {
+      throw new Error(`Az indexelend\u0151 sz\xF6veg meghaladja a m\xE9retkorl\xE1tot (${MAX_SOURCE_RAW_BYTES} b\xE1jt).`);
+    }
+    const index = buildMarkdownSourceIndex(safeSourceId, sourceRef.kind, markdown);
+    const indexBuf = Buffer.from(JSON.stringify(index, null, "	") + "\n", "utf8");
+    if (sourceRef.kind === "pdf") {
+      this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.index.md`, mdBuf);
+    } else {
+      this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.md`, mdBuf);
+    }
+    this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.index.json`, indexBuf);
+    const updated = {
+      ...sourceRef,
+      indexed: true,
+      sectionCount: index.sections.length,
+      ...sourceRef.kind === "md" ? { sha256: sha256Hex2(mdBuf) } : {}
+    };
+    if (index.totalPages !== void 0) {
+      updated.totalPages = index.totalPages;
+    } else {
+      delete updated.totalPages;
+    }
+    return updated;
+  }
+  loadIndexedSource(courseId, sourceRef) {
+    if (!sourceRef.indexed) return null;
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
+    validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
+    validateSourceRelPath(sourceRef.indexRelPath, safeCourseId, "indexRelPath");
+    const indexSubRel = sourceRef.indexRelPath.slice("sources/".length);
+    const textSubRel = sourceRef.kind === "pdf" ? `${safeCourseId}/${safeSourceId}.index.md` : sourceRef.relPath.slice("sources/".length);
+    const indexPath = this.resolveExistingContainedFile(this.sourcesRoot, indexSubRel);
+    const textPath = this.resolveExistingContainedFile(this.sourcesRoot, textSubRel);
+    if (!indexPath || !textPath) return null;
+    const indexStat = fs4.lstatSync(indexPath);
+    const textStat = fs4.lstatSync(textPath);
+    if (indexStat.size > MAX_SOURCE_RAW_BYTES || textStat.size > MAX_SOURCE_RAW_BYTES) {
+      throw new Error(`Forr\xE1s vagy index t\xFAl nagy: ${sourceRef.id}`);
+    }
+    const parsedIndex = JSON.parse(fs4.readFileSync(indexPath, "utf8"));
+    assertNoForbiddenKeys(parsedIndex);
+    if (!isPlainObject(parsedIndex) || parsedIndex.version !== 1 || !Array.isArray(parsedIndex.sections)) {
+      throw new Error(`\xC9rv\xE9nytelen forr\xE1sindex f\xE1jl: ${sourceRef.indexRelPath}`);
+    }
+    const rawText = fs4.readFileSync(textPath, "utf8");
+    return {
+      index: parsedIndex,
+      rawText
+    };
+  }
+  readRawSource(courseId, sourceRef, maxBytes = MAX_SOURCE_RAW_BYTES) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
+    const subRel = sourceRef.relPath.slice("sources/".length);
+    const filePath = this.resolveExistingContainedFile(this.sourcesRoot, subRel);
+    if (!filePath) return null;
+    const stat = fs4.lstatSync(filePath);
+    if (stat.size > maxBytes) {
+      throw new Error(`A forr\xE1sf\xE1jl m\xE9rete meghaladja a limitet (${maxBytes} b\xE1jt).`);
+    }
+    const buffer = fs4.readFileSync(filePath);
+    return {
+      filename: path4.posix.basename(sourceRef.relPath),
+      mimeType: sourceRef.kind === "pdf" ? "application/pdf" : "text/markdown;charset=utf-8",
+      buffer
+    };
+  }
+  readSourceIndexMarkdown(courseId, sourceRef) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
+    const filePath = this.resolveExistingContainedFile(this.sourcesRoot, `${safeCourseId}/${safeSourceId}.index.md`);
+    if (!filePath) return null;
+    const stat = fs4.lstatSync(filePath);
+    if (stat.size > MAX_SOURCE_RAW_BYTES) return null;
+    return fs4.readFileSync(filePath, "utf8");
+  }
+  deleteSourceFiles(courseId, sourceRef) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
+    const candidates = [
+      `${safeCourseId}/${safeSourceId}.md`,
+      `${safeCourseId}/${safeSourceId}.pdf`,
+      `${safeCourseId}/${safeSourceId}.index.md`,
+      `${safeCourseId}/${safeSourceId}.index.json`
+    ];
+    for (const rel of candidates) {
+      try {
+        const resolved = this.resolveExistingContainedFile(this.sourcesRoot, rel);
+        if (resolved) {
+          fs4.unlinkSync(resolved);
+        }
+      } catch (error) {
+        const code = error?.code;
+        if (code !== "ENOENT") {
+          if (error instanceof Error && /symlink|kívüli/i.test(error.message)) {
+            throw error;
+          }
+        }
+      }
+    }
+  }
+  deleteCourseDirectories(courseId) {
+    let safeCourseId;
+    try {
+      safeCourseId = validateSafePathSegment(courseId, "courseId");
+    } catch {
+      return;
+    }
+    for (const baseRoot of [this.sourcesRoot, this.assetsRoot]) {
+      try {
+        assertNotSymlinkDirectory(this.dataDirectory);
+        const rootStat = fs4.lstatSync(baseRoot, { throwIfNoEntry: false });
+        if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+        const courseDir = path4.join(baseRoot, safeCourseId);
+        if (!isWithinResolved(baseRoot, courseDir)) continue;
+        const dirStat = fs4.lstatSync(courseDir, { throwIfNoEntry: false });
+        if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+        assertRealpathWithin(baseRoot, courseDir);
+        fs4.rmSync(courseDir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+  }
+  saveCourseAsset(courseId, subRelPath, data) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const canonicalRef = validateQuestionImageRef(`${safeCourseId}/${subRelPath}`);
+    if (!canonicalRef) {
+      throw new Error(`\xC9rv\xE9nytelen \xE1bra \xFAtvonal: ${subRelPath}`);
+    }
+    if (!Buffer.isBuffer(data) || data.length === 0 || data.length > MAX_SOURCE_RAW_BYTES) {
+      throw new Error(`Az \xE1bra m\xE9rete 1 b\xE1jt \xE9s ${MAX_SOURCE_RAW_BYTES} b\xE1jt k\xF6z\xF6tt lehet.`);
+    }
+    const detectedMime = detectImageMimeFromBuffer(data);
+    if (!detectedMime) {
+      throw new Error(`\xC9rv\xE9nytelen k\xE9p magic-byte fejl\xE9c: ${subRelPath}`);
+    }
+    const segments = canonicalRef.split("/");
+    const dirSegments = segments.slice(0, -1);
+    const fileName = segments[segments.length - 1];
+    this.writeAtomicUnderRoot(this.assetsRoot, dirSegments, fileName, data);
+    return canonicalRef;
+  }
+  deleteCourseAssetFile(courseId, imageRef) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const validated = validateQuestionImageRef(imageRef);
+    if (!validated || !validated.startsWith(`${safeCourseId}/`)) {
+      throw new Error(`Az \xE1bra nem ehhez a tant\xE1rgyhoz tartozik: "${imageRef}".`);
+    }
+    try {
+      const resolved = this.resolveExistingContainedFile(this.assetsRoot, validated);
+      if (resolved) {
+        fs4.unlinkSync(resolved);
+      }
+    } catch (error) {
+      const code = error?.code;
+      if (code !== "ENOENT") {
+        if (error instanceof Error && /symlink|kívüli/i.test(error.message)) {
+          throw error;
+        }
+      }
+    }
+  }
+  listCourseAssetRefs(courseId) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    assertNotSymlinkDirectory(this.dataDirectory);
+    const rootStat = fs4.lstatSync(this.assetsRoot, { throwIfNoEntry: false });
+    if (!rootStat) return [];
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Symlink vagy nem-k\xF6nyvt\xE1r assets gy\xF6k\xE9r elutas\xEDtva: ${this.assetsRoot}`);
+    }
+    const courseDir = path4.join(this.assetsRoot, safeCourseId);
+    const courseStat = fs4.lstatSync(courseDir, { throwIfNoEntry: false });
+    if (!courseStat) return [];
+    if (courseStat.isSymbolicLink() || !courseStat.isDirectory()) {
+      throw new Error(`Symlink vagy nem-k\xF6nyvt\xE1r kurzus assets mappa elutas\xEDtva: ${courseDir}`);
+    }
+    assertRealpathWithin(this.assetsRoot, courseDir);
+    const out = [];
+    const walk = (absDir, relPrefix, depth) => {
+      if (depth > 6) return;
+      for (const entry of fs4.readdirSync(absDir)) {
+        const full = path4.join(absDir, entry);
+        const st = fs4.lstatSync(full, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) continue;
+        const nextRel = `${relPrefix}/${entry}`;
+        if (st.isDirectory()) {
+          walk(full, nextRel, depth + 1);
+        } else if (st.isFile()) {
+          try {
+            const valid = validateQuestionImageRef(nextRel);
+            if (valid) out.push(valid);
+          } catch {
+          }
+        }
+      }
+    };
+    walk(courseDir, safeCourseId, 0);
+    return out.sort();
+  }
+  readCourseAssetBuffer(courseId, imageRef) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    const validated = validateQuestionImageRef(imageRef);
+    if (!validated || !validated.startsWith(`${safeCourseId}/`)) {
+      throw new Error(`Az \xE1bra nem ehhez a tant\xE1rgyhoz tartozik: "${imageRef}".`);
+    }
+    const filePath = this.resolveExistingContainedFile(this.assetsRoot, validated);
+    if (!filePath) return null;
+    const stat = fs4.lstatSync(filePath);
+    if (stat.size === 0 || stat.size > MAX_SOURCE_RAW_BYTES) {
+      throw new Error(`Az \xE1bra m\xE9rete \xE9rv\xE9nytelen: "${imageRef}".`);
+    }
+    const buffer = fs4.readFileSync(filePath);
+    const mimeType = detectImageMimeFromBuffer(buffer);
+    if (!mimeType) {
+      throw new Error(`\xC9rv\xE9nytelen k\xE9pform\xE1tum (magic-byte hiba): "${imageRef}".`);
+    }
+    return { buffer, mimeType };
+  }
+  readCourseAssetsBatch(courseId, assetRefs, titleByRef) {
+    const safeCourseId = validateSafePathSegment(courseId, "courseId");
+    if (!Array.isArray(assetRefs) || assetRefs.length === 0) {
+      throw new Error("Legal\xE1bb egy assetRef megad\xE1sa k\xF6telez\u0151.");
+    }
+    if (assetRefs.length > MAX_ASSET_BATCH_ITEMS) {
+      throw new Error(`Egyszerre legfeljebb ${MAX_ASSET_BATCH_ITEMS} \xE1bra olvashat\xF3 ki.`);
+    }
+    let totalBytes = 0;
+    const items = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const rawRef of assetRefs) {
+      const validated = validateQuestionImageRef(rawRef);
+      if (!validated || !validated.startsWith(`${safeCourseId}/`)) {
+        throw new Error(`\xC9rv\xE9nytelen vagy m\xE1s tant\xE1rgyhoz tartoz\xF3 assetRef: "${String(rawRef)}".`);
+      }
+      if (seen.has(validated)) continue;
+      seen.add(validated);
+      const loaded = this.readCourseAssetBuffer(safeCourseId, validated);
+      if (!loaded) {
+        throw new Error(`Nem tal\xE1lhat\xF3 \xE1braf\xE1jl: "${validated}".`);
+      }
+      totalBytes += loaded.buffer.length;
+      if (totalBytes > MAX_ASSET_BATCH_BYTES) {
+        throw new Error(
+          `Az \xE1bracsomag \xF6sszm\xE9rete meghaladja a ${Math.floor(MAX_ASSET_BATCH_BYTES / (1024 * 1024))} MiB korl\xE1tot.`
+        );
+      }
+      items.push({
+        externalKey: `ep:${safeCourseId}:${validated}`.slice(0, 256),
+        title: deriveAssetTitle(validated, titleByRef?.get(validated)),
+        mimeType: loaded.mimeType,
+        dataBase64: loaded.buffer.toString("base64")
+      });
+    }
+    return { items };
+  }
+};
+
+// src/bundle-service.ts
+function sha256Hex3(buf) {
+  return (0, import_node_crypto6.createHash)("sha256").update(buf).digest("hex");
+}
+function slugifyAscii(input, maxLen = 40) {
+  const folded = input.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[_.-]+|[_.-]+$/g, "").slice(0, maxLen);
+  return folded || "item";
+}
+function sanitizeAssetSubPath(rawSubPath, usedLower) {
+  const parts = rawSubPath.split("/").filter((p) => p.length > 0);
+  const lastIdx = parts.length - 1;
+  const cleanParts = parts.map((seg, idx) => {
+    if (idx < lastIdx) {
+      return slugifyAscii(seg, 48);
+    }
+    const dot = seg.lastIndexOf(".");
+    const stem = dot > 0 ? seg.slice(0, dot) : seg;
+    const ext = dot > 0 ? seg.slice(dot).toLowerCase() : "";
+    const asciiStem = slugifyAscii(stem, 64);
+    const candidate = `${asciiStem}${ext}`;
+    if (candidate === seg) {
+      return candidate;
+    }
+    const hash = sha256Hex3(rawSubPath.toLowerCase()).slice(0, 8);
+    return `${asciiStem}_${hash}${ext}`;
+  });
+  let rel = cleanParts.join("/");
+  if (usedLower.has(rel.toLowerCase())) {
+    const dot = rel.lastIndexOf(".");
+    const stem = dot > 0 ? rel.slice(0, dot) : rel;
+    const ext = dot > 0 ? rel.slice(dot) : "";
+    const hash = sha256Hex3(rawSubPath).slice(0, 8);
+    rel = `${stem}_${hash}${ext}`;
+  }
+  usedLower.add(rel.toLowerCase());
+  return rel;
+}
+function deriveStableSourceId(courseId, bundlePath, hintId) {
+  if (hintId) {
+    return validateSafePathSegment(hintId, "manifest.course.sources[].id");
+  }
+  const base = path5.posix.basename(bundlePath);
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const slug = slugifyAscii(stem, 32);
+  const hash = sha256Hex3(`${courseId.toLowerCase()}:${bundlePath.toLowerCase()}`).slice(0, 8);
+  return validateSafePathSegment(`src_${slug}_${hash}`, "sourceId");
+}
+function deriveSourceTitle(bundlePath, hintTitle) {
+  if (hintTitle && hintTitle.trim()) {
+    return hintTitle.trim().slice(0, 200);
+  }
+  const base = path5.posix.basename(bundlePath);
+  const dot = base.lastIndexOf(".");
+  const stem = (dot > 0 ? base.slice(0, dot) : base).trim();
+  return (stem || base || "Forr\xE1s").slice(0, 200);
+}
+function validateOptionalStyleProfile(raw, label) {
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  if (typeof raw !== "string") {
+    throw new Error(`A(z) ${label} sz\xF6veg kell legyen.`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_STYLE_PROFILE_LEN) {
+    throw new Error(`A(z) ${label} legfeljebb ${MAX_STYLE_PROFILE_LEN} karakter lehet.`);
+  }
+  return trimmed || void 0;
+}
+function extractTopicsArray(raw) {
+  if (raw === null || raw === void 0) return [];
+  if (Array.isArray(raw)) return raw;
+  if (isPlainObject(raw) && Array.isArray(raw.topics)) return raw.topics;
+  throw new Error("A topics.json t\xF6mb vagy { topics: [...] } objektum kell legyen.");
+}
+function extractQuestionsSection(raw) {
+  if (raw === null || raw === void 0) return { items: [] };
+  if (Array.isArray(raw)) return { items: raw };
+  if (isPlainObject(raw) && Array.isArray(raw.questions)) {
+    const styleProfile = validateOptionalStyleProfile(raw.styleProfile, "questions.json styleProfile");
+    return {
+      items: raw.questions,
+      ...styleProfile !== void 0 ? { styleProfile } : {}
+    };
+  }
+  throw new Error("A questions.json t\xF6mb vagy { questions: [...], styleProfile? } objektum kell legyen.");
+}
+function parseManifestSourceHints(rawSources) {
+  if (rawSources === void 0 || rawSources === null) return [];
+  if (!Array.isArray(rawSources)) {
+    throw new Error("A manifest.course.sources mez\u0151 t\xF6mb kell legyen.");
+  }
+  const hints = [];
+  for (const item of rawSources) {
+    if (!isPlainObject(item)) {
+      throw new Error("A manifest.course.sources elemei objektumok kell legyenek.");
+    }
+    hints.push({
+      ...typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {},
+      ...typeof item.title === "string" && item.title.trim() ? { title: item.title.trim() } : {},
+      ...typeof item.bundlePath === "string" && item.bundlePath.trim() ? { bundlePath: item.bundlePath.trim() } : {},
+      ...typeof item.relPath === "string" && item.relPath.trim() ? { relPath: item.relPath.trim() } : {}
+    });
+  }
+  return hints;
+}
+function matchSourceHint(bundlePath, hints) {
+  const lower = bundlePath.toLowerCase();
+  const baseLower = path5.posix.basename(bundlePath).toLowerCase();
+  for (const h of hints) {
+    if (h.bundlePath && h.bundlePath.toLowerCase() === lower) return h;
+    if (h.relPath && h.relPath.toLowerCase() === lower) return h;
+    if (h.relPath && path5.posix.basename(h.relPath).toLowerCase() === baseLower) return h;
+  }
+  return void 0;
+}
+var ExamBundleService = class {
+  dataDirectory;
+  exportStagingDir;
+  uploadManager;
+  sourceStore;
+  now;
+  ttlMs;
+  activeExports = /* @__PURE__ */ new Map();
+  constructor(dataDirectory, sourceStore, options) {
+    this.dataDirectory = path5.resolve(dataDirectory);
+    this.exportStagingDir = path5.join(this.dataDirectory, ".bundle-exports");
+    this.now = options?.now ?? (() => Date.now());
+    this.ttlMs = options?.ttlMs ?? UPLOAD_TTL_MS;
+    this.sourceStore = sourceStore;
+    this.uploadManager = new BundleUploadManager(this.dataDirectory, {
+      now: this.now,
+      ttlMs: this.ttlMs
+    });
+  }
+  beginImport(input) {
+    return this.uploadManager.begin(input);
+  }
+  appendImportChunk(input) {
+    return this.uploadManager.appendChunk(input);
+  }
+  abortImport(uploadId) {
+    return this.uploadManager.abort({ uploadId });
+  }
+  commitUpload(uploadId) {
+    return this.uploadManager.commit({ uploadId });
+  }
+  applyImportedBundle(opts) {
+    const { commitResult, state, qBankState, todayIso } = opts;
+    const { mode, extracted } = commitResult;
+    if (!extracted.manifest || !isPlainObject(extracted.manifest)) {
+      throw new Error("A vizsgacsomagb\xF3l hi\xE1nyzik az \xE9rv\xE9nyes manifest.json.");
+    }
+    const manifest = extracted.manifest;
+    if (manifest.schemaVersion !== BUNDLE_SCHEMA_VERSION) {
+      throw new Error(`Nem t\xE1mogatott ExamBundle schemaVersion: ${String(manifest.schemaVersion)} (elv\xE1rt: 1).`);
+    }
+    if (typeof manifest.bundleId !== "string" || !manifest.bundleId.trim() || manifest.bundleId.trim().length > 128 || isForbiddenKey(manifest.bundleId.trim())) {
+      throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen manifest.bundleId.");
+    }
+    const bundleId = manifest.bundleId.trim();
+    if (!isPlainObject(manifest.course)) {
+      throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen manifest.course objektum.");
+    }
+    const rawCourse = manifest.course;
+    const courseId = validateSafePathSegment(rawCourse.id, "manifest.course.id");
+    const courseName = validateCourseName(rawCourse.name);
+    if (!isValidCalendarDate(rawCourse.examDate)) {
+      throw new Error("\xC9rv\xE9nytelen manifest.course.examDate (val\xF3s YYYY-MM-DD sz\xFCks\xE9ges).");
+    }
+    const examDate = rawCourse.examDate;
+    const existingCourse = state.courses.find((c) => c.id === courseId) ?? null;
+    const color = rawCourse.color !== void 0 ? validateHexColor(rawCourse.color) : existingCourse?.color ?? COURSE_COLOR_PALETTE[0];
+    const bufferDays = rawCourse.bufferDays !== void 0 ? validateBufferDays(rawCourse.bufferDays) : existingCourse ? existingCourse.bufferDays : computeDefaultBufferDays(diffCalendarDays(todayIso, examDate));
+    const dailyTarget = rawCourse.dailyTarget !== void 0 ? validateDailyTarget(rawCourse.dailyTarget) : existingCourse ? existingCourse.dailyTarget : DEFAULT_DAILY_TARGET;
+    const sourceHints = parseManifestSourceHints(rawCourse.sources);
+    const manifestStyleProfile = validateOptionalStyleProfile(rawCourse.styleProfile, "manifest.course.styleProfile") ?? validateOptionalStyleProfile(manifest.styleProfile, "manifest.styleProfile");
+    const rawTopics = extractTopicsArray(extracted.topics);
+    const parsedTopics = [];
+    const seenTopicIds = /* @__PURE__ */ new Set();
+    const existingTopicById = new Map(state.topics.map((t) => [t.id, t]));
+    for (let idx = 0; idx < rawTopics.length; idx += 1) {
+      const raw = rawTopics[idx];
+      if (!isPlainObject(raw)) {
+        throw new Error(`A topics.json[${idx}] eleme objektum kell legyen.`);
+      }
+      if (typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 128 || isForbiddenKey(raw.id.trim())) {
+        throw new Error(`\xC9rv\xE9nytelen t\xE9tel id a topics.json[${idx}] elemben.`);
+      }
+      const topicId = raw.id.trim();
+      if (seenTopicIds.has(topicId)) {
+        throw new Error(`Duplik\xE1lt t\xE9tel azonos\xEDt\xF3 a vizsgacsomagban: "${topicId}".`);
+      }
+      seenTopicIds.add(topicId);
+      const existingOwner = existingTopicById.get(topicId);
+      if (existingOwner && existingOwner.courseId !== courseId) {
+        throw new Error(
+          `T\xE9tel-azonos\xEDt\xF3 \xFCtk\xF6z\xE9s m\xE1s tant\xE1rggyal: "${topicId}" (${existingOwner.courseId} != ${courseId}).`
+        );
+      }
+      const title = validateTopicTitle(raw.title);
+      const order = raw.order === void 0 ? idx : (() => {
+        if (typeof raw.order !== "number" || !Number.isInteger(raw.order) || raw.order < 0) {
+          throw new Error(`\xC9rv\xE9nytelen t\xE9tel order a topics.json[${idx}] elemben.`);
+        }
+        return raw.order;
+      })();
+      const notes = raw.notes === void 0 ? "" : validateTopicNotes(raw.notes);
+      const status = raw.status === void 0 ? void 0 : validateTopicStatus(raw.status);
+      const confidence = raw.confidence === void 0 ? void 0 : validateConfidence(raw.confidence);
+      const sourceAnchors = raw.sourceAnchors === void 0 ? void 0 : validateTopicSourceAnchors(raw.sourceAnchors);
+      parsedTopics.push({
+        id: topicId,
+        order,
+        title,
+        notes,
+        ...status !== void 0 ? { status } : {},
+        ...confidence !== void 0 ? { confidence } : {},
+        ...sourceAnchors !== void 0 ? { sourceAnchors } : {}
+      });
+    }
+    const assetWrites = [];
+    const assetAliasToCanonical = /* @__PURE__ */ new Map();
+    const usedAssetLower = /* @__PURE__ */ new Set();
+    for (const asset of extracted.assets) {
+      let sub = asset.path.slice("assets/".length);
+      if (sub.toLowerCase().startsWith(`${courseId.toLowerCase()}/`)) {
+        sub = sub.slice(courseId.length + 1);
+      }
+      if (!sub) {
+        throw new Error(`\xC9rv\xE9nytelen asset \xFAtvonal a vizsgacsomagban: ${asset.path}`);
+      }
+      const cleanSub = sanitizeAssetSubPath(sub, usedAssetLower);
+      const canonicalRef = validateQuestionImageRef(`${courseId}/${cleanSub}`);
+      if (!canonicalRef) {
+        throw new Error(`\xC9rv\xE9nytelen asset imageRef: ${asset.path}`);
+      }
+      assetWrites.push({ subRelPath: cleanSub, canonicalRef, data: asset.data });
+      assetAliasToCanonical.set(asset.path.toLowerCase(), canonicalRef);
+      assetAliasToCanonical.set(sub.toLowerCase(), canonicalRef);
+      assetAliasToCanonical.set(`${courseId}/${sub}`.toLowerCase(), canonicalRef);
+      assetAliasToCanonical.set(cleanSub.toLowerCase(), canonicalRef);
+      assetAliasToCanonical.set(canonicalRef.toLowerCase(), canonicalRef);
+    }
+    const { items: rawQuestions, styleProfile: qStyleProfile } = extractQuestionsSection(extracted.questions);
+    const effectiveStyleProfile = qStyleProfile ?? manifestStyleProfile;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const parsedQuestions = [];
+    const seenQuestionIds = /* @__PURE__ */ new Set();
+    for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+      const raw = rawQuestions[idx];
+      if (!isPlainObject(raw)) {
+        throw new Error(`A questions.json[${idx}] eleme objektum kell legyen.`);
+      }
+      if (raw.containerId !== void 0 && raw.containerId !== courseId) {
+        throw new Error(
+          `A questions.json[${idx}] containerId elt\xE9r a csomag kurzus\xE1t\xF3l ("${String(raw.containerId)}" != "${courseId}").`
+        );
+      }
+      let targetKey = raw.targetKey;
+      if ((targetKey === void 0 || targetKey === null) && typeof raw.topicId === "string" && raw.topicId.trim()) {
+        targetKey = `topic:${raw.topicId.trim()}`;
+      }
+      let imageRef = raw.imageRef;
+      if (typeof imageRef === "string" && imageRef.trim()) {
+        const trimmedRef = imageRef.trim();
+        const mapped = assetAliasToCanonical.get(trimmedRef.toLowerCase());
+        if (mapped) {
+          imageRef = mapped;
+        } else {
+          imageRef = validateQuestionImageRef(trimmedRef);
+        }
+      }
+      const validated = validateQuestionItem({
+        id: raw.id,
+        containerId: courseId,
+        targetKey: targetKey ?? null,
+        text: raw.text,
+        questionType: raw.questionType ?? "egy\xE9b",
+        difficulty: raw.difficulty ?? "medium",
+        sourceName: raw.sourceName ?? null,
+        ...imageRef !== void 0 ? { imageRef } : {},
+        createdAt: typeof raw.createdAt === "string" && raw.createdAt.trim() ? raw.createdAt : nowIso
+      });
+      if (seenQuestionIds.has(validated.id)) {
+        throw new Error(`Duplik\xE1lt k\xE9rd\xE9s azonos\xEDt\xF3 a vizsgacsomagban: "${validated.id}".`);
+      }
+      seenQuestionIds.add(validated.id);
+      parsedQuestions.push(validated);
+    }
+    const sourceByLower = /* @__PURE__ */ new Map();
+    for (const src of extracted.sources) {
+      sourceByLower.set(src.path.toLowerCase(), src);
+    }
+    const companionIndexPaths = /* @__PURE__ */ new Set();
+    const plannedSources = [];
+    const plannedSourceIds = /* @__PURE__ */ new Set();
+    for (const src of extracted.sources) {
+      const lowerPath = src.path.toLowerCase();
+      if (lowerPath.endsWith(".pdf")) {
+        if (!isPdfBuffer(src.data)) {
+          throw new Error(`\xC9rv\xE9nytelen PDF f\xE1jlfejl\xE9c a vizsgacsomagban: ${src.path}`);
+        }
+        const stemLower = lowerPath.slice(0, -4);
+        const companionLower = `${stemLower}.index.md`;
+        const companion = sourceByLower.get(companionLower);
+        if (companion) {
+          companionIndexPaths.add(companionLower);
+        }
+        const hint = matchSourceHint(src.path, sourceHints);
+        const sourceId = deriveStableSourceId(courseId, src.path, hint?.id);
+        if (plannedSourceIds.has(sourceId)) {
+          throw new Error(`Duplik\xE1lt forr\xE1s azonos\xEDt\xF3 a vizsgacsomagban: "${sourceId}".`);
+        }
+        plannedSourceIds.add(sourceId);
+        plannedSources.push({
+          kind: "pdf",
+          sourceId,
+          title: deriveSourceTitle(src.path, hint?.title),
+          pdfBuffer: src.data,
+          ...companion ? { companionMarkdown: companion.data.toString("utf8") } : {}
+        });
+      }
+    }
+    for (const src of extracted.sources) {
+      const lowerPath = src.path.toLowerCase();
+      if (!lowerPath.endsWith(".md") || companionIndexPaths.has(lowerPath)) continue;
+      const hint = matchSourceHint(src.path, sourceHints);
+      const sourceId = deriveStableSourceId(courseId, src.path, hint?.id);
+      if (plannedSourceIds.has(sourceId)) {
+        throw new Error(`Duplik\xE1lt forr\xE1s azonos\xEDt\xF3 a vizsgacsomagban: "${sourceId}".`);
+      }
+      plannedSourceIds.add(sourceId);
+      plannedSources.push({
+        kind: "md",
+        sourceId,
+        title: deriveSourceTitle(src.path, hint?.title),
+        text: src.data.toString("utf8")
+      });
+    }
+    if (!existingCourse && state.courses.length + 1 > MAX_COURSES) {
+      throw new Error(`Az \xF6sszevont tant\xE1rgysz\xE1m meghaladja a plafont (${MAX_COURSES}).`);
+    }
+    const existingSources = existingCourse?.sources ?? [];
+    const mergedSourceIdSet = new Set(
+      mode === "merge" ? existingSources.map((s) => s.id) : []
+    );
+    for (const p of plannedSources) mergedSourceIdSet.add(p.sourceId);
+    if (mergedSourceIdSet.size > MAX_SOURCES_PER_COURSE) {
+      throw new Error(`Egy tant\xE1rgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forr\xE1s t\xE1rolhat\xF3.`);
+    }
+    const otherCourseTopics = state.topics.filter((t) => t.courseId !== courseId);
+    const sameCourseTopicMap = /* @__PURE__ */ new Map();
+    if (mode === "merge") {
+      for (const t of state.topics) {
+        if (t.courseId === courseId) sameCourseTopicMap.set(t.id, t);
+      }
+    }
+    for (const pt of parsedTopics) {
+      const prev = existingTopicById.get(pt.id);
+      if (mode === "merge" && prev) {
+        const updated = {
+          ...prev,
+          order: pt.order,
+          title: pt.title,
+          notes: pt.notes,
+          ...pt.sourceAnchors !== void 0 ? { sourceAnchors: pt.sourceAnchors } : {},
+          updatedAt: nowIso
+        };
+        sameCourseTopicMap.set(pt.id, updated);
+      } else {
+        const created = {
+          id: pt.id,
+          courseId,
+          order: pt.order,
+          title: pt.title,
+          status: pt.status ?? "not_started",
+          confidence: pt.confidence ?? 1,
+          notes: pt.notes,
+          lastReviewedAt: null,
+          linkedSessionIds: [],
+          linkedNodeIds: [],
+          ...pt.sourceAnchors !== void 0 ? { sourceAnchors: pt.sourceAnchors } : {},
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        sameCourseTopicMap.set(pt.id, created);
+      }
+    }
+    const nextTopics = [...otherCourseTopics, ...sameCourseTopicMap.values()];
+    if (nextTopics.length > MAX_TOPICS) {
+      throw new Error(`Az \xF6sszevont t\xE9telsz\xE1m meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`);
+    }
+    const otherCourseQuestions = qBankState.questions.filter((q) => q.containerId !== courseId);
+    const sameCourseQMap = /* @__PURE__ */ new Map();
+    if (mode === "merge") {
+      for (const q of qBankState.questions) {
+        if (q.containerId === courseId) sameCourseQMap.set(q.id, q);
+      }
+    }
+    for (const pq of parsedQuestions) {
+      sameCourseQMap.set(pq.id, pq);
+    }
+    if (sameCourseQMap.size > MAX_QUESTIONS_PER_CONTAINER) {
+      throw new Error(
+        `Egy tant\xE1rgyhoz legfeljebb ${MAX_QUESTIONS_PER_CONTAINER} vizsgak\xE9rd\xE9s t\xE1rolhat\xF3 (${sameCourseQMap.size}).`
+      );
+    }
+    const importedSourceRefs = [];
+    const unindexedPdfSourceIds = [];
+    for (const plan of plannedSources) {
+      if (plan.kind === "md") {
+        const ref = this.sourceStore.saveMarkdownSource(courseId, {
+          sourceId: plan.sourceId,
+          title: plan.title,
+          text: plan.text,
+          addedAt: nowIso
+        });
+        importedSourceRefs.push(ref);
+      } else {
+        const ref = this.sourceStore.savePdfSource(courseId, {
+          sourceId: plan.sourceId,
+          title: plan.title,
+          pdfBuffer: plan.pdfBuffer,
+          ...plan.companionMarkdown !== void 0 ? { markdown: plan.companionMarkdown } : {},
+          addedAt: nowIso
+        });
+        importedSourceRefs.push(ref);
+        if (!ref.indexed) {
+          unindexedPdfSourceIds.push(ref.id);
+        }
+      }
+    }
+    const assetRefs = [];
+    for (const aw of assetWrites) {
+      const savedRef = this.sourceStore.saveCourseAsset(courseId, aw.subRelPath, aw.data);
+      assetRefs.push(savedRef);
+    }
+    if (mode === "replace") {
+      const keptAssetsLower = new Set(assetRefs.map((r) => r.toLowerCase()));
+      for (const existingRef of this.sourceStore.listCourseAssetRefs(courseId)) {
+        if (!keptAssetsLower.has(existingRef.toLowerCase())) {
+          this.sourceStore.deleteCourseAssetFile(courseId, existingRef);
+        }
+      }
+    }
+    let nextCourseSources;
+    if (mode === "merge") {
+      const byId = /* @__PURE__ */ new Map();
+      for (const s of existingSources) byId.set(s.id, s);
+      for (const s of importedSourceRefs) byId.set(s.id, s);
+      nextCourseSources = [...byId.values()];
+    } else {
+      nextCourseSources = importedSourceRefs;
+      const keptIds = new Set(nextCourseSources.map((s) => s.id));
+      for (const oldSrc of existingSources) {
+        if (!keptIds.has(oldSrc.id)) {
+          this.sourceStore.deleteSourceFiles(courseId, oldSrc);
+        }
+      }
+    }
+    const nextCourse = {
+      id: courseId,
+      name: courseName,
+      color,
+      examDate,
+      bufferDays,
+      dailyTarget,
+      ...nextCourseSources.length > 0 ? { sources: nextCourseSources } : {},
+      ...existingCourse?.linkedPathId !== void 0 ? { linkedPathId: existingCourse.linkedPathId } : {},
+      ...existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0 ? { subjectAliases: existingCourse.subjectAliases } : {},
+      createdAt: existingCourse?.createdAt ?? nowIso,
+      updatedAt: nowIso
+    };
+    const nextCourses = existingCourse ? state.courses.map((c) => c.id === courseId ? nextCourse : c) : [...state.courses, nextCourse];
+    const validCourseIds = new Set(nextCourses.map((c) => c.id));
+    const validTopicIds = new Set(nextTopics.map((t) => t.id));
+    const filteredProposals = state.proposals !== void 0 ? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId)) : void 0;
+    const baseNext = withStatePreserved(state, {
+      courses: nextCourses,
+      topics: nextTopics,
+      ...filteredProposals !== void 0 ? { proposals: filteredProposals } : {}
+    });
+    const prunedOverlay = mode === "replace" && baseNext.roadmapOverlay ? pruneRoadmapOverlay(baseNext.roadmapOverlay, opts.collectValidTargetKeys(baseNext)) : void 0;
+    const nextState = prunedOverlay !== void 0 ? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay }) : baseNext;
+    const nextProfiles = { ...qBankState.styleProfileByContainer };
+    if (effectiveStyleProfile !== void 0) {
+      nextProfiles[courseId] = effectiveStyleProfile;
+    } else if (mode === "replace") {
+      delete nextProfiles[courseId];
+    }
+    const nextQuestionsList = [...otherCourseQuestions, ...sameCourseQMap.values()];
+    const qBankChanged = parsedQuestions.length > 0 || effectiveStyleProfile !== void 0 || mode === "replace" && (qBankState.questions.some((q) => q.containerId === courseId) || courseId in qBankState.styleProfileByContainer);
+    const nextQBankState = qBankChanged ? {
+      version: 1,
+      revision: qBankState.revision + 1,
+      questions: nextQuestionsList,
+      styleProfileByContainer: nextProfiles
+    } : qBankState;
+    return {
+      nextState,
+      nextQBankState,
+      qBankChanged,
+      result: {
+        courseId,
+        bundleId,
+        topicsUpserted: parsedTopics.length,
+        questionsUpserted: parsedQuestions.length,
+        sourcesImported: importedSourceRefs.length,
+        assetsImported: assetRefs.length,
+        assetRefs,
+        unindexedPdfSourceIds
+      }
+    };
+  }
+  ensureSafeExportDir() {
+    assertNotSymlinkDirectory(this.dataDirectory);
+    fs5.mkdirSync(this.dataDirectory, { recursive: true });
+    assertNotSymlinkDirectory(this.dataDirectory);
+    assertNotSymlinkDirectory(this.exportStagingDir);
+    fs5.mkdirSync(this.exportStagingDir, { recursive: true });
+    assertNotSymlinkDirectory(this.exportStagingDir);
+  }
+  tryUnlinkExport(filePath) {
+    try {
+      fs5.unlinkSync(filePath);
+    } catch {
+    }
+  }
+  cleanupExpiredExports() {
+    const nowMs = this.now();
+    for (const [id, sess] of this.activeExports.entries()) {
+      if (nowMs - sess.updatedAt >= this.ttlMs) {
+        this.activeExports.delete(id);
+        this.tryUnlinkExport(sess.filePath);
+      }
+    }
+    try {
+      const stat = fs5.lstatSync(this.exportStagingDir, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return;
+      const activeFiles = new Set([...this.activeExports.values()].map((s) => path5.basename(s.filePath)));
+      for (const name of fs5.readdirSync(this.exportStagingDir)) {
+        if (activeFiles.has(name) || !name.endsWith(".zip")) continue;
+        const full = path5.join(this.exportStagingDir, name);
+        try {
+          const st = fs5.lstatSync(full);
+          if (st.isSymbolicLink() || nowMs - st.mtimeMs >= this.ttlMs) {
+            this.tryUnlinkExport(full);
+          }
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
+  beginExport(opts) {
+    this.cleanupExpiredExports();
+    for (const [oldId, oldSess] of this.activeExports.entries()) {
+      this.activeExports.delete(oldId);
+      this.tryUnlinkExport(oldSess.filePath);
+    }
+    const { course, topics, questions, styleProfile } = opts;
+    const includeSources = opts.includeSources !== false;
+    const includeAssets = opts.includeAssets !== false;
+    const safeCourseId = validateSafePathSegment(course.id, "courseId");
+    const entries = [];
+    const manifestSources = [];
+    if (includeSources && course.sources && course.sources.length > 0) {
+      for (const src of course.sources) {
+        const raw = this.sourceStore.readRawSource(safeCourseId, src);
+        if (src.kind === "md") {
+          if (!raw) continue;
+          const bundlePath = `sources/${src.id}.md`;
+          entries.push({ path: bundlePath, data: raw.buffer });
+          manifestSources.push({ id: src.id, title: src.title, kind: "md", bundlePath });
+        } else {
+          if (raw) {
+            const bundlePath = `sources/${src.id}.pdf`;
+            entries.push({ path: bundlePath, data: raw.buffer, compress: false });
+            manifestSources.push({ id: src.id, title: src.title, kind: "pdf", bundlePath });
+            if (src.indexed) {
+              const idxMd = this.sourceStore.readSourceIndexMarkdown(safeCourseId, src);
+              if (idxMd !== null) {
+                entries.push({ path: `sources/${src.id}.index.md`, data: Buffer.from(idxMd, "utf8") });
+              }
+            }
+          } else if (src.indexed) {
+            const idxMd = this.sourceStore.readSourceIndexMarkdown(safeCourseId, src);
+            if (idxMd !== null) {
+              const bundlePath = `sources/${src.id}.md`;
+              entries.push({ path: bundlePath, data: Buffer.from(idxMd, "utf8") });
+              manifestSources.push({ id: src.id, title: src.title, kind: "md", bundlePath });
+            }
+          }
+        }
+      }
+    }
+    if (includeAssets) {
+      const assetRefs = this.sourceStore.listCourseAssetRefs(safeCourseId);
+      for (const ref of assetRefs) {
+        const loaded = this.sourceStore.readCourseAssetBuffer(safeCourseId, ref);
+        if (!loaded) continue;
+        const sub = ref.startsWith(`${safeCourseId}/`) ? ref.slice(safeCourseId.length + 1) : ref;
+        entries.push({ path: `assets/${sub}`, data: loaded.buffer, compress: false });
+      }
+    }
+    const bundleId = `bundle_${(0, import_node_crypto6.randomUUID)()}`;
+    const manifestObj = {
+      schemaVersion: BUNDLE_SCHEMA_VERSION,
+      bundleId,
+      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      course: {
+        id: course.id,
+        name: course.name,
+        color: course.color,
+        examDate: course.examDate,
+        bufferDays: course.bufferDays,
+        dailyTarget: course.dailyTarget,
+        ...styleProfile ? { styleProfile } : {},
+        ...manifestSources.length > 0 ? { sources: manifestSources } : {}
+      }
+    };
+    const exportedTopics = [...topics].sort((a, b) => a.order - b.order).map((t) => ({
+      id: t.id,
+      courseId: t.courseId,
+      order: t.order,
+      title: t.title,
+      notes: t.notes,
+      ...t.sourceAnchors && t.sourceAnchors.length > 0 ? { sourceAnchors: t.sourceAnchors } : {}
+    }));
+    const exportedQuestions = {
+      ...styleProfile ? { styleProfile } : {},
+      questions: questions.map((q) => ({
+        id: q.id,
+        containerId: q.containerId,
+        targetKey: q.targetKey,
+        text: q.text,
+        questionType: q.questionType,
+        difficulty: q.difficulty,
+        sourceName: q.sourceName,
+        ...q.imageRef ? { imageRef: q.imageRef } : {},
+        createdAt: q.createdAt
+      }))
+    };
+    const allEntries = [
+      { path: "manifest.json", data: Buffer.from(JSON.stringify(manifestObj, null, "	") + "\n", "utf8") },
+      { path: "topics.json", data: Buffer.from(JSON.stringify(exportedTopics, null, "	") + "\n", "utf8") },
+      { path: "questions.json", data: Buffer.from(JSON.stringify(exportedQuestions, null, "	") + "\n", "utf8") },
+      ...entries
+    ];
+    if (allEntries.length > MAX_BUNDLE_FILE_COUNT) {
+      throw new Error(`A vizsgacsomag f\xE1jlsz\xE1ma meghaladja a limitet (${allEntries.length} > ${MAX_BUNDLE_FILE_COUNT}).`);
+    }
+    const zipBuffer = createZipBuffer(allEntries);
+    if (zipBuffer.length > MAX_BUNDLE_RAW_BYTES) {
+      throw new Error(
+        `Az export\xE1lt vizsgacsomag meghaladja a ${Math.floor(MAX_BUNDLE_RAW_BYTES / (1024 * 1024))} MiB m\xE9retkorl\xE1tot.`
+      );
+    }
+    this.ensureSafeExportDir();
+    const exportId = `exp_${(0, import_node_crypto6.randomBytes)(16).toString("hex")}`;
+    const filePath = path5.join(this.exportStagingDir, `${exportId}.zip`);
+    const tmpPath = path5.join(this.exportStagingDir, `.${exportId}.tmp`);
+    let fd = null;
+    let renamed = false;
+    try {
+      fd = fs5.openSync(tmpPath, "wx", 384);
+      fs5.writeFileSync(fd, zipBuffer);
+      fs5.fsyncSync(fd);
+      fs5.closeSync(fd);
+      fd = null;
+      renameWithRetrySync(tmpPath, filePath);
+      renamed = true;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs5.closeSync(fd);
+        } catch {
+        }
+      }
+      if (!renamed) {
+        this.tryUnlinkExport(tmpPath);
+      }
+    }
+    const sha256 = sha256Hex3(zipBuffer);
+    const totalBytes = zipBuffer.length;
+    const maxChunkBytes = MAX_CHUNK_RAW_BYTES;
+    const chunkCount = Math.max(1, Math.ceil(totalBytes / maxChunkBytes));
+    const filename = `${slugifyAscii(course.name, 48)}-bundle-${localTodayIso()}.zip`;
+    const ts = this.now();
+    this.activeExports.set(exportId, {
+      exportId,
+      filePath,
+      totalBytes,
+      sha256,
+      chunkCount,
+      maxChunkBytes,
+      filename,
+      createdAt: ts,
+      updatedAt: ts
+    });
+    return {
+      exportId,
+      totalBytes,
+      sha256,
+      chunkCount,
+      maxChunkBytes,
+      filename
+    };
+  }
+  readExportChunk(opts) {
+    this.cleanupExpiredExports();
+    const session = this.activeExports.get(opts.exportId);
+    if (!session) {
+      throw new Error(`Ismeretlen vagy lej\xE1rt export munkamenet: ${opts.exportId}`);
+    }
+    if (!Number.isInteger(opts.seq) || opts.seq < 0 || opts.seq >= session.chunkCount) {
+      throw new Error(`\xC9rv\xE9nytelen export chunk sorsz\xE1m: ${String(opts.seq)} (0..${session.chunkCount - 1}).`);
+    }
+    const stat = fs5.lstatSync(session.filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error("Symlink vagy nem-f\xE1jl export staging elutas\xEDtva.");
+    }
+    if (stat.size !== session.totalBytes) {
+      throw new Error(`Export staging m\xE9retelt\xE9r\xE9s: disk=${stat.size}, expected=${session.totalBytes}`);
+    }
+    const offset = opts.seq * session.maxChunkBytes;
+    const length = Math.min(session.maxChunkBytes, session.totalBytes - offset);
+    const slice = Buffer.alloc(length);
+    let fd = null;
+    try {
+      fd = fs5.openSync(session.filePath, "r");
+      let readTotal = 0;
+      while (readTotal < length) {
+        const n = fs5.readSync(fd, slice, readTotal, length - readTotal, offset + readTotal);
+        if (n <= 0) break;
+        readTotal += n;
+      }
+      if (readTotal !== length) {
+        throw new Error(`Export chunk olvas\xE1si hiba (${readTotal} != ${length}).`);
+      }
+    } finally {
+      if (fd !== null) {
+        try {
+          fs5.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+    session.updatedAt = this.now();
+    const done = opts.seq === session.chunkCount - 1;
+    if (done) {
+      this.activeExports.delete(session.exportId);
+      this.tryUnlinkExport(session.filePath);
+    }
+    return {
+      exportId: session.exportId,
+      seq: opts.seq,
+      base64: slice.toString("base64"),
+      byteLength: slice.length,
+      done
+    };
+  }
+  dispose() {
+    for (const sess of this.activeExports.values()) {
+      this.tryUnlinkExport(sess.filePath);
+    }
+    this.activeExports.clear();
+    this.cleanupExpiredExports();
+  }
+};
+
+// src/card-load-sync.ts
+var fs6 = __toESM(require("node:fs"), 1);
+var path6 = __toESM(require("node:path"), 1);
+var MAX_CARD_LOAD_FILE_BYTES = 10 * 1024 * 1024;
+var DEFAULT_NEW_LIMIT = 20;
+var DUE_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+var RETRYABLE_READ_CODES = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "EACCES"]);
+var READ_RETRY_DELAYS_MS = [30, 90];
+function emptyCount(status, warnings = []) {
+  return {
+    status,
+    dueReviewCount: 0,
+    dueNewCount: 0,
+    totalDueToday: 0,
+    totalCards: 0,
+    warnings
+  };
+}
+function sleepSync2(delayMs) {
+  if (delayMs <= 0) return;
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, delayMs);
+  } catch {
+    const deadline = Date.now() + delayMs;
+    while (Date.now() < deadline) {
+    }
+  }
+}
+function isInsideRoot(realRoot, realTarget) {
+  const rel = path6.relative(realRoot, realTarget);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + path6.sep) && !path6.isAbsolute(rel);
+}
+function resolveSafeSegments(rootDir, segments) {
+  try {
+    if (typeof rootDir !== "string" || !rootDir.trim()) {
+      return { ok: false, reason: "enoent" };
+    }
+    const absRoot = path6.resolve(rootDir);
+    const rootStat = fs6.lstatSync(absRoot, { throwIfNoEntry: false });
+    if (!rootStat) return { ok: false, reason: "enoent" };
+    if (rootStat.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    if (!rootStat.isDirectory()) return { ok: false, reason: "type_mismatch" };
+    const realRoot = fs6.realpathSync.native(absRoot);
+    let current = absRoot;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+        return { ok: false, reason: "escape" };
+      }
+      current = path6.join(current, seg);
+      const st = fs6.lstatSync(current, { throwIfNoEntry: false });
+      if (!st) return { ok: false, reason: "enoent" };
+      if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
+      const isLast = i === segments.length - 1;
+      if (!isLast) {
+        if (!st.isDirectory()) return { ok: false, reason: "type_mismatch" };
+      } else {
+        if (!st.isFile()) return { ok: false, reason: "type_mismatch" };
+        const realTarget = fs6.realpathSync.native(current);
+        if (!isInsideRoot(realRoot, realTarget)) {
+          return { ok: false, reason: "escape" };
+        }
+        return { ok: true, fullPath: current, stat: st };
+      }
+    }
+    return { ok: false, reason: "error" };
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+}
+function readUtf8BoundedWithRetry(filePath, maxBytes) {
+  for (let attempt = 0; ; attempt += 1) {
+    let fd;
+    try {
+      fd = fs6.openSync(filePath, "r");
+      const fstat = fs6.fstatSync(fd);
+      if (!fstat.isFile()) {
+        return { ok: false, reason: "read_error" };
+      }
+      if (fstat.size > maxBytes) {
+        return { ok: false, reason: "too_large" };
+      }
+      const text = fs6.readFileSync(fd, "utf8");
+      return { ok: true, text };
+    } catch (error) {
+      const code = error?.code;
+      if (code && RETRYABLE_READ_CODES.has(code) && attempt < READ_RETRY_DELAYS_MS.length) {
+        sleepSync2(READ_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      return { ok: false, reason: "read_error" };
+    } finally {
+      if (fd !== void 0) {
+        try {
+          fs6.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+  }
+}
+function readSafeJsonFile(rootDir, segments, label) {
+  const fileCheck = resolveSafeSegments(rootDir, segments);
+  if (!fileCheck.ok) {
+    if (fileCheck.reason === "enoent") {
+      return { kind: "unavailable" };
+    }
+    return {
+      kind: "error",
+      warning: `${label} kihagyva biztons\xE1gi okb\xF3l (${fileCheck.reason}).`
+    };
+  }
+  if (fileCheck.stat.size > MAX_CARD_LOAD_FILE_BYTES) {
+    return {
+      kind: "error",
+      warning: `${label} meghaladja a 10 MiB f\xE1jlm\xE9ret-korl\xE1tot.`
+    };
+  }
+  const rawRead = readUtf8BoundedWithRetry(fileCheck.fullPath, MAX_CARD_LOAD_FILE_BYTES);
+  if (!rawRead.ok) {
+    if (rawRead.reason === "too_large") {
+      return {
+        kind: "error",
+        warning: `${label} meghaladja a 10 MiB f\xE1jlm\xE9ret-korl\xE1tot.`
+      };
+    }
+    return {
+      kind: "error",
+      warning: `${label} nem olvashat\xF3.`
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawRead.text);
+  } catch {
+    return {
+      kind: "error",
+      warning: `S\xE9r\xFClt JSON a(z) ${label} f\xE1jlban.`
+    };
+  }
+  try {
+    assertNoForbiddenKeys(parsed);
+  } catch {
+    return {
+      kind: "error",
+      warning: `Tiltott JSON kulcs a(z) ${label} f\xE1jlban.`
+    };
+  }
+  if (!isPlainObject(parsed)) {
+    return {
+      kind: "error",
+      warning: `\xC9rv\xE9nytelen legfels\u0151 szint\u0171 form\xE1tum a(z) ${label} f\xE1jlban.`
+    };
+  }
+  return { kind: "ok", data: parsed };
+}
+function resolveDayStart(raw) {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 23) {
+    return raw;
+  }
+  return DEFAULT_DAY_START_HOUR;
+}
+function readNonNegativeInt(raw, fallback) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  return fallback;
+}
+function isValidScheduleState(state) {
+  return state === 0 || state === 1 || state === 2 || state === 3;
+}
+function isFsrsScheduleDue(schedule, nowMs, today) {
+  if (schedule.state === 2 && typeof schedule.dueDay === "string" && DUE_DAY_RE.test(schedule.dueDay)) {
+    return today >= schedule.dueDay;
+  }
+  return typeof schedule.due === "number" && Number.isFinite(schedule.due) && schedule.due <= nowMs;
+}
+function parseImageOcclusionLoad(parsed, nowMs) {
+  if (parsed.version !== void 0 && parsed.version !== 1) {
+    return emptyCount("error", [
+      `Nem t\xE1mogatott image-occlusion store.json verzi\xF3 (${String(parsed.version)}).`
+    ]);
+  }
+  if (!Array.isArray(parsed.decks) || !Array.isArray(parsed.cards)) {
+    return emptyCount("error", ["Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen decks/cards mez\u0151 az image-occlusion store.json f\xE1jlban."]);
+  }
+  if (parsed.logs !== void 0 && !Array.isArray(parsed.logs)) {
+    return emptyCount("error", ["\xC9rv\xE9nytelen logs mez\u0151 az image-occlusion store.json f\xE1jlban."]);
+  }
+  const settings = isPlainObject(parsed.settings) ? parsed.settings : {};
+  const dayStart = resolveDayStart(settings.dayStart);
+  const defaultNewLimit = readNonNegativeInt(settings.defaultNewLimit, DEFAULT_NEW_LIMIT);
+  const today = studyDay(nowMs, dayStart);
+  const deckLimits = /* @__PURE__ */ new Map();
+  for (const deckRaw of parsed.decks) {
+    if (!isPlainObject(deckRaw) || typeof deckRaw.id !== "string" || !deckRaw.id.trim()) continue;
+    const limitSource = deckRaw.newLimit !== void 0 ? deckRaw.newLimit : deckRaw.newPerDay;
+    deckLimits.set(deckRaw.id, readNonNegativeInt(limitSource, defaultNewLimit));
+  }
+  const newIntroducedTodayByDeck = /* @__PURE__ */ new Map();
+  const logs = Array.isArray(parsed.logs) ? parsed.logs : [];
+  for (const logRaw of logs) {
+    if (!isPlainObject(logRaw)) continue;
+    if (logRaw.stateBefore !== 0 || typeof logRaw.deckId !== "string") continue;
+    let logDay = null;
+    if (typeof logRaw.studyDay === "string" && DUE_DAY_RE.test(logRaw.studyDay)) {
+      logDay = logRaw.studyDay;
+    } else if (typeof logRaw.reviewedAt === "number" && Number.isFinite(logRaw.reviewedAt)) {
+      logDay = studyDay(logRaw.reviewedAt, dayStart);
+    }
+    if (logDay === today) {
+      newIntroducedTodayByDeck.set(logRaw.deckId, (newIntroducedTodayByDeck.get(logRaw.deckId) ?? 0) + 1);
+    }
+  }
+  let totalCards = 0;
+  let dueReviewCount = 0;
+  const newCardsByDeck = /* @__PURE__ */ new Map();
+  for (const cardRaw of parsed.cards) {
+    if (!isPlainObject(cardRaw)) continue;
+    if (cardRaw.suspended === true || cardRaw.deleted === true || cardRaw.archived === true) continue;
+    if (!isPlainObject(cardRaw.schedule) || !isValidScheduleState(cardRaw.schedule.state)) continue;
+    totalCards += 1;
+    const deckId = typeof cardRaw.deckId === "string" ? cardRaw.deckId : "";
+    if (!deckLimits.has(deckId)) continue;
+    if (cardRaw.schedule.state === 0) {
+      newCardsByDeck.set(deckId, (newCardsByDeck.get(deckId) ?? 0) + 1);
+    } else if (isFsrsScheduleDue(cardRaw.schedule, nowMs, today)) {
+      dueReviewCount += 1;
+    }
+  }
+  let dueNewCount = 0;
+  for (const [deckId, newLimit] of deckLimits) {
+    const newInDeck = newCardsByDeck.get(deckId) ?? 0;
+    const introToday = newIntroducedTodayByDeck.get(deckId) ?? 0;
+    dueNewCount += Math.min(newInDeck, Math.max(0, newLimit - introToday));
+  }
+  return {
+    status: "ok",
+    dueReviewCount,
+    dueNewCount,
+    totalDueToday: dueReviewCount + dueNewCount,
+    totalCards,
+    warnings: []
+  };
+}
+function parseFlashcardsLoad(parsed, nowMs) {
+  if (parsed.version !== void 0 && parsed.version !== 1) {
+    return emptyCount("error", [
+      `Nem t\xE1mogatott flashcards.json verzi\xF3 (${String(parsed.version)}).`
+    ]);
+  }
+  if (!isPlainObject(parsed.propositions)) {
+    return emptyCount("error", ["Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen propositions mez\u0151 a flashcards.json f\xE1jlban."]);
+  }
+  if (parsed.decks !== void 0 && !Array.isArray(parsed.decks)) {
+    return emptyCount("error", ["\xC9rv\xE9nytelen decks mez\u0151 a flashcards.json f\xE1jlban."]);
+  }
+  if (parsed.reviews !== void 0 && !Array.isArray(parsed.reviews)) {
+    return emptyCount("error", ["\xC9rv\xE9nytelen reviews mez\u0151 a flashcards.json f\xE1jlban."]);
+  }
+  const settings = isPlainObject(parsed.settings) ? parsed.settings : {};
+  const dayStart = resolveDayStart(settings.dayStart);
+  const today = studyDay(nowMs, dayStart);
+  const { start: dayStartMs, end: dayEndMs } = dayBounds(nowMs, dayStart);
+  const activeSchedulesById = /* @__PURE__ */ new Map();
+  for (const [propKey, propRaw] of Object.entries(parsed.propositions)) {
+    if (!isPlainObject(propRaw)) continue;
+    if (propRaw.archived === true || propRaw.suspended === true || propRaw.deleted === true) continue;
+    if (Array.isArray(propRaw.cues)) {
+      const hasActiveCue = propRaw.cues.some((cue) => isPlainObject(cue) && cue.deleted !== true);
+      if (!hasActiveCue) continue;
+    }
+    if (!isPlainObject(propRaw.schedule) || !isValidScheduleState(propRaw.schedule.state)) continue;
+    const propId = typeof propRaw.id === "string" && propRaw.id.trim() ? propRaw.id : propKey;
+    if (!activeSchedulesById.has(propId)) {
+      activeSchedulesById.set(propId, propRaw.schedule);
+    }
+  }
+  const totalCards = activeSchedulesById.size;
+  let dueReviewCount = 0;
+  for (const schedule of activeSchedulesById.values()) {
+    if (schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, today)) {
+      dueReviewCount += 1;
+    }
+  }
+  const validDecks = [];
+  const propToDeckIds = /* @__PURE__ */ new Map();
+  const rawDecks = Array.isArray(parsed.decks) ? parsed.decks : [];
+  for (const deckRaw of rawDecks) {
+    if (!isPlainObject(deckRaw) || typeof deckRaw.id !== "string" || !deckRaw.id.trim()) continue;
+    const limitSource = deckRaw.newLimit !== void 0 ? deckRaw.newLimit : deckRaw.newPerDay;
+    const newLimit = readNonNegativeInt(limitSource, DEFAULT_NEW_LIMIT);
+    const propositionIds = Array.isArray(deckRaw.propositionIds) ? deckRaw.propositionIds.filter((id) => typeof id === "string" && id.length > 0) : [];
+    validDecks.push({ id: deckRaw.id, newLimit, propositionIds });
+    for (const propId of propositionIds) {
+      let list = propToDeckIds.get(propId);
+      if (!list) {
+        list = [];
+        propToDeckIds.set(propId, list);
+      }
+      if (!list.includes(deckRaw.id)) {
+        list.push(deckRaw.id);
+      }
+    }
+  }
+  const usedByDeck = /* @__PURE__ */ new Map();
+  for (const deck of validDecks) {
+    usedByDeck.set(deck.id, 0);
+  }
+  let introducedTodayTotal = 0;
+  const rawReviews = Array.isArray(parsed.reviews) ? parsed.reviews : [];
+  for (const reviewRaw of rawReviews) {
+    if (!isPlainObject(reviewRaw)) continue;
+    if (reviewRaw.introduced !== true) continue;
+    if (typeof reviewRaw.at !== "number" || !Number.isFinite(reviewRaw.at)) continue;
+    if (reviewRaw.at < dayStartMs || reviewRaw.at >= dayEndMs) continue;
+    introducedTodayTotal += 1;
+    if (Array.isArray(reviewRaw.deckIds)) {
+      for (const deckId of reviewRaw.deckIds) {
+        if (typeof deckId === "string" && usedByDeck.has(deckId)) {
+          usedByDeck.set(deckId, (usedByDeck.get(deckId) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  let dueNewCount = 0;
+  if (validDecks.length > 0) {
+    const simulated = new Map(usedByDeck);
+    const introduced = /* @__PURE__ */ new Set();
+    for (const deck of validDecks) {
+      for (const propId of deck.propositionIds) {
+        if ((simulated.get(deck.id) ?? 0) >= deck.newLimit) break;
+        const schedule = activeSchedulesById.get(propId);
+        if (!schedule || schedule.state !== 0 || introduced.has(propId)) continue;
+        introduced.add(propId);
+        dueNewCount += 1;
+        const memberDecks = propToDeckIds.get(propId) ?? [];
+        for (const memberDeckId of memberDecks) {
+          if (simulated.has(memberDeckId)) {
+            simulated.set(memberDeckId, (simulated.get(memberDeckId) ?? 0) + 1);
+          }
+        }
+      }
+    }
+  } else {
+    let newPropCount = 0;
+    for (const schedule of activeSchedulesById.values()) {
+      if (schedule.state === 0) newPropCount += 1;
+    }
+    dueNewCount = Math.min(newPropCount, Math.max(0, DEFAULT_NEW_LIMIT - introducedTodayTotal));
+  }
+  return {
+    status: "ok",
+    dueReviewCount,
+    dueNewCount,
+    totalDueToday: dueReviewCount + dueNewCount,
+    totalCards,
+    warnings: []
+  };
+}
+function readImageOcclusionCardLoad(learnHarnessDataRoot, nowMs) {
+  const read = readSafeJsonFile(
+    learnHarnessDataRoot,
+    ["plugins", "image-occlusion", "data", "store.json"],
+    "image-occlusion store.json"
+  );
+  if (read.kind === "unavailable") return emptyCount("unavailable");
+  if (read.kind === "error") return emptyCount("error", [read.warning]);
+  try {
+    return parseImageOcclusionLoad(read.data, nowMs);
+  } catch {
+    return emptyCount("error", ["V\xE1ratlan feldolgoz\xE1si hiba az image-occlusion store.json olvas\xE1sakor."]);
+  }
+}
+function readFlashcardsCardLoad(learnHarnessDataRoot, nowMs) {
+  const read = readSafeJsonFile(
+    learnHarnessDataRoot,
+    ["core-plugin-data", "flashcards", "flashcards.json"],
+    "flashcards.json"
+  );
+  if (read.kind === "unavailable") return emptyCount("unavailable");
+  if (read.kind === "error") return emptyCount("error", [read.warning]);
+  try {
+    return parseFlashcardsLoad(read.data, nowMs);
+  } catch {
+    return emptyCount("error", ["V\xE1ratlan feldolgoz\xE1si hiba a flashcards.json olvas\xE1sakor."]);
+  }
+}
+function readExternalCardLoad(learnHarnessDataRoot, now) {
+  const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
+  const imageOcclusion = readImageOcclusionCardLoad(learnHarnessDataRoot, nowMs);
+  const flashcards = readFlashcardsCardLoad(learnHarnessDataRoot, nowMs);
+  return {
+    imageOcclusion,
+    flashcards,
+    totalDueToday: imageOcclusion.totalDueToday + flashcards.totalDueToday
+  };
+}
+
+// src/external-sync.ts
+var fs7 = __toESM(require("node:fs"), 1);
+var path7 = __toESM(require("node:path"), 1);
+var MAX_EXTERNAL_FILE_BYTES = 5 * 1024 * 1024;
+var MAX_LEARNING_PATH_FILES = 100;
+var RETRYABLE_READ_CODES2 = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "EACCES"]);
+var READ_RETRY_DELAYS_MS2 = [30, 90];
+function sleepSync3(delayMs) {
+  if (delayMs <= 0) return;
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, delayMs);
+  } catch {
+    const deadline = Date.now() + delayMs;
+    while (Date.now() < deadline) {
+    }
+  }
+}
+function isInsideRoot2(realRoot, realTarget) {
+  const rel = path7.relative(realRoot, realTarget);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + path7.sep) && !path7.isAbsolute(rel);
+}
+function resolveSafeSegments2(rootDir, segments, expectedKind) {
+  try {
+    const absRoot = path7.resolve(rootDir);
+    const rootStat = fs7.lstatSync(absRoot, { throwIfNoEntry: false });
+    if (!rootStat) return { ok: false, reason: "enoent" };
+    if (rootStat.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    if (!rootStat.isDirectory()) return { ok: false, reason: "type_mismatch" };
+    const realRoot = fs7.realpathSync(absRoot);
+    let current = absRoot;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+        return { ok: false, reason: "escape" };
+      }
+      current = path7.join(current, seg);
+      const st = fs7.lstatSync(current, { throwIfNoEntry: false });
+      if (!st) return { ok: false, reason: "enoent" };
+      if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
+      const isLast = i === segments.length - 1;
+      if (!isLast || expectedKind === "directory") {
+        if (!st.isDirectory()) return { ok: false, reason: "type_mismatch" };
+      } else if (!st.isFile()) {
+        return { ok: false, reason: "type_mismatch" };
+      }
+      if (isLast) {
+        const realTarget = fs7.realpathSync(current);
+        if (!isInsideRoot2(realRoot, realTarget)) {
+          return { ok: false, reason: "escape" };
+        }
+        return { ok: true, fullPath: current, stat: st };
+      }
+    }
+    return { ok: true, fullPath: absRoot, stat: rootStat };
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+}
+function readTextWithRetry(filePath) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fs7.readFileSync(filePath, "utf8");
+    } catch (error) {
+      const code = error?.code;
+      if (code && RETRYABLE_READ_CODES2.has(code) && attempt < READ_RETRY_DELAYS_MS2.length) {
+        sleepSync3(READ_RETRY_DELAYS_MS2[attempt]);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+function parseSourceAnchor(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+  if (isPlainObject(raw)) {
+    const parts = [raw.reference, raw.chapter, raw.section, raw.pages].map((v) => typeof v === "string" ? v.trim() : "").filter(Boolean);
+    return parts.length > 0 ? parts.join(" \xB7 ") : null;
+  }
+  return null;
+}
+function parseNodeErrors(rawErrors, nodeId, nodeTitle) {
+  const activeErrors = [];
+  if (!Array.isArray(rawErrors)) return activeErrors;
+  for (const errRaw of rawErrors) {
+    if (!isPlainObject(errRaw)) continue;
+    if (errRaw.resolved === true) continue;
+    const category = typeof errRaw.category === "string" ? errRaw.category.trim() : "";
+    const legacyCause = typeof errRaw.cause === "string" ? errRaw.cause.trim() : "";
+    const summary = typeof errRaw.summary === "string" ? errRaw.summary.trim() : "";
+    const legacyDesc = typeof errRaw.description === "string" ? errRaw.description.trim() : "";
+    const concept = typeof errRaw.concept === "string" && errRaw.concept.trim() ? errRaw.concept.trim() : nodeTitle;
+    activeErrors.push({
+      id: typeof errRaw.id === "string" && errRaw.id ? errRaw.id : `${nodeId}_err_${activeErrors.length}`,
+      concept,
+      description: summary || legacyDesc,
+      cause: category || legacyCause || "Misconception",
+      resolved: false
+    });
+  }
+  return activeErrors;
+}
+function parseLearningPathFile(rawText, fileName) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { path: null, warning: `S\xE9r\xFClt JSON a learning-path f\xE1jlban (${fileName}).` };
+  }
+  try {
+    assertNoForbiddenKeys(parsed);
+  } catch {
+    return { path: null, warning: `Tiltott kulcs a learning-path f\xE1jlban (${fileName}).` };
+  }
+  if (!isPlainObject(parsed)) {
+    return { path: null, warning: `\xC9rv\xE9nytelen learning-path form\xE1tum (${fileName}).` };
+  }
+  if (parsed.schemaVersion !== 1) {
+    return {
+      path: null,
+      warning: `Nem t\xE1mogatott learning-path schemaVersion (${String(parsed.schemaVersion)}) itt: ${fileName} (status: incompatible).`
+    };
+  }
+  const pathObj = parsed.path;
+  if (!isPlainObject(pathObj) || typeof pathObj.id !== "string" || !pathObj.id.trim() || typeof pathObj.title !== "string") {
+    return { path: null, warning: `Hi\xE1nyos path objektum a learning-path f\xE1jlban (${fileName}).` };
+  }
+  const rawModules = Array.isArray(pathObj.modules) ? pathObj.modules : [];
+  const modules = [];
+  for (const modRaw of rawModules) {
+    if (!isPlainObject(modRaw) || typeof modRaw.id !== "string" || typeof modRaw.title !== "string") continue;
+    const rawNodes = Array.isArray(modRaw.nodes) ? modRaw.nodes : [];
+    const nodes = [];
+    for (const nodeRaw of rawNodes) {
+      if (!isPlainObject(nodeRaw) || typeof nodeRaw.id !== "string" || typeof nodeRaw.title !== "string") continue;
+      const childSessions = [];
+      if (Array.isArray(nodeRaw.childSessions)) {
+        for (const cs of nodeRaw.childSessions) {
+          if (!isPlainObject(cs)) continue;
+          const chatId = typeof cs.chatId === "string" && cs.chatId.trim() ? cs.chatId.trim() : typeof cs.id === "string" && cs.id.trim() ? cs.id.trim() : "";
+          if (!chatId) continue;
+          const rawKind = typeof cs.kind === "string" ? cs.kind : "teaching";
+          const normalizedKind = rawKind === "practice" ? "practice" : "teaching";
+          childSessions.push({ chatId, kind: normalizedKind });
+        }
+      }
+      const activeErrors = parseNodeErrors(nodeRaw.errors, nodeRaw.id, nodeRaw.title);
+      const interleavesNodeIds = Array.isArray(nodeRaw.interleavesNodeIds) ? nodeRaw.interleavesNodeIds.filter((id) => typeof id === "string" && id.trim().length > 0) : [];
+      nodes.push({
+        id: nodeRaw.id,
+        type: typeof nodeRaw.type === "string" ? nodeRaw.type : "concept",
+        title: nodeRaw.title.trim() || nodeRaw.id,
+        goal: typeof nodeRaw.goal === "string" ? nodeRaw.goal : "",
+        sourceAnchor: parseSourceAnchor(nodeRaw.sourceAnchor),
+        interleavesNodeIds,
+        progression: typeof nodeRaw.progression === "string" ? nodeRaw.progression : "unstarted",
+        childSessions,
+        activeErrors
+      });
+    }
+    modules.push({
+      id: modRaw.id,
+      title: modRaw.title.trim() || modRaw.id,
+      nodes
+    });
+  }
+  return {
+    path: {
+      id: pathObj.id.trim(),
+      title: pathObj.title.trim() || pathObj.id.trim(),
+      goal: typeof pathObj.goal === "string" ? pathObj.goal : "",
+      revision: typeof parsed.revision === "number" && Number.isFinite(parsed.revision) ? parsed.revision : 0,
+      modules
+    },
+    warning: null
+  };
+}
+function parseMistrackerFile(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { entries: [], warning: "S\xE9r\xFClt JSON a mistracker.json f\xE1jlban." };
+  }
+  try {
+    assertNoForbiddenKeys(parsed);
+  } catch {
+    return { entries: [], warning: "Tiltott kulcs a mistracker.json f\xE1jlban." };
+  }
+  let rawPairs;
+  if (Array.isArray(parsed)) {
+    rawPairs = parsed.map((item) => ({ keyId: null, item }));
+  } else if (isPlainObject(parsed) && Array.isArray(parsed.entries)) {
+    rawPairs = parsed.entries.map((item) => ({ keyId: null, item }));
+  } else if (isPlainObject(parsed) && isPlainObject(parsed.entries)) {
+    rawPairs = Object.entries(parsed.entries).map(([key, item]) => ({
+      keyId: key.trim() || null,
+      item
+    }));
+  } else if (isPlainObject(parsed) && Array.isArray(parsed.mistakes)) {
+    rawPairs = parsed.mistakes.map((item) => ({ keyId: null, item }));
+  } else {
+    return { entries: [], warning: "Ismeretlen mistracker.json form\xE1tum." };
+  }
+  const entries = [];
+  for (let i = 0; i < rawPairs.length; i += 1) {
+    const { keyId, item } = rawPairs[i];
+    if (!isPlainObject(item)) continue;
+    if (item.status !== "saved") continue;
+    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : keyId ?? `mt_${i}`;
+    const chatId = typeof item.chatId === "string" && item.chatId.trim() ? item.chatId.trim() : null;
+    const subject = typeof item.subject === "string" ? item.subject.trim() : "";
+    const concept = typeof item.concept === "string" ? item.concept.trim() : "";
+    const cause = typeof item.cause === "string" ? item.cause.trim() : "";
+    const whyHappened = typeof item.whyHappened === "string" ? item.whyHappened.trim() : "";
+    const howToAvoid = typeof item.howToAvoid === "string" ? item.howToAvoid.trim() : "";
+    const createdAt = typeof item.createdAt === "string" ? item.createdAt.trim() : "";
+    entries.push({
+      id,
+      status: "saved",
+      chatId,
+      subject,
+      concept,
+      cause,
+      whyHappened,
+      howToAvoid,
+      createdAt
+    });
+  }
+  return { entries, warning: null };
+}
+var ExternalSyncReader = class {
+  learningDirectory;
+  lpCache = /* @__PURE__ */ new Map();
+  mtCache = null;
+  constructor(learningDirectory) {
+    this.learningDirectory = path7.resolve(learningDirectory);
+  }
+  readLearningPaths() {
+    const dirCheck = resolveSafeSegments2(
+      this.learningDirectory,
+      ["plugins", "learning-path", "data", "paths"],
+      "directory"
+    );
+    if (!dirCheck.ok) {
+      if (dirCheck.reason === "enoent") {
+        return { status: "unavailable", paths: [], warnings: [] };
+      }
+      return {
+        status: "unavailable",
+        paths: [],
+        warnings: [`learning-path k\xF6nyvt\xE1r kihagyva biztons\xE1gi okb\xF3l (${dirCheck.reason}).`]
+      };
+    }
+    let fileNames;
+    try {
+      fileNames = fs7.readdirSync(dirCheck.fullPath).filter((name) => name.endsWith(".json")).sort();
+    } catch {
+      return { status: "unavailable", paths: [], warnings: ["learning-path k\xF6nyvt\xE1r nem olvashat\xF3."] };
+    }
+    const warnings = [];
+    if (fileNames.length > MAX_LEARNING_PATH_FILES) {
+      warnings.push(`T\xFAl sok learning-path f\xE1jl (${fileNames.length}); az els\u0151 ${MAX_LEARNING_PATH_FILES} feldolgozva.`);
+      fileNames = fileNames.slice(0, MAX_LEARNING_PATH_FILES);
+    }
+    const seenKeys = /* @__PURE__ */ new Set();
+    const paths = [];
+    let hadPartialFailure = false;
+    for (const fileName of fileNames) {
+      const fileCheck = resolveSafeSegments2(
+        this.learningDirectory,
+        ["plugins", "learning-path", "data", "paths", fileName],
+        "file"
+      );
+      if (!fileCheck.ok) {
+        if (fileCheck.reason !== "enoent") {
+          hadPartialFailure = true;
+          warnings.push(`learning-path f\xE1jl elutas\xEDtva (${fileName}: ${fileCheck.reason}).`);
+        }
+        continue;
+      }
+      if (fileCheck.stat.size > MAX_EXTERNAL_FILE_BYTES) {
+        hadPartialFailure = true;
+        warnings.push(`learning-path f\xE1jl meghaladja az 5 MiB korl\xE1tot (${fileName}).`);
+        continue;
+      }
+      const cacheKey = fileCheck.fullPath;
+      seenKeys.add(cacheKey);
+      const cached = this.lpCache.get(cacheKey);
+      if (cached && cached.mtimeMs === fileCheck.stat.mtimeMs && cached.size === fileCheck.stat.size) {
+        if (cached.value.path) paths.push(cached.value.path);
+        if (cached.value.warning) {
+          hadPartialFailure = true;
+          warnings.push(cached.value.warning);
+        }
+        continue;
+      }
+      try {
+        const rawText = readTextWithRetry(fileCheck.fullPath);
+        const parsed = parseLearningPathFile(rawText, fileName);
+        this.lpCache.set(cacheKey, {
+          mtimeMs: fileCheck.stat.mtimeMs,
+          size: fileCheck.stat.size,
+          value: parsed
+        });
+        if (parsed.path) paths.push(parsed.path);
+        if (parsed.warning) {
+          hadPartialFailure = true;
+          warnings.push(parsed.warning);
+        }
+      } catch {
+        hadPartialFailure = true;
+        if (cached?.value.path) {
+          paths.push(cached.value.path);
+          warnings.push(`learning-path \xE1tmeneti olvas\xE1si hiba (${fileName}) \u2014 kor\xE1bbi gyors\xEDt\xF3t\xE1r haszn\xE1lva.`);
+        } else {
+          warnings.push(`learning-path f\xE1jl nem olvashat\xF3 (${fileName}).`);
+        }
+      }
+    }
+    for (const key of [...this.lpCache.keys()]) {
+      if (!seenKeys.has(key)) this.lpCache.delete(key);
+    }
+    return {
+      status: hadPartialFailure ? "partial" : "ok",
+      paths,
+      warnings
+    };
+  }
+  readMistracker() {
+    const fileCheck = resolveSafeSegments2(
+      this.learningDirectory,
+      ["plugins", "mistracker", "data", "mistracker.json"],
+      "file"
+    );
+    if (!fileCheck.ok) {
+      if (fileCheck.reason === "enoent") {
+        return { status: "unavailable", entries: [], warnings: [] };
+      }
+      return {
+        status: "error",
+        entries: [],
+        warnings: [`mistracker.json kihagyva biztons\xE1gi okb\xF3l (${fileCheck.reason}).`]
+      };
+    }
+    if (fileCheck.stat.size > MAX_EXTERNAL_FILE_BYTES) {
+      return {
+        status: "error",
+        entries: [],
+        warnings: ["mistracker.json meghaladja az 5 MiB korl\xE1tot."]
+      };
+    }
+    if (this.mtCache && this.mtCache.mtimeMs === fileCheck.stat.mtimeMs && this.mtCache.size === fileCheck.stat.size) {
+      return {
+        status: this.mtCache.value.warning ? "error" : "ok",
+        entries: this.mtCache.value.entries,
+        warnings: this.mtCache.value.warning ? [this.mtCache.value.warning] : []
+      };
+    }
+    try {
+      const rawText = readTextWithRetry(fileCheck.fullPath);
+      const parsed = parseMistrackerFile(rawText);
+      this.mtCache = {
+        mtimeMs: fileCheck.stat.mtimeMs,
+        size: fileCheck.stat.size,
+        value: parsed
+      };
+      return {
+        status: parsed.warning ? "error" : "ok",
+        entries: parsed.entries,
+        warnings: parsed.warning ? [parsed.warning] : []
+      };
+    } catch {
+      if (this.mtCache) {
+        return {
+          status: "ok",
+          entries: this.mtCache.value.entries,
+          warnings: ["mistracker.json \xE1tmeneti olvas\xE1si hiba \u2014 kor\xE1bbi gyors\xEDt\xF3t\xE1r haszn\xE1lva."]
+        };
+      }
+      return {
+        status: "error",
+        entries: [],
+        warnings: ["mistracker.json nem olvashat\xF3."]
+      };
+    }
+  }
+};
+function isMistakeActive(entry, lastCleanPractice, dayStartHour = DEFAULT_DAY_START_HOUR) {
+  if (!lastCleanPractice) return true;
+  if (entry.chatId && lastCleanPractice.chatIds.has(entry.chatId)) return true;
+  if (typeof entry.createdAt !== "string" || !entry.createdAt.trim()) return true;
+  const parsedMs = Date.parse(entry.createdAt);
+  if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) return true;
+  const entryDay = studyDay(parsedMs, dayStartHour);
+  return entryDay >= lastCleanPractice.studyDay;
+}
+var SEVERE_CAUSES = /* @__PURE__ */ new Set([
+  "misconception",
+  "mix-up",
+  "mixup",
+  "never learned",
+  "prerequisite_gap",
+  "discrimination_error"
+]);
+var MEDIUM_CAUSES = /* @__PURE__ */ new Set([
+  "forgot",
+  "didn't apply",
+  "didnt apply",
+  "wrong steps",
+  "procedural_slip",
+  "cue_failure"
+]);
+var LOW_CAUSES = /* @__PURE__ */ new Set(["better method"]);
+function mistakeCauseWeight(cause) {
+  const norm = cause.trim().toLowerCase();
+  if (SEVERE_CAUSES.has(norm)) return { boost: 0.25, isSevere: true };
+  if (MEDIUM_CAUSES.has(norm)) return { boost: 0.15, isSevere: false };
+  if (LOW_CAUSES.has(norm)) return { boost: 0.05, isSevere: false };
+  return { boost: 0.1, isSevere: false };
+}
+function normalizeMatchText(value) {
+  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function tokenize(norm) {
+  return new Set(norm.split(" ").filter((tok) => tok.length >= 2));
+}
+function textMatchesNormalized(aNorm, bNorm) {
+  if (!aNorm || !bNorm) return false;
+  if (aNorm === bNorm) return true;
+  if (aNorm.length >= 3 && bNorm.length >= 3 && (aNorm.includes(bNorm) || bNorm.includes(aNorm))) {
+    return true;
+  }
+  const aToks = tokenize(aNorm);
+  const bToks = tokenize(bNorm);
+  if (aToks.size === 0 || bToks.size === 0) return false;
+  let intersection = 0;
+  for (const t of aToks) {
+    if (bToks.has(t)) intersection += 1;
+  }
+  const union = aToks.size + bToks.size - intersection;
+  return union > 0 && intersection / union >= 0.6;
+}
+function matchMistrackerEntries(entries, targets) {
+  const byTargetKey = /* @__PURE__ */ new Map();
+  const unbound = [];
+  const targetsByChatId = /* @__PURE__ */ new Map();
+  const normalizedTargets = targets.map((t) => {
+    for (const sid of t.sessionIds) {
+      let list = targetsByChatId.get(sid);
+      if (!list) {
+        list = [];
+        targetsByChatId.set(sid, list);
+      }
+      if (!list.includes(t.targetKey)) list.push(t.targetKey);
+    }
+    const containerNorms = [];
+    const primaryNorm = normalizeMatchText(t.containerName);
+    if (primaryNorm) containerNorms.push(primaryNorm);
+    for (const alias of t.containerAliases ?? []) {
+      const aliasNorm = normalizeMatchText(alias);
+      if (aliasNorm && !containerNorms.includes(aliasNorm)) {
+        containerNorms.push(aliasNorm);
+      }
+    }
+    return {
+      targetKey: t.targetKey,
+      containerNorms,
+      titleNorm: normalizeMatchText(t.title)
+    };
+  });
+  const addMatch = (key, entry) => {
+    let list = byTargetKey.get(key);
+    if (!list) {
+      list = [];
+      byTargetKey.set(key, list);
+    }
+    list.push(entry);
+  };
+  for (const entry of entries) {
+    if (entry.chatId) {
+      const matchedKeys = targetsByChatId.get(entry.chatId);
+      if (matchedKeys && matchedKeys.length > 0) {
+        for (const key of matchedKeys) addMatch(key, entry);
+        continue;
+      }
+    }
+    const subjNorm = normalizeMatchText(entry.subject);
+    const conceptNorm = normalizeMatchText(entry.concept);
+    let matchedAny = false;
+    if (subjNorm && conceptNorm) {
+      for (const nt of normalizedTargets) {
+        const subjectMatches = nt.containerNorms.some((cNorm) => textMatchesNormalized(subjNorm, cNorm));
+        if (subjectMatches && textMatchesNormalized(conceptNorm, nt.titleNorm)) {
+          addMatch(nt.targetKey, entry);
+          matchedAny = true;
+        }
+      }
+    }
+    if (!matchedAny) {
+      unbound.push(entry);
+    }
+  }
+  return { byTargetKey, unbound };
+}
+
+// src/practice-extractor.ts
+var import_node_crypto7 = require("node:crypto");
+var fs8 = __toESM(require("node:fs"), 1);
+var path8 = __toESM(require("node:path"), 1);
+var CACHE_FILENAME = "practice-digest-cache.json";
+var VALID_OUTCOMES = /* @__PURE__ */ new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
+var VALID_RUNGS = /* @__PURE__ */ new Set(["R0", "R1", "R2", "R3", "R4", "R5"]);
+var VALID_MISS_CLASSES = /* @__PURE__ */ new Set(["cue", "discrimination", "execution", "careless", "structural"]);
+var RUNG_ORDER = { R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5 };
+function parseFiniteTimestamp(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed) && Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+function collectCleanToolResults(messages) {
+  const cleanIds = /* @__PURE__ */ new Set();
+  const timestampsById = /* @__PURE__ */ new Map();
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue;
+    const m = raw;
+    if (m.role !== "toolResult") continue;
+    if (m.isError === true) continue;
+    if (typeof m.toolCallId !== "string" || !m.toolCallId) continue;
+    cleanIds.add(m.toolCallId);
+    const ts = parseFiniteTimestamp(m.timestamp);
+    if (ts !== null) timestampsById.set(m.toolCallId, ts);
+  }
+  return { cleanIds, timestampsById };
+}
+function extractChatPracticeDigests(chatId, messages, dayStartHour = DEFAULT_DAY_START_HOUR) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const { cleanIds, timestampsById } = collectCleanToolResults(messages);
+  const digests = [];
+  let lastPoseMode = null;
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue;
+    const m = raw;
+    if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+    const msgTs = parseFiniteTimestamp(m.timestamp);
+    for (const blockRaw of m.content) {
+      if (!blockRaw || typeof blockRaw !== "object") continue;
+      const block = blockRaw;
+      if (block.type !== "toolCall") continue;
+      const callId = typeof block.id === "string" ? block.id : "";
+      const name = typeof block.name === "string" ? block.name : "";
+      if (!callId || !cleanIds.has(callId)) continue;
+      const args = block.arguments && typeof block.arguments === "object" && !Array.isArray(block.arguments) ? block.arguments : null;
+      if (name === "problem") {
+        lastPoseMode = typeof args?.mode === "string" ? args.mode : null;
+        continue;
+      }
+      if (name === "conclude") {
+        const rawOutcome = typeof args?.outcome === "string" ? args.outcome : "";
+        if (!VALID_OUTCOMES.has(rawOutcome)) {
+          lastPoseMode = null;
+          continue;
+        }
+        const outcome = rawOutcome;
+        const rung = typeof args?.rung === "string" && VALID_RUNGS.has(args.rung) ? args.rung : null;
+        const missClass = typeof args?.missClass === "string" && VALID_MISS_CLASSES.has(args.missClass) ? args.missClass : null;
+        const retest = args?.retest === true;
+        const verdictSnippet = typeof args?.verdict === "string" ? args.verdict.trim().slice(0, 200) : "";
+        const ts = timestampsById.get(callId) ?? msgTs;
+        if (ts === null) {
+          lastPoseMode = null;
+          continue;
+        }
+        digests.push({
+          concludeCallId: callId,
+          chatId,
+          timestamp: ts,
+          studyDay: studyDay(ts, dayStartHour),
+          outcome,
+          rung,
+          missClass,
+          retest,
+          mode: lastPoseMode,
+          verdictSnippet
+        });
+        lastPoseMode = null;
+        continue;
+      }
+      if (args && typeof args.mode === "string") {
+        lastPoseMode = args.mode;
+      }
+    }
+  }
+  return digests;
+}
+function classifyProblemDigest(d) {
+  if (d.outcome === "surrendered" || d.outcome === "movedOn" || d.rung === "R3" || d.rung === "R4" || d.rung === "R5" || d.missClass === "structural") {
+    return 1;
+  }
+  if (d.outcome === "solvedWithHints" || d.missClass === "cue" || d.missClass === "discrimination" || d.missClass === "execution") {
+    return 2;
+  }
+  if (d.outcome === "solved" && (d.rung === null || d.rung === "R0") && (d.missClass === null || d.missClass === "careless") && d.retest === false) {
+    return 3;
+  }
+  return 2;
+}
+function collectResolvedCallIds(digests) {
+  const resolved = /* @__PURE__ */ new Set();
+  const byChat = /* @__PURE__ */ new Map();
+  for (const d of digests) {
+    let list = byChat.get(d.chatId);
+    if (!list) {
+      list = [];
+      byChat.set(d.chatId, list);
+    }
+    list.push(d);
+  }
+  for (const list of byChat.values()) {
+    const ordered = [...list].sort((a, b) => a.timestamp - b.timestamp || a.concludeCallId.localeCompare(b.concludeCallId));
+    let sawLaterClean = false;
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      const item = ordered[i];
+      const grade = classifyProblemDigest(item);
+      if (sawLaterClean && (grade === 1 || item.retest)) {
+        resolved.add(item.concludeCallId);
+      }
+      if (grade === 3) {
+        sawLaterClean = true;
+      }
+    }
+  }
+  return resolved;
+}
+function getOpenRetestDigests(digests) {
+  const resolved = collectResolvedCallIds(digests);
+  return digests.filter((d) => d.retest && !resolved.has(d.concludeCallId)).sort((a, b) => b.timestamp - a.timestamp);
+}
+function aggregateDailyRatings(digests, hasActiveMistakes) {
+  if (digests.length === 0) return [];
+  const resolvedIds = collectResolvedCallIds(digests);
+  const byDay = /* @__PURE__ */ new Map();
+  for (const d of digests) {
+    let list = byDay.get(d.studyDay);
+    if (!list) {
+      list = [];
+      byDay.set(d.studyDay, list);
+    }
+    list.push(d);
+  }
+  const days = [...byDay.keys()].sort((a, b) => a.localeCompare(b));
+  const results = [];
+  for (const day of days) {
+    const dayDigests = byDay.get(day);
+    const n = dayDigests.length;
+    let failCount = 0;
+    let hardOrFailCount = 0;
+    let hasUnresolvedFail = false;
+    let hasAnyFail = false;
+    let hasUnresolvedHintRetest = false;
+    let hasAnyOpenRetest = false;
+    let maxRungRank = -1;
+    let allPureSolved = true;
+    let hasHighOrderMode = false;
+    const chatIds = /* @__PURE__ */ new Set();
+    for (const d of dayDigests) {
+      chatIds.add(d.chatId);
+      const grade = classifyProblemDigest(d);
+      const isResolved = resolvedIds.has(d.concludeCallId);
+      if (d.retest && !isResolved) {
+        hasAnyOpenRetest = true;
+      }
+      if (grade === 1) {
+        failCount += 1;
+        hardOrFailCount += 1;
+        hasAnyFail = true;
+        if (!isResolved) hasUnresolvedFail = true;
+      } else if (grade === 2) {
+        hardOrFailCount += 1;
+        if (d.retest && !isResolved) {
+          hasUnresolvedHintRetest = true;
+        }
+      }
+      if (d.rung !== null) {
+        const rank = RUNG_ORDER[d.rung] ?? -1;
+        if (rank > maxRungRank) maxRungRank = rank;
+      }
+      if (!(d.outcome === "solved" && d.rung === null && d.missClass === null && d.retest === false)) {
+        allPureSolved = false;
+      }
+      if (d.mode === "discrimination" || d.mode === "composition") {
+        hasHighOrderMode = true;
+      }
+    }
+    let rating;
+    if (hasUnresolvedFail || failCount / n >= 0.5) {
+      rating = 1;
+    } else if (hasAnyFail || hasUnresolvedHintRetest || hardOrFailCount / n >= 0.4 || maxRungRank >= 2) {
+      rating = 2;
+    } else if (n >= 2 && allPureSolved && hasHighOrderMode && !hasActiveMistakes) {
+      rating = 4;
+    } else {
+      rating = 3;
+    }
+    results.push({
+      studyDay: day,
+      rating,
+      count: n,
+      chatIds: [...chatIds],
+      hasOpenRetest: hasAnyOpenRetest
+    });
+  }
+  return results;
+}
+function isSafeCachePath(dataDirectory, targetPath) {
+  const resolvedRoot = path8.resolve(dataDirectory);
+  const resolvedTarget = path8.resolve(targetPath);
+  const rel = path8.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(".." + path8.sep) || path8.isAbsolute(rel)) return false;
+  const dirStat = fs8.lstatSync(resolvedRoot, { throwIfNoEntry: false });
+  if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return false;
+  const fileStat = fs8.lstatSync(resolvedTarget, { throwIfNoEntry: false });
+  if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return false;
+  return true;
+}
+function validateDigestRecord(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.concludeCallId !== "string" || typeof raw.chatId !== "string" || typeof raw.timestamp !== "number" || !Number.isFinite(raw.timestamp) || typeof raw.studyDay !== "string" || typeof raw.outcome !== "string" || !VALID_OUTCOMES.has(raw.outcome) || typeof raw.retest !== "boolean" || typeof raw.verdictSnippet !== "string") {
+    return null;
+  }
+  const rung = raw.rung === null ? null : typeof raw.rung === "string" && VALID_RUNGS.has(raw.rung) ? raw.rung : null;
+  const missClass = raw.missClass === null ? null : typeof raw.missClass === "string" && VALID_MISS_CLASSES.has(raw.missClass) ? raw.missClass : null;
+  const mode = raw.mode === null ? null : typeof raw.mode === "string" ? raw.mode : null;
+  return {
+    concludeCallId: raw.concludeCallId,
+    chatId: raw.chatId,
+    timestamp: raw.timestamp,
+    studyDay: raw.studyDay,
+    outcome: raw.outcome,
+    rung,
+    missClass,
+    retest: raw.retest,
+    mode,
+    verdictSnippet: raw.verdictSnippet
+  };
+}
+var PracticeDigestCache = class {
+  dataDirectory;
+  cachePath;
+  dayStartHour = DEFAULT_DAY_START_HOUR;
+  entries = /* @__PURE__ */ new Map();
+  dirty = false;
+  saveTimer = null;
+  disposed = false;
+  constructor(dataDirectory) {
+    this.dataDirectory = path8.resolve(dataDirectory);
+    this.cachePath = path8.join(this.dataDirectory, CACHE_FILENAME);
+    this.loadFromDisk();
+  }
+  loadFromDisk() {
+    try {
+      if (!isSafeCachePath(this.dataDirectory, this.cachePath)) return;
+      const stat = fs8.lstatSync(this.cachePath, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return;
+      const rawText = fs8.readFileSync(this.cachePath, "utf8");
+      const parsed = JSON.parse(rawText);
+      assertNoForbiddenKeys(parsed);
+      if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.entries)) return;
+      if (typeof parsed.dayStartHour === "number" && Number.isInteger(parsed.dayStartHour) && parsed.dayStartHour >= 0 && parsed.dayStartHour <= 23) {
+        this.dayStartHour = parsed.dayStartHour;
+      }
+      for (const [chatId, entryRaw] of Object.entries(parsed.entries)) {
+        if (!isPlainObject(entryRaw)) continue;
+        if (typeof entryRaw.updatedAt !== "string" || typeof entryRaw.messageCount !== "number" || !Array.isArray(entryRaw.digests)) {
+          continue;
+        }
+        const validDigests = [];
+        let allValid = true;
+        for (const item of entryRaw.digests) {
+          const v = validateDigestRecord(item);
+          if (!v) {
+            allValid = false;
+            break;
+          }
+          validDigests.push(v);
+        }
+        if (allValid) {
+          this.entries.set(chatId, {
+            updatedAt: entryRaw.updatedAt,
+            messageCount: entryRaw.messageCount,
+            digests: validDigests
+          });
+        }
+      }
+    } catch {
+      this.entries.clear();
+    }
+  }
+  invalidateChat(chatId) {
+    if (this.entries.delete(chatId)) {
+      this.dirty = true;
+      this.scheduleSave();
+    }
+  }
+  /** Szigorúan csak releváns kind === "practice" chatekre hív getSession-t; cache hitnél 0 disk I/O! */
+  getDigestsForRelevantChats(sessions, relevantChatIds, getSession, dayStartHour = DEFAULT_DAY_START_HOUR) {
+    if (this.dayStartHour !== dayStartHour) {
+      this.entries.clear();
+      this.dayStartHour = dayStartHour;
+      this.dirty = true;
+    }
+    const liveSessionIds = new Set(sessions.map((s) => s.id));
+    for (const cachedId of [...this.entries.keys()]) {
+      if (!liveSessionIds.has(cachedId)) {
+        this.entries.delete(cachedId);
+        this.dirty = true;
+      }
+    }
+    const result = /* @__PURE__ */ new Map();
+    for (const session of sessions) {
+      if (session.kind !== "practice" || !relevantChatIds.has(session.id)) continue;
+      const cached = this.entries.get(session.id);
+      if (cached && cached.updatedAt === session.updatedAt && cached.messageCount === session.messageCount) {
+        result.set(session.id, cached.digests);
+        continue;
+      }
+      const record = getSession(session.id);
+      const digests = record ? extractChatPracticeDigests(session.id, record.messages, dayStartHour) : [];
+      this.entries.set(session.id, {
+        updatedAt: session.updatedAt,
+        messageCount: session.messageCount,
+        digests
+      });
+      this.dirty = true;
+      result.set(session.id, digests);
+    }
+    if (this.dirty) {
+      this.scheduleSave();
+    }
+    return result;
+  }
+  scheduleSave(delayMs = 500) {
+    if (this.disposed || !this.dirty) return;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.flush();
+    }, delayMs);
+    if (typeof this.saveTimer.unref === "function") {
+      this.saveTimer.unref();
+    }
+  }
+  flush() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (!this.dirty) return;
+    try {
+      fs8.mkdirSync(this.dataDirectory, { recursive: true });
+      if (!isSafeCachePath(this.dataDirectory, this.cachePath)) return;
+      const payload = {
+        version: 1,
+        dayStartHour: this.dayStartHour,
+        entries: Object.fromEntries(this.entries.entries())
+      };
+      const serialized = JSON.stringify(payload) + "\n";
+      const tmpPath = path8.join(this.dataDirectory, `.practice-digest.${(0, import_node_crypto7.randomUUID)()}.tmp`);
+      if (!isSafeCachePath(this.dataDirectory, tmpPath)) return;
+      let fd = null;
+      let renamed = false;
+      try {
+        fd = fs8.openSync(tmpPath, "wx", 384);
+        fs8.writeFileSync(fd, serialized, "utf8");
+        fs8.closeSync(fd);
+        fd = null;
+        renameWithRetrySync(tmpPath, this.cachePath);
+        renamed = true;
+        this.dirty = false;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs8.closeSync(fd);
+          } catch {
+          }
+        }
+        if (!renamed) {
+          try {
+            fs8.unlinkSync(tmpPath);
+          } catch {
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  dispose() {
+    this.disposed = true;
+    this.flush();
+  }
+};
+
+// src/question-usage.ts
+var fs9 = __toESM(require("node:fs"), 1);
+var path9 = __toESM(require("node:path"), 1);
+var USAGE_FILENAME = "question-usage.json";
+var MAX_USAGE_ENTRIES = 1e4;
+function createEmptyQuestionUsageState() {
+  return {
+    version: 1,
+    entries: /* @__PURE__ */ Object.create(null)
+  };
+}
+function validateQuestionUsageState(raw, maxEntries = MAX_USAGE_ENTRIES) {
+  if (!isPlainObject(raw) || raw.version !== 1 || !isPlainObject(raw.entries)) {
+    throw new Error("\xC9rv\xE9nytelen question-usage.json strukt\xFAra.");
+  }
+  const limit = Math.max(1, Math.floor(maxEntries));
+  const validPairs = [];
+  for (const [id, entry] of Object.entries(raw.entries)) {
+    const cleanId = id.trim();
+    if (!cleanId || cleanId.length > 128 || isForbiddenKey(cleanId)) continue;
+    if (!isPlainObject(entry)) continue;
+    const servedCount = entry.servedCount;
+    const lastServedAt = entry.lastServedAt;
+    if (typeof servedCount !== "number" || !Number.isInteger(servedCount) || servedCount < 0 || typeof lastServedAt !== "string" || !lastServedAt.trim() || lastServedAt.length > 64) {
+      continue;
+    }
+    validPairs.push([cleanId, { servedCount, lastServedAt }]);
+  }
+  const keptPairs = validPairs.length > limit ? [...validPairs].sort((a, b) => {
+    if (a[1].lastServedAt !== b[1].lastServedAt) {
+      return a[1].lastServedAt > b[1].lastServedAt ? -1 : 1;
+    }
+    if (a[0] === b[0]) return 0;
+    return a[0] < b[0] ? -1 : 1;
+  }).slice(0, limit) : validPairs;
+  const entries = /* @__PURE__ */ Object.create(null);
+  for (const [id, entry] of keptPairs) {
+    entries[id] = entry;
+  }
+  return { version: 1, entries };
+}
+var QuestionUsageStore = class {
+  dataDirectory;
+  filePath;
+  maxEntries;
+  constructor(dataDirectory, options = {}) {
+    this.dataDirectory = path9.resolve(dataDirectory);
+    this.filePath = path9.join(this.dataDirectory, USAGE_FILENAME);
+    this.maxEntries = options.maxEntries ?? MAX_USAGE_ENTRIES;
+  }
+  load() {
+    assertNotSymlinkDirectory(this.dataDirectory);
+    assertSafeChildFile(this.dataDirectory, this.filePath);
+    const stat = fs9.lstatSync(this.filePath, { throwIfNoEntry: false });
+    if (!stat || stat.size > MAX_QUESTION_USAGE_BYTES) {
+      return createEmptyQuestionUsageState();
+    }
+    try {
+      const raw = fs9.readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      assertNoForbiddenKeys(parsed);
+      return validateQuestionUsageState(parsed, this.maxEntries);
+    } catch {
+      return createEmptyQuestionUsageState();
+    }
+  }
+  save(state) {
+    const validated = validateQuestionUsageState(state, this.maxEntries);
+    assertNoForbiddenKeys(validated);
+    const serialized = JSON.stringify(validated, null, "	") + "\n";
+    if (Buffer.byteLength(serialized, "utf8") > MAX_QUESTION_USAGE_BYTES) {
+      throw new Error("A question-usage.json meghaladja a m\xE9retkorl\xE1tot.");
+    }
+    assertNotSymlinkDirectory(this.dataDirectory);
+    fs9.mkdirSync(this.dataDirectory, { recursive: true });
+    assertNotSymlinkDirectory(this.dataDirectory);
+    assertSafeChildFile(this.dataDirectory, this.filePath);
+    writeFileAtomicSync(this.dataDirectory, this.filePath, serialized);
+    return validated;
+  }
+  recordServed(questionIds, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+    const uniqueIds = [
+      ...new Set(
+        questionIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 128 && !isForbiddenKey(id))
+      )
+    ];
+    if (uniqueIds.length === 0) {
+      return this.load();
+    }
+    const current = this.load();
+    const nextEntries = /* @__PURE__ */ Object.create(null);
+    for (const [id, entry] of Object.entries(current.entries)) {
+      if (!isForbiddenKey(id)) {
+        nextEntries[id] = entry;
+      }
+    }
+    for (const id of uniqueIds) {
+      const prev = nextEntries[id];
+      nextEntries[id] = {
+        servedCount: (prev?.servedCount ?? 0) + 1,
+        lastServedAt: nowIso
+      };
+    }
+    return this.save({
+      version: 1,
+      entries: nextEntries
+    });
+  }
+};
 
 // src/roadmap-strategist.ts
 function roundEffortWeight(value) {
@@ -4628,8 +8503,8 @@ async function generateStrategyPlan(deps, input) {
 }
 
 // src/session-telemetry.ts
-var fs5 = __toESM(require("node:fs"), 1);
-var path5 = __toESM(require("node:path"), 1);
+var fs10 = __toESM(require("node:fs"), 1);
+var path10 = __toESM(require("node:path"), 1);
 var MAX_ACTIVE_GAP_MS = 15 * 60 * 1e3;
 var TAIL_READ_MS = 2 * 60 * 1e3;
 var MAX_DAILY_ACTIVE_MINUTES = 480;
@@ -4836,8 +8711,8 @@ var SessionTelemetryCache = class {
   signal;
   onHydrated;
   constructor(dataDirectory, options = {}) {
-    this.dataDirectory = path5.resolve(dataDirectory);
-    this.cachePath = path5.join(this.dataDirectory, TELEMETRY_CACHE_FILENAME);
+    this.dataDirectory = path10.resolve(dataDirectory);
+    this.cachePath = path10.join(this.dataDirectory, TELEMETRY_CACHE_FILENAME);
     this.signal = options.signal;
     this.onHydrated = options.onHydrated;
   }
@@ -4848,9 +8723,9 @@ var SessionTelemetryCache = class {
       try {
         assertNotSymlinkDirectory(this.dataDirectory);
         assertSafeChildFile(this.dataDirectory, this.cachePath);
-        const stat = fs5.lstatSync(this.cachePath, { throwIfNoEntry: false });
+        const stat = fs10.lstatSync(this.cachePath, { throwIfNoEntry: false });
         if (!stat) return;
-        const parsed = JSON.parse(fs5.readFileSync(this.cachePath, "utf8"));
+        const parsed = JSON.parse(fs10.readFileSync(this.cachePath, "utf8"));
         assertNoForbiddenKeys(parsed);
         if (isPlainObject(parsed) && parsed.version === 1 && parsed.dayStartHour === dayStartHour && isPlainObject(parsed.entries)) {
           for (const [chatId, rawEntry] of Object.entries(parsed.entries)) {
@@ -4898,7 +8773,7 @@ var SessionTelemetryCache = class {
     if (!this.dirty || this.disposed || this.signal?.aborted) return;
     try {
       assertNotSymlinkDirectory(this.dataDirectory);
-      fs5.mkdirSync(this.dataDirectory, { recursive: true });
+      fs10.mkdirSync(this.dataDirectory, { recursive: true });
       assertSafeChildFile(this.dataDirectory, this.cachePath);
       const payload = {
         version: 1,
@@ -4945,7 +8820,7 @@ var SessionTelemetryCache = class {
     const run = async () => {
       let updatedAny = false;
       for (const sess of missing) {
-        await new Promise((resolve6) => setImmediate(resolve6));
+        await new Promise((resolve11) => setImmediate(resolve11));
         if (this.disposed || this.signal?.aborted) return;
         if (this.dayStartHour !== dayStartHour) return;
         try {
@@ -5177,9 +9052,29 @@ function buildInternalDashboardContext(input) {
   const lpResult = input.externalSync.readLearningPaths();
   const mtResult = input.externalSync.readMistracker();
   const courseMap = new Map(input.state.courses.map((c) => [c.id, c]));
+  const rawPathById = new Map(lpResult.paths.map((p) => [p.id, p]));
+  const linkedCourseByPathId = /* @__PURE__ */ new Map();
+  for (const course of input.state.courses) {
+    if (course.linkedPathId && rawPathById.has(course.linkedPathId) && !linkedCourseByPathId.has(course.linkedPathId)) {
+      linkedCourseByPathId.set(course.linkedPathId, course);
+    }
+  }
+  const availableLearningPaths = lpResult.paths.map((p) => {
+    const owner = linkedCourseByPathId.get(p.id);
+    return {
+      id: p.id,
+      title: p.title,
+      ...owner ? { linkedCourseId: owner.id } : {}
+    };
+  });
   const relevantChatIds = /* @__PURE__ */ new Set();
   const matchTargets = [];
   const manualLinkedByKey = /* @__PURE__ */ new Map();
+  const inheritedErrorsByTopicKey = /* @__PURE__ */ new Map();
+  const inheritedTeachByTopicKey = /* @__PURE__ */ new Map();
+  const inheritedQCountByTopicKey = /* @__PURE__ */ new Map();
+  const inheritedNodeKeysByCourseId = /* @__PURE__ */ new Map();
+  const inheritedFallbackNodes = [];
   const topicKeysByContainer = /* @__PURE__ */ new Map();
   const addContainerKey = (cid, key) => {
     let list = topicKeysByContainer.get(cid);
@@ -5189,18 +9084,100 @@ function buildInternalDashboardContext(input) {
     }
     list.push(key);
   };
+  const topicsByCourseId = /* @__PURE__ */ new Map();
+  for (const topic of input.state.topics) {
+    const list = topicsByCourseId.get(topic.courseId) ?? [];
+    list.push(topic);
+    topicsByCourseId.set(topic.courseId, list);
+  }
+  const inheritedSessionSetByTopicKey = /* @__PURE__ */ new Map();
+  for (const [pathId, course] of linkedCourseByPathId.entries()) {
+    const rawPath = rawPathById.get(pathId);
+    if (!rawPath) continue;
+    const courseTopics = topicsByCourseId.get(course.id) ?? [];
+    const normalizedCourseTopics = courseTopics.map((t) => ({
+      topic: t,
+      key: targetKeyOf({ kind: "topic", topicId: t.id }),
+      titleNorm: normalizeMatchText(t.title),
+      sessionSet: new Set(t.linkedSessionIds)
+    }));
+    for (const mod of rawPath.modules) {
+      for (const node of mod.nodes) {
+        const nodeKey = targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id });
+        const mergedNodeSessions = /* @__PURE__ */ new Set();
+        for (const cs of node.childSessions) mergedNodeSessions.add(cs.chatId);
+        for (const extId of input.state.externalSessionLinks?.[nodeKey] ?? []) mergedNodeSessions.add(extId);
+        const nodeSessionIds = [...mergedNodeSessions];
+        const nodeTitleNorm = normalizeMatchText(node.title);
+        const matchedTopic = normalizedCourseTopics.find((nt) => nodeSessionIds.some((sid) => nt.sessionSet.has(sid))) ?? normalizedCourseTopics.find((nt) => textMatchesNormalized(nt.titleNorm, nodeTitleNorm)) ?? null;
+        if (matchedTopic) {
+          let targetSet = inheritedSessionSetByTopicKey.get(matchedTopic.key);
+          if (!targetSet) {
+            targetSet = /* @__PURE__ */ new Set();
+            inheritedSessionSetByTopicKey.set(matchedTopic.key, targetSet);
+          }
+          for (const sid of nodeSessionIds) targetSet.add(sid);
+          if (node.activeErrors.length > 0) {
+            const prevErrs = inheritedErrorsByTopicKey.get(matchedTopic.key) ?? [];
+            inheritedErrorsByTopicKey.set(matchedTopic.key, [...prevErrs, ...node.activeErrors]);
+          }
+          if (node.childSessions.some((cs) => cs.kind !== "practice") || node.progression === "in_progress" || node.progression === "consolidated") {
+            inheritedTeachByTopicKey.set(matchedTopic.key, true);
+          }
+          const nodeQCount = input.questionCountByTargetKey?.[nodeKey] ?? 0;
+          if (nodeQCount > 0) {
+            inheritedQCountByTopicKey.set(
+              matchedTopic.key,
+              (inheritedQCountByTopicKey.get(matchedTopic.key) ?? 0) + nodeQCount
+            );
+          }
+        } else if (courseTopics.length === 0 || nodeSessionIds.length > 0 || node.activeErrors.length > 0 || node.progression !== "unstarted") {
+          inheritedFallbackNodes.push({
+            course,
+            rawPath,
+            moduleTitle: mod.title,
+            node,
+            key: nodeKey,
+            sessionIds: nodeSessionIds
+          });
+          addContainerKey(course.id, nodeKey);
+          const list = inheritedNodeKeysByCourseId.get(course.id) ?? [];
+          list.push(nodeKey);
+          inheritedNodeKeysByCourseId.set(course.id, list);
+          for (const sid of nodeSessionIds) relevantChatIds.add(sid);
+          const aliases = [...course.subjectAliases ?? []];
+          if (rawPath.title && !aliases.includes(rawPath.title)) aliases.push(rawPath.title);
+          matchTargets.push({
+            targetKey: nodeKey,
+            containerName: course.name,
+            containerAliases: aliases,
+            title: node.title,
+            sessionIds: nodeSessionIds
+          });
+        }
+      }
+    }
+  }
   for (const topic of input.state.topics) {
     const course = courseMap.get(topic.courseId);
     if (!course) continue;
     const key = targetKeyOf({ kind: "topic", topicId: topic.id });
-    manualLinkedByKey.set(key, topic.linkedSessionIds);
+    const inherited = inheritedSessionSetByTopicKey.get(key);
+    const effectiveSessions = inherited ? [.../* @__PURE__ */ new Set([...topic.linkedSessionIds, ...inherited])] : topic.linkedSessionIds;
+    manualLinkedByKey.set(key, effectiveSessions);
     addContainerKey(course.id, key);
-    for (const sid of topic.linkedSessionIds) relevantChatIds.add(sid);
+    for (const sid of effectiveSessions) relevantChatIds.add(sid);
+    const aliases = [...course.subjectAliases ?? []];
+    const linkedRawPath = course.linkedPathId ? rawPathById.get(course.linkedPathId) : void 0;
+    if (linkedRawPath?.title && !aliases.includes(linkedRawPath.title)) {
+      aliases.push(linkedRawPath.title);
+    }
     matchTargets.push({
       targetKey: key,
       containerName: course.name,
+      ...aliases.length > 0 ? { containerAliases: aliases } : {},
       title: topic.title,
-      sessionIds: topic.linkedSessionIds
+      sessionIds: effectiveSessions
     });
   }
   const pathConfigsById = /* @__PURE__ */ new Map();
@@ -5208,6 +9185,7 @@ function buildInternalDashboardContext(input) {
   lpResult.paths.forEach((rawPath, idx) => {
     const cfg = resolvePathOverlayConfig(input.state, rawPath.id, idx);
     pathConfigsById.set(rawPath.id, cfg);
+    if (linkedCourseByPathId.has(rawPath.id)) return;
     if (cfg.hidden) return;
     for (const mod of rawPath.modules) {
       for (const node of mod.nodes) {
@@ -5232,10 +9210,13 @@ function buildInternalDashboardContext(input) {
   const qCounts = input.questionCountByTargetKey ?? {};
   for (const [, keys] of topicKeysByContainer.entries()) {
     let totalLinked = 0;
-    for (const k of keys) totalLinked += qCounts[k] ?? 0;
+    for (const k of keys) totalLinked += (qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0);
     const qAvg = keys.length > 0 ? Math.max(1, totalLinked / keys.length) : 1;
     for (const k of keys) {
-      topicYieldBoostByKey.set(k, computeTopicYieldBoost(qCounts[k] ?? 0, qAvg));
+      topicYieldBoostByKey.set(
+        k,
+        computeTopicYieldBoost((qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0), qAvg)
+      );
     }
   }
   const digestsByChatId = input.digestCache.getDigestsForRelevantChats(
@@ -5275,11 +9256,11 @@ function buildInternalDashboardContext(input) {
       examDate: course.examDate,
       bufferDays: course.bufferDays,
       linkedSessionIds: linkedIds,
-      hasTeachActivity: teachCount > 0,
+      hasTeachActivity: teachCount > 0 || inheritedTeachByTopicKey.get(key) === true,
       lastTeachDay,
       digests,
       matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
-      activeNodeErrors: [],
+      activeNodeErrors: inheritedErrorsByTopicKey.get(key) ?? [],
       todayIso: input.todayIso,
       practiceSettings,
       yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(key) ?? 1),
@@ -5287,6 +9268,48 @@ function buildInternalDashboardContext(input) {
     });
     contextsByKey.set(key, ctx);
     projectionsByKey[key] = ctx.projection;
+    allProjections.push(ctx.projection);
+  }
+  for (const item of inheritedFallbackNodes) {
+    const target = { kind: "path-node", pathId: item.rawPath.id, nodeId: item.node.id };
+    const linkedIds = item.sessionIds;
+    let teachSessionCount = 0;
+    let lastTeachDay = null;
+    for (const cs of item.node.childSessions) {
+      if (cs.kind !== "practice") teachSessionCount += 1;
+    }
+    for (const sid of linkedIds) {
+      const sess = input.sessionMap.get(sid);
+      if (!sess || sess.kind === "practice") continue;
+      teachSessionCount += 1;
+      const day = safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ?? safeStudyDayFromIso(sess.createdAt, practiceSettings.dayStartHour);
+      if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
+    }
+    const hasTeachActivity = teachSessionCount > 0 || item.node.progression === "in_progress" || item.node.progression === "consolidated";
+    const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+    const ctx = computeTopicDetails({
+      target,
+      title: item.node.title,
+      containerId: item.course.id,
+      containerName: item.course.name,
+      containerColor: item.course.color,
+      sourceKind: "manual",
+      moduleTitle: item.moduleTitle,
+      examDate: item.course.examDate,
+      bufferDays: item.course.bufferDays,
+      linkedSessionIds: linkedIds,
+      hasTeachActivity,
+      lastTeachDay,
+      digests,
+      matchedMistracker: matchedMt.byTargetKey.get(item.key) ?? [],
+      activeNodeErrors: item.node.activeErrors,
+      todayIso: input.todayIso,
+      practiceSettings,
+      yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(item.key) ?? 1),
+      goal: item.node.goal
+    });
+    contextsByKey.set(item.key, ctx);
+    projectionsByKey[item.key] = ctx.projection;
     allProjections.push(ctx.projection);
   }
   const syncedPaths = [];
@@ -5316,6 +9339,7 @@ function buildInternalDashboardContext(input) {
     });
   }
   lpResult.paths.forEach((rawPath, pathIdx) => {
+    if (linkedCourseByPathId.has(rawPath.id)) return;
     const cfg = pathConfigsById.get(rawPath.id) ?? resolvePathOverlayConfig(input.state, rawPath.id, pathIdx);
     const color = cfg.color ?? COURSE_COLOR_PALETTE[pathIdx % COURSE_COLOR_PALETTE.length];
     const dExam = cfg.examDate ? diffCalendarDays(input.todayIso, cfg.examDate) : null;
@@ -5491,6 +9515,7 @@ function buildInternalDashboardContext(input) {
       unboundMistakeTotal: matchedMt.unbound.length,
       projectionsByKey,
       syncedPaths,
+      availableLearningPaths,
       syncStatus: {
         learningPathStatus: lpResult.status,
         mistrackerStatus: mtResult.status,
@@ -5500,7 +9525,8 @@ function buildInternalDashboardContext(input) {
     contextsByKey,
     rawPaths: lpResult.paths,
     relevantChatIds,
-    topicYieldBoostByKey
+    topicYieldBoostByKey,
+    inheritedNodeKeysByCourseId
   };
 }
 function reasonHu(proj) {
@@ -5538,7 +9564,7 @@ function prepareSmartPracticeLaunch(input) {
     goalOrNotes = topic.notes.trim().slice(0, 800);
     examDate = course.examDate;
     directNodeIds = topic.linkedNodeIds;
-    linkedSessionIds = topic.linkedSessionIds;
+    linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
   } else {
     const targetRef = input.target;
     const foundPath = rawPaths.find((p) => p.id === targetRef.pathId);
@@ -5552,12 +9578,13 @@ function prepareSmartPracticeLaunch(input) {
       }
     }
     if (!foundNode) throw new Error(`Nem tal\xE1lhat\xF3 tanul\xE1si csom\xF3pont: "${targetRef.nodeId}".`);
-    containerName = foundPath.title;
+    const linkedCourse = input.state.courses.find((c) => c.linkedPathId === foundPath.id);
+    containerName = linkedCourse?.name ?? foundPath.title;
     topicTitle = foundNode.title;
     goalOrNotes = foundNode.goal.trim().slice(0, 800);
     sourceAnchor = foundNode.sourceAnchor;
     progression = foundNode.progression;
-    examDate = input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
+    examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
     const merged = /* @__PURE__ */ new Set([
       ...foundNode.childSessions.map((cs) => cs.chatId),
       ...input.state.externalSessionLinks?.[key] ?? []
@@ -5846,6 +9873,10 @@ function buildRoadmapInputsFromDashboard(opts) {
       const item = makeTopicItem(targetKeyOf({ kind: "topic", topicId: topic.id }), topic);
       if (item) items.push(item);
     }
+    for (const nodeKey of dashInternal.inheritedNodeKeysByCourseId.get(course.id) ?? []) {
+      const item = makeTopicItem(nodeKey);
+      if (item) items.push(item);
+    }
     const remainingBoosts = items.filter((i) => !i.isSecure).map((i) => i.examYieldBoost);
     exams.push({
       containerId: course.id,
@@ -6005,6 +10036,8 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
   if (pulseText) {
     smartDashboard.summary.gpsPulseText = pulseText;
   }
+  const cardLoadNow = todayIso === localTodayIso() ? /* @__PURE__ */ new Date() : /* @__PURE__ */ new Date(`${todayIso}T12:00:00`);
+  smartDashboard.externalCardLoad = readExternalCardLoad(ctx.learning.directory, cardLoadNow);
   const courseSessionIds = /* @__PURE__ */ new Map();
   const courseBusySessionIds = /* @__PURE__ */ new Map();
   const coursePropIds = /* @__PURE__ */ new Map();
@@ -6198,6 +10231,9 @@ function activate(ctx) {
   const digestCache = new PracticeDigestCache(ctx.dataDirectory);
   const externalSync = new ExternalSyncReader(ctx.learning.directory);
   const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
+  const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
+  const sourceStore = new SourceStore(ctx.dataDirectory);
+  const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
   const loaded = store.load();
   let state = loaded.state;
   let recoveryWarning = loaded.recoveryWarning;
@@ -6276,7 +10312,7 @@ function activate(ctx) {
     const noteAppend = validateProposalNoteAppend(req.noteAppend);
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const proposal = {
-      id: `prop_${(0, import_node_crypto4.randomUUID)()}`,
+      id: `prop_${(0, import_node_crypto8.randomUUID)()}`,
       status: "pending",
       chatId: req.chatId,
       toolCallId: req.toolCallId,
@@ -6307,7 +10343,7 @@ function activate(ctx) {
         if (event.type === "turn-settled" || event.type === "record-changed") {
           digestCache.invalidateChat(event.chatId);
           telemetryCache.invalidateChat(event.chatId);
-        } else if (event.type === "plugin-message" && (event.pluginId === "learning-path" && event.topic === "paths-changed" || event.pluginId === "mistracker" && event.topic === "changed")) {
+        } else if (event.type === "plugin-message" && (event.pluginId === "learning-path" && event.topic === "paths-changed" || event.pluginId === "mistracker" && event.topic === "changed" || event.pluginId === "image-occlusion" || event.pluginId === "flashcards")) {
           ctx.events.emit("state-changed", { revision: state.revision });
         }
       })
@@ -6327,6 +10363,153 @@ function activate(ctx) {
           getState: () => state,
           learning: ctx.learning,
           createProposal,
+          sampleQuestions: (req) => {
+            const excludeSet = new Set(req.excludeIds ?? []);
+            const wantedType = req.questionType ? req.questionType.trim().toLowerCase() : null;
+            const matching = qBankState.questions.filter((q) => {
+              if (q.targetKey !== req.targetKey) return false;
+              if (excludeSet.has(q.id)) return false;
+              if (wantedType && q.questionType.trim().toLowerCase() !== wantedType) return false;
+              return true;
+            });
+            const usageState = questionUsageStore.load();
+            const selected = selectRotatedReferenceSamples(matching, usageState.entries, req.count);
+            if (selected.length > 0) {
+              questionUsageStore.recordServed(selected.map((q) => q.id));
+            }
+            let containerId = selected[0]?.containerId ?? "";
+            if (!containerId && req.targetKey.startsWith("topic:")) {
+              const topicId = req.targetKey.slice("topic:".length);
+              containerId = state.topics.find((t) => t.id === topicId)?.courseId ?? "";
+            } else if (!containerId && req.targetKey.startsWith("lp:")) {
+              const parts = req.targetKey.split(":");
+              containerId = parts[1] ?? "";
+            }
+            const rawProfile = containerId ? qBankState.styleProfileByContainer[containerId] : void 0;
+            const cleanProfile = rawProfile ? sanitizeReferenceText(rawProfile, MAX_STYLE_PROFILE_LEN) : void 0;
+            return {
+              targetKey: req.targetKey,
+              totalMatching: matching.length,
+              returnedCount: selected.length,
+              ...cleanProfile ? { styleProfile: cleanProfile } : {},
+              questions: selected.map((q) => ({
+                id: q.id,
+                type: q.questionType,
+                difficulty: q.difficulty,
+                prompt: sanitizeReferenceText(q.text, 2e3),
+                ...q.sourceName ? { sourceName: q.sourceName } : {},
+                ...q.imageRef ? { imageRef: q.imageRef, showImageUri: buildPluginAssetUri(q.imageRef) } : {}
+              }))
+            };
+          },
+          searchSource: (req) => {
+            const candidates = [];
+            if (req.sourceId) {
+              for (const c of state.courses) {
+                if (req.containerId && c.id !== req.containerId) continue;
+                for (const s of c.sources ?? []) {
+                  if (s.id === req.sourceId) {
+                    candidates.push({ course: c, source: s });
+                  }
+                }
+              }
+            } else if (req.containerId) {
+              const c = state.courses.find((course) => course.id === req.containerId);
+              if (c?.sources) {
+                for (const s of c.sources) {
+                  candidates.push({ course: c, source: s });
+                }
+              }
+            } else {
+              const linkedCourseIds = new Set(
+                state.topics.filter((t) => t.linkedSessionIds.includes(req.chatId)).map((t) => t.courseId)
+              );
+              const targetCourses = linkedCourseIds.size > 0 ? state.courses.filter((c) => linkedCourseIds.has(c.id)) : state.courses;
+              for (const c of targetCourses) {
+                for (const s of c.sources ?? []) {
+                  candidates.push({ course: c, source: s });
+                }
+              }
+            }
+            const scored = [];
+            const unindexedSourceTitles = [];
+            let searchedSourceCount = 0;
+            const safeLimit = Math.max(1, Math.min(5, Math.floor(req.limit)));
+            for (const { course, source } of candidates) {
+              if (!source.indexed) {
+                unindexedSourceTitles.push(source.title);
+                continue;
+              }
+              const loadedSrc = sourceStore.loadIndexedSource(course.id, source);
+              if (!loadedSrc) continue;
+              searchedSourceCount += 1;
+              const hits = searchSourceIndex(loadedSrc.index, loadedSrc.rawText, req.query, safeLimit);
+              for (const h of hits) {
+                scored.push({
+                  score: h.score,
+                  item: {
+                    sourceId: source.id,
+                    sourceTitle: source.title,
+                    courseId: course.id,
+                    heading: h.heading,
+                    ...h.pageStart !== void 0 ? { pageStart: h.pageStart } : {},
+                    ...h.pageEnd !== void 0 ? { pageEnd: h.pageEnd } : {},
+                    snippet: h.snippet
+                  }
+                });
+              }
+            }
+            scored.sort(
+              (a, b) => b.score - a.score || a.item.sourceId.localeCompare(b.item.sourceId) || a.item.heading.localeCompare(b.item.heading)
+            );
+            return {
+              query: req.query,
+              searchedSourceCount,
+              hits: scored.slice(0, safeLimit).map((s) => s.item),
+              ...unindexedSourceTitles.length > 0 ? { unindexedSourceTitles } : {}
+            };
+          },
+          readSection: (req) => {
+            let foundCourse = null;
+            let foundSource = null;
+            for (const c of state.courses) {
+              const match = (c.sources ?? []).find((s) => s.id === req.sourceId);
+              if (match) {
+                foundCourse = c;
+                foundSource = match;
+                break;
+              }
+            }
+            if (!foundCourse || !foundSource) {
+              throw new Error(`Nem tal\xE1lhat\xF3 forr\xE1s: "${req.sourceId}".`);
+            }
+            if (!foundSource.indexed) {
+              throw new Error(
+                `A forr\xE1s m\xE9g nincs indexelve ("${foundSource.title}"). Indexeld el\u0151bb a Vizsgatervez\u0151ben.`
+              );
+            }
+            const loadedSrc = sourceStore.loadIndexedSource(foundCourse.id, foundSource);
+            if (!loadedSrc) {
+              throw new Error(`A forr\xE1s indexf\xE1jlja nem tal\xE1lhat\xF3 a lemezen: "${foundSource.title}".`);
+            }
+            const res = readIndexedSection(loadedSrc.index, loadedSrc.rawText, {
+              ...req.heading !== void 0 ? { heading: req.heading } : {},
+              ...req.pageStart !== void 0 ? { pageStart: req.pageStart } : {},
+              ...req.pageEnd !== void 0 ? { pageEnd: req.pageEnd } : {},
+              maxChars: Math.min(HARD_SECTION_MAX_CHARS, req.maxChars)
+            });
+            return {
+              sourceId: foundSource.id,
+              sourceTitle: foundSource.title,
+              kind: foundSource.kind,
+              ...res.heading !== void 0 ? { heading: res.heading } : {},
+              ...res.pageStart !== void 0 ? { pageStart: res.pageStart } : {},
+              ...res.pageEnd !== void 0 ? { pageEnd: res.pageEnd } : {},
+              content: res.content,
+              truncated: res.truncated,
+              totalMatchedChars: res.totalMatchedChars
+            };
+          },
           getRoadmapContext: (todayIsoArg) => {
             const snap = snapshotFor(todayIsoArg ?? localTodayIso());
             const gpsByContainer = /* @__PURE__ */ new Map();
@@ -6365,10 +10548,23 @@ function activate(ctx) {
         if (!isValidCalendarDate(input.examDate)) {
           throw new Error("\xC9rv\xE9nytelen vizsgad\xE1tum (val\xF3s YYYY-MM-DD sz\xFCks\xE9ges).");
         }
-        const bufferDays = input.bufferDays === void 0 ? DEFAULT_BUFFER_DAYS : validateBufferDays(input.bufferDays);
         const dailyTarget = input.dailyTarget === void 0 ? DEFAULT_DAILY_TARGET : validateDailyTarget(input.dailyTarget);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+        const hasLinkedPathInput = "linkedPathId" in input;
+        const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : void 0;
+        const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== void 0;
+        const parsedAliases = hasAliasesInput ? validateSubjectAliases(input.subjectAliases) : void 0;
+        if (parsedLinkedPathId) {
+          const conflict = state.courses.find(
+            (c) => c.id !== existingId && c.linkedPathId === parsedLinkedPathId
+          );
+          if (conflict) {
+            throw new Error(
+              `Ez a Learning Path m\xE1r \xF6ssze van kapcsolva a(z) \u201E${conflict.name}\u201D tant\xE1rggyal.`
+            );
+          }
+        }
         let nextCourses;
         if (existingId) {
           const idx = state.courses.findIndex((c) => c.id === existingId);
@@ -6376,6 +10572,9 @@ function activate(ctx) {
             throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${existingId}".`);
           }
           const prev = state.courses[idx];
+          const bufferDays = input.bufferDays === void 0 ? prev.bufferDays : validateBufferDays(input.bufferDays);
+          const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
+          const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
           const updated = {
             ...prev,
             name,
@@ -6385,19 +10584,32 @@ function activate(ctx) {
             dailyTarget,
             updatedAt: nowIso
           };
+          if (nextLinkedPathId !== void 0) {
+            updated.linkedPathId = nextLinkedPathId;
+          } else {
+            delete updated.linkedPathId;
+          }
+          if (nextAliases && nextAliases.length > 0) {
+            updated.subjectAliases = nextAliases;
+          } else {
+            delete updated.subjectAliases;
+          }
           nextCourses = [...state.courses];
           nextCourses[idx] = updated;
         } else {
           if (state.courses.length >= MAX_COURSES) {
             throw new Error(`El\xE9rted a maxim\xE1lis tant\xE1rgysz\xE1mot (${MAX_COURSES}).`);
           }
+          const bufferDays = input.bufferDays === void 0 ? computeDefaultBufferDays(diffCalendarDays(todayIso, input.examDate)) : validateBufferDays(input.bufferDays);
           const created = {
-            id: `course_${(0, import_node_crypto4.randomUUID)()}`,
+            id: `course_${(0, import_node_crypto8.randomUUID)()}`,
             name,
             color,
             examDate: input.examDate,
             bufferDays,
             dailyTarget,
+            ...parsedLinkedPathId !== void 0 ? { linkedPathId: parsedLinkedPathId } : {},
+            ...parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {},
             createdAt: nowIso,
             updatedAt: nowIso
           };
@@ -6433,6 +10645,7 @@ function activate(ctx) {
         const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
         const nextState = prunedOverlay !== void 0 ? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay }) : baseNext;
         commit(nextState);
+        sourceStore.deleteCourseDirectories(id);
         const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, id);
         if (prunedQBank !== qBankState) {
           commitQuestionBank(prunedQBank);
@@ -6487,6 +10700,7 @@ function activate(ctx) {
           }
           const linkedSessionIds = input.linkedSessionIds === void 0 ? prev.linkedSessionIds : validateIdArray(input.linkedSessionIds, "linkedSessionIds");
           const linkedNodeIds = input.linkedNodeIds === void 0 ? prev.linkedNodeIds : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+          const sourceAnchors = input.sourceAnchors === void 0 ? prev.sourceAnchors : validateTopicSourceAnchors(input.sourceAnchors);
           const updated = {
             ...prev,
             courseId,
@@ -6498,6 +10712,7 @@ function activate(ctx) {
             lastReviewedAt,
             linkedSessionIds,
             linkedNodeIds,
+            ...sourceAnchors !== void 0 ? { sourceAnchors } : {},
             updatedAt: nowIso
           };
           nextTopics = [...state.topics];
@@ -6528,8 +10743,9 @@ function activate(ctx) {
           }
           const linkedSessionIds = input.linkedSessionIds === void 0 ? [] : validateIdArray(input.linkedSessionIds, "linkedSessionIds");
           const linkedNodeIds = input.linkedNodeIds === void 0 ? [] : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+          const sourceAnchors = input.sourceAnchors === void 0 ? void 0 : validateTopicSourceAnchors(input.sourceAnchors);
           const created = {
-            id: `topic_${(0, import_node_crypto4.randomUUID)()}`,
+            id: `topic_${(0, import_node_crypto8.randomUUID)()}`,
             courseId,
             order,
             title,
@@ -6539,6 +10755,7 @@ function activate(ctx) {
             lastReviewedAt,
             linkedSessionIds,
             linkedNodeIds,
+            ...sourceAnchors !== void 0 ? { sourceAnchors } : {},
             createdAt: nowIso,
             updatedAt: nowIso
           };
@@ -6575,7 +10792,7 @@ function activate(ctx) {
         const maxOrder = state.topics.filter((t) => t.courseId === courseId).reduce((acc, t) => Math.max(acc, t.order), -1);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const created = titles.map((title, idx) => ({
-          id: `topic_${(0, import_node_crypto4.randomUUID)()}`,
+          id: `topic_${(0, import_node_crypto8.randomUUID)()}`,
           courseId,
           order: maxOrder + 1 + idx,
           title,
@@ -6630,7 +10847,7 @@ function activate(ctx) {
         const maxOrder = state.topics.filter((t) => t.courseId === courseId).reduce((acc, t) => Math.max(acc, t.order), -1);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const created = validatedItems.map((item, idx) => ({
-          id: `topic_${(0, import_node_crypto4.randomUUID)()}`,
+          id: `topic_${(0, import_node_crypto8.randomUUID)()}`,
           courseId,
           order: maxOrder + 1 + idx,
           title: item.title,
@@ -7005,7 +11222,7 @@ function activate(ctx) {
           throw new Error(`El\xE9rted a maxim\xE1lis Learning Path konfigur\xE1ci\xF3sz\xE1mot (${MAX_PATH_CONFIGS}).`);
         }
         const examDate = input.examDate === void 0 ? prev?.examDate ?? null : input.examDate === null || input.examDate === "" ? null : input.examDate;
-        const bufferDays = input.bufferDays === void 0 ? prev?.bufferDays ?? DEFAULT_BUFFER_DAYS : input.bufferDays;
+        const bufferDays = input.bufferDays === void 0 ? prev?.bufferDays ?? resolveDefaultBufferDaysForExamDate(typeof examDate === "string" ? examDate : null, todayIso) : input.bufferDays;
         const dailyTarget = input.dailyTarget === void 0 ? prev?.dailyTarget ?? DEFAULT_DAILY_TARGET : input.dailyTarget;
         const hidden = input.hidden === void 0 ? prev?.hidden ?? false : input.hidden;
         const color = input.color === void 0 ? prev?.color : input.color;
@@ -7119,9 +11336,10 @@ function activate(ctx) {
       }
       const targetKey = targetKeyOf(target);
       const containerId = target.kind === "topic" ? state.topics.find((t) => t.id === target.topicId)?.courseId ?? "" : target.pathId;
-      const referenceQuestions = sessionKind === "practice" ? qBankState.questions.filter((q) => q.targetKey === targetKey) : void 0;
+      const matchingQuestions = sessionKind === "practice" ? qBankState.questions.filter((q) => q.targetKey === targetKey) : [];
       const containerStyleProfile = sessionKind === "practice" && containerId ? qBankState.styleProfileByContainer[containerId] ?? null : null;
-      return prepareSmartPracticeLaunch({
+      const rotatedSamples = sessionKind === "practice" && matchingQuestions.length > 0 ? selectRotatedReferenceSamples(matchingQuestions, questionUsageStore.load().entries, MAX_LAUNCH_SAMPLES) : void 0;
+      const launchResult = prepareSmartPracticeLaunch({
         state,
         todayIso,
         sessions,
@@ -7134,9 +11352,16 @@ function activate(ctx) {
         sessionKind,
         propositionMap,
         propIdsByChatId,
-        referenceQuestions,
+        referenceQuestions: rotatedSamples,
         containerStyleProfile
       });
+      if (sessionKind === "practice" && rotatedSamples && rotatedSamples.length > 0) {
+        const { includedIds } = formatExamReferenceSamplesWithIds(rotatedSamples, containerStyleProfile);
+        if (includedIds.length > 0) {
+          questionUsageStore.recordServed(includedIds);
+        }
+      }
+      return launchResult;
     })
   );
   unregisters.push(
@@ -7200,6 +11425,7 @@ function activate(ctx) {
               `Az \xF6sszevont t\xE9telsz\xE1m meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`
             );
           }
+          validateCoursesAndTopics(nextCourses, nextTopics);
           if (state.pathConfigs !== void 0 || payload.pathConfigs !== void 0) {
             const mergedPaths = {
               ...state.pathConfigs ?? {},
@@ -7479,8 +11705,8 @@ function activate(ctx) {
       (rawInput) => enqueue(() => {
         const input = asInputObject(rawInput);
         const todayIso = resolveTodayIso(input.todayIso);
-        if (typeof input.containerId !== "string" || !input.containerId.trim()) {
-          throw new Error("Hi\xE1nyz\xF3 containerId.");
+        if (typeof input.containerId !== "string" || !input.containerId.trim() || input.containerId.trim().length > 128 || isForbiddenKey(input.containerId.trim())) {
+          throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen containerId.");
         }
         const containerId = input.containerId.trim();
         if (!Array.isArray(input.items) || input.items.length === 0) {
@@ -7501,19 +11727,20 @@ function activate(ctx) {
           }
           const rawTargetKey = typeof raw.targetKey === "string" && raw.targetKey.trim() && validKeys.has(raw.targetKey.trim()) ? raw.targetKey.trim() : null;
           return validateQuestionItem({
-            id: `q_${(0, import_node_crypto4.randomUUID)()}`,
+            id: `q_${(0, import_node_crypto8.randomUUID)()}`,
             containerId,
             targetKey: rawTargetKey,
             text: raw.text,
             questionType: raw.questionType ?? "egy\xE9b",
             difficulty: raw.difficulty ?? "medium",
             sourceName: raw.sourceName ?? sourceName,
+            ...raw.imageRef !== void 0 ? { imageRef: raw.imageRef } : {},
             createdAt: nowIso
           });
         });
         const nextProfiles = { ...qBankState.styleProfileByContainer };
         if (typeof input.styleProfile === "string" && input.styleProfile.trim()) {
-          nextProfiles[containerId] = input.styleProfile.trim().slice(0, 1e3);
+          nextProfiles[containerId] = input.styleProfile.trim().slice(0, MAX_STYLE_PROFILE_LEN);
         }
         const nextQBank = {
           version: 1,
@@ -7522,6 +11749,39 @@ function activate(ctx) {
           styleProfileByContainer: nextProfiles
         };
         commitQuestionBank(nextQBank);
+        return snapshotFor(todayIso);
+      })
+    )
+  );
+  unregisters.push(
+    ctx.handle(
+      "update-style-profile",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        const todayIso = resolveTodayIso(input.todayIso);
+        if (typeof input.containerId !== "string" || !input.containerId.trim() || input.containerId.trim().length > 128 || isForbiddenKey(input.containerId.trim())) {
+          throw new Error("Hi\xE1nyz\xF3 vagy \xE9rv\xE9nytelen containerId.");
+        }
+        if (typeof input.styleProfile !== "string") {
+          throw new Error("A vizsgast\xEDlus profil sz\xF6veg kell legyen.");
+        }
+        const containerId = input.containerId.trim();
+        const trimmed = input.styleProfile.trim();
+        if (trimmed.length > MAX_STYLE_PROFILE_LEN) {
+          throw new Error(`A vizsgast\xEDlus profil legfeljebb ${MAX_STYLE_PROFILE_LEN} karakter lehet.`);
+        }
+        const nextProfiles = { ...qBankState.styleProfileByContainer };
+        if (trimmed) {
+          nextProfiles[containerId] = trimmed;
+        } else {
+          delete nextProfiles[containerId];
+        }
+        commitQuestionBank({
+          version: 1,
+          revision: qBankState.revision + 1,
+          questions: qBankState.questions,
+          styleProfileByContainer: nextProfiles
+        });
         return snapshotFor(todayIso);
       })
     )
@@ -7578,6 +11838,9 @@ function activate(ctx) {
           throw new Error("Hi\xE1nyz\xF3 rawJson k\xE9rd\xE9sbank tartalom.");
         }
         const imported = validateQuestionBankBackupPayload(input.rawJson);
+        if (imported.recoveryWarning && !recoveryWarning) {
+          recoveryWarning = imported.recoveryWarning;
+        }
         let nextQuestions;
         let nextProfiles;
         if (mode === "replace") {
@@ -7615,10 +11878,317 @@ function activate(ctx) {
       })
     )
   );
+  unregisters.push(
+    ctx.handle(
+      "save-course-source",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        const todayIso = resolveTodayIso(input.todayIso);
+        if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 courseId.");
+        }
+        const courseId = input.courseId.trim();
+        const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+        if (courseIdx === -1) {
+          throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+        }
+        const course = state.courses[courseIdx];
+        const existingSources = course.sources ?? [];
+        const explicitSourceId = typeof input.sourceId === "string" && input.sourceId.trim() ? input.sourceId.trim() : void 0;
+        const isUpdate = explicitSourceId ? existingSources.some((s) => s.id === explicitSourceId) : false;
+        if (!isUpdate && existingSources.length >= MAX_SOURCES_PER_COURSE) {
+          throw new Error(`Egy tant\xE1rgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forr\xE1s csatolhat\xF3.`);
+        }
+        if (input.kind !== "md" && input.kind !== "pdf") {
+          throw new Error('\xC9rv\xE9nytelen forr\xE1st\xEDpus (elv\xE1rt: "md" vagy "pdf").');
+        }
+        const title = typeof input.title === "string" ? input.title : "";
+        let savedRef;
+        if (input.kind === "md") {
+          let mdText;
+          if (typeof input.text === "string") {
+            mdText = input.text;
+          } else if (typeof input.dataBase64 === "string") {
+            mdText = decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "Markdown forr\xE1s").toString("utf8");
+          } else {
+            throw new Error("Markdown forr\xE1shoz text vagy dataBase64 tartalom sz\xFCks\xE9ges.");
+          }
+          savedRef = sourceStore.saveMarkdownSource(courseId, {
+            ...explicitSourceId ? { sourceId: explicitSourceId } : {},
+            title,
+            text: mdText
+          });
+        } else {
+          const pdfBuffer = typeof input.dataBase64 === "string" && input.dataBase64.trim() ? decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "PDF forr\xE1s") : void 0;
+          const markdown = typeof input.markdown === "string" ? input.markdown : void 0;
+          savedRef = sourceStore.savePdfSource(courseId, {
+            ...explicitSourceId ? { sourceId: explicitSourceId } : {},
+            title,
+            ...pdfBuffer !== void 0 ? { pdfBuffer } : {},
+            ...markdown !== void 0 ? { markdown } : {}
+          });
+        }
+        const nextSources = isUpdate ? existingSources.map((s) => s.id === savedRef.id ? savedRef : s) : [...existingSources, savedRef];
+        const nextCourses = [...state.courses];
+        nextCourses[courseIdx] = {
+          ...course,
+          sources: nextSources,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        const nextState = withStatePreserved(state, { courses: nextCourses });
+        commit(nextState);
+        return snapshotFor(todayIso);
+      })
+    )
+  );
+  unregisters.push(
+    ctx.handle(
+      "save-course-source-index",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        const todayIso = resolveTodayIso(input.todayIso);
+        if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 courseId.");
+        }
+        if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 sourceId.");
+        }
+        if (typeof input.markdown !== "string") {
+          throw new Error("Hi\xE1nyz\xF3 markdown tartalom az indexel\xE9shez.");
+        }
+        const courseId = input.courseId.trim();
+        const sourceId = input.sourceId.trim();
+        const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+        if (courseIdx === -1) {
+          throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+        }
+        const course = state.courses[courseIdx];
+        const existingSources = course.sources ?? [];
+        const srcIdx = existingSources.findIndex((s) => s.id === sourceId);
+        if (srcIdx === -1) {
+          throw new Error(`Nem tal\xE1lhat\xF3 forr\xE1s: "${sourceId}".`);
+        }
+        const updatedRef = sourceStore.saveSourceIndex(courseId, existingSources[srcIdx], input.markdown);
+        const nextSources = [...existingSources];
+        nextSources[srcIdx] = updatedRef;
+        const nextCourses = [...state.courses];
+        nextCourses[courseIdx] = {
+          ...course,
+          sources: nextSources,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        const nextState = withStatePreserved(state, { courses: nextCourses });
+        commit(nextState);
+        return snapshotFor(todayIso);
+      })
+    )
+  );
+  unregisters.push(
+    ctx.handle(
+      "delete-course-source",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        const todayIso = resolveTodayIso(input.todayIso);
+        if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 courseId.");
+        }
+        if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 sourceId.");
+        }
+        const courseId = input.courseId.trim();
+        const sourceId = input.sourceId.trim();
+        const courseIdx = state.courses.findIndex((c) => c.id === courseId);
+        if (courseIdx === -1) {
+          throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+        }
+        const course = state.courses[courseIdx];
+        const existingSources = course.sources ?? [];
+        const targetSource = existingSources.find((s) => s.id === sourceId);
+        if (!targetSource) {
+          throw new Error(`Nem tal\xE1lhat\xF3 forr\xE1s: "${sourceId}".`);
+        }
+        const nextSources = existingSources.filter((s) => s.id !== sourceId);
+        const nextCourse = { ...course, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        if (nextSources.length > 0) {
+          nextCourse.sources = nextSources;
+        } else {
+          delete nextCourse.sources;
+        }
+        const nextCourses = [...state.courses];
+        nextCourses[courseIdx] = nextCourse;
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const nextTopics = state.topics.map((t) => {
+          if (t.courseId !== courseId || !t.sourceAnchors || !t.sourceAnchors.some((a) => a.sourceId === sourceId)) {
+            return t;
+          }
+          const kept = t.sourceAnchors.filter((a) => a.sourceId !== sourceId);
+          const updatedTopic = { ...t, updatedAt: nowIso };
+          if (kept.length > 0) {
+            updatedTopic.sourceAnchors = kept;
+          } else {
+            delete updatedTopic.sourceAnchors;
+          }
+          return updatedTopic;
+        });
+        const nextState = withStatePreserved(state, { courses: nextCourses, topics: nextTopics });
+        commit(nextState);
+        sourceStore.deleteSourceFiles(courseId, targetSource);
+        return snapshotFor(todayIso);
+      })
+    )
+  );
+  unregisters.push(
+    ctx.handle("read-course-source-raw", (rawInput) => {
+      const input = asInputObject(rawInput);
+      if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 courseId.");
+      }
+      if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 sourceId.");
+      }
+      const courseId = input.courseId.trim();
+      const sourceId = input.sourceId.trim();
+      const course = state.courses.find((c) => c.id === courseId);
+      if (!course) {
+        throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+      }
+      const source = (course.sources ?? []).find((s) => s.id === sourceId);
+      if (!source) {
+        throw new Error(`Nem tal\xE1lhat\xF3 forr\xE1s: "${sourceId}".`);
+      }
+      const loadedRaw = sourceStore.readRawSource(courseId, source, MAX_RAW_SOURCE_READ_BYTES);
+      if (!loadedRaw) {
+        throw new Error(`A forr\xE1sf\xE1jl nem tal\xE1lhat\xF3 a lemezen: "${source.title}".`);
+      }
+      return {
+        sourceId: source.id,
+        filename: loadedRaw.filename,
+        mimeType: loadedRaw.mimeType,
+        dataBase64: loadedRaw.buffer.toString("base64"),
+        byteLength: loadedRaw.buffer.length
+      };
+    })
+  );
+  unregisters.push(
+    ctx.handle("bundle-import-begin", (rawInput) => {
+      const input = asInputObject(rawInput);
+      return bundleService.beginImport({
+        totalBytes: input.totalBytes,
+        sha256: input.sha256,
+        mode: input.mode
+      });
+    })
+  );
+  unregisters.push(
+    ctx.handle("bundle-import-chunk", (rawInput) => {
+      const input = asInputObject(rawInput);
+      return bundleService.appendImportChunk({
+        uploadId: input.uploadId,
+        seq: input.seq,
+        base64: input.base64
+      });
+    })
+  );
+  unregisters.push(
+    ctx.handle("bundle-import-abort", (rawInput) => {
+      const input = asInputObject(rawInput);
+      if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 uploadId.");
+      }
+      return bundleService.abortImport(input.uploadId.trim());
+    })
+  );
+  unregisters.push(
+    ctx.handle(
+      "bundle-import-commit",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+          throw new Error("Hi\xE1nyz\xF3 uploadId.");
+        }
+        const todayIso = resolveTodayIso(input.todayIso);
+        const commitResult = bundleService.commitUpload(input.uploadId.trim());
+        const applied = bundleService.applyImportedBundle({
+          commitResult,
+          state,
+          qBankState,
+          todayIso,
+          collectValidTargetKeys: collectCurrentValidTargetKeys
+        });
+        commit(applied.nextState);
+        if (applied.qBankChanged) {
+          commitQuestionBank(applied.nextQBankState);
+        }
+        return applied.result;
+      })
+    )
+  );
+  unregisters.push(
+    ctx.handle("bundle-export-begin", (rawInput) => {
+      const input = asInputObject(rawInput);
+      if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 courseId.");
+      }
+      const courseId = input.courseId.trim();
+      const course = state.courses.find((c) => c.id === courseId);
+      if (!course) {
+        throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+      }
+      const includeSources = input.includeSources === void 0 ? true : Boolean(input.includeSources);
+      const includeAssets = input.includeAssets === void 0 ? true : Boolean(input.includeAssets);
+      const courseTopics = state.topics.filter((t) => t.courseId === courseId);
+      const courseQuestions = qBankState.questions.filter((q) => q.containerId === courseId);
+      const styleProfile = qBankState.styleProfileByContainer[courseId];
+      return bundleService.beginExport({
+        course,
+        topics: courseTopics,
+        questions: courseQuestions,
+        ...styleProfile ? { styleProfile } : {},
+        includeSources,
+        includeAssets
+      });
+    })
+  );
+  unregisters.push(
+    ctx.handle("bundle-export-chunk", (rawInput) => {
+      const input = asInputObject(rawInput);
+      if (typeof input.exportId !== "string" || !input.exportId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 exportId.");
+      }
+      return bundleService.readExportChunk({
+        exportId: input.exportId.trim(),
+        seq: input.seq
+      });
+    })
+  );
+  unregisters.push(
+    ctx.handle("read-course-assets-batch", (rawInput) => {
+      const input = asInputObject(rawInput);
+      if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+        throw new Error("Hi\xE1nyz\xF3 courseId.");
+      }
+      const courseId = input.courseId.trim();
+      const course = state.courses.find((c) => c.id === courseId);
+      if (!course) {
+        throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${courseId}".`);
+      }
+      if (!Array.isArray(input.assetRefs) || input.assetRefs.some((r) => typeof r !== "string")) {
+        throw new Error("Az assetRefs mez\u0151 karakterl\xE1nc-t\xF6mb kell legyen.");
+      }
+      const titleByRef = /* @__PURE__ */ new Map();
+      for (const q of qBankState.questions) {
+        if (q.containerId === courseId && q.imageRef && !titleByRef.has(q.imageRef)) {
+          titleByRef.set(q.imageRef, sanitizeReferenceText(q.text, 120));
+        }
+      }
+      return sourceStore.readCourseAssetsBatch(courseId, input.assetRefs, titleByRef);
+    })
+  );
   return () => {
     for (const unregister of unregisters) {
       unregister();
     }
+    bundleService.dispose();
     digestCache.dispose();
     telemetryCache.dispose();
   };

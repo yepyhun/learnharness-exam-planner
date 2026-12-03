@@ -5,6 +5,8 @@ import {
 	isMistakeActive,
 	matchMistrackerEntries,
 	mistakeCauseWeight,
+	normalizeMatchText,
+	textMatchesNormalized,
 	type LastCleanPracticeInfo,
 	type MatchableTarget,
 	type ParsedMistrackerEntry,
@@ -34,6 +36,7 @@ import {
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
 	MAX_GRAPH_CONTEXT_PICKS,
+	type AvailableLearningPathOption,
 	type Course,
 	type CourseMetrics,
 	type ExamPlannerState,
@@ -325,17 +328,48 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	rawPaths: RawSyncedLearningPath[];
 	relevantChatIds: Set<string>;
 	topicYieldBoostByKey: Map<string, number>;
+	inheritedNodeKeysByCourseId: Map<string, string[]>;
 } {
 	const practiceSettings = resolvePracticeSettings(input.state);
 	const lpResult = input.externalSync.readLearningPaths();
 	const mtResult = input.externalSync.readMistracker();
 	const courseMap = new Map<string, Course>(input.state.courses.map((c) => [c.id, c]));
+	const rawPathById = new Map<string, RawSyncedLearningPath>(lpResult.paths.map((p) => [p.id, p]));
+
+	// Fázis 4: course.linkedPathId deduplikáció (1 path legfeljebb 1 manuális kurzushoz tartozhat)
+	const linkedCourseByPathId = new Map<string, Course>();
+	for (const course of input.state.courses) {
+		if (course.linkedPathId && rawPathById.has(course.linkedPathId) && !linkedCourseByPathId.has(course.linkedPathId)) {
+			linkedCourseByPathId.set(course.linkedPathId, course);
+		}
+	}
+
+	const availableLearningPaths: AvailableLearningPathOption[] = lpResult.paths.map((p) => {
+		const owner = linkedCourseByPathId.get(p.id);
+		return {
+			id: p.id,
+			title: p.title,
+			...(owner ? { linkedCourseId: owner.id } : {}),
+		};
+	});
 
 	// Releváns chatId-k összegyűjtése O(1) PracticeDigestCache-hez
 	const relevantChatIds = new Set<string>();
 	const matchTargets: MatchableTarget[] = [];
 
 	const manualLinkedByKey = new Map<string, string[]>();
+	const inheritedErrorsByTopicKey = new Map<string, SyncedLearningPathError[]>();
+	const inheritedTeachByTopicKey = new Map<string, boolean>();
+	const inheritedQCountByTopicKey = new Map<string, number>();
+	const inheritedNodeKeysByCourseId = new Map<string, string[]>();
+	const inheritedFallbackNodes: Array<{
+		course: Course;
+		rawPath: RawSyncedLearningPath;
+		moduleTitle: string;
+		node: SyncedLearningPathNode;
+		key: string;
+		sessionIds: string[];
+	}> = [];
 	const topicKeysByContainer = new Map<string, string[]>();
 	const addContainerKey = (cid: string, key: string) => {
 		let list = topicKeysByContainer.get(cid);
@@ -346,18 +380,125 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		list.push(key);
 	};
 
+	const topicsByCourseId = new Map<string, Topic[]>();
+	for (const topic of input.state.topics) {
+		const list = topicsByCourseId.get(topic.courseId) ?? [];
+		list.push(topic);
+		topicsByCourseId.set(topic.courseId, list);
+	}
+
+	// Fázis 4 Read-Fallback: összekapcsolt linkedPathId node-ok childSessions / externalSessionLinks / activeErrors átörökítése
+	const inheritedSessionSetByTopicKey = new Map<string, Set<string>>();
+	for (const [pathId, course] of linkedCourseByPathId.entries()) {
+		const rawPath = rawPathById.get(pathId);
+		if (!rawPath) continue;
+		const courseTopics = topicsByCourseId.get(course.id) ?? [];
+		const normalizedCourseTopics = courseTopics.map((t) => ({
+			topic: t,
+			key: targetKeyOf({ kind: "topic", topicId: t.id }),
+			titleNorm: normalizeMatchText(t.title),
+			sessionSet: new Set(t.linkedSessionIds),
+		}));
+
+		for (const mod of rawPath.modules) {
+			for (const node of mod.nodes) {
+				const nodeKey = targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id });
+				const mergedNodeSessions = new Set<string>();
+				for (const cs of node.childSessions) mergedNodeSessions.add(cs.chatId);
+				for (const extId of input.state.externalSessionLinks?.[nodeKey] ?? []) mergedNodeSessions.add(extId);
+				const nodeSessionIds = [...mergedNodeSessions];
+
+				// 1. Próbáljuk meg közös chatId vagy normalizált cím alapján manuális tételhez párosítani
+				const nodeTitleNorm = normalizeMatchText(node.title);
+				const matchedTopic =
+					normalizedCourseTopics.find((nt) => nodeSessionIds.some((sid) => nt.sessionSet.has(sid))) ??
+					normalizedCourseTopics.find((nt) => textMatchesNormalized(nt.titleNorm, nodeTitleNorm)) ??
+					null;
+
+				if (matchedTopic) {
+					let targetSet = inheritedSessionSetByTopicKey.get(matchedTopic.key);
+					if (!targetSet) {
+						targetSet = new Set<string>();
+						inheritedSessionSetByTopicKey.set(matchedTopic.key, targetSet);
+					}
+					for (const sid of nodeSessionIds) targetSet.add(sid);
+
+					if (node.activeErrors.length > 0) {
+						const prevErrs = inheritedErrorsByTopicKey.get(matchedTopic.key) ?? [];
+						inheritedErrorsByTopicKey.set(matchedTopic.key, [...prevErrs, ...node.activeErrors]);
+					}
+					if (
+						node.childSessions.some((cs) => cs.kind !== "practice") ||
+						node.progression === "in_progress" ||
+						node.progression === "consolidated"
+					) {
+						inheritedTeachByTopicKey.set(matchedTopic.key, true);
+					}
+					const nodeQCount = input.questionCountByTargetKey?.[nodeKey] ?? 0;
+					if (nodeQCount > 0) {
+						inheritedQCountByTopicKey.set(
+							matchedTopic.key,
+							(inheritedQCountByTopicKey.get(matchedTopic.key) ?? 0) + nodeQCount,
+						);
+					}
+				} else if (
+					courseTopics.length === 0 ||
+					nodeSessionIds.length > 0 ||
+					node.activeErrors.length > 0 ||
+					node.progression !== "unstarted"
+				) {
+					// 2. Ha nincs egyező manuális tétel, de van előzmény (vagy 0 manuális tétel), megőrizzük a kurzus alatt!
+					inheritedFallbackNodes.push({
+						course,
+						rawPath,
+						moduleTitle: mod.title,
+						node,
+						key: nodeKey,
+						sessionIds: nodeSessionIds,
+					});
+					addContainerKey(course.id, nodeKey);
+					const list = inheritedNodeKeysByCourseId.get(course.id) ?? [];
+					list.push(nodeKey);
+					inheritedNodeKeysByCourseId.set(course.id, list);
+					for (const sid of nodeSessionIds) relevantChatIds.add(sid);
+
+					const aliases = [...(course.subjectAliases ?? [])];
+					if (rawPath.title && !aliases.includes(rawPath.title)) aliases.push(rawPath.title);
+					matchTargets.push({
+						targetKey: nodeKey,
+						containerName: course.name,
+						containerAliases: aliases,
+						title: node.title,
+						sessionIds: nodeSessionIds,
+					});
+				}
+			}
+		}
+	}
+
 	for (const topic of input.state.topics) {
 		const course = courseMap.get(topic.courseId);
 		if (!course) continue;
 		const key = targetKeyOf({ kind: "topic", topicId: topic.id });
-		manualLinkedByKey.set(key, topic.linkedSessionIds);
+		const inherited = inheritedSessionSetByTopicKey.get(key);
+		const effectiveSessions = inherited
+			? [...new Set([...topic.linkedSessionIds, ...inherited])]
+			: topic.linkedSessionIds;
+		manualLinkedByKey.set(key, effectiveSessions);
 		addContainerKey(course.id, key);
-		for (const sid of topic.linkedSessionIds) relevantChatIds.add(sid);
+		for (const sid of effectiveSessions) relevantChatIds.add(sid);
+
+		const aliases = [...(course.subjectAliases ?? [])];
+		const linkedRawPath = course.linkedPathId ? rawPathById.get(course.linkedPathId) : undefined;
+		if (linkedRawPath?.title && !aliases.includes(linkedRawPath.title)) {
+			aliases.push(linkedRawPath.title);
+		}
 		matchTargets.push({
 			targetKey: key,
 			containerName: course.name,
+			...(aliases.length > 0 ? { containerAliases: aliases } : {}),
 			title: topic.title,
-			sessionIds: topic.linkedSessionIds,
+			sessionIds: effectiveSessions,
 		});
 	}
 
@@ -366,6 +507,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	lpResult.paths.forEach((rawPath, idx) => {
 		const cfg = resolvePathOverlayConfig(input.state, rawPath.id, idx);
 		pathConfigsById.set(rawPath.id, cfg);
+		// Összekapcsolt path kiszűrve a különálló Learning Path konténerek közül (0 dupla vizsga!)
+		if (linkedCourseByPathId.has(rawPath.id)) return;
 		if (cfg.hidden) return;
 		for (const mod of rawPath.modules) {
 			for (const node of mod.nodes) {
@@ -387,15 +530,18 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		}
 	});
 
-	// v4.1: Tétel-szintű examYieldBoost kiszámítása
+	// v4.1: Tétel-szintű examYieldBoost kiszámítása (örökölt path-node kérdésszámokkal együtt)
 	const topicYieldBoostByKey = new Map<string, number>();
 	const qCounts = input.questionCountByTargetKey ?? {};
 	for (const [, keys] of topicKeysByContainer.entries()) {
 		let totalLinked = 0;
-		for (const k of keys) totalLinked += qCounts[k] ?? 0;
+		for (const k of keys) totalLinked += (qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0);
 		const qAvg = keys.length > 0 ? Math.max(1, totalLinked / keys.length) : 1;
 		for (const k of keys) {
-			topicYieldBoostByKey.set(k, computeTopicYieldBoost(qCounts[k] ?? 0, qAvg));
+			topicYieldBoostByKey.set(
+				k,
+				computeTopicYieldBoost((qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0), qAvg),
+			);
 		}
 	}
 
@@ -407,14 +553,14 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		practiceSettings.dayStartHour,
 	);
 
-	// 3-szintű Mistracker kötés
+	// 3-szintű Mistracker kötés (1. exact chatId beleértve linkedPathId childSessions -> 2. subject/aliases + concept -> 3. unbound)
 	const matchedMt = matchMistrackerEntries(mtResult.entries, matchTargets);
 
 	const contextsByKey = new Map<string, InternalTopicContext>();
 	const projectionsByKey: Record<string, PracticeTopicProjection> = {};
 	const allProjections: PracticeTopicProjection[] = [];
 
-	// 1. Manuális kurzusok tételei
+	// 1. Manuális kurzusok tételei (+ linkedPathId örökölt sessionök és hibák)
 	for (const topic of input.state.topics) {
 		const course = courseMap.get(topic.courseId);
 		if (!course) continue;
@@ -446,11 +592,11 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			examDate: course.examDate,
 			bufferDays: course.bufferDays,
 			linkedSessionIds: linkedIds,
-			hasTeachActivity: teachCount > 0,
+			hasTeachActivity: teachCount > 0 || inheritedTeachByTopicKey.get(key) === true,
 			lastTeachDay,
 			digests,
 			matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
-			activeNodeErrors: [],
+			activeNodeErrors: inheritedErrorsByTopicKey.get(key) ?? [],
 			todayIso: input.todayIso,
 			practiceSettings,
 			yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(key) ?? 1.0),
@@ -458,6 +604,55 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		});
 		contextsByKey.set(key, ctx);
 		projectionsByKey[key] = ctx.projection;
+		allProjections.push(ctx.projection);
+	}
+
+	// 1b. Összekapcsolt Learning Path read-fallback csomópontok (egységesen a manuális kurzus konténerében!)
+	for (const item of inheritedFallbackNodes) {
+		const target: PracticeTarget = { kind: "path-node", pathId: item.rawPath.id, nodeId: item.node.id };
+		const linkedIds = item.sessionIds;
+		let teachSessionCount = 0;
+		let lastTeachDay: string | null = null;
+		for (const cs of item.node.childSessions) {
+			if (cs.kind !== "practice") teachSessionCount += 1;
+		}
+		for (const sid of linkedIds) {
+			const sess = input.sessionMap.get(sid);
+			if (!sess || sess.kind === "practice") continue;
+			teachSessionCount += 1;
+			const day =
+				safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??
+				safeStudyDayFromIso(sess.createdAt, practiceSettings.dayStartHour);
+			if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
+		}
+		const hasTeachActivity =
+			teachSessionCount > 0 ||
+			item.node.progression === "in_progress" ||
+			item.node.progression === "consolidated";
+		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+		const ctx = computeTopicDetails({
+			target,
+			title: item.node.title,
+			containerId: item.course.id,
+			containerName: item.course.name,
+			containerColor: item.course.color,
+			sourceKind: "manual",
+			moduleTitle: item.moduleTitle,
+			examDate: item.course.examDate,
+			bufferDays: item.course.bufferDays,
+			linkedSessionIds: linkedIds,
+			hasTeachActivity,
+			lastTeachDay,
+			digests,
+			matchedMistracker: matchedMt.byTargetKey.get(item.key) ?? [],
+			activeNodeErrors: item.node.activeErrors,
+			todayIso: input.todayIso,
+			practiceSettings,
+			yieldPriorityBonus: computePracticeYieldPriorityBonus(topicYieldBoostByKey.get(item.key) ?? 1.0),
+			goal: item.node.goal,
+		});
+		contextsByKey.set(item.key, ctx);
+		projectionsByKey[item.key] = ctx.projection;
 		allProjections.push(ctx.projection);
 	}
 
@@ -495,6 +690,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	}
 
 	lpResult.paths.forEach((rawPath, pathIdx) => {
+		// Összekapcsolt path már beépült a manuális kurzusba — 0 különálló duplikátum!
+		if (linkedCourseByPathId.has(rawPath.id)) return;
 		const cfg = pathConfigsById.get(rawPath.id) ?? resolvePathOverlayConfig(input.state, rawPath.id, pathIdx);
 		const color = cfg.color ?? COURSE_COLOR_PALETTE[pathIdx % COURSE_COLOR_PALETTE.length]!;
 		const dExam = cfg.examDate ? diffCalendarDays(input.todayIso, cfg.examDate) : null;
@@ -698,6 +895,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			unboundMistakeTotal: matchedMt.unbound.length,
 			projectionsByKey,
 			syncedPaths,
+			availableLearningPaths,
 			syncStatus: {
 				learningPathStatus: lpResult.status,
 				mistrackerStatus: mtResult.status,
@@ -708,6 +906,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		rawPaths: lpResult.paths,
 		relevantChatIds,
 		topicYieldBoostByKey,
+		inheritedNodeKeysByCourseId,
 	};
 }
 
@@ -764,7 +963,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		goalOrNotes = topic.notes.trim().slice(0, 800);
 		examDate = course.examDate;
 		directNodeIds = topic.linkedNodeIds;
-		linkedSessionIds = topic.linkedSessionIds;
+		linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
 	} else {
 		const targetRef = input.target;
 		const foundPath = rawPaths.find((p) => p.id === targetRef.pathId);
@@ -778,12 +977,13 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			}
 		}
 		if (!foundNode) throw new Error(`Nem található tanulási csomópont: "${targetRef.nodeId}".`);
-		containerName = foundPath.title;
+		const linkedCourse = input.state.courses.find((c) => c.linkedPathId === foundPath.id);
+		containerName = linkedCourse?.name ?? foundPath.title;
 		topicTitle = foundNode.title;
 		goalOrNotes = foundNode.goal.trim().slice(0, 800);
 		sourceAnchor = foundNode.sourceAnchor;
 		progression = foundNode.progression;
-		examDate = input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
+		examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
 		const merged = new Set<string>([
 			...foundNode.childSessions.map((cs) => cs.chatId),
 			...(input.state.externalSessionLinks?.[key] ?? []),
@@ -899,7 +1099,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		lines.push("", "Aktív hibák / buktatók (belső diagnosztika):", ...mistakeLines);
 	}
 
-	// v4.1: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 3 kérdés + stílusprofil, 0 utasítás!)
+	// v4.1+: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 4 rotált kérdés + <=800 kar. stílusprofil, 0 utasítás!)
 	if (input.referenceQuestions || input.containerStyleProfile) {
 		const refBlock = formatExamReferenceSamplesBlock(
 			input.referenceQuestions ?? [],

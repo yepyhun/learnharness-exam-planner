@@ -11,6 +11,12 @@ var MAX_TOPIC_TITLE_LEN = 300;
 var DEFAULT_BUFFER_DAYS = 3;
 var DEFAULT_DAILY_TARGET = 0;
 var MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
+var MAX_STYLE_PROFILE_LEN = 800;
+var MAX_QUESTION_USAGE_BYTES = 2 * 1024 * 1024;
+var MAX_SOURCE_RAW_BYTES = 25 * 1024 * 1024;
+var MAX_RAW_SOURCE_READ_BYTES = 16 * 1024 * 1024;
+var MAX_ASSET_BATCH_ITEMS = 10;
+var MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
 var DEFAULT_DAILY_PRACTICE_CAP = 3;
 var MIN_DAILY_PRACTICE_CAP = 1;
 var MAX_DAILY_PRACTICE_CAP = 4;
@@ -51,6 +57,9 @@ function parseCalendarDate(iso) {
   }
   return { year, month, day, utcMs };
 }
+function isValidCalendarDate(iso) {
+  return parseCalendarDate(iso) !== null;
+}
 function diffCalendarDays(fromIso, toIso) {
   const from = parseCalendarDate(fromIso);
   const to = parseCalendarDate(toIso);
@@ -64,6 +73,36 @@ function localTodayIso(now = /* @__PURE__ */ new Date()) {
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const day = String(now.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+function computeDefaultBufferDays(daysLeft) {
+  if (!Number.isFinite(daysLeft) || daysLeft <= 0) return 0;
+  return Math.min(DEFAULT_BUFFER_DAYS, Math.floor(daysLeft / 4));
+}
+function resolveDefaultBufferDaysForExamDate(examDate, todayIso) {
+  if (!examDate || !isValidCalendarDate(examDate)) {
+    return DEFAULT_BUFFER_DAYS;
+  }
+  return computeDefaultBufferDays(diffCalendarDays(todayIso, examDate));
+}
+function bindAdaptiveBufferDaysInputs(dateInput, bufferInput, options) {
+  let bufferManuallyEdited = options.editingBufferDays !== void 0;
+  if (options.editingBufferDays !== void 0) {
+    bufferInput.value = String(options.editingBufferDays);
+  } else {
+    bufferInput.value = String(resolveDefaultBufferDaysForExamDate(dateInput.value, options.todayIso));
+  }
+  const listenerOpts = options.signal ? { signal: options.signal } : void 0;
+  const markManual = () => {
+    bufferManuallyEdited = true;
+  };
+  bufferInput.addEventListener("input", markManual, listenerOpts);
+  bufferInput.addEventListener("change", markManual, listenerOpts);
+  const syncFromDate = () => {
+    if (bufferManuallyEdited) return;
+    bufferInput.value = String(resolveDefaultBufferDaysForExamDate(dateInput.value, options.todayIso));
+  };
+  dateInput.addEventListener("input", syncFromDate, listenerOpts);
+  dateInput.addEventListener("change", syncFromDate, listenerOpts);
 }
 function parseBulkTopicLines(text) {
   if (typeof text !== "string") {
@@ -873,6 +912,8 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
   let loading = true;
   let extracting = false;
   let saving = false;
+  let savingStyleProfile = false;
+  let styleProfileDraft = "";
   let rawPaperText = "";
   let sourceName = null;
   let localError = null;
@@ -895,6 +936,7 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
       const res = await ctx.call("get-question-bank", { containerId });
       if (signal.aborted) return;
       loadedData = res;
+      styleProfileDraft = res.styleProfile;
       localError = null;
     } catch (err) {
       if (signal.aborted) return;
@@ -932,6 +974,10 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
             if (d === "medium") opt.selected = true;
             diffSelect.appendChild(opt);
           }
+          const imageRefInput = createEl("input", {
+            className: "ep-input",
+            attrs: { type: "text", maxlength: "256", placeholder: "pl. abra/diagram.png (opcion\xE1lis)" }
+          });
           const errEl = createEl("div", { className: "ep-inline-error" });
           errEl.hidden = true;
           box.appendChild(errEl);
@@ -940,7 +986,8 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
             createEl("label", { className: "ep-field" }, createEl("span", { text: "K\xE9rd\xE9s sz\xF6vege" }), textArea),
             createEl("label", { className: "ep-field" }, createEl("span", { text: "Kapcsolt t\xE9tel / csom\xF3pont" }), targetSelect),
             createEl("label", { className: "ep-field" }, createEl("span", { text: "K\xE9rd\xE9st\xEDpus" }), typeInput),
-            createEl("label", { className: "ep-field" }, createEl("span", { text: "Neh\xE9zs\xE9g" }), diffSelect)
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "Neh\xE9zs\xE9g" }), diffSelect),
+            createEl("label", { className: "ep-field" }, createEl("span", { text: "K\xE9p hivatkoz\xE1s (assets/ al\xF3l, opcion\xE1lis)" }), imageRefInput)
           );
           box.appendChild(form);
           const footer = createEl("div", { className: "ep-dialog-footer" });
@@ -969,7 +1016,8 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
                         text: textArea.value.trim(),
                         targetKey: targetSelect.value || null,
                         questionType: typeInput.value.trim() || "egy\xE9b",
-                        difficulty: diffSelect.value
+                        difficulty: diffSelect.value,
+                        ...imageRefInput.value.trim() ? { imageRef: imageRefInput.value.trim() } : {}
                       }
                     ],
                     todayIso: localTodayIso()
@@ -1295,14 +1343,79 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
       return;
     }
     const savedQuestions = loadedData?.questions ?? [];
-    if (loadedData?.styleProfile) {
-      innerHost.appendChild(
-        createEl("div", {
-          className: "ep-triage-note ep-small",
-          text: `Kurzus vizsgast\xEDlus-profil: ${loadedData.styleProfile}`
-        })
-      );
-    }
+    const styleCard = createEl("div", { className: "ep-qbank-upload-card" });
+    const styleHead = createEl("div", { className: "ep-hero-head" });
+    styleHead.appendChild(
+      createEl("span", { className: "ep-small", text: "Kurzus vizsgast\xEDlus-profil" })
+    );
+    const styleCounter = createEl("span", {
+      className: "ep-small ep-muted",
+      text: `${styleProfileDraft.length} / ${MAX_STYLE_PROFILE_LEN}`
+    });
+    styleHead.appendChild(styleCounter);
+    styleCard.appendChild(styleHead);
+    const styleArea = createEl("textarea", {
+      className: "ep-textarea",
+      attrs: {
+        rows: "3",
+        maxlength: String(MAX_STYLE_PROFILE_LEN),
+        placeholder: "\xCDrd le r\xF6viden a tant\xE1rgy vizsgast\xEDlus\xE1t (pl. r\xF6vid defin\xEDci\xF3k + 2 bizony\xEDt\xE1si/sz\xE1m\xEDt\xE1si feladat, szigor\xFA jel\xF6l\xE9s)..."
+      }
+    });
+    styleArea.value = styleProfileDraft;
+    styleCard.appendChild(styleArea);
+    const styleActions = createEl("div", { className: "ep-action-group" });
+    const styleSaveSlot = createEl("span");
+    styleActions.appendChild(styleSaveSlot);
+    const styleSaveBtn = ctx.ui.mountButton(
+      styleSaveSlot,
+      {
+        label: savingStyleProfile ? "Ment\xE9s..." : "Ment\xE9s",
+        variant: "outline",
+        size: "xs",
+        disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN,
+        onClick: async () => {
+          if (savingStyleProfile) return;
+          savingStyleProfile = true;
+          localError = null;
+          renderInner();
+          try {
+            const next = await ctx.call("update-style-profile", {
+              containerId,
+              styleProfile: styleProfileDraft,
+              todayIso: localTodayIso()
+            });
+            if (signal.aborted) return;
+            savingStyleProfile = false;
+            callbacks.onSnapshotUpdated(next, "Vizsgast\xEDlus-profil elmentve.");
+            await loadQuestions();
+          } catch (err) {
+            if (!signal.aborted) {
+              localError = formatErrorMessage(err);
+            }
+          } finally {
+            savingStyleProfile = false;
+            if (!signal.aborted) {
+              renderInner();
+            }
+          }
+        }
+      },
+      { signal: s }
+    );
+    styleArea.addEventListener(
+      "input",
+      () => {
+        styleProfileDraft = styleArea.value;
+        styleCounter.textContent = `${styleProfileDraft.length} / ${MAX_STYLE_PROFILE_LEN}`;
+        styleSaveBtn.update({
+          disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN
+        });
+      },
+      { signal: s }
+    );
+    styleCard.appendChild(styleActions);
+    innerHost.appendChild(styleCard);
     if (savedQuestions.length === 0) {
       innerHost.appendChild(
         createEl("div", {
@@ -1327,6 +1440,15 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
           createEl("span", {
             className: "ep-source-tag",
             text: targetTitleByKey.get(q.targetKey) ?? q.targetKey
+          })
+        );
+      }
+      if (q.imageRef) {
+        meta.appendChild(
+          createEl("span", {
+            className: "ep-source-tag",
+            text: `K\xE9p: ${q.imageRef}`,
+            title: `plugin-asset://exam-planner/assets/${q.imageRef}`
           })
         );
       }
@@ -2654,6 +2776,38 @@ function renderTodayView(ctx, snap, signal, callbacks) {
     bar.appendChild(acts);
     section.appendChild(bar);
   }
+  const cardLoad = dash.externalCardLoad;
+  if (cardLoad) {
+    const io = cardLoad.imageOcclusion;
+    const fc = cardLoad.flashcards;
+    const showIo = io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0);
+    const showFc = fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0);
+    if (showIo || showFc) {
+      const loadBar = createEl("div", { className: "ep-card-load-bar ep-small" });
+      loadBar.appendChild(createEl("span", { className: "ep-card-load-label", text: "K\xE1rtyaterhel\xE9s ma:" }));
+      const parts = [];
+      if (showIo) {
+        parts.push(
+          `K\xE9pkitakar\xE1s: ${io.totalDueToday} (${io.dueReviewCount} ism\xE9tl\xE9s + ${io.dueNewCount} \xFAj)`
+        );
+      }
+      if (showFc) {
+        parts.push(
+          `Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ism\xE9tl\xE9s + ${fc.dueNewCount} \xFAj)`
+        );
+      }
+      loadBar.appendChild(createEl("span", { className: "ep-muted", text: parts.join(" \xB7 ") }));
+      if (showIo && showFc) {
+        loadBar.appendChild(
+          createEl("span", {
+            className: "ep-meta-pill",
+            text: `\xD6sszesen: ${cardLoad.totalDueToday}`
+          })
+        );
+      }
+      section.appendChild(loadBar);
+    }
+  }
   const heroCard = createEl("div", { className: "ep-hero-card" });
   const heroHead = createEl("div", { className: "ep-hero-head" });
   heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorl\xE1sok" }));
@@ -2772,6 +2926,271 @@ function renderTodayView(ctx, snap, signal, callbacks) {
 }
 
 // src/view.ts
+var MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024;
+function uint8ToBase64(bytes) {
+  const block = 32768;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += block) {
+    const slice = bytes.subarray(i, Math.min(i + block, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+async function computeSha256Hex(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy.buffer);
+  const arr = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < arr.length; i += 1) {
+    hex += arr[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+async function uploadExamBundleZip(deps, opts) {
+  const totalBytes = opts.bytes.byteLength;
+  if (totalBytes <= 0) {
+    throw new Error("A kiv\xE1lasztott vizsgacsomag (.zip) \xFCres.");
+  }
+  opts.onProgress?.({ phase: "hashing", sentBytes: 0, totalBytes, chunkIndex: 0, totalChunks: 1 });
+  const sha256 = await computeSha256Hex(opts.bytes);
+  if (deps.signal?.aborted) {
+    throw new Error("A felt\xF6lt\xE9s megszak\xEDtva.");
+  }
+  const begin = await deps.call("bundle-import-begin", {
+    totalBytes,
+    sha256,
+    mode: opts.mode
+  });
+  const uploadId = begin.uploadId;
+  opts.onUploadStarted?.(uploadId);
+  const maxChunk = Math.max(1, begin.maxChunkBytes);
+  const totalChunks = Math.ceil(totalBytes / maxChunk);
+  let committed = false;
+  try {
+    for (let seq = 0; seq < totalChunks; seq += 1) {
+      if (deps.signal?.aborted) {
+        throw new Error("A felt\xF6lt\xE9s megszak\xEDtva.");
+      }
+      const start = seq * maxChunk;
+      const end = Math.min(start + maxChunk, totalBytes);
+      const slice = opts.bytes.subarray(start, end);
+      const base64 = uint8ToBase64(slice);
+      const chunkRes = await deps.call("bundle-import-chunk", {
+        uploadId,
+        seq,
+        base64
+      });
+      opts.onProgress?.({
+        phase: "uploading",
+        sentBytes: chunkRes.receivedBytes,
+        totalBytes,
+        chunkIndex: seq + 1,
+        totalChunks
+      });
+    }
+    if (deps.signal?.aborted) {
+      throw new Error("A felt\xF6lt\xE9s megszak\xEDtva.");
+    }
+    opts.onProgress?.({
+      phase: "committing",
+      sentBytes: totalBytes,
+      totalBytes,
+      chunkIndex: totalChunks,
+      totalChunks
+    });
+    const result = await deps.call("bundle-import-commit", {
+      uploadId,
+      todayIso: deps.todayIso ?? localTodayIso()
+    });
+    committed = true;
+    return result;
+  } catch (error) {
+    if (!committed) {
+      try {
+        await deps.call("bundle-import-abort", { uploadId });
+      } catch {
+      }
+    }
+    throw error;
+  }
+}
+async function downloadExamBundleZip(deps, opts) {
+  const begin = await deps.call("bundle-export-begin", {
+    courseId: opts.courseId,
+    includeSources: opts.includeSources ?? true,
+    includeAssets: opts.includeAssets ?? true
+  });
+  const out = new Uint8Array(begin.totalBytes);
+  let offset = 0;
+  for (let seq = 0; seq < begin.chunkCount; seq += 1) {
+    if (deps.signal?.aborted) {
+      throw new Error("Az export\xE1l\xE1s megszak\xEDtva.");
+    }
+    const chunk = await deps.call("bundle-export-chunk", {
+      exportId: begin.exportId,
+      seq
+    });
+    const decoded = base64ToUint8(chunk.base64);
+    out.set(decoded, offset);
+    offset += decoded.byteLength;
+    opts.onProgress?.({
+      chunkIndex: seq + 1,
+      totalChunks: begin.chunkCount,
+      receivedBytes: offset,
+      totalBytes: begin.totalBytes
+    });
+  }
+  const actualSha = await computeSha256Hex(out);
+  if (actualSha !== begin.sha256.toLowerCase()) {
+    throw new Error("Az export\xE1lt vizsgacsomag SHA-256 ellen\u0151rz\xE9se sikertelen.");
+  }
+  return {
+    bytes: out,
+    filename: begin.filename,
+    totalBytes: begin.totalBytes,
+    sha256: actualSha
+  };
+}
+async function handoffCourseAssetsToImageOcclusion(deps, opts) {
+  const uniqueRefs = [...new Set(opts.assetRefs.filter((r) => typeof r === "string" && r.trim().length > 0))];
+  if (uniqueRefs.length === 0) {
+    return {
+      status: "ok",
+      createdCount: 0,
+      skippedCount: 0,
+      batchesSent: 0,
+      message: "Nincs \xE1tadhat\xF3 \xE1bra a vizsgacsomagban."
+    };
+  }
+  const queue = [];
+  for (let i = 0; i < uniqueRefs.length; i += MAX_ASSET_BATCH_ITEMS) {
+    queue.push(uniqueRefs.slice(i, i + MAX_ASSET_BATCH_ITEMS));
+  }
+  let createdCount = 0;
+  let skippedCount = 0;
+  let batchesSent = 0;
+  let processedAssets = 0;
+  const cardMode = opts.cardMode ?? "recognition";
+  while (queue.length > 0) {
+    if (deps.signal?.aborted) {
+      return {
+        status: "error",
+        createdCount,
+        skippedCount,
+        batchesSent,
+        message: "Az \xE1br\xE1k \xE1tad\xE1sa megszak\xEDtva."
+      };
+    }
+    const batch = queue.shift();
+    let batchRes;
+    try {
+      batchRes = await deps.call("read-course-assets-batch", {
+        courseId: opts.courseId,
+        assetRefs: batch
+      });
+    } catch (error) {
+      if (batch.length > 1 && /10 MiB|méret|korlát/i.test(formatErrorMessage(error))) {
+        const mid = Math.ceil(batch.length / 2);
+        queue.unshift(batch.slice(mid));
+        queue.unshift(batch.slice(0, mid));
+        continue;
+      }
+      return {
+        status: "error",
+        createdCount,
+        skippedCount,
+        batchesSent,
+        message: `\xC1br\xE1k kiolvas\xE1sa sikertelen: ${formatErrorMessage(error)}`
+      };
+    }
+    if (!batchRes.items || batchRes.items.length === 0) {
+      processedAssets += batch.length;
+      opts.onProgress?.(processedAssets, uniqueRefs.length);
+      continue;
+    }
+    const body = JSON.stringify({
+      operation: "cards.importBatch",
+      input: {
+        deckName: opts.deckName,
+        cardMode,
+        items: batchRes.items
+      }
+    });
+    let res;
+    try {
+      res = deps.fetchFn ? await deps.fetchFn("/api/plugins/image-occlusion/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        ...deps.signal ? { signal: deps.signal } : {}
+      }) : await fetch("/api/plugins/image-occlusion/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        ...deps.signal ? { signal: deps.signal } : {}
+      });
+    } catch (error) {
+      if (deps.signal?.aborted) {
+        return {
+          status: "error",
+          createdCount,
+          skippedCount,
+          batchesSent,
+          message: "Az \xE1br\xE1k \xE1tad\xE1sa megszak\xEDtva."
+        };
+      }
+      return {
+        status: "unavailable",
+        createdCount,
+        skippedCount,
+        batchesSent,
+        message: `A K\xE9pkitakar\xE1s (image-occlusion) plugin jelenleg nem \xE9rhet\u0151 el (${formatErrorMessage(error)}). A vizsgacsomag importja ett\u0151l f\xFCggetlen\xFCl sikeres.`
+      };
+    }
+    if (!res.ok) {
+      const unavailable = res.status === 404 || res.status === 403 || res.status === 409 || res.status === 501 || res.status === 503;
+      return {
+        status: unavailable ? "unavailable" : "error",
+        createdCount,
+        skippedCount,
+        batchesSent,
+        message: unavailable ? "A K\xE9pkitakar\xE1s (image-occlusion) plugin nincs telep\xEDtve vagy enged\xE9lyezve. Enged\xE9lyezd a b\u0151v\xEDtm\xE9nyek k\xF6z\xF6tt az \xE1br\xE1k k\xE1rty\xE1s\xEDt\xE1s\xE1hoz." : `A K\xE9pkitakar\xE1s plugin hib\xE1t adott vissza (HTTP ${res.status}).`
+      };
+    }
+    let parsed = {};
+    try {
+      const rawJson = await res.json();
+      if (rawJson && typeof rawJson === "object") {
+        const inner = rawJson.result;
+        parsed = inner && typeof inner === "object" ? inner : rawJson;
+      }
+    } catch {
+    }
+    if (typeof parsed.createdCount === "number") createdCount += parsed.createdCount;
+    if (typeof parsed.skippedCount === "number") skippedCount += parsed.skippedCount;
+    batchesSent += 1;
+    processedAssets += batch.length;
+    opts.onProgress?.(processedAssets, uniqueRefs.length);
+  }
+  const skipText = skippedCount > 0 ? ` (${skippedCount} m\xE1r l\xE9tezett)` : "";
+  return {
+    status: "ok",
+    createdCount,
+    skippedCount,
+    batchesSent,
+    message: `K\xE9sz: ${createdCount} \xFAj felismer\xE9si \xE1brak\xE1rtya \xE1tadva a K\xE9pkitakar\xE1sba${skipText}.`
+  };
+}
 function mountPlannerView(ctx, container, mountSignal) {
   let snapshot = null;
   let activeTab = "today";
@@ -2794,6 +3213,584 @@ function mountPlannerView(ctx, container, mountSignal) {
   let infoTimer = null;
   const launchingKeys = /* @__PURE__ */ new Set();
   const busyProposalIds = /* @__PURE__ */ new Set();
+  let attachingSourceCourseId = null;
+  let indexingSourceId = null;
+  async function handleAttachSourceFile(course, file) {
+    if (mountSignal.aborted || attachingSourceCourseId) return;
+    attachingSourceCourseId = course.id;
+    errorBanner = null;
+    render();
+    try {
+      const lowerName = file.name.toLowerCase();
+      const isPdf = lowerName.endsWith(".pdf") || file.type === "application/pdf";
+      const stem = file.name.replace(/\.[^.]+$/, "").trim() || file.name;
+      if (isPdf) {
+        const converted = await ctx.documents.toMarkdown(file, { signal: mountSignal });
+        if (mountSignal.aborted) return;
+        let dataBase64;
+        if (file.size > 0 && file.size <= MAX_INLINE_PDF_UPLOAD_BYTES) {
+          const ab = await file.arrayBuffer();
+          dataBase64 = uint8ToBase64(new Uint8Array(ab));
+        }
+        const next = await ctx.call("save-course-source", {
+          courseId: course.id,
+          title: stem,
+          kind: "pdf",
+          markdown: converted.markdown,
+          ...dataBase64 ? { dataBase64 } : {},
+          todayIso: localTodayIso()
+        });
+        if (!mountSignal.aborted) {
+          adoptSnapshot(next);
+          showInfo(`PDF forr\xE1s mentve \xE9s indexelve: ${stem}`);
+        }
+      } else {
+        const text = await file.text();
+        if (mountSignal.aborted) return;
+        const next = await ctx.call("save-course-source", {
+          courseId: course.id,
+          title: stem,
+          kind: "md",
+          text,
+          todayIso: localTodayIso()
+        });
+        if (!mountSignal.aborted) {
+          adoptSnapshot(next);
+          showInfo(`Markdown forr\xE1s mentve \xE9s indexelve: ${stem}`);
+        }
+      }
+    } catch (error) {
+      if (!mountSignal.aborted) {
+        setError(formatDocumentExtractionError(error));
+      }
+    } finally {
+      attachingSourceCourseId = null;
+      if (!mountSignal.aborted) render();
+    }
+  }
+  async function handleIndexUnindexedPdf(courseId, source) {
+    if (mountSignal.aborted || indexingSourceId) return false;
+    indexingSourceId = source.id;
+    errorBanner = null;
+    render();
+    try {
+      const raw = await ctx.call("read-course-source-raw", {
+        courseId,
+        sourceId: source.id
+      });
+      if (mountSignal.aborted) return false;
+      const bytes = base64ToUint8(raw.dataBase64);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const pdfFile = new File([copy.buffer], raw.filename, { type: "application/pdf" });
+      const converted = await ctx.documents.toMarkdown(pdfFile, { signal: mountSignal });
+      if (mountSignal.aborted) return false;
+      const next = await ctx.call("save-course-source-index", {
+        courseId,
+        sourceId: source.id,
+        markdown: converted.markdown,
+        todayIso: localTodayIso()
+      });
+      if (!mountSignal.aborted) {
+        adoptSnapshot(next);
+        showInfo(`PDF forr\xE1s sikeresen indexelve: ${source.title}`);
+      }
+      return true;
+    } catch (error) {
+      if (!mountSignal.aborted) {
+        setError(formatDocumentExtractionError(error));
+      }
+      return false;
+    } finally {
+      indexingSourceId = null;
+      if (!mountSignal.aborted) render();
+    }
+  }
+  function openBundleImportDialog() {
+    if (mountSignal.aborted) return;
+    const dialogHandle = ctx.ui.openDialog(
+      {
+        title: "Vizsgacsomag import\xE1l\xE1sa (.zip)",
+        content: (dialogContainer, dialogSignal) => {
+          let mode = "merge";
+          let selectedFile = null;
+          let uploading = false;
+          let progressPct = 0;
+          let progressText = "";
+          let inlineErrorText = null;
+          let activeUploadAbort = null;
+          let importResult = null;
+          let handoffBusy = false;
+          let handoffStatusText = null;
+          let handoffIsWarn = false;
+          let indexingPdfsBusy = false;
+          let remainingUnindexedIds = [];
+          let dRenderAbort = null;
+          const renderDialog = () => {
+            if (dialogSignal.aborted) return;
+            dRenderAbort?.abort();
+            dRenderAbort = new AbortController();
+            const rSignal = dRenderAbort.signal;
+            const root = createEl("div", { className: "ep-dialog ep-dialog-wide" });
+            root.appendChild(createEl("h2", { className: "ep-dialog-title", text: "Vizsgacsomag import\xE1l\xE1sa (.zip)" }));
+            if (inlineErrorText) {
+              root.appendChild(createEl("div", { className: "ep-inline-error", text: inlineErrorText }));
+            }
+            if (!importResult) {
+              root.appendChild(
+                createEl("p", {
+                  className: "ep-muted ep-small",
+                  text: "ExamBundle v1 (.zip) import\xE1l\xE1sa 4 MiB-os darabokban SHA-256 ellen\u0151rz\xE9ssel (max. 100 MiB). Az \xF6sszef\xE9s\xFCl\xE9s (merge) meg\u0151rzi a megl\xE9v\u0151 FSRS-6 el\u0151zm\xE9nyeket \xE9s munkamenet-linkeket."
+                })
+              );
+              const modeBox = createEl("div", { className: "ep-bundle-mode-row" });
+              const mergeRadio = createEl("input", {
+                attrs: { type: "radio", name: "ep-bundle-mode", value: "merge" }
+              });
+              mergeRadio.checked = mode === "merge";
+              mergeRadio.disabled = uploading;
+              mergeRadio.addEventListener(
+                "change",
+                () => {
+                  if (mergeRadio.checked) mode = "merge";
+                },
+                { signal: rSignal }
+              );
+              const replaceRadio = createEl("input", {
+                attrs: { type: "radio", name: "ep-bundle-mode", value: "replace" }
+              });
+              replaceRadio.checked = mode === "replace";
+              replaceRadio.disabled = uploading;
+              replaceRadio.addEventListener(
+                "change",
+                () => {
+                  if (replaceRadio.checked) mode = "replace";
+                },
+                { signal: rSignal }
+              );
+              modeBox.append(
+                createEl(
+                  "label",
+                  { className: "ep-check-row ep-small" },
+                  mergeRadio,
+                  createEl("span", { text: "\xD6sszef\xE9s\xFCl\xE9s (merge \u2014 FSRS & linkek meg\u0151rz\xE9se)" })
+                ),
+                createEl(
+                  "label",
+                  { className: "ep-check-row ep-small" },
+                  replaceRadio,
+                  createEl("span", { text: "Csere (replace \u2014 kurzus tartalm\xE1nak friss\xEDt\xE9se)" })
+                )
+              );
+              root.appendChild(modeBox);
+              const fileInput = createEl("input", {
+                className: "ep-input",
+                attrs: { type: "file", accept: ".zip,application/zip" }
+              });
+              fileInput.disabled = uploading;
+              fileInput.addEventListener(
+                "change",
+                () => {
+                  selectedFile = fileInput.files?.[0] ?? null;
+                  inlineErrorText = null;
+                  renderDialog();
+                },
+                { signal: rSignal }
+              );
+              root.appendChild(
+                createEl(
+                  "label",
+                  { className: "ep-field" },
+                  createEl("span", {
+                    text: selectedFile ? `Kiv\xE1lasztott f\xE1jl: ${selectedFile.name} (${(selectedFile.size / (1024 * 1024)).toFixed(2)} MiB)` : "Vizsgacsomag f\xE1jl (.zip)"
+                  }),
+                  fileInput
+                )
+              );
+              if (uploading || progressText) {
+                const progBox = createEl("div", { className: "ep-bundle-progress" });
+                const track = createEl("div", { className: "ep-progress-track" });
+                const fill = createEl("div", { className: "ep-progress-fill" });
+                fill.style.width = `${progressPct}%`;
+                fill.style.backgroundColor = "var(--lh-accent, #3b82f6)";
+                track.appendChild(fill);
+                progBox.append(track, createEl("div", { className: "ep-muted ep-small", text: progressText }));
+                root.appendChild(progBox);
+              }
+              const footer = createEl("div", { className: "ep-dialog-footer" });
+              const cancelSlot = createEl("span");
+              const importSlot = createEl("span");
+              footer.append(cancelSlot, importSlot);
+              root.appendChild(footer);
+              ctx.ui.mountButton(
+                cancelSlot,
+                {
+                  label: "M\xE9gse",
+                  variant: "ghost",
+                  onClick: () => {
+                    activeUploadAbort?.abort();
+                    dialogHandle.dispose();
+                  }
+                },
+                { signal: rSignal }
+              );
+              ctx.ui.mountButton(
+                importSlot,
+                {
+                  label: uploading ? "Import\xE1l\xE1s..." : "Import\xE1l\xE1s (.zip)",
+                  icon: STATIC_IMPORT_SVG,
+                  variant: "default",
+                  disabled: uploading || !selectedFile,
+                  onClick: async () => {
+                    if (uploading || !selectedFile) return;
+                    uploading = true;
+                    inlineErrorText = null;
+                    progressPct = 5;
+                    progressText = "F\xE1jl beolvas\xE1sa \xE9s SHA-256 ellen\u0151rz\xE9s...";
+                    activeUploadAbort = new AbortController();
+                    renderDialog();
+                    try {
+                      const ab = await selectedFile.arrayBuffer();
+                      const res = await uploadExamBundleZip(
+                        {
+                          call: (op, inp) => ctx.call(op, inp),
+                          signal: activeUploadAbort.signal,
+                          todayIso: localTodayIso()
+                        },
+                        {
+                          bytes: new Uint8Array(ab),
+                          mode,
+                          onProgress: (p) => {
+                            if (dialogSignal.aborted) return;
+                            if (p.phase === "hashing") {
+                              progressPct = 5;
+                              progressText = "SHA-256 lenyomat sz\xE1m\xEDt\xE1sa...";
+                            } else if (p.phase === "uploading") {
+                              progressPct = Math.min(90, Math.round(10 + p.sentBytes / p.totalBytes * 80));
+                              progressText = `Felt\xF6lt\xE9s: ${p.chunkIndex} / ${p.totalChunks} darab (${progressPct}%)`;
+                            } else {
+                              progressPct = 95;
+                              progressText = "Kicsomagol\xE1s \xE9s atomi ment\xE9s...";
+                            }
+                            renderDialog();
+                          }
+                        }
+                      );
+                      if (dialogSignal.aborted) return;
+                      importResult = res;
+                      remainingUnindexedIds = [...res.unindexedPdfSourceIds];
+                      progressPct = 100;
+                      progressText = "";
+                      selected = { kind: "course", id: res.courseId };
+                      activeTab = "courses";
+                      await refreshState();
+                    } catch (error) {
+                      if (!dialogSignal.aborted) {
+                        inlineErrorText = formatErrorMessage(error);
+                      }
+                    } finally {
+                      uploading = false;
+                      activeUploadAbort = null;
+                      if (!dialogSignal.aborted) renderDialog();
+                    }
+                  }
+                },
+                { signal: rSignal }
+              );
+            } else {
+              const res = importResult;
+              const summaryCard = createEl("div", { className: "ep-bundle-summary" });
+              summaryCard.appendChild(
+                createEl("strong", { text: "Vizsgacsomag sikeresen import\xE1lva!" })
+              );
+              summaryCard.appendChild(
+                createEl("div", {
+                  className: "ep-small ep-muted",
+                  text: `T\xE9telek: ${res.topicsUpserted} \xB7 Vizsgak\xE9rd\xE9sek: ${res.questionsUpserted} \xB7 Forr\xE1sok: ${res.sourcesImported} \xB7 \xC1br\xE1k: ${res.assetsImported}`
+                })
+              );
+              root.appendChild(summaryCard);
+              if (remainingUnindexedIds.length > 0) {
+                const pdfBox = createEl("div", { className: "ep-banner ep-banner-warning ep-small" });
+                pdfBox.appendChild(
+                  createEl("span", {
+                    text: `${remainingUnindexedIds.length} PDF forr\xE1s el\u0151-indexelt sz\xF6veg n\xE9lk\xFCl \xE9rkezett.`
+                  })
+                );
+                const idxSlot = createEl("span");
+                ctx.ui.mountButton(
+                  idxSlot,
+                  {
+                    label: indexingPdfsBusy ? "Indexel\xE9s..." : `PDF-ek indexel\xE9se (${remainingUnindexedIds.length})`,
+                    variant: "secondary",
+                    size: "xs",
+                    disabled: indexingPdfsBusy,
+                    onClick: async () => {
+                      if (indexingPdfsBusy) return;
+                      indexingPdfsBusy = true;
+                      renderDialog();
+                      const stillRemaining = [];
+                      try {
+                        const course = snapshot?.state.courses.find((c) => c.id === res.courseId);
+                        for (const sid of remainingUnindexedIds) {
+                          const src = course?.sources?.find((s) => s.id === sid);
+                          if (!src) continue;
+                          const ok = await handleIndexUnindexedPdf(res.courseId, src);
+                          if (!ok) stillRemaining.push(sid);
+                        }
+                        remainingUnindexedIds = stillRemaining;
+                      } finally {
+                        indexingPdfsBusy = false;
+                        if (!dialogSignal.aborted) renderDialog();
+                      }
+                    }
+                  },
+                  { signal: rSignal }
+                );
+                pdfBox.appendChild(idxSlot);
+                root.appendChild(pdfBox);
+              }
+              if (res.assetRefs.length > 0) {
+                const handoffBox = createEl("div", { className: "ep-bundle-handoff" });
+                handoffBox.appendChild(
+                  createEl("div", {
+                    className: "ep-small",
+                    text: `A csomag ${res.assetRefs.length} vizsga\xE1br\xE1t tartalmaz. Egyetlen kattint\xE1ssal felismer\xE9si k\xE1rtyak\xE9nt \xE1tadhatod \u0151ket a K\xE9pkitakar\xE1s pluginnak:`
+                  })
+                );
+                const handoffSlot = createEl("span");
+                ctx.ui.mountButton(
+                  handoffSlot,
+                  {
+                    label: handoffBusy ? "\xC1br\xE1k \xE1tad\xE1sa..." : `\xC1br\xE1k \xE1tad\xE1sa K\xE9pkitakar\xE1sba (${res.assetRefs.length})`,
+                    variant: "secondary",
+                    size: "sm",
+                    disabled: handoffBusy,
+                    onClick: async () => {
+                      if (handoffBusy) return;
+                      handoffBusy = true;
+                      handoffStatusText = "\xC1br\xE1k k\xFCld\xE9se folyamatban...";
+                      handoffIsWarn = false;
+                      renderDialog();
+                      try {
+                        const courseName = snapshot?.state.courses.find((c) => c.id === res.courseId)?.name ?? res.courseId;
+                        const out = await handoffCourseAssetsToImageOcclusion(
+                          {
+                            call: (op, inp) => ctx.call(op, inp),
+                            signal: dialogSignal
+                          },
+                          {
+                            courseId: res.courseId,
+                            deckName: courseName,
+                            assetRefs: res.assetRefs,
+                            cardMode: "recognition",
+                            onProgress: (sent, total) => {
+                              if (!dialogSignal.aborted) {
+                                handoffStatusText = `\xC1br\xE1k \xE1tad\xE1sa: ${sent} / ${total}...`;
+                                renderDialog();
+                              }
+                            }
+                          }
+                        );
+                        if (!dialogSignal.aborted) {
+                          handoffStatusText = out.message;
+                          handoffIsWarn = out.status !== "ok";
+                        }
+                      } finally {
+                        handoffBusy = false;
+                        if (!dialogSignal.aborted) renderDialog();
+                      }
+                    }
+                  },
+                  { signal: rSignal }
+                );
+                handoffBox.appendChild(handoffSlot);
+                if (handoffStatusText) {
+                  handoffBox.appendChild(
+                    createEl("div", {
+                      className: `ep-small ${handoffIsWarn ? "ep-banner ep-banner-warning" : "ep-muted"}`,
+                      text: handoffStatusText
+                    })
+                  );
+                }
+                root.appendChild(handoffBox);
+              }
+              const footer = createEl("div", { className: "ep-dialog-footer" });
+              const closeSlot = createEl("span");
+              footer.appendChild(closeSlot);
+              root.appendChild(footer);
+              ctx.ui.mountButton(
+                closeSlot,
+                { label: "Bez\xE1r\xE1s", variant: "default", onClick: () => dialogHandle.dispose() },
+                { signal: rSignal }
+              );
+            }
+            dialogContainer.replaceChildren(root);
+          };
+          dialogSignal.addEventListener(
+            "abort",
+            () => {
+              activeUploadAbort?.abort();
+              dRenderAbort?.abort();
+              dRenderAbort = null;
+            },
+            { once: true }
+          );
+          renderDialog();
+        }
+      },
+      { signal: mountSignal }
+    );
+  }
+  function openBundleExportDialog(initialCourseId) {
+    if (mountSignal.aborted || !snapshot) return;
+    const courses = snapshot.state.courses;
+    if (courses.length === 0) {
+      showInfo("Nincs export\xE1lhat\xF3 tant\xE1rgy.");
+      return;
+    }
+    const dialogHandle = ctx.ui.openDialog(
+      {
+        title: "Vizsgacsomag export\xE1l\xE1sa (.zip)",
+        content: (dialogContainer, dialogSignal) => {
+          let selectedCourseId = initialCourseId && courses.some((c) => c.id === initialCourseId) ? initialCourseId : selected?.kind === "course" && courses.some((c) => c.id === selected.id) ? selected.id : courses[0].id;
+          let includeSources = true;
+          let includeAssets = true;
+          let exporting = false;
+          let progressText = "";
+          let inlineErrorText = null;
+          let dRenderAbort = null;
+          const renderDialog = () => {
+            if (dialogSignal.aborted) return;
+            dRenderAbort?.abort();
+            dRenderAbort = new AbortController();
+            const rSignal = dRenderAbort.signal;
+            const root = createEl("div", { className: "ep-dialog" });
+            root.appendChild(createEl("h2", { className: "ep-dialog-title", text: "Vizsgacsomag export\xE1l\xE1sa (.zip)" }));
+            root.appendChild(
+              createEl("p", {
+                className: "ep-muted ep-small",
+                text: "Hordozhat\xF3 ExamBundle v1 (.zip) csomag l\xE9trehoz\xE1sa t\xE9telekkel, k\xE9rd\xE9sbankkal, kanonikus forr\xE1sokkal \xE9s \xE1br\xE1kkal (max. 100 MiB)."
+              })
+            );
+            if (inlineErrorText) {
+              root.appendChild(createEl("div", { className: "ep-inline-error", text: inlineErrorText }));
+            }
+            const courseSelect = createEl("select", { className: "ep-select" });
+            courseSelect.disabled = exporting;
+            for (const c of courses) {
+              const opt = createEl("option", { text: c.name, attrs: { value: c.id } });
+              if (c.id === selectedCourseId) opt.selected = true;
+              courseSelect.appendChild(opt);
+            }
+            courseSelect.addEventListener(
+              "change",
+              () => {
+                selectedCourseId = courseSelect.value;
+              },
+              { signal: rSignal }
+            );
+            const srcCheck = createEl("input", { attrs: { type: "checkbox" } });
+            srcCheck.checked = includeSources;
+            srcCheck.disabled = exporting;
+            srcCheck.addEventListener("change", () => {
+              includeSources = srcCheck.checked;
+            }, { signal: rSignal });
+            const assetCheck = createEl("input", { attrs: { type: "checkbox" } });
+            assetCheck.checked = includeAssets;
+            assetCheck.disabled = exporting;
+            assetCheck.addEventListener("change", () => {
+              includeAssets = assetCheck.checked;
+            }, { signal: rSignal });
+            const form = createEl("div", { className: "ep-form" });
+            form.append(
+              createEl("label", { className: "ep-field" }, createEl("span", { text: "Tant\xE1rgy" }), courseSelect),
+              createEl("label", { className: "ep-check-row ep-small" }, srcCheck, createEl("span", { text: "Kanonikus forr\xE1sok (.md / .pdf + index) belefoglal\xE1sa" })),
+              createEl("label", { className: "ep-check-row ep-small" }, assetCheck, createEl("span", { text: "Vizsga\xE1br\xE1k (assets/) belefoglal\xE1sa" }))
+            );
+            root.appendChild(form);
+            if (progressText) {
+              root.appendChild(createEl("div", { className: "ep-muted ep-small", text: progressText }));
+            }
+            const footer = createEl("div", { className: "ep-dialog-footer" });
+            const cancelSlot = createEl("span");
+            const exportSlot = createEl("span");
+            footer.append(cancelSlot, exportSlot);
+            root.appendChild(footer);
+            ctx.ui.mountButton(
+              cancelSlot,
+              { label: "M\xE9gse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+              { signal: rSignal }
+            );
+            ctx.ui.mountButton(
+              exportSlot,
+              {
+                label: exporting ? "Export\xE1l\xE1s..." : "Let\xF6lt\xE9s (.zip)",
+                icon: STATIC_EXPORT_SVG,
+                variant: "default",
+                disabled: exporting,
+                onClick: async () => {
+                  if (exporting) return;
+                  exporting = true;
+                  inlineErrorText = null;
+                  progressText = "Vizsgacsomag \xF6ssze\xE1ll\xEDt\xE1sa...";
+                  renderDialog();
+                  try {
+                    const out = await downloadExamBundleZip(
+                      { call: (op, inp) => ctx.call(op, inp), signal: dialogSignal },
+                      {
+                        courseId: selectedCourseId,
+                        includeSources,
+                        includeAssets,
+                        onProgress: (p) => {
+                          if (!dialogSignal.aborted) {
+                            progressText = `Let\xF6lt\xE9s: ${p.chunkIndex} / ${p.totalChunks} darab...`;
+                            renderDialog();
+                          }
+                        }
+                      }
+                    );
+                    if (dialogSignal.aborted) return;
+                    const copy = new Uint8Array(out.bytes.byteLength);
+                    copy.set(out.bytes);
+                    const blob = new Blob([copy.buffer], { type: "application/zip" });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = out.filename;
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1e3);
+                    showInfo(`Vizsgacsomag let\xF6ltve: ${out.filename}`);
+                    dialogHandle.dispose();
+                  } catch (error) {
+                    if (!dialogSignal.aborted) {
+                      inlineErrorText = formatErrorMessage(error);
+                      progressText = "";
+                    }
+                  } finally {
+                    exporting = false;
+                    if (!dialogSignal.aborted) renderDialog();
+                  }
+                }
+              },
+              { signal: rSignal }
+            );
+            dialogContainer.replaceChildren(root);
+          };
+          dialogSignal.addEventListener(
+            "abort",
+            () => {
+              dRenderAbort?.abort();
+              dRenderAbort = null;
+            },
+            { once: true }
+          );
+          renderDialog();
+        }
+      },
+      { signal: mountSignal }
+    );
+  }
   async function handleGenerateStrategy() {
     if (mountSignal.aborted || generatingStrategy) return;
     generatingStrategy = true;
@@ -2999,7 +3996,11 @@ function mountPlannerView(ctx, container, mountSignal) {
             className: "ep-input",
             attrs: { type: "number", min: "0", max: "365", step: "1" }
           });
-          bufferInput.value = String(editing?.bufferDays ?? DEFAULT_BUFFER_DAYS);
+          bindAdaptiveBufferDaysInputs(dateInput, bufferInput, {
+            todayIso: localTodayIso(),
+            ...editing ? { editingBufferDays: editing.bufferDays } : {},
+            signal: dialogSignal
+          });
           const initialDailyTarget = editing?.dailyTarget ?? DEFAULT_DAILY_TARGET;
           const autoTargetCheck = createEl("input", { attrs: { type: "checkbox" } });
           autoTargetCheck.checked = initialDailyTarget === 0;
@@ -3059,6 +4060,40 @@ function mountPlannerView(ctx, container, mountSignal) {
             { signal: dialogSignal }
           );
           paletteRow.appendChild(hexInput);
+          const availablePaths = snapshot?.smartDashboard.availableLearningPaths ?? [];
+          const linkedPathSelect = createEl("select", { className: "ep-select" });
+          linkedPathSelect.appendChild(createEl("option", { text: "Nincs \xF6sszekapcsolva", attrs: { value: "" } }));
+          let foundCurrentPath = !editing?.linkedPathId;
+          for (const lpOpt of availablePaths) {
+            const usedByOther = Boolean(lpOpt.linkedCourseId && lpOpt.linkedCourseId !== editing?.id);
+            const opt = createEl("option", {
+              text: usedByOther ? `${lpOpt.title} (m\xE1s t\xE1rgyhoz k\xF6tve)` : lpOpt.title,
+              attrs: { value: lpOpt.id }
+            });
+            if (usedByOther) opt.disabled = true;
+            if (editing?.linkedPathId === lpOpt.id) {
+              opt.selected = true;
+              foundCurrentPath = true;
+            }
+            linkedPathSelect.appendChild(opt);
+          }
+          if (!foundCurrentPath && editing?.linkedPathId) {
+            const missingOpt = createEl("option", {
+              text: `${editing.linkedPathId} (nem tal\xE1lhat\xF3)`,
+              attrs: { value: editing.linkedPathId }
+            });
+            missingOpt.selected = true;
+            linkedPathSelect.appendChild(missingOpt);
+          }
+          const aliasesInput = createEl("input", {
+            className: "ep-input",
+            attrs: {
+              type: "text",
+              maxlength: "900",
+              placeholder: "pl. Fizika I., M\u0171szaki fizika (vessz\u0151vel elv\xE1lasztva)"
+            }
+          });
+          aliasesInput.value = (editing?.subjectAliases ?? []).join(", ");
           const form = createEl("div", { className: "ep-form" });
           form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tant\xE1rgy neve" }), nameInput));
           form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga d\xE1tuma" }), dateInput));
@@ -3082,6 +4117,24 @@ function mountPlannerView(ctx, container, mountSignal) {
           );
           form.appendChild(twoCol);
           form.appendChild(createEl("div", { className: "ep-field" }, createEl("span", { text: "Sz\xEDn" }), paletteRow));
+          if (availablePaths.length > 0 || editing?.linkedPathId) {
+            form.appendChild(
+              createEl(
+                "label",
+                { className: "ep-field" },
+                createEl("span", { text: "\xD6sszekapcsolt Learning Path (opcion\xE1lis)" }),
+                linkedPathSelect
+              )
+            );
+          }
+          form.appendChild(
+            createEl(
+              "label",
+              { className: "ep-field" },
+              createEl("span", { text: "Mistracker t\xE1rgyn\xE9v-aliasok (opcion\xE1lis)" }),
+              aliasesInput
+            )
+          );
           root.appendChild(form);
           const footer = createEl("div", { className: "ep-dialog-footer" });
           const cancelSlot = createEl("span");
@@ -3109,6 +4162,8 @@ function mountPlannerView(ctx, container, mountSignal) {
                 saveBtn.update({ disabled: true });
                 requestSeq += 1;
                 try {
+                  const parsedAliases = aliasesInput.value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+                  const linkedPathVal = linkedPathSelect.value.trim();
                   const next = await ctx.call("save-course", {
                     ...editing ? { id: editing.id } : {},
                     name: nameInput.value,
@@ -3116,6 +4171,8 @@ function mountPlannerView(ctx, container, mountSignal) {
                     examDate: dateInput.value,
                     bufferDays,
                     dailyTarget,
+                    linkedPathId: linkedPathVal || null,
+                    subjectAliases: parsedAliases,
                     todayIso: localTodayIso()
                   });
                   if (!mountSignal.aborted) {
@@ -4656,6 +5713,11 @@ function mountPlannerView(ctx, container, mountSignal) {
                     onSelect: () => openSyllabusImportDialog(course, "manual")
                   },
                   {
+                    key: "export-bundle",
+                    label: "Vizsgacsomag export (.zip)",
+                    onSelect: () => openBundleExportDialog(course.id)
+                  },
+                  {
                     key: "delete",
                     label: "Tant\xE1rgy t\xF6rl\xE9se",
                     onSelect: () => openConfirmDeleteDialog(
@@ -4887,6 +5949,110 @@ function mountPlannerView(ctx, container, mountSignal) {
     detail.appendChild(detailHeader);
     const allTopicsOfCourse = snap.state.topics.filter((t) => t.courseId === selectedCourse.id).sort((a, b) => a.order - b.order);
     const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
+    const courseSources = selectedCourse.sources ?? [];
+    const sourcesBox = createEl("section", { className: "ep-sources-card" });
+    const sourcesHead = createEl("div", { className: "ep-sources-head" });
+    sourcesHead.appendChild(
+      createEl("div", {
+        className: "ep-sources-title",
+        text: `Forr\xE1sok (${courseSources.length})`
+      })
+    );
+    const isAttachingHere = attachingSourceCourseId === selectedCourse.id;
+    const sourceFileInput = createEl("input", {
+      className: "ep-sr-only",
+      attrs: { type: "file", accept: ".md,.markdown,.pdf,text/markdown,application/pdf" }
+    });
+    sourceFileInput.disabled = isAttachingHere || indexingSourceId !== null;
+    sourceFileInput.addEventListener(
+      "change",
+      () => {
+        const f = sourceFileInput.files?.[0];
+        sourceFileInput.value = "";
+        if (f) void handleAttachSourceFile(selectedCourse, f);
+      },
+      { signal }
+    );
+    const attachLabel = createEl(
+      "label",
+      { className: "ep-file-picker-btn" },
+      sourceFileInput,
+      createEl("span", { text: isAttachingHere ? "Feldolgoz\xE1s..." : "+ Forr\xE1s (.md / .pdf)" })
+    );
+    sourcesHead.appendChild(attachLabel);
+    sourcesBox.appendChild(sourcesHead);
+    if (courseSources.length === 0) {
+      sourcesBox.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: "Csatolj .md vagy .pdf tananyagot, hogy az \xE1gens fejezet vagy oldal alapj\xE1n tudjon pontosan olvasni bel\u0151le."
+        })
+      );
+    } else {
+      const srcList = createEl("div", { className: "ep-sources-list" });
+      for (const src of courseSources) {
+        const row = createEl("div", { className: "ep-source-row" });
+        const info = createEl("div", { className: "ep-source-info" });
+        info.appendChild(createEl("span", { className: "ep-source-tag", text: src.kind.toUpperCase() }));
+        info.appendChild(createEl("span", { className: "ep-small ep-source-name", text: src.title }));
+        const metaParts = [];
+        if (src.indexed) {
+          metaParts.push(
+            src.sectionCount !== void 0 ? `${src.sectionCount} szakasz` : "Indexelt"
+          );
+          if (src.totalPages !== void 0) metaParts.push(`${src.totalPages} oldal`);
+        } else {
+          metaParts.push("Nincs indexelve");
+        }
+        info.appendChild(createEl("span", { className: "ep-muted ep-small", text: metaParts.join(" \xB7 ") }));
+        row.appendChild(info);
+        const rowActions = createEl("div", { className: "ep-action-group" });
+        if (src.kind === "pdf" && !src.indexed) {
+          const idxSlot = createEl("span");
+          const isIdxBusy = indexingSourceId === src.id;
+          ctx.ui.mountButton(
+            idxSlot,
+            {
+              label: isIdxBusy ? "Indexel\xE9s..." : "Indexel\xE9s",
+              variant: "secondary",
+              size: "xs",
+              disabled: isIdxBusy || indexingSourceId !== null,
+              onClick: () => {
+                void handleIndexUnindexedPdf(selectedCourse.id, src);
+              }
+            },
+            { signal }
+          );
+          rowActions.appendChild(idxSlot);
+        }
+        const delSlot = createEl("span");
+        ctx.ui.mountButton(
+          delSlot,
+          {
+            label: "T\xF6rl\xE9s",
+            variant: "ghost",
+            size: "xs",
+            onClick: () => openConfirmDeleteDialog(
+              "Forr\xE1s t\xF6rl\xE9se",
+              `Biztosan t\xF6rl\xF6d ezt a forr\xE1st: \u201E${src.title}\u201D?`,
+              async () => {
+                await runMutation("delete-course-source", {
+                  courseId: selectedCourse.id,
+                  sourceId: src.id
+                });
+                showInfo(`Forr\xE1s t\xF6r\xF6lve: ${src.title}`);
+              }
+            )
+          },
+          { signal }
+        );
+        rowActions.appendChild(delSlot);
+        row.appendChild(rowActions);
+        srcList.appendChild(row);
+      }
+      sourcesBox.appendChild(srcList);
+    }
+    detail.appendChild(sourcesBox);
     detail.appendChild(renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal));
     if (courseSubTab === "questions") {
       const courseTargets = allTopicsOfCourse.map((t) => ({
@@ -5017,6 +6183,16 @@ function mountPlannerView(ctx, container, mountSignal) {
                   key: "import",
                   label: "Import (.json)",
                   onSelect: () => openImportDialog()
+                },
+                {
+                  key: "export-bundle",
+                  label: "Vizsgacsomag export (.zip)",
+                  onSelect: () => openBundleExportDialog()
+                },
+                {
+                  key: "import-bundle",
+                  label: "Vizsgacsomag import (.zip)",
+                  onSelect: () => openBundleImportDialog()
                 }
               ]
             },
@@ -5050,13 +6226,16 @@ function mountPlannerView(ctx, container, mountSignal) {
       const warn = snapshot.recoveryWarning;
       const banner = createEl("div", { className: "ep-banner ep-banner-warning" });
       const textBox = createEl("div");
+      const hasCorruptFile = Boolean(warn.corruptBackupFile);
       textBox.appendChild(
-        createEl("strong", { text: "S\xE9r\xFClt adatf\xE1jl helyre\xE1ll\xEDtva" })
+        createEl("strong", {
+          text: hasCorruptFile ? "S\xE9r\xFClt adatf\xE1jl helyre\xE1ll\xEDtva" : "Adatform\xE1tum-figyelmeztet\xE9s"
+        })
       );
       textBox.appendChild(
         createEl("div", {
           className: "ep-small",
-          text: `Az el\u0151z\u0151 adatf\xE1jl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss \xFCres \xE1llapot indult.`
+          text: hasCorruptFile ? `Az el\u0151z\u0151 adatf\xE1jl mentve lett ide: ${warn.corruptBackupFile} (${warn.reason}). Friss \xFCres \xE1llapot indult.` : warn.reason
         })
       );
       const dismissSlot = createEl("span");

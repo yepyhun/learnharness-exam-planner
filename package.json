@@ -1,6 +1,6 @@
 {
 	"name": "learnharness-exam-planner",
-	"version": "4.0.0",
+	"version": "4.2.0",
 	"private": true,
 	"type": "module",
 	"description": "AI-integrált tantárgy- és vizsgaidőpont-ütemterv LearnHarness közösségi plugin.",

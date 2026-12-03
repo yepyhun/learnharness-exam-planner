@@ -23,6 +23,14 @@ import {
 	MAX_PROPOSAL_REASON_LEN,
 	MAX_ROADMAP_OVERLAY_TEXT_LEN,
 	MAX_ROADMAP_OVERLAY_WEIGHTS,
+	MAX_SOURCE_ANCHOR_HEADING_LEN,
+	MAX_SOURCE_ANCHOR_NOTE_LEN,
+	MAX_SOURCE_ANCHORS_PER_TOPIC,
+	MAX_SOURCE_REL_PATH_LEN,
+	MAX_SOURCE_TITLE_LEN,
+	MAX_SOURCES_PER_COURSE,
+	MAX_SUBJECT_ALIAS_LEN,
+	MAX_SUBJECT_ALIASES,
 	MAX_TARGET_RETENTION,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
@@ -35,6 +43,8 @@ import {
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type Course,
+	type CourseSourceKind,
+	type CourseSourceRef,
 	type ExamPlannerAiSettings,
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
@@ -44,6 +54,7 @@ import {
 	type ProposalStatus,
 	type RecoveryWarning,
 	type RoadmapOverlayState,
+	type SourceAnchor,
 	type Topic,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -52,7 +63,15 @@ import {
 const STATE_FILENAME = "exam-planner.json";
 const BACKUP_FILENAME = "exam-planner.json.bak";
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_SOURCE_REL_CHAR_RE = /^[A-Za-z0-9._/-]+$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isForbiddenKey(key: string): boolean {
+	return FORBIDDEN_KEYS.has(key);
+}
 const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const MAX_JSON_DEPTH = 32;
 
@@ -212,6 +231,226 @@ function validateIsoTimestamp(value: unknown, label: string): string {
 	return value;
 }
 
+export function validateSafePathSegment(value: unknown, label: string): string {
+	if (typeof value !== "string" || !value.trim() || value.length > 128) {
+		throw new Error(`Érvénytelen ${label} útvonalszegmens.`);
+	}
+	const trimmed = value.trim();
+	if (
+		isForbiddenKey(trimmed) ||
+		trimmed === "." ||
+		trimmed === ".." ||
+		trimmed.endsWith(".") ||
+		trimmed.endsWith(" ") ||
+		!SAFE_SEGMENT_RE.test(trimmed)
+	) {
+		throw new Error(`Érvénytelen ${label} azonosító (tiltott útvonalkarakter).`);
+	}
+	const baseName = trimmed.split(".")[0] ?? trimmed;
+	if (WINDOWS_RESERVED_BASENAME_RE.test(baseName)) {
+		throw new Error(`Tiltott fenntartott fájlnév (${label}): "${trimmed}".`);
+	}
+	return trimmed;
+}
+
+export function validateSourceRelPath(value: unknown, courseId: string, label: string): string {
+	if (typeof value !== "string" || value.length === 0 || value.length > MAX_SOURCE_REL_PATH_LEN) {
+		throw new Error(`Érvénytelen ${label} forrás útvonal.`);
+	}
+	if (
+		value.includes("\0") ||
+		value.includes("\\") ||
+		value.includes(":") ||
+		value.includes("..") ||
+		value.startsWith("/") ||
+		value.endsWith("/") ||
+		value.includes("//") ||
+		!SAFE_SOURCE_REL_CHAR_RE.test(value)
+	) {
+		throw new Error(`Tiltott ${label} forrás útvonal (kizárólag biztonságos relatív sources/<courseId>/... engedélyezett).`);
+	}
+	const safeCourseId = validateSafePathSegment(courseId, "courseId");
+	const segments = value.split("/");
+	if (segments.length < 3 || segments[0] !== "sources" || segments[1] !== safeCourseId) {
+		throw new Error(`A(z) ${label} útvonalnak a "sources/${safeCourseId}/" könyvtár alatt kell lennie.`);
+	}
+	for (let i = 2; i < segments.length; i += 1) {
+		validateSafePathSegment(segments[i], label);
+	}
+	return value;
+}
+
+export function validateCourseSourceRef(raw: unknown, courseId: string): CourseSourceRef {
+	if (!isPlainObject(raw)) {
+		throw new Error("A forrás rekord (CourseSourceRef) objektum kell legyen.");
+	}
+	const id = validateSafePathSegment(raw.id, "forrás id");
+	if (typeof raw.title !== "string") {
+		throw new Error("A forrás címe szöveg kell legyen.");
+	}
+	const title = raw.title.trim();
+	if (title.length < 1 || title.length > MAX_SOURCE_TITLE_LEN) {
+		throw new Error(`A forrás címe 1 és ${MAX_SOURCE_TITLE_LEN} karakter között legyen.`);
+	}
+	if (raw.kind !== "md" && raw.kind !== "pdf") {
+		throw new Error('Érvénytelen forrástípus (elvárt: "md" vagy "pdf").');
+	}
+	const kind: CourseSourceKind = raw.kind;
+	const relPath = validateSourceRelPath(raw.relPath, courseId, "relPath");
+	const expectedExt = kind === "md" ? ".md" : ".pdf";
+	if (!relPath.toLowerCase().endsWith(expectedExt)) {
+		throw new Error(`A forrás relPath kiterjesztése "${expectedExt}" kell legyen.`);
+	}
+	const indexRelPath = validateSourceRelPath(raw.indexRelPath, courseId, "indexRelPath");
+	if (!indexRelPath.toLowerCase().endsWith(".index.json")) {
+		throw new Error('A forrás indexRelPath végződése ".index.json" kell legyen.');
+	}
+	if (typeof raw.sha256 !== "string" || !SHA256_HEX_RE.test(raw.sha256)) {
+		throw new Error("Érvénytelen forrás sha256 lenyomat (64 hex karakter szükséges).");
+	}
+	if (typeof raw.indexed !== "boolean") {
+		throw new Error("A forrás indexed mezője logikai érték (boolean) kell legyen.");
+	}
+	const addedAt = validateIsoTimestamp(raw.addedAt, "addedAt");
+
+	const record: CourseSourceRef = {
+		id,
+		title,
+		relPath,
+		indexRelPath,
+		kind,
+		sha256: raw.sha256.toLowerCase(),
+		indexed: raw.indexed,
+		addedAt,
+	};
+	if (raw.totalPages !== undefined) {
+		if (typeof raw.totalPages !== "number" || !Number.isInteger(raw.totalPages) || raw.totalPages < 1) {
+			throw new Error("A totalPages pozitív egész szám kell legyen.");
+		}
+		record.totalPages = raw.totalPages;
+	}
+	if (raw.sectionCount !== undefined) {
+		if (typeof raw.sectionCount !== "number" || !Number.isInteger(raw.sectionCount) || raw.sectionCount < 0) {
+			throw new Error("A sectionCount nemnegatív egész szám kell legyen.");
+		}
+		record.sectionCount = raw.sectionCount;
+	}
+	return record;
+}
+
+export function validateCourseSources(raw: unknown, courseId: string): CourseSourceRef[] {
+	if (!Array.isArray(raw)) {
+		throw new Error("A course.sources mező tömb kell legyen.");
+	}
+	if (raw.length > MAX_SOURCES_PER_COURSE) {
+		throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forrás csatolható.`);
+	}
+	const seen = new Set<string>();
+	const out: CourseSourceRef[] = [];
+	for (const item of raw) {
+		const source = validateCourseSourceRef(item, courseId);
+		if (seen.has(source.id)) {
+			throw new Error(`Duplikált forrás azonosító: "${source.id}".`);
+		}
+		seen.add(source.id);
+		out.push(source);
+	}
+	return out;
+}
+
+export function validateSourceAnchor(raw: unknown): SourceAnchor {
+	if (!isPlainObject(raw)) {
+		throw new Error("A sourceAnchor rekord objektum kell legyen.");
+	}
+	const sourceId = validateNonEmptyId(raw.sourceId, "sourceAnchor.sourceId");
+	if (isForbiddenKey(sourceId)) {
+		throw new Error(`Tiltott sourceAnchor.sourceId: "${sourceId}".`);
+	}
+	const anchor: SourceAnchor = { sourceId };
+	if (raw.heading !== undefined) {
+		if (typeof raw.heading !== "string" || !raw.heading.trim() || raw.heading.trim().length > MAX_SOURCE_ANCHOR_HEADING_LEN) {
+			throw new Error(`A sourceAnchor.heading 1 és ${MAX_SOURCE_ANCHOR_HEADING_LEN} karakter közötti szöveg legyen.`);
+		}
+		anchor.heading = raw.heading.trim();
+	}
+	if (raw.pageStart !== undefined) {
+		if (typeof raw.pageStart !== "number" || !Number.isInteger(raw.pageStart) || raw.pageStart < 1) {
+			throw new Error("A sourceAnchor.pageStart pozitív egész szám kell legyen.");
+		}
+		anchor.pageStart = raw.pageStart;
+	}
+	if (raw.pageEnd !== undefined) {
+		if (typeof raw.pageEnd !== "number" || !Number.isInteger(raw.pageEnd) || raw.pageEnd < 1) {
+			throw new Error("A sourceAnchor.pageEnd pozitív egész szám kell legyen.");
+		}
+		anchor.pageEnd = raw.pageEnd;
+	}
+	if (anchor.pageStart !== undefined && anchor.pageEnd !== undefined && anchor.pageEnd < anchor.pageStart) {
+		throw new Error("A sourceAnchor.pageEnd nem lehet kisebb, mint a pageStart.");
+	}
+	if (raw.note !== undefined) {
+		if (typeof raw.note !== "string" || raw.note.trim().length > MAX_SOURCE_ANCHOR_NOTE_LEN) {
+			throw new Error(`A sourceAnchor.note legfeljebb ${MAX_SOURCE_ANCHOR_NOTE_LEN} karakter lehet.`);
+		}
+		const trimmedNote = raw.note.trim();
+		if (trimmedNote) {
+			anchor.note = trimmedNote;
+		}
+	}
+	return anchor;
+}
+
+export function validateTopicSourceAnchors(raw: unknown): SourceAnchor[] {
+	if (!Array.isArray(raw)) {
+		throw new Error("A topic.sourceAnchors mező tömb kell legyen.");
+	}
+	if (raw.length > MAX_SOURCE_ANCHORS_PER_TOPIC) {
+		throw new Error(`Egy tételhez legfeljebb ${MAX_SOURCE_ANCHORS_PER_TOPIC} forrás-horgony tartozhat.`);
+	}
+	return raw.map((item) => validateSourceAnchor(item));
+}
+
+export function validateLinkedPathId(raw: unknown): string | undefined {
+	if (raw === undefined || raw === null || raw === "") {
+		return undefined;
+	}
+	if (typeof raw !== "string") {
+		throw new Error("A linkedPathId szöveg kell legyen.");
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.length > 128 || isForbiddenKey(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) {
+		throw new Error("Érvénytelen linkedPathId azonosító (1..128 nyomtatható karakter).");
+	}
+	return trimmed;
+}
+
+export function validateSubjectAliases(raw: unknown): string[] {
+	if (!Array.isArray(raw)) {
+		throw new Error("A subjectAliases mező szövegtömb kell legyen.");
+	}
+	if (raw.length > MAX_SUBJECT_ALIASES) {
+		throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SUBJECT_ALIASES} alias adható meg.`);
+	}
+	const seenLower = new Set<string>();
+	const out: string[] = [];
+	for (const item of raw) {
+		if (typeof item !== "string") {
+			throw new Error("Minden tárgynév-alias szöveg kell legyen.");
+		}
+		const trimmed = item.trim();
+		if (trimmed.length < 1 || trimmed.length > MAX_SUBJECT_ALIAS_LEN || /[\x00-\x1f\x7f]/.test(trimmed)) {
+			throw new Error(`Minden tárgynév-alias 1 és ${MAX_SUBJECT_ALIAS_LEN} karakter között legyen.`);
+		}
+		const lower = trimmed.toLowerCase();
+		if (!seenLower.has(lower)) {
+			seenLower.add(lower);
+			out.push(trimmed);
+		}
+	}
+	return out;
+}
+
 export function validateCourseRecord(raw: unknown): Course {
 	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tantárgy");
@@ -224,7 +463,23 @@ export function validateCourseRecord(raw: unknown): Course {
 	const dailyTarget = validateDailyTarget(raw.dailyTarget);
 	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
 	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
-	return { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+	const course: Course = { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+	if (raw.sources !== undefined) {
+		course.sources = validateCourseSources(raw.sources, id);
+	}
+	if (raw.linkedPathId !== undefined) {
+		const linkedPathId = validateLinkedPathId(raw.linkedPathId);
+		if (linkedPathId !== undefined) {
+			course.linkedPathId = linkedPathId;
+		}
+	}
+	if (raw.subjectAliases !== undefined) {
+		const aliases = validateSubjectAliases(raw.subjectAliases);
+		if (aliases.length > 0) {
+			course.subjectAliases = aliases;
+		}
+	}
+	return course;
 }
 
 export function validateTopicRecord(raw: unknown): Topic {
@@ -250,7 +505,7 @@ export function validateTopicRecord(raw: unknown): Topic {
 	const linkedNodeIds = validateIdArray(raw.linkedNodeIds, "linkedNodeIds");
 	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
 	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
-	return {
+	const topic: Topic = {
 		id,
 		courseId,
 		order: raw.order,
@@ -264,6 +519,10 @@ export function validateTopicRecord(raw: unknown): Topic {
 		createdAt,
 		updatedAt,
 	};
+	if (raw.sourceAnchors !== undefined) {
+		topic.sourceAnchors = validateTopicSourceAnchors(raw.sourceAnchors);
+	}
+	return topic;
 }
 
 export function validateCoursesAndTopics(
@@ -280,11 +539,18 @@ export function validateCoursesAndTopics(
 	}
 
 	const courseIds = new Set<string>();
+	const linkedPathIds = new Set<string>();
 	const courses: Course[] = [];
 	for (const item of rawCourses) {
 		const course = validateCourseRecord(item);
 		if (courseIds.has(course.id)) {
 			throw new Error(`Duplikált tantárgy azonosító: "${course.id}".`);
+		}
+		if (course.linkedPathId) {
+			if (linkedPathIds.has(course.linkedPathId)) {
+				throw new Error(`Több tantárgy nem hivatkozhat ugyanarra a linkedPathId-ra: "${course.linkedPathId}".`);
+			}
+			linkedPathIds.add(course.linkedPathId);
 		}
 		courseIds.add(course.id);
 		courses.push(course);
