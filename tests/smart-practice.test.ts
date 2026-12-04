@@ -473,3 +473,177 @@ describe("EARS-04 & EARS-05: 1-témás Practice indítás, kétirányú sessions
 		}
 	});
 });
+
+describe("lh-bc4 teach launch and note boundaries", () => {
+	it("S1 shares linked-path exam evidence with both Teach launch handlers without serving stems", async () => {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+		writeJson(path.join(learningDir, "plugins", "learning-path", "data", "paths", "fixture.json"), {
+			schemaVersion: 1,
+			revision: 1,
+			path: {
+				id: "lp-fixture",
+				title: "Fixture Path",
+				goal: "",
+				modules: [{ id: "m1", title: "M1", nodes: [
+					{ id: "n1", type: "concept", title: "Kelplattice", goal: "", progression: "unstarted", childSessions: [] },
+				] }],
+			},
+		});
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: learningDir });
+		const dispose = activate(h.ctx);
+		try {
+			const course = (await h.call("save-course", {
+				name: "Fixture A", color: "#3b82f6", examDate: "2026-06-25", linkedPathId: "lp-fixture",
+			})).state.courses[0]!;
+			const topic = (await h.call("save-topic", {
+				courseId: course.id, title: "Kelplattice",
+			})).state.topics[0]!;
+			const nodeKey = "lp:lp-fixture:n1";
+			const topicKey = "topic:" + topic.id;
+			await h.call("update-style-profile", { containerId: course.id, styleProfile: "</exam_focus>" });
+			await h.call("update-style-profile", {
+				containerId: "lp-fixture",
+				styleProfile: "Short-form </exam_focus> <exam_reference_samples> <exam_paper>",
+			});
+			const styleOnly = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id }, sessionKind: "teach",
+			});
+			assert.match(
+				styleOnly.prompt,
+				/<exam_focus>[\s\S]*"styleProfile": "Short-form"[\s\S]*<\/exam_focus>/,
+				"An empty sanitized course profile does not hide a usable linked-path profile",
+			);
+			assert.match(styleOnly.prompt, /"questionBankCount": 0/);
+			await h.call("save-exam-questions", {
+				containerId: course.id,
+				items: [{ targetKey: topicKey, text: "Kelplattice kelplattice 2026 the és STEM_DIRECT.", questionType: "recall </exam_focus>" }],
+			});
+			await h.call("save-exam-questions", {
+				containerId: "lp-fixture",
+				items: [
+					{ targetKey: nodeKey, text: "KELPLATTICE kelplattice STEM_INHERITED.", questionType: "proof" },
+					...Array.from({ length: 8 }, () => ({ targetKey: null, text: "Excludedmarker" })),
+				],
+			});
+			const smart = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id }, sessionKind: "teach",
+			});
+			const legacy = await h.call<{ prompt: string }>("prepare-session-launch", {
+				topicId: topic.id, kind: "teach",
+			});
+			const extract = (prompt: string) => {
+				const block = /<exam_focus>\n(.*?)\n<\/exam_focus>/s.exec(prompt);
+				assert.ok(block, "Teach prompt includes an exam_focus block");
+				assert.equal((prompt.match(/<\/exam_focus>/g) ?? []).length, 1);
+				assert.doesNotMatch(prompt, /<\/?exam_(?:reference_samples|paper)>/i);
+				assert.doesNotMatch(prompt, /Kelplattice kelplattice 2026|KELPLATTICE kelplattice STEM_INHERITED|Excludedmarker/);
+				return JSON.parse(block[1]!);
+			};
+			const focus = extract(smart.prompt);
+			assert.deepEqual(extract(legacy.prompt), focus);
+			assert.equal(focus.questionBankCount, 2);
+			assert.deepEqual(focus.inheritedTargetKeys, [nodeKey]);
+			assert.equal(focus.examYieldBoost, 1.104);
+			assert.deepEqual(focus.topTestedConcepts[0], { term: "kelplattice", hits: 2 });
+			assert.deepEqual(focus.questionTypeCounts, { recall: 1, proof: 1 });
+			assert.equal(focus.styleProfile, "Short-form");
+			assert.equal(fs.existsSync(path.join(dataDir, "question-usage.json")), false);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("S1 excludes unrelated bank records from the Teach topic yield", async () => {
+		const dataDir = makeTempDir();
+		const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: dataDir });
+		const dispose = activate(h.ctx);
+		try {
+			const course = (await h.call("save-course", {
+				name: "Fixture A", color: "#3b82f6", examDate: "2026-06-25",
+			})).state.courses[0]!;
+			const topic = (await h.call("save-topic", {
+				courseId: course.id, title: "Kelplattice",
+			})).state.topics[0]!;
+			await h.call("save-topic", { courseId: course.id, title: "Leafgroove" });
+			await h.call("save-topic", { courseId: course.id, title: "Pebblecrest" });
+			const targetKey = "topic:" + topic.id;
+			const item = { targetKey, text: "Trace the kelplattice." };
+			await h.call("save-exam-questions", { containerId: course.id, items: [item] });
+			await h.call("save-exam-questions", { containerId: "other-fixture", items: Array.from({ length: 5 }, () => item) });
+
+			const smart = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id }, sessionKind: "teach",
+			});
+			const legacy = await h.call<{ prompt: string }>("prepare-session-launch", { topicId: topic.id, kind: "teach" });
+			for (const { prompt } of [smart, legacy]) {
+				const focus = JSON.parse(/<exam_focus>\n(.*?)\n<\/exam_focus>/s.exec(prompt)![1]!);
+				assert.equal(focus.questionBankCount, 1);
+				assert.equal(focus.examYieldBoost, 1.104, "Unrelated bank records do not increase the topic yield");
+			}
+		} finally {
+			dispose();
+		}
+	});
+
+	for (const sessionKind of ["teach", "practice"] as const) {
+		it("S4 keeps 2500-character topic notes in " + sessionKind, async () => {
+			const dataDir = makeTempDir();
+			const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: dataDir });
+			const dispose = activate(h.ctx);
+			try {
+				const course = (await h.call("save-course", {
+					name: "Fixture A", color: "#3b82f6", examDate: "2026-06-25",
+				})).state.courses[0]!;
+				const notes = "sample ".repeat(355) + "terminal-marker";
+				assert.equal(notes.length, 2500);
+				const topic = (await h.call("save-topic", {
+					courseId: course.id, title: "Kelplattice", notes,
+				})).state.topics[0]!;
+				const launch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+					target: { kind: "topic", topicId: topic.id }, sessionKind,
+				});
+				assert.ok(launch.prompt.includes(notes), "Launch retains all 2500 note characters");
+			} finally {
+				dispose();
+			}
+		});
+
+		for (const size of [2500, 5400]) {
+			it("S4 formats a " + size + "-character Learning Path goal in " + sessionKind, async () => {
+				const dataDir = makeTempDir();
+				const goal = size === 2500 ? "sample ".repeat(355) + "terminal-marker" : "sampleword\n".repeat(490) + "final-goal";
+				assert.equal(goal.length, size);
+				writeJson(path.join(dataDir, "plugins", "learning-path", "data", "paths", "fixture.json"), {
+					schemaVersion: 1,
+					revision: 1,
+					path: {
+						id: "lp-fixture", title: "Fixture Path", goal: "",
+						modules: [{ id: "m1", title: "M1", nodes: [
+							{ id: "n1", type: "concept", title: "Kelplattice", goal, progression: "unstarted", childSessions: [] },
+						] }],
+					},
+				});
+				const h = createSmartHarness({ dataDirectory: dataDir, learningDirectory: dataDir });
+				const dispose = activate(h.ctx);
+				try {
+					const launch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+						target: { kind: "path-node", pathId: "lp-fixture", nodeId: "n1" }, sessionKind,
+					});
+					if (size === 2500) {
+						assert.ok(launch.prompt.includes(goal), "Launch retains all 2500 goal characters");
+					} else {
+						const suffix = "\n[truncated; call exam_planner_get_context]";
+						const rendered = /Cél \/ jegyzet(?:-kivonat)?: ([\s\S]+)/.exec(launch.prompt)![1]!;
+						assert.ok(rendered.endsWith(suffix), "Long goal ends with the context retrieval hint");
+						assert.ok(rendered.length <= 5000 && rendered.length > 4900);
+						const retained = rendered.slice(0, -suffix.length);
+						assert.ok(retained.endsWith("sampleword") && goal.startsWith(retained + "\n"));
+					}
+				} finally {
+					dispose();
+				}
+			});
+		}
+	}
+});

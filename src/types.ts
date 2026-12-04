@@ -886,6 +886,16 @@ export interface ExamQuestionItem {
 	createdAt: string;
 }
 
+export interface TopicExamFocusSummary {
+	targetKey: string;
+	inheritedTargetKeys: string[];
+	questionBankCount: number;
+	examYieldBoost: number;
+	styleProfile: string | null;
+	questionTypeCounts: Record<string, number>;
+	topTestedConcepts: Array<{ term: string; hits: number }>;
+}
+
 export interface QuestionUsageEntry {
 	servedCount: number;
 	lastServedAt: string;
