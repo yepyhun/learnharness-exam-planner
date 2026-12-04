@@ -35,6 +35,7 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
 	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
+	"9. Ha teacher fázisban exam_planner_propose_progress-t hívsz olyan témánál, ahol még nem volt önálló Practice, ne javasolj túlzó (4–5/5) magabiztosságot pusztán olvasás/kvíz alapján, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.",
 ].join("\n");
 
 const STATUS_HU: Record<TopicStatus, string> = {

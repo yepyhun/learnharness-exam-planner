@@ -91,6 +91,15 @@ export const DEFAULT_PRACTICE_SETTINGS: PracticeFsrsSettings = {
 export type PracticeRating = 1 | 2 | 3 | 4;
 export type PracticeBadge = "due_today" | "tomorrow" | "ok";
 export type PracticeReasonTag = "before_exam" | "first_practice" | "recent_mistake" | "due";
+export type TopicEvidenceLevel = "none" | "reading_only" | "assisted" | "independent";
+
+export interface TopicEvidenceSummary {
+	level: TopicEvidenceLevel;
+	independentCount: number;
+	totalPracticeCount: number;
+	hasOpenRetest: boolean;
+	hasSevereMistake: boolean;
+}
 export type PracticeTarget =
 	| { kind: "topic"; topicId: string }
 	| { kind: "path-node"; pathId: string; nodeId: string };
@@ -570,6 +579,7 @@ export interface PracticeTopicProjection {
 	hasSevereMistake: boolean;
 	mistakeBoost: number;
 	openRetestCount: number;
+	evidence: TopicEvidenceSummary;
 	lastMissClass: string | null;
 	lastVerdictSnippet: string | null;
 	linkedSessionIds: string[];
