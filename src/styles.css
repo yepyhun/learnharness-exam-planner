@@ -938,6 +938,42 @@
 	border: 1px solid var(--border);
 }
 
+.ep-evidence-pill {
+	font-size: 0.72rem;
+	font-weight: 500;
+	line-height: 1.25;
+	padding: 0.08rem 0.45rem;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	background: var(--card);
+	color: var(--muted-foreground);
+	white-space: nowrap;
+}
+
+.ep-evidence-muted {
+	color: var(--muted-foreground);
+	border-color: var(--border);
+	background: var(--card);
+}
+
+.ep-evidence-warn {
+	color: var(--lh-warning, #d97706);
+	border-color: var(--lh-warning, #f59e0b);
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 12%, var(--card));
+}
+
+.ep-evidence-info {
+	color: var(--lh-accent, #3b82f6);
+	border-color: var(--lh-accent, #3b82f6);
+	background: color-mix(in srgb, var(--lh-accent, #3b82f6) 12%, var(--card));
+}
+
+.ep-evidence-ok {
+	color: var(--lh-success, #16a34a);
+	border-color: var(--lh-success, #22c55e);
+	background: color-mix(in srgb, var(--lh-success, #22c55e) 12%, var(--card));
+}
+
 .ep-source-tag {
 	font-size: 0.7rem;
 	color: var(--muted-foreground);

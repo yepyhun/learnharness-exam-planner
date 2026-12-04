@@ -18,17 +18,20 @@ import {
 	selectHeroPracticeRows,
 	studyDay,
 } from "./fsrs-practice.ts";
-import { buildSessionTitle, diffCalendarDays } from "./planner.ts";
+import { buildSessionTitle, diffCalendarDays, formatExamFocusBlock, formatLaunchNotes } from "./planner.ts";
 import {
 	PracticeDigestCache,
 	aggregateDailyRatings,
+	classifyProblemDigest,
 	getOpenRetestDigests,
 	type PracticeProblemDigest,
 } from "./practice-extractor.ts";
 import {
+	buildTopicExamFocusSummary,
 	computePracticeYieldPriorityBonus,
 	computeTopicYieldBoost,
 	formatExamReferenceSamplesBlock,
+	sanitizeReferenceText,
 } from "./question-bank.ts";
 import { resolvePracticeSettings } from "./store.ts";
 import {
@@ -36,6 +39,7 @@ import {
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
 	MAX_GRAPH_CONTEXT_PICKS,
+	MAX_STYLE_PROFILE_LEN,
 	type AvailableLearningPathOption,
 	type Course,
 	type CourseMetrics,
@@ -55,6 +59,8 @@ import {
 	type SyncedLearningPathNode,
 	type TodaySummaryLine,
 	type Topic,
+	type TopicEvidenceLevel,
+	type TopicEvidenceSummary,
 	type UnboundMistakeSummary,
 } from "./types.ts";
 
@@ -84,11 +90,65 @@ function safeStudyDayFromIso(iso: string | null | undefined, dayStartHour: numbe
 	return studyDay(ms, dayStartHour);
 }
 
+export interface ComputeTopicEvidenceInput {
+	digests: readonly PracticeProblemDigest[];
+	hasTeachActivity: boolean;
+	openRetestCount: number;
+	hasSevereMistake: boolean;
+}
+
+export function computeTopicEvidence(input: ComputeTopicEvidenceInput): TopicEvidenceSummary {
+	const totalPracticeCount = input.digests.length;
+	let independentCount = 0;
+	for (const d of input.digests) {
+		if (classifyProblemDigest(d) === 3) {
+			independentCount += 1;
+		}
+	}
+	const hasOpenRetest = input.openRetestCount > 0;
+	const hasSevereMistake = input.hasSevereMistake;
+	let level: TopicEvidenceLevel;
+	if (totalPracticeCount === 0) {
+		level = input.hasTeachActivity ? "reading_only" : "none";
+	} else {
+		level = independentCount > 0 && !hasOpenRetest && !hasSevereMistake ? "independent" : "assisted";
+	}
+	return {
+		level,
+		independentCount,
+		totalPracticeCount,
+		hasOpenRetest,
+		hasSevereMistake,
+	};
+}
+
+function formatEvidenceTooltipPart(evidence: TopicEvidenceSummary): string | null {
+	switch (evidence.level) {
+		case "independent":
+			return `Bizonyíték: ${evidence.independentCount}/${evidence.totalPracticeCount} önálló`;
+		case "assisted":
+			if (evidence.hasOpenRetest) {
+				return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló, nyitott újrateszt)`;
+			}
+			if (evidence.hasSevereMistake) {
+				return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló, aktív súlyos hiba)`;
+			}
+			return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló)`;
+		case "reading_only":
+			return "Bizonyíték: csak olvasva (még nincs önálló próba)";
+		case "none":
+			return null;
+	}
+}
+
 function formatTooltip(proj: PracticeTopicProjection): string {
+	const evidencePart = formatEvidenceTooltipPart(proj.evidence);
 	if (proj.reps === 0) {
-		return proj.lifecycle === "unpracticed"
-			? "Első gyakorlás (még nincs FSRS előzmény)"
-			: "Még el nem kezdett téma";
+		const base =
+			proj.lifecycle === "unpracticed"
+				? "Első gyakorlás (még nincs FSRS előzmény)"
+				: "Még el nem kezdett téma";
+		return evidencePart ? `${base} · ${evidencePart}` : base;
 	}
 	const parts: string[] = [
 		`S=${proj.stability.toFixed(1)}n`,
@@ -98,6 +158,7 @@ function formatTooltip(proj: PracticeTopicProjection): string {
 	if (proj.rExamSkip !== null) parts.push(`R(vizsga)=${Math.round(proj.rExamSkip * 100)}%`);
 	if (proj.deltaRExam > 0) parts.push(`ΔR=+${Math.round(proj.deltaRExam * 100)}%`);
 	if (proj.dueDay) parts.push(`esedékes=${proj.dueDay}`);
+	if (evidencePart) parts.push(evidencePart);
 	return parts.join(" · ");
 }
 
@@ -145,6 +206,7 @@ export interface BuildSmartDashboardInput {
 	digestCache: PracticeDigestCache;
 	externalSync: ExternalSyncReader;
 	questionCountByTargetKey?: Readonly<Record<string, number>>;
+	questions?: readonly ExamQuestionItem[];
 	slotAllocation?: Readonly<Record<string, number>>;
 	gpsPulseText?: string | null;
 }
@@ -272,6 +334,12 @@ function computeTopicDetails(opts: {
 	const adjustedPriorityScore = Number((readiness.priorityScore + yieldBonus).toFixed(8));
 
 	const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1]! : null;
+	const evidence = computeTopicEvidence({
+		digests: opts.digests,
+		hasTeachActivity: opts.hasTeachActivity,
+		openRetestCount: openRetests.length,
+		hasSevereMistake,
+	});
 	const projection: PracticeTopicProjection = {
 		targetKey,
 		target: opts.target,
@@ -305,6 +373,7 @@ function computeTopicDetails(opts: {
 		hasSevereMistake,
 		mistakeBoost,
 		openRetestCount: openRetests.length,
+		evidence,
 		lastMissClass: latestDigest?.missClass ?? null,
 		lastVerdictSnippet: latestDigest?.verdictSnippet || null,
 		linkedSessionIds: opts.linkedSessionIds,
@@ -322,13 +391,24 @@ function computeTopicDetails(opts: {
 	};
 }
 
+interface InheritedFallbackNode {
+	course: Course;
+	rawPath: RawSyncedLearningPath;
+	moduleTitle: string;
+	node: SyncedLearningPathNode;
+	key: string;
+	sessionIds: string[];
+}
+
 export function buildInternalDashboardContext(input: BuildSmartDashboardInput): {
 	snapshot: SmartDashboardSnapshot;
 	contextsByKey: Map<string, InternalTopicContext>;
 	rawPaths: RawSyncedLearningPath[];
 	relevantChatIds: Set<string>;
 	topicYieldBoostByKey: Map<string, number>;
+	inheritedKeysByTopicKey: Map<string, string[]>;
 	inheritedNodeKeysByCourseId: Map<string, string[]>;
+	inheritedFallbackNodes: InheritedFallbackNode[];
 } {
 	const practiceSettings = resolvePracticeSettings(input.state);
 	const lpResult = input.externalSync.readLearningPaths();
@@ -360,16 +440,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	const manualLinkedByKey = new Map<string, string[]>();
 	const inheritedErrorsByTopicKey = new Map<string, SyncedLearningPathError[]>();
 	const inheritedTeachByTopicKey = new Map<string, boolean>();
-	const inheritedQCountByTopicKey = new Map<string, number>();
+	const inheritedKeysByTopicKey = new Map<string, string[]>();
 	const inheritedNodeKeysByCourseId = new Map<string, string[]>();
-	const inheritedFallbackNodes: Array<{
-		course: Course;
-		rawPath: RawSyncedLearningPath;
-		moduleTitle: string;
-		node: SyncedLearningPathNode;
-		key: string;
-		sessionIds: string[];
-	}> = [];
+	const inheritedFallbackNodes: InheritedFallbackNode[] = [];
 	const topicKeysByContainer = new Map<string, string[]>();
 	const addContainerKey = (cid: string, key: string) => {
 		let list = topicKeysByContainer.get(cid);
@@ -434,13 +507,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 					) {
 						inheritedTeachByTopicKey.set(matchedTopic.key, true);
 					}
-					const nodeQCount = input.questionCountByTargetKey?.[nodeKey] ?? 0;
-					if (nodeQCount > 0) {
-						inheritedQCountByTopicKey.set(
-							matchedTopic.key,
-							(inheritedQCountByTopicKey.get(matchedTopic.key) ?? 0) + nodeQCount,
-						);
-					}
+					const inheritedKeys = inheritedKeysByTopicKey.get(matchedTopic.key) ?? [];
+					inheritedKeys.push(nodeKey);
+					inheritedKeysByTopicKey.set(matchedTopic.key, inheritedKeys);
 				} else if (
 					courseTopics.length === 0 ||
 					nodeSessionIds.length > 0 ||
@@ -532,16 +601,25 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 
 	// v4.1: Tétel-szintű examYieldBoost kiszámítása (örökölt path-node kérdésszámokkal együtt)
 	const topicYieldBoostByKey = new Map<string, number>();
-	const qCounts = input.questionCountByTargetKey ?? {};
-	for (const [, keys] of topicKeysByContainer.entries()) {
-		let totalLinked = 0;
-		for (const k of keys) totalLinked += (qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0);
-		const qAvg = keys.length > 0 ? Math.max(1, totalLinked / keys.length) : 1;
-		for (const k of keys) {
-			topicYieldBoostByKey.set(
-				k,
-				computeTopicYieldBoost((qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0), qAvg),
-			);
+	const questionCountsByContainer = new Map<string, Map<string, number>>();
+	for (const { containerId, targetKey } of input.questions ?? []) {
+		if (targetKey === null) continue;
+		const counts = questionCountsByContainer.get(containerId) ?? new Map<string, number>();
+		counts.set(targetKey, (counts.get(targetKey) ?? 0) + 1);
+		questionCountsByContainer.set(containerId, counts);
+	}
+	for (const [containerId, keys] of topicKeysByContainer) {
+		const linkedPathId = courseMap.get(containerId)?.linkedPathId;
+		const directCounts = questionCountsByContainer.get(containerId);
+		const pathCounts = linkedPathId && linkedPathId !== containerId ? questionCountsByContainer.get(linkedPathId) : undefined;
+		const countTarget = (key: string) => input.questions
+			? (directCounts?.get(key) ?? 0) + (pathCounts?.get(key) ?? 0)
+			: input.questionCountByTargetKey?.[key] ?? 0;
+		const countForKey = (key: string) => (inheritedKeysByTopicKey.get(key) ?? [])
+			.reduce((total, inheritedKey) => total + countTarget(inheritedKey), countTarget(key));
+		const qAvg = keys.reduce((total, key) => total + countForKey(key), 0) / keys.length;
+		for (const key of keys) {
+			topicYieldBoostByKey.set(key, computeTopicYieldBoost(countForKey(key), qAvg));
 		}
 	}
 
@@ -906,7 +984,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		rawPaths: lpResult.paths,
 		relevantChatIds,
 		topicYieldBoostByKey,
+		inheritedKeysByTopicKey,
 		inheritedNodeKeysByCourseId,
+		inheritedFallbackNodes,
 	};
 }
 
@@ -914,11 +994,38 @@ export function buildSmartDashboard(input: BuildSmartDashboardInput): SmartDashb
 	return buildInternalDashboardContext(input).snapshot;
 }
 
+export function getTargetExamFocus(
+	targetKey: string,
+	containerId: string,
+	course: Course | undefined,
+	dashboard: Pick<ReturnType<typeof buildInternalDashboardContext>, "rawPaths" | "inheritedKeysByTopicKey" | "topicYieldBoostByKey">,
+	questions: readonly ExamQuestionItem[],
+	styleProfileByContainer: Readonly<Record<string, string>>,
+) {
+	const containerIds = [...new Set([course?.id ?? containerId, course?.linkedPathId ?? containerId])];
+	const precomputedYieldBoost = dashboard.topicYieldBoostByKey.get(targetKey);
+	const topicCountInContainer = precomputedYieldBoost === undefined
+		? dashboard.rawPaths.find((p) => p.id === containerId)?.modules
+			.reduce((count, mod) => count + mod.nodes.length, 0) ?? 0
+		: 0;
+	return buildTopicExamFocusSummary({
+		targetKey,
+		inheritedTargetKeys: dashboard.inheritedKeysByTopicKey.get(targetKey),
+		containerIds,
+		questions,
+		styleProfile: containerIds.map((id) => styleProfileByContainer[id])
+			.find((profile) => profile && sanitizeReferenceText(profile, MAX_STYLE_PROFILE_LEN)),
+		topicCountInContainer,
+		precomputedYieldBoost,
+	});
+}
+
 export interface PrepareSmartLaunchInput extends BuildSmartDashboardInput {
 	target: PracticeTarget;
 	sessionKind: "practice" | "teach";
 	propositionMap: ReadonlyMap<string, GraphNode>;
 	propIdsByChatId: ReadonlyMap<string, ReadonlySet<string>>;
+	styleProfileByContainer?: Readonly<Record<string, string>>;
 	referenceQuestions?: readonly ExamQuestionItem[];
 	containerStyleProfile?: string | null;
 }
@@ -941,9 +1048,12 @@ function reasonHu(proj: PracticeTopicProjection): string {
 }
 
 export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): PrepareSmartPracticeLaunchResult {
-	const { contextsByKey, rawPaths } = buildInternalDashboardContext(input);
+	const dashboard = buildInternalDashboardContext(input);
+	const { contextsByKey, rawPaths } = dashboard;
 	const key = targetKeyOf(input.target);
 
+	let containerId: string;
+	let focusCourse: Course | undefined;
 	let containerName = "";
 	let topicTitle = "";
 	let goalOrNotes = "";
@@ -958,9 +1068,11 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (!topic) throw new Error(`Nem található tétel: "${input.target.topicId}".`);
 		const course = input.state.courses.find((c) => c.id === topic.courseId);
 		if (!course) throw new Error(`Nem található tantárgy: "${topic.courseId}".`);
+		containerId = course.id;
+		focusCourse = course;
 		containerName = course.name;
 		topicTitle = topic.title;
-		goalOrNotes = topic.notes.trim().slice(0, 800);
+		goalOrNotes = formatLaunchNotes(topic.notes);
 		examDate = course.examDate;
 		directNodeIds = topic.linkedNodeIds;
 		linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
@@ -978,9 +1090,11 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		}
 		if (!foundNode) throw new Error(`Nem található tanulási csomópont: "${targetRef.nodeId}".`);
 		const linkedCourse = input.state.courses.find((c) => c.linkedPathId === foundPath.id);
+		containerId = foundPath.id;
+		focusCourse = linkedCourse;
 		containerName = linkedCourse?.name ?? foundPath.title;
 		topicTitle = foundNode.title;
-		goalOrNotes = foundNode.goal.trim().slice(0, 800);
+		goalOrNotes = formatLaunchNotes(foundNode.goal);
 		sourceAnchor = foundNode.sourceAnchor;
 		progression = foundNode.progression;
 		examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
@@ -1023,6 +1137,10 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (sourceAnchor) lines.push(`Forráshely: ${sourceAnchor}`);
 		if (progression) lines.push(`Haladási állapot: ${progression}`);
 		if (goalOrNotes) lines.push(`Cél / jegyzet: ${goalOrNotes}`);
+		const examFocus = getTargetExamFocus(
+			key, containerId, focusCourse, dashboard, input.questions ?? [], input.styleProfileByContainer ?? {},
+		);
+		if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
 		return {
 			target: input.target,
 			sessionKind: "teach",

@@ -125,7 +125,11 @@ var STATUS_LABEL_HU = {
   understood: "\xC9rtem",
   needs_review: "Ism\xE9tlend\u0151"
 };
-function buildStudyPrompt(course, topic, metrics) {
+function formatExamFocusBlock(examFocus) {
+  const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
+  return "<exam_focus>\n" + json + "\n</exam_focus>";
+}
+function buildStudyPrompt(course, topic, metrics, examFocus) {
   const lines = [
     `Vizsgafelk\xE9sz\xFCl\xE9s \u2014 ${course.name}`,
     `T\xE9tel: ${topic.title}`,
@@ -135,6 +139,7 @@ function buildStudyPrompt(course, topic, metrics) {
   if (topic.notes.trim()) {
     lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
   }
+  if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
   return lines.join("\n");
 }
 function buildPracticePrompt(course, topic, metrics) {
@@ -2927,6 +2932,50 @@ function renderTodayView(ctx, snap, signal, callbacks) {
 
 // src/view.ts
 var MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024;
+function describeTopicEvidenceBadge(topic, evidence) {
+  const highSelfConfidence = topic.status === "understood" || topic.confidence >= 4;
+  if (!evidence || evidence.level === "none") {
+    if (highSelfConfidence) {
+      return {
+        label: "M\xE9g nincs gyakorl\xE1s",
+        tone: "warn",
+        tooltip: "\xD6n\xE1ll\xF3 Gyakorl\xE1s n\xE9lk\xFCl a 'meg\xE9rtettem' \xE9rz\xE9s becsap\xF3s lehet \u2014 kattints a Gyakorl\xE1s gombra!"
+      };
+    }
+    return null;
+  }
+  if (evidence.level === "reading_only") {
+    if (highSelfConfidence) {
+      return {
+        label: "Csak olvasva \xB7 nincs pr\xF3ba",
+        tone: "warn",
+        tooltip: "Olvas\xE1s \xE9s feleletv\xE1laszt\xF3s kv\xEDz ut\xE1n k\xF6nny\u0171 azt hinni, hogy m\xE1r megy \u2014 pr\xF3b\xE1ld ki \xF6n\xE1ll\xF3an is a Gyakorl\xE1s gombbal!"
+      };
+    }
+    return {
+      label: "Csak olvasva",
+      tone: "muted",
+      tooltip: "Tanul\xE1s m\xE1r volt, \xF6n\xE1ll\xF3 gyakorl\xF3 feladat m\xE9g nem."
+    };
+  }
+  if (evidence.level === "assisted") {
+    const details = [];
+    if (evidence.hasOpenRetest) details.push("nyitott \xFAjrateszt van f\xFCgg\u0151ben");
+    if (evidence.hasSevereMistake) details.push("akt\xEDv s\xFAlyos hiba van nyitva");
+    if (evidence.independentCount === 0) details.push("m\xE9g nincs seg\xEDts\xE9g n\xE9lk\xFCli megold\xE1s");
+    const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+    return {
+      label: "Seg\xEDts\xE9ggel gyakorolva",
+      tone: "info",
+      tooltip: `${evidence.independentCount}/${evidence.totalPracticeCount} \xF6n\xE1ll\xF3 megold\xE1s${suffix}.`
+    };
+  }
+  return {
+    label: "\xD6n\xE1ll\xF3an bizony\xEDtva",
+    tone: "ok",
+    tooltip: `${evidence.independentCount} \xF6n\xE1ll\xF3, seg\xEDts\xE9g n\xE9lk\xFCli megold\xE1s (${evidence.totalPracticeCount} feladatb\xF3l).`
+  };
+}
 function uint8ToBase64(bytes) {
   const block = 32768;
   let binary = "";
@@ -5257,6 +5306,16 @@ function mountPlannerView(ctx, container, mountSignal) {
           createEl("span", { className: "ep-reason-pill", text: PRACTICE_REASON_LABELS[proj.reasonTag] })
         );
       }
+    }
+    const evidenceBadge = describeTopicEvidenceBadge(topic, proj?.evidence);
+    if (evidenceBadge) {
+      titleLine.appendChild(
+        createEl("span", {
+          className: `ep-evidence-pill ep-evidence-${evidenceBadge.tone}`,
+          text: evidenceBadge.label,
+          title: evidenceBadge.tooltip
+        })
+      );
     }
     titleCol.appendChild(titleLine);
     if (topic.notes.trim()) {

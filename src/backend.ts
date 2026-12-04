@@ -57,6 +57,7 @@ import {
 } from "./session-telemetry.ts";
 import {
 	buildInternalDashboardContext,
+	getTargetExamFocus,
 	prepareSmartPracticeLaunch,
 	targetKeyOf,
 } from "./smart-practice.ts";
@@ -423,6 +424,30 @@ function buildRoadmapInputsFromDashboard(opts: {
 	return { exams, calibration, validTargetKeys, topicMetaByKey };
 }
 
+function buildExamFocusLookup(
+	state: ExamPlannerState,
+	bank: QuestionBankState,
+	dashboard: ReturnType<typeof buildInternalDashboardContext>,
+) {
+	const courseById = new Map(state.courses.map((course) => [course.id, course]));
+	const courseByPathId = new Map(state.courses.filter((course) => course.linkedPathId).map((course) => [course.linkedPathId, course]));
+	const questionsByContainer = new Map<string, ExamQuestionItem[]>();
+	for (const question of bank.questions) {
+		const questions = questionsByContainer.get(question.containerId) ?? [];
+		questions.push(question);
+		questionsByContainer.set(question.containerId, questions);
+	}
+	return (targetKey: string, containerId: string) => {
+		const course = (targetKey.startsWith("topic:") ? courseById : courseByPathId).get(containerId);
+		const questions = questionsByContainer.get(course?.id ?? containerId) ?? [];
+		const linkedPathId = course?.linkedPathId;
+		const allQuestions = linkedPathId && linkedPathId !== course?.id
+			? [...questions, ...(questionsByContainer.get(linkedPathId) ?? [])]
+			: questions;
+		return getTargetExamFocus(targetKey, containerId, course, dashboard, allQuestions, bank.styleProfileByContainer);
+	};
+}
+
 function buildSnapshot(
 	ctx: PluginBackendContext,
 	state: ExamPlannerState,
@@ -432,7 +457,7 @@ function buildSnapshot(
 	digestCache: PracticeDigestCache,
 	telemetryCache: SessionTelemetryCache,
 	externalSync: ExternalSyncReader,
-): PlannerSnapshot {
+) {
 	const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
 	const practiceSettings = resolvePracticeSettings(state);
 	const questionBankSummary = summarizeQuestionBank(qBankState);
@@ -464,7 +489,7 @@ function buildSnapshot(
 		getSession: (id) => ctx.learning.getSession(id),
 		digestCache,
 		externalSync,
-		questionCountByTargetKey: questionBankSummary.questionCountByTargetKey,
+		questions: qBankState.questions,
 	});
 
 	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás!)
@@ -755,7 +780,7 @@ function buildSnapshot(
 		}))
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
-	return {
+	const snapshot: PlannerSnapshot = {
 		todayIso,
 		state,
 		aiSettings: resolveAiSettings(state),
@@ -772,6 +797,7 @@ function buildSnapshot(
 		adaptiveRoadmap,
 		questionBankSummary,
 	};
+	return { snapshot, dashboard: dashInternal };
 }
 
 function mergeTopicNotes(existingNotes: string, noteAppend: string): string {
@@ -827,8 +853,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		return valid;
 	};
 
-	const snapshotFor = (todayIso: string): PlannerSnapshot =>
+	const snapshotWithDashboardFor = (todayIso: string) =>
 		buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync);
+	const snapshotFor = (todayIso: string) => snapshotWithDashboardFor(todayIso).snapshot;
 
 	let queue: Promise<unknown> = Promise.resolve();
 	function enqueue<T>(task: () => T | Promise<T>): Promise<T> {
@@ -955,7 +982,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							});
 							const usageState = questionUsageStore.load();
 							const selected = selectRotatedReferenceSamples(matching, usageState.entries, req.count);
-							if (selected.length > 0) {
+							if (toolCtx.agent === "practice" && selected.length > 0) {
 								questionUsageStore.recordServed(selected.map((q) => q.id));
 							}
 
@@ -1106,12 +1133,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						getRoadmapContext: (todayIsoArg) => {
-							const snap = snapshotFor(todayIsoArg ?? localTodayIso());
+							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
 							const gpsByContainer = new Map<
 								string,
 								{ status: string; marginDays: number | null; etaDate: string | null }
 							>();
-							for (const ex of snap.adaptiveRoadmap.exams) {
+							for (const ex of snapshot.adaptiveRoadmap.exams) {
 								gpsByContainer.set(ex.containerId, {
 									status: ex.status,
 									marginDays: ex.marginDays,
@@ -1119,8 +1146,20 @@ export function activate(ctx: PluginBackendContext): () => void {
 								});
 							}
 							return {
-								syncedPaths: snap.smartDashboard.syncedPaths,
+								syncedPaths: snapshot.smartDashboard.syncedPaths,
+								attachedPathNodes: dashboard.inheritedFallbackNodes.map(({ course, rawPath, moduleTitle, node }) => ({
+									pathId: rawPath.id,
+									pathTitle: rawPath.title,
+									examDate: course.examDate,
+									daysUntilExam: diffCalendarDays(snapshot.todayIso, course.examDate),
+									gpsContainerId: course.id,
+									moduleTitle,
+									node,
+								})),
 								gpsByContainer,
+								getExamFocus: buildExamFocusLookup(state, qBankState, dashboard),
+								getTopicSessionIds: (topicId: string) => dashboard.contextsByKey.get("topic:" + topicId)?.projection.linkedSessionIds,
+								questionCountByContainer: snapshot.questionBankSummary.questionCountByContainer,
 							};
 						},
 					},
@@ -1579,10 +1618,25 @@ export function activate(ctx: PluginBackendContext): () => void {
 				todayIso,
 			);
 			const title = buildSessionTitle(course.name, topic.title);
-			const prompt =
-				kind === "practice" ? buildPracticePrompt(course, topic, metrics) : buildStudyPrompt(course, topic, metrics);
-
-			const { propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			let prompt: string;
+			if (kind === "teach") {
+				const dashboard = buildInternalDashboardContext({
+					state,
+					todayIso,
+					sessions,
+					sessionMap,
+					metricsByCourse: { [course.id]: metrics },
+					getSession: (id) => ctx.learning.getSession(id),
+					digestCache,
+					externalSync,
+					questions: qBankState.questions,
+				});
+				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKeyOf({ kind: "topic", topicId }), course.id);
+				prompt = buildStudyPrompt(course, topic, metrics, examFocus);
+			} else {
+				prompt = buildPracticePrompt(course, topic, metrics);
+			}
 			const propIds = new Set<string>();
 			for (const id of topic.linkedNodeIds) {
 				if (propositionMap.has(id)) propIds.add(id);
@@ -2087,6 +2141,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 				sessionKind,
 				propositionMap,
 				propIdsByChatId,
+				questions: qBankState.questions,
+				styleProfileByContainer: qBankState.styleProfileByContainer,
 				referenceQuestions: rotatedSamples,
 				containerStyleProfile,
 			});
@@ -2241,7 +2297,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const todayIso = resolveTodayIso(input.todayIso);
 				const baseRevision = state.revision;
 				const practiceSettings = resolvePracticeSettings(state);
-				const qSummary = summarizeQuestionBank(qBankState);
 				const { sessions, sessionMap } = buildGraphIndexes(ctx);
 				const metricsByCourse: Record<string, CourseMetrics> = {};
 				for (const course of state.courses) {
@@ -2261,7 +2316,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					getSession: (id) => ctx.learning.getSession(id),
 					digestCache,
 					externalSync,
-					questionCountByTargetKey: qSummary.questionCountByTargetKey,
+					questions: qBankState.questions,
 				});
 				const telemetrySnap = telemetryCache.getSnapshot(
 					sessions,

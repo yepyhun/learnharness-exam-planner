@@ -32,6 +32,7 @@ import {
 	type QuestionDifficulty,
 	type QuestionUsageEntry,
 	type RecoveryWarning,
+	type TopicExamFocusSummary,
 } from "./types.ts";
 
 export { MAX_STYLE_PROFILE_LEN };
@@ -82,15 +83,86 @@ export function computeCourseExamYieldMultiplier(topicBoosts: readonly number[])
 }
 
 /** Kontrollkarakter- és zárótag-szanitizálás prompt-injection védelemhez. */
-export function sanitizeReferenceText(raw: string, maxLen: number): string {
+export function sanitizeReferenceText(raw: string, maxLen = raw.length): string {
 	return raw
 		.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
-		.replace(/<\/?exam_reference_samples>/gi, "[exam_reference_samples]")
-		.replace(/<\/?exam_paper>/gi, "[exam_paper]")
+		.replace(/<\/?exam_(?:focus|reference_samples|paper)(?=[\s/>])[^<>]*>/gi, " ")
 		.replace(/\s+/g, " ")
 		.trim()
 		.slice(0, maxLen)
 		.trim();
+}
+
+const CONCEPT_STOPWORDS = new Set((
+	"a az egy és vagy hogy mit mi mik mikor mely melyik melyek hogyan miért milyen mennyi nem van volt lesz lehet kell "
+	+ "ezt azt ettől attól ebben abban ezek azok alapján esetén kérdés kérdések feladat adja írja sorolja határozza "
+	+ "magyarázza mutassa bizonyítsa számítsa definiálja nevezze meg be ki fel le két három négy vázolja hasonlítsa össze "
+	+ "the an and or to in of for on is are was were be been with by from as at it its their they these those that this "
+	+ "what which how why when where who can could may might must should would not all each any one two three following "
+	+ "question questions given let state show describe explain calculate determine define prove compare list name find"
+).split(" "));
+
+export function extractTopTestedConcepts(questions: readonly ExamQuestionItem[]): TopicExamFocusSummary["topTestedConcepts"] {
+	const terms = new Map<string, { hits: number; forms: Map<string, number> }>();
+	for (const { text } of questions) {
+		const seen = new Set<string>();
+		for (const token of sanitizeReferenceText(text).match(/[\p{L}\p{N}][\p{L}\p{N}/-]{1,39}/gu) ?? []) {
+			const term = token.replace(/[/-]+$/u, "");
+			const key = term.toLowerCase();
+			if (key.length < 2 || /^\d+$/.test(key) || CONCEPT_STOPWORDS.has(key)) continue;
+			const stats = terms.get(key) ?? { hits: 0, forms: new Map<string, number>() };
+			if (!seen.has(key)) {
+				stats.hits += 1;
+				seen.add(key);
+			}
+			stats.forms.set(term, (stats.forms.get(term) ?? 0) + 1);
+			terms.set(key, stats);
+		}
+	}
+	const acronym = /^[\p{Lu}\p{N}/-]+$/u;
+	return [...terms.entries()]
+		.sort(([a, x], [b, y]) => y.hits - x.hits || a.localeCompare(b, "en"))
+		.slice(0, 12)
+		.map(([, { hits, forms }]) => ({
+			term: [...forms.entries()].sort(([a, x], [b, y]) =>
+				y - x || Number(acronym.test(b)) - Number(acronym.test(a)) || a.localeCompare(b, "en")
+			)[0]![0],
+			hits,
+		}));
+}
+
+export function buildTopicExamFocusSummary(input: {
+	targetKey: string;
+	inheritedTargetKeys?: readonly string[];
+	containerIds: readonly string[];
+	questions: readonly ExamQuestionItem[];
+	styleProfile?: string | null;
+	topicCountInContainer: number;
+	precomputedYieldBoost?: number;
+}): TopicExamFocusSummary | null {
+	const inheritedTargetKeys = [...(input.inheritedTargetKeys ?? [])];
+	const targetKeys = new Set([input.targetKey, ...inheritedTargetKeys]);
+	const containerIds = new Set(input.containerIds);
+	const linkedQuestions = input.questions.filter((q) => q.targetKey !== null && containerIds.has(q.containerId));
+	const matching = linkedQuestions.filter((q) => targetKeys.has(q.targetKey!));
+	const styleProfile = input.styleProfile ? sanitizeReferenceText(input.styleProfile, MAX_STYLE_PROFILE_LEN) || null : null;
+	if (matching.length === 0 && !styleProfile) return null;
+
+	const counts = new Map<string, number>();
+	for (const q of matching) {
+		const type = sanitizeReferenceText(q.questionType, MAX_QUESTION_TYPE_LEN);
+		if (type) counts.set(type, (counts.get(type) ?? 0) + 1);
+	}
+	const average = linkedQuestions.length / Math.max(1, input.topicCountInContainer);
+	return {
+		targetKey: input.targetKey,
+		inheritedTargetKeys,
+		questionBankCount: matching.length,
+		examYieldBoost: input.precomputedYieldBoost ?? computeTopicYieldBoost(matching.length, average),
+		styleProfile,
+		questionTypeCounts: Object.fromEntries(counts),
+		topTestedConcepts: extractTopTestedConcepts(matching),
+	};
 }
 
 /** Szigorú relatív kép-hivatkozás validátor (0 traversal, 0 drive/scheme, csak engedélyezett képkiterjesztés). */

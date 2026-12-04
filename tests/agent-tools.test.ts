@@ -590,3 +590,148 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 		}
 	});
 });
+
+describe("lh-bc4 exam focus in native tools", () => {
+	it("S2 teacher samples leave practice rotation byte-identical while practice increments usage", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const courseId = (await h.call("save-course", {
+				name: "Fixture A", color: "#3b82f6", examDate: "2026-06-25",
+			})).state.courses[0]!.id;
+			const topicId = (await h.call("save-topic", { courseId, title: "Kelplattice" })).state.topics[0]!.id;
+			const targetKey = "topic:" + topicId;
+			await h.call("save-exam-questions", {
+				containerId: courseId,
+				items: [{ targetKey, text: "Trace the kelplattice." }],
+			});
+			const sample = (agent: "teacher" | "practice") =>
+				h.toolFactories[0]!.create({ chatId: "chat-linked", agent })
+					.find((tool) => tool.name === "exam_planner_sample_questions")!
+					.execute("sample", { targetKey, count: 1 }, new AbortController().signal);
+			const first = await sample("practice");
+			const [question] = JSON.parse((first.content[0] as { text: string }).text).questions;
+			const usagePath = path.join(dir, "question-usage.json");
+			const before = fs.readFileSync(usagePath, "utf8");
+			assert.equal(JSON.parse(before).entries[question.id].servedCount, 1);
+			const teacher = await sample("teacher");
+			assert.equal(JSON.parse((teacher.content[0] as { text: string }).text).returnedCount, 1);
+			assert.equal(fs.readFileSync(usagePath, "utf8"), before, "Teacher sampling leaves question usage unchanged");
+			await sample("practice");
+			assert.equal(JSON.parse(fs.readFileSync(usagePath, "utf8")).entries[question.id].servedCount, 2);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("S3 exposes matching Teach evidence across auto, linked, topic and course context", async () => {
+		const dir = makeTempDir();
+		const pathsDir = path.join(dir, "plugins", "learning-path", "data", "paths");
+		fs.mkdirSync(pathsDir, { recursive: true });
+		for (const [id, title] of [["lp-fixture", "Kelplattice"], ["lp-standalone", "Shellnotch"]]) {
+			fs.writeFileSync(path.join(pathsDir, id + ".json"), JSON.stringify({
+				schemaVersion: 1,
+				revision: 1,
+				path: {
+					id, title: "Fixture " + id, goal: "",
+					modules: [{
+						id: "m1", title: "M1", nodes: [
+							{
+								id: "n1", type: "concept", title, goal: "", progression: "in_progress",
+								childSessions: [{ chatId: "chat-linked", kind: "teaching" }],
+							},
+							...(id === "lp-fixture" ? [{
+								id: "n2", type: "concept", title: "Pebblecrest", goal: "Trace the crest.",
+								progression: "unstarted", childSessions: [],
+							}] : []),
+						],
+					}],
+				},
+			}), "utf8");
+		}
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const courseId = (await h.call("save-course", {
+				name: "Fixture A", color: "#3b82f6", examDate: "2026-06-25", linkedPathId: "lp-fixture",
+			})).state.courses[0]!.id;
+			const topicId = (await h.call("save-topic", {
+				courseId, title: "Kelplattice",
+			})).state.topics[0]!.id;
+			await h.call("save-topic", { courseId, title: "Leafgroove" });
+			await h.call("link-path-node-session", { pathId: "lp-fixture", nodeId: "n2", chatId: "chat-fallback" });
+			for (const [containerId, targetKey] of [
+				[courseId, "topic:" + topicId], ["lp-fixture", "lp:lp-fixture:n1"],
+				["lp-fixture", "lp:lp-fixture:n2"], ["lp-standalone", "lp:lp-standalone:n1"],
+			]) {
+				await h.call("save-exam-questions", {
+					containerId, items: [{ targetKey, text: "Trace the kelplattice." }],
+				});
+			}
+			const getContext = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" })
+				.find((tool) => tool.name === "exam_planner_get_context")!;
+			const read = async (scope: "auto" | "linked" | "topic" | "course") => {
+				const result = await getContext.execute("context", { scope, courseId, topicId }, new AbortController().signal);
+				return JSON.parse((result.content[0] as { text: string }).text);
+			};
+			const auto = await read("auto");
+			assert.equal(auto.scope, "linked");
+			const topicFocus = auto.linkedTopics[0].examFocus;
+			assert.equal(topicFocus?.questionBankCount, 2, "Linked topic counts direct and inherited questions");
+			assert.deepEqual(topicFocus.inheritedTargetKeys, ["lp:lp-fixture:n1"]);
+			assert.ok(topicFocus.examYieldBoost > 1);
+			assert.equal(auto.linkedPathNodes[0].examFocus?.questionBankCount, 1);
+			assert.equal(auto.coursesOverview[0].questionBankCount, 3);
+			assert.equal(auto.learningPathsOverview[0].questionBankCount, 1);
+			assert.deepEqual((await read("linked")).linkedTopics[0].examFocus, topicFocus);
+			assert.deepEqual((await read("topic")).topics[0].examFocus, topicFocus);
+			assert.deepEqual((await read("course")).topics[0].examFocus, topicFocus);
+
+			const focusFromLaunch = async (target: object) => {
+				const launch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", { target, sessionKind: "teach" });
+				return JSON.parse(/<exam_focus>\n(.*?)\n<\/exam_focus>/s.exec(launch.prompt)![1]!);
+			};
+			assert.deepEqual(await focusFromLaunch({ kind: "topic", topicId }), topicFocus);
+			assert.deepEqual(
+				await focusFromLaunch({ kind: "path-node", pathId: "lp-standalone", nodeId: "n1" }),
+				auto.linkedPathNodes[0].examFocus,
+			);
+
+			const fallbackTool = h.toolFactories[0]!.create({ chatId: "chat-fallback", agent: "teacher" })
+				.find((tool) => tool.name === "exam_planner_get_context")!;
+			assert.match(fallbackTool.description, /Aktív kötés:.*Pebblecrest/, "An attached fallback node is an active binding");
+			const fallbackResult = await fallbackTool.execute("context-fallback", { scope: "auto" }, new AbortController().signal);
+			const fallback = JSON.parse((fallbackResult.content[0] as { text: string }).text);
+			assert.equal(fallback.scope, "linked");
+			assert.deepEqual(fallback.linkedTopics, []);
+			assert.equal(fallback.linkedPathNodes.length, 1);
+			assert.equal(fallback.linkedPathNodes[0].nodeId, "n2");
+			assert.equal(fallback.linkedPathNodes[0].examDate, "2026-06-25");
+			assert.deepEqual(
+				fallback.linkedPathNodes[0].examFocus,
+				await focusFromLaunch({ kind: "path-node", pathId: "lp-fixture", nodeId: "n2" }),
+			);
+			assert.deepEqual(fallback.learningPathsOverview.map((entry: { pathId: string }) => entry.pathId), ["lp-standalone"]);
+			assert.equal(fs.existsSync(path.join(dir, "question-usage.json")), false);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("S6 registers initial exam-plan weighting, parking, and visual fallback in the prompt", () => {
+		const h = createAgentHarness(makeTempDir());
+		const dispose = activate(h.ctx);
+		try {
+			assert.equal(h.instructions.length, 1);
+			const text = h.instructions[0]!.text;
+			assert.doesNotMatch(text, /\(teacher\/practice\)/);
+			assert.match(text, /^10\..*plan_init.*node map.*dedicated nodes.*zero-hit side details/im);
+			assert.match(text, /^11\..*park.*needs_review.*ask_user_question/im);
+			assert.match(text, /^12\..*visual.*demo.*quiz.*YouTube/im);
+			assert.match(text, /^12\..*Never paste raw TikZ code.*multistage 3D or biological processes.*prefer a step-by-step interactive demo over a crowded static SVG/im);
+		} finally {
+			dispose();
+		}
+	});
+});

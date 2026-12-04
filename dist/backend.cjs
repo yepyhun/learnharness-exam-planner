@@ -353,7 +353,24 @@ var STATUS_LABEL_HU = {
   understood: "\xC9rtem",
   needs_review: "Ism\xE9tlend\u0151"
 };
-function buildStudyPrompt(course, topic, metrics) {
+function truncateCleanAtBoundary(text, maxLen, suffix = "...") {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  if (maxLen <= suffix.length) return trimmed.slice(0, maxLen);
+  const limit = maxLen - suffix.length;
+  const candidate = trimmed.slice(0, limit);
+  const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
+  const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
+  return cut + suffix;
+}
+function formatLaunchNotes(raw, maxLen = MAX_TOPIC_NOTES_LEN) {
+  return truncateCleanAtBoundary(raw, maxLen, "\n[truncated; call exam_planner_get_context]");
+}
+function formatExamFocusBlock(examFocus) {
+  const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
+  return "<exam_focus>\n" + json + "\n</exam_focus>";
+}
+function buildStudyPrompt(course, topic, metrics, examFocus) {
   const lines = [
     `Vizsgafelk\xE9sz\xFCl\xE9s \u2014 ${course.name}`,
     `T\xE9tel: ${topic.title}`,
@@ -363,6 +380,7 @@ function buildStudyPrompt(course, topic, metrics) {
   if (topic.notes.trim()) {
     lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
   }
+  if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
   return lines.join("\n");
 }
 function buildPracticePrompt(course, topic, metrics) {
@@ -1849,7 +1867,11 @@ var EXAM_PLANNER_INSTRUCTIONS = [
   "5. A javaslat csak j\xF3v\xE1hagy\xE1sra v\xE1r\xF3 k\xE1rty\xE1t hoz l\xE9tre \u2014 a tanul\xF3 fogja az inline k\xE1rty\xE1n j\xF3v\xE1hagyni, szerkeszteni vagy elvetni.",
   "6. Soha ne tal\xE1lj ki topicId-t: mindig az exam_planner_get_context v\xE1lasz\xE1b\xF3l vagy az akt\xEDv k\xF6t\xE9si sorb\xF3l vett val\xF3di topicId-t haszn\xE1ld.",
   "7. Ha az exam_planner_sample_questions eszk\xF6z el\xE9rhet\u0151 (practice, teacher), k\xE9rhetsz vele tov\xE1bbi val\xF3di vizsgak\xE9rd\xE9s-mint\xE1kat a t\xE9m\xE1hoz (excludeIds-szel elker\xFClve az ism\xE9tl\xE9st). Ha egy k\xE9rd\xE9sn\xE9l showImageUri szerepel, a show_image eszk\xF6zzel megmutathatod a vizsgak\xE9pet a tanul\xF3nak.",
-  "8. Ha a kurzusnak vagy t\xE9telnek kanonikus forr\xE1sai (sources / sourceAnchors) vannak, a tananyag ellen\u0151rz\xE9s\xE9hez haszn\xE1ld az exam_planner_search_source \xE9s exam_planner_read_section eszk\xF6z\xF6ket c\xE9lzott fejezet-/oldalolvas\xE1sra."
+  "8. Ha a kurzusnak vagy t\xE9telnek kanonikus forr\xE1sai (sources / sourceAnchors) vannak, a tananyag ellen\u0151rz\xE9s\xE9hez haszn\xE1ld az exam_planner_search_source \xE9s exam_planner_read_section eszk\xF6z\xF6ket c\xE9lzott fejezet-/oldalolvas\xE1sra.",
+  "9. Ha teacher f\xE1zisban exam_planner_propose_progress-t h\xEDvsz olyan t\xE9m\xE1n\xE1l, ahol m\xE9g nem volt \xF6n\xE1ll\xF3 Practice, ne javasolj t\xFAlz\xF3 (4\u20135/5) magabiztoss\xE1got puszt\xE1n olvas\xE1s/kv\xEDz alapj\xE1n, \xE9s a reason mez\u0151ben jelezd, hogy \xF6n\xE1ll\xF3 gyakorl\xE1s m\xE9g h\xE1travan.",
+  "10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
+  "11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 4\u20135/5 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
+  "12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion."
 ].join("\n");
 var STATUS_HU = {
   not_started: "Nincs elkezdve",
@@ -2116,17 +2138,26 @@ function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sess
     propositions
   };
 }
-function findLinkedPathNodes(paths, state, chatId) {
-  const matches = [];
+function findLinkedPathNodes(paths, state, chatId, attachedPathNodes = []) {
+  const isLinked = (pathId, node) => {
+    const key = `lp:${pathId}:${node.id}`;
+    return node.childSessions.some((cs) => cs.chatId === chatId) || (state.externalSessionLinks?.[key] ?? []).includes(chatId);
+  };
+  const matches = attachedPathNodes.filter(({ pathId, node }) => isLinked(pathId, node));
   for (const sp of paths) {
     if (sp.config.hidden) continue;
     for (const mod of sp.modules) {
       for (const node of mod.nodes) {
-        const key = `lp:${sp.id}:${node.id}`;
-        const linkedByChild = node.childSessions.some((cs) => cs.chatId === chatId);
-        const linkedByExt = (state.externalSessionLinks?.[key] ?? []).includes(chatId);
-        if (linkedByChild || linkedByExt) {
-          matches.push({ path: sp, moduleTitle: mod.title, node });
+        if (isLinked(sp.id, node)) {
+          matches.push({
+            pathId: sp.id,
+            pathTitle: sp.title,
+            examDate: sp.config.examDate,
+            daysUntilExam: sp.daysUntilExam,
+            gpsContainerId: sp.id,
+            moduleTitle: mod.title,
+            node
+          });
         }
       }
     }
@@ -2136,14 +2167,22 @@ function findLinkedPathNodes(paths, state, chatId) {
 function createExamPlannerTools(deps, context) {
   const snapshotState = deps.getState();
   const initialTodayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
-  const initialSyncedPaths = deps.getRoadmapContext ? deps.getRoadmapContext(initialTodayIso).syncedPaths : deps.getSyncedPaths ? deps.getSyncedPaths(initialTodayIso) : [];
+  const initialRoadmap = deps.getRoadmapContext?.(initialTodayIso);
+  const initialSyncedPaths = initialRoadmap?.syncedPaths ?? deps.getSyncedPaths?.(initialTodayIso) ?? [];
   const visiblePathsSnapshot = initialSyncedPaths.filter((p) => !p.config.hidden);
   if (snapshotState.courses.length === 0 && visiblePathsSnapshot.length === 0) {
     return [];
   }
   const courseMap = new Map(snapshotState.courses.map((c) => [c.id, c]));
-  const linkedTopics = snapshotState.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
-  const linkedPathNodesSnapshot = findLinkedPathNodes(visiblePathsSnapshot, snapshotState, context.chatId);
+  const linkedTopics = snapshotState.topics.filter(
+    (t) => (initialRoadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds).includes(context.chatId)
+  );
+  const linkedPathNodesSnapshot = findLinkedPathNodes(
+    visiblePathsSnapshot,
+    snapshotState,
+    context.chatId,
+    initialRoadmap?.attachedPathNodes
+  );
   let getContextDescription = "Beolvassa a tanul\xF3 Vizsgatervez\u0151 (Exam Planner) adatait (vizsgaid\u0151pontok, mai f\xF3kusz, Learning Path \xFCtemterv, t\xE9tel jegyzetek, kapcsolt tud\xE1sgr\xE1f-\xE1ll\xEDt\xE1sok \xE9s \xE9l\u0151 munkamenet-aktivit\xE1s).";
   const activeBindings = [];
   for (const t of linkedTopics.slice(0, 3)) {
@@ -2155,9 +2194,9 @@ function createExamPlannerTools(deps, context) {
     );
   }
   for (const m of linkedPathNodesSnapshot.slice(0, Math.max(0, 3 - activeBindings.length))) {
-    const examPart = m.path.config.examDate ? `vizsga: ${m.path.config.examDate}` : "nincs vizsgad\xE1tum";
+    const examPart = m.examDate ? `vizsga: ${m.examDate}` : "nincs vizsgad\xE1tum";
     activeBindings.push(
-      `"${m.node.title}" (Learning Path: ${m.path.title}, ${examPart}, halad\xE1s: ${m.node.progression}, nodeId: "${m.node.id}")`
+      `"${m.node.title}" (Learning Path: ${m.pathTitle}, ${examPart}, halad\xE1s: ${m.node.progression}, nodeId: "${m.node.id}")`
     );
   }
   const totalBindings = linkedTopics.length + linkedPathNodesSnapshot.length;
@@ -2175,17 +2214,13 @@ function createExamPlannerTools(deps, context) {
       const params = rawParams && typeof rawParams === "object" ? rawParams : {};
       const state = deps.getState();
       const todayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
-      let allSyncedPaths;
-      let gpsByContainer;
-      if (deps.getRoadmapContext) {
-        const rmCtx = deps.getRoadmapContext(todayIso);
-        allSyncedPaths = rmCtx.syncedPaths;
-        gpsByContainer = rmCtx.gpsByContainer;
-      } else {
-        allSyncedPaths = deps.getSyncedPaths ? deps.getSyncedPaths(todayIso) : [];
-        gpsByContainer = deps.getGpsStatusByContainer ? deps.getGpsStatusByContainer(todayIso) : /* @__PURE__ */ new Map();
-      }
-      const visiblePaths = allSyncedPaths.filter((p) => !p.config.hidden);
+      const roadmap = deps.getRoadmapContext?.(todayIso);
+      const paths = roadmap?.syncedPaths ?? deps.getSyncedPaths?.(todayIso) ?? [];
+      const gpsByContainer = roadmap?.gpsByContainer ?? deps.getGpsStatusByContainer?.(todayIso) ?? /* @__PURE__ */ new Map();
+      const getExamFocus = roadmap?.getExamFocus ?? deps.getExamFocus;
+      const countByContainer = roadmap?.questionCountByContainer;
+      const courseQuestionCount = (id, linkedPathId) => (countByContainer?.[id] ?? 0) + (linkedPathId && linkedPathId !== id ? countByContainer?.[linkedPathId] ?? 0 : 0);
+      const visiblePaths = paths.filter((p) => !p.config.hidden);
       const coursesById = new Map(state.courses.map((c) => [c.id, c]));
       const metricsByCourse = {};
       for (const c of state.courses) {
@@ -2201,8 +2236,27 @@ function createExamPlannerTools(deps, context) {
       const sessionMap = new Map(sessions.map((s) => [s.id, s]));
       const { propMap, propIdsByChat } = buildPropositionLookup(deps.learning);
       const includeNotes = params.includeNotes !== false;
-      const currentLinked = state.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
-      const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId);
+      const sessionIdsForTopic = (t) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
+      const detailedTopic = (topic) => {
+        const course = coursesById.get(topic.courseId);
+        const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
+        return {
+          ...buildDetailedTopicView(
+            { ...topic, linkedSessionIds: [...sessionIdsForTopic(topic)] },
+            course?.name ?? "",
+            course?.examDate ?? "",
+            metricsByCourse[topic.courseId],
+            sessionMap,
+            propMap,
+            propIdsByChat,
+            includeNotes,
+            course?.sources
+          ),
+          ...examFocus ? { examFocus } : {}
+        };
+      };
+      const currentLinked = state.topics.filter((t) => sessionIdsForTopic(t).includes(context.chatId));
+      const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId, roadmap?.attachedPathNodes);
       const requestedScope = params.scope ?? "auto";
       const resolvedScope = requestedScope === "auto" ? currentLinked.length > 0 || currentLinkedPaths.length > 0 ? "linked" : "today" : requestedScope;
       const courseOverview = state.courses.map((c) => {
@@ -2219,6 +2273,7 @@ function createExamPlannerTools(deps, context) {
           totalTopics: m.totalTopics,
           dailyQuota: m.dailyQuota,
           progressPct: m.progressPct,
+          questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
           ...compactSources ? { sources: compactSources } : {},
           ...gps ? { gpsStatus: gps } : {}
         };
@@ -2237,40 +2292,30 @@ function createExamPlannerTools(deps, context) {
           secureNodes: sp.secureNodes,
           dueNodes: sp.dueNodes,
           unstartedNodes: sp.unstartedNodes,
+          questionBankCount: countByContainer?.[sp.id] ?? 0,
           ...gps ? { gpsStatus: gps } : {}
         };
       });
       let payload;
       let summaryText;
       if (resolvedScope === "linked") {
-        const detailed = currentLinked.map((t) => {
-          const c = coursesById.get(t.courseId);
-          return buildDetailedTopicView(
-            t,
-            c?.name ?? "",
-            c?.examDate ?? "",
-            c ? metricsByCourse[c.id] : void 0,
-            sessionMap,
-            propMap,
-            propIdsByChat,
-            includeNotes,
-            c?.sources
-          );
-        });
+        const detailed = currentLinked.map(detailedTopic);
         const detailedPathNodes = currentLinkedPaths.map((m) => {
-          const gps = gpsByContainer.get(m.path.id) ?? null;
+          const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
+          const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
           return {
-            pathId: m.path.id,
-            pathTitle: m.path.title,
+            pathId: m.pathId,
+            pathTitle: m.pathTitle,
             moduleTitle: m.moduleTitle,
             nodeId: m.node.id,
             title: m.node.title,
             goal: m.node.goal,
             sourceAnchor: m.node.sourceAnchor,
             progression: m.node.progression,
-            examDate: m.path.config.examDate,
-            daysUntilExam: m.path.daysUntilExam,
+            examDate: m.examDate,
+            daysUntilExam: m.daysUntilExam,
             activeErrors: m.node.activeErrors,
+            ...examFocus ? { examFocus } : {},
             gpsStatus: gps
           };
         });
@@ -2330,26 +2375,15 @@ function createExamPlannerTools(deps, context) {
         } else {
           const matchingTopics = state.topics.filter((t) => t.courseId === targetCourse.id).filter((t) => params.statusFilter ? t.status === params.statusFilter : true).filter(
             (t) => q && !targetCourse.name.toLowerCase().includes(q) ? t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q) : true
-          ).sort((a, b) => a.order - b.order).map(
-            (t) => buildDetailedTopicView(
-              t,
-              targetCourse.name,
-              targetCourse.examDate,
-              metricsByCourse[targetCourse.id],
-              sessionMap,
-              propMap,
-              propIdsByChat,
-              includeNotes,
-              targetCourse.sources
-            )
-          );
+          ).sort((a, b) => a.order - b.order).map(detailedTopic);
           payload = {
             scope: "course",
             todayIso,
             found: true,
             course: {
               ...targetCourse,
-              metrics: metricsByCourse[targetCourse.id]
+              metrics: metricsByCourse[targetCourse.id],
+              questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId)
             },
             topics: matchingTopics
           };
@@ -2364,20 +2398,7 @@ function createExamPlannerTools(deps, context) {
         } else if (q) {
           matched = state.topics.filter((t) => t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q)).filter((t) => params.statusFilter ? t.status === params.statusFilter : true).slice(0, 20);
         }
-        const detailed = matched.map((t) => {
-          const c = coursesById.get(t.courseId);
-          return buildDetailedTopicView(
-            t,
-            c?.name ?? "",
-            c?.examDate ?? "",
-            c ? metricsByCourse[c.id] : void 0,
-            sessionMap,
-            propMap,
-            propIdsByChat,
-            includeNotes,
-            c?.sources
-          );
-        });
+        const detailed = matched.map(detailedTopic);
         payload = {
           scope: "topic",
           todayIso,
@@ -4866,8 +4887,58 @@ function computeCourseExamYieldMultiplier(topicBoosts) {
   if (count === 0) return 1;
   return Number(clamp2(sum / count, 1, 1.25).toFixed(4));
 }
-function sanitizeReferenceText(raw, maxLen) {
-  return raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/<\/?exam_reference_samples>/gi, "[exam_reference_samples]").replace(/<\/?exam_paper>/gi, "[exam_paper]").replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
+function sanitizeReferenceText(raw, maxLen = raw.length) {
+  return raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/<\/?exam_(?:focus|reference_samples|paper)(?=[\s/>])[^<>]*>/gi, " ").replace(/\s+/g, " ").trim().slice(0, maxLen).trim();
+}
+var CONCEPT_STOPWORDS = new Set("a az egy \xE9s vagy hogy mit mi mik mikor mely melyik melyek hogyan mi\xE9rt milyen mennyi nem van volt lesz lehet kell ezt azt ett\u0151l att\xF3l ebben abban ezek azok alapj\xE1n eset\xE9n k\xE9rd\xE9s k\xE9rd\xE9sek feladat adja \xEDrja sorolja hat\xE1rozza magyar\xE1zza mutassa bizony\xEDtsa sz\xE1m\xEDtsa defini\xE1lja nevezze meg be ki fel le k\xE9t h\xE1rom n\xE9gy v\xE1zolja hasonl\xEDtsa \xF6ssze the an and or to in of for on is are was were be been with by from as at it its their they these those that this what which how why when where who can could may might must should would not all each any one two three following question questions given let state show describe explain calculate determine define prove compare list name find".split(" "));
+function extractTopTestedConcepts(questions) {
+  const terms = /* @__PURE__ */ new Map();
+  for (const { text } of questions) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const token of sanitizeReferenceText(text).match(/[\p{L}\p{N}][\p{L}\p{N}/-]{1,39}/gu) ?? []) {
+      const term = token.replace(/[/-]+$/u, "");
+      const key = term.toLowerCase();
+      if (key.length < 2 || /^\d+$/.test(key) || CONCEPT_STOPWORDS.has(key)) continue;
+      const stats = terms.get(key) ?? { hits: 0, forms: /* @__PURE__ */ new Map() };
+      if (!seen.has(key)) {
+        stats.hits += 1;
+        seen.add(key);
+      }
+      stats.forms.set(term, (stats.forms.get(term) ?? 0) + 1);
+      terms.set(key, stats);
+    }
+  }
+  const acronym = /^[\p{Lu}\p{N}/-]+$/u;
+  return [...terms.entries()].sort(([a, x], [b, y]) => y.hits - x.hits || a.localeCompare(b, "en")).slice(0, 12).map(([, { hits, forms }]) => ({
+    term: [...forms.entries()].sort(
+      ([a, x], [b, y]) => y - x || Number(acronym.test(b)) - Number(acronym.test(a)) || a.localeCompare(b, "en")
+    )[0][0],
+    hits
+  }));
+}
+function buildTopicExamFocusSummary(input) {
+  const inheritedTargetKeys = [...input.inheritedTargetKeys ?? []];
+  const targetKeys = /* @__PURE__ */ new Set([input.targetKey, ...inheritedTargetKeys]);
+  const containerIds = new Set(input.containerIds);
+  const linkedQuestions = input.questions.filter((q) => q.targetKey !== null && containerIds.has(q.containerId));
+  const matching = linkedQuestions.filter((q) => targetKeys.has(q.targetKey));
+  const styleProfile = input.styleProfile ? sanitizeReferenceText(input.styleProfile, MAX_STYLE_PROFILE_LEN) || null : null;
+  if (matching.length === 0 && !styleProfile) return null;
+  const counts = /* @__PURE__ */ new Map();
+  for (const q of matching) {
+    const type = sanitizeReferenceText(q.questionType, MAX_QUESTION_TYPE_LEN);
+    if (type) counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  const average = linkedQuestions.length / Math.max(1, input.topicCountInContainer);
+  return {
+    targetKey: input.targetKey,
+    inheritedTargetKeys,
+    questionBankCount: matching.length,
+    examYieldBoost: input.precomputedYieldBoost ?? computeTopicYieldBoost(matching.length, average),
+    styleProfile,
+    questionTypeCounts: Object.fromEntries(counts),
+    topTestedConcepts: extractTopTestedConcepts(matching)
+  };
 }
 function validateQuestionImageRef(raw) {
   if (raw === void 0 || raw === null || raw === "") {
@@ -5615,16 +5686,6 @@ function sanitizeInlineCardText(raw) {
 }
 function sanitizeMultilineCardText(raw) {
   return raw.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, " ").split("\n").map((l) => l.trimEnd()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
-}
-function truncateCleanAtBoundary(text, maxLen) {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxLen) return trimmed;
-  if (maxLen <= 3) return trimmed.slice(0, maxLen);
-  const limit = maxLen - 3;
-  const candidate = trimmed.slice(0, limit);
-  const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
-  const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
-  return `${cut}...`;
 }
 function isMeaningfulFileStem(humanStem) {
   if (humanStem.length < 3) return false;
@@ -9318,9 +9379,53 @@ function safeStudyDayFromIso(iso, dayStartHour) {
   if (Number.isNaN(ms) || !Number.isFinite(ms)) return null;
   return studyDay(ms, dayStartHour);
 }
+function computeTopicEvidence(input) {
+  const totalPracticeCount = input.digests.length;
+  let independentCount = 0;
+  for (const d of input.digests) {
+    if (classifyProblemDigest(d) === 3) {
+      independentCount += 1;
+    }
+  }
+  const hasOpenRetest = input.openRetestCount > 0;
+  const hasSevereMistake = input.hasSevereMistake;
+  let level;
+  if (totalPracticeCount === 0) {
+    level = input.hasTeachActivity ? "reading_only" : "none";
+  } else {
+    level = independentCount > 0 && !hasOpenRetest && !hasSevereMistake ? "independent" : "assisted";
+  }
+  return {
+    level,
+    independentCount,
+    totalPracticeCount,
+    hasOpenRetest,
+    hasSevereMistake
+  };
+}
+function formatEvidenceTooltipPart(evidence) {
+  switch (evidence.level) {
+    case "independent":
+      return `Bizony\xEDt\xE9k: ${evidence.independentCount}/${evidence.totalPracticeCount} \xF6n\xE1ll\xF3`;
+    case "assisted":
+      if (evidence.hasOpenRetest) {
+        return `Bizony\xEDt\xE9k: seg\xEDts\xE9ggel (${evidence.independentCount}/${evidence.totalPracticeCount} \xF6n\xE1ll\xF3, nyitott \xFAjrateszt)`;
+      }
+      if (evidence.hasSevereMistake) {
+        return `Bizony\xEDt\xE9k: seg\xEDts\xE9ggel (${evidence.independentCount}/${evidence.totalPracticeCount} \xF6n\xE1ll\xF3, akt\xEDv s\xFAlyos hiba)`;
+      }
+      return `Bizony\xEDt\xE9k: seg\xEDts\xE9ggel (${evidence.independentCount}/${evidence.totalPracticeCount} \xF6n\xE1ll\xF3)`;
+    case "reading_only":
+      return "Bizony\xEDt\xE9k: csak olvasva (m\xE9g nincs \xF6n\xE1ll\xF3 pr\xF3ba)";
+    case "none":
+      return null;
+  }
+}
 function formatTooltip(proj) {
+  const evidencePart = formatEvidenceTooltipPart(proj.evidence);
   if (proj.reps === 0) {
-    return proj.lifecycle === "unpracticed" ? "Els\u0151 gyakorl\xE1s (m\xE9g nincs FSRS el\u0151zm\xE9ny)" : "M\xE9g el nem kezdett t\xE9ma";
+    const base = proj.lifecycle === "unpracticed" ? "Els\u0151 gyakorl\xE1s (m\xE9g nincs FSRS el\u0151zm\xE9ny)" : "M\xE9g el nem kezdett t\xE9ma";
+    return evidencePart ? `${base} \xB7 ${evidencePart}` : base;
   }
   const parts = [
     `S=${proj.stability.toFixed(1)}n`,
@@ -9330,6 +9435,7 @@ function formatTooltip(proj) {
   if (proj.rExamSkip !== null) parts.push(`R(vizsga)=${Math.round(proj.rExamSkip * 100)}%`);
   if (proj.deltaRExam > 0) parts.push(`\u0394R=+${Math.round(proj.deltaRExam * 100)}%`);
   if (proj.dueDay) parts.push(`esed\xE9kes=${proj.dueDay}`);
+  if (evidencePart) parts.push(evidencePart);
   return parts.join(" \xB7 ");
 }
 function buildSummaryLine(nearestExamDays, nearestExamName, duePracticeCount, secureCount, totalTrackableCount) {
@@ -9427,6 +9533,12 @@ function computeTopicDetails(opts) {
   const yieldBonus = readiness.priorityScore > 0 && typeof opts.yieldPriorityBonus === "number" && Number.isFinite(opts.yieldPriorityBonus) ? opts.yieldPriorityBonus : 0;
   const adjustedPriorityScore = Number((readiness.priorityScore + yieldBonus).toFixed(8));
   const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1] : null;
+  const evidence = computeTopicEvidence({
+    digests: opts.digests,
+    hasTeachActivity: opts.hasTeachActivity,
+    openRetestCount: openRetests.length,
+    hasSevereMistake
+  });
   const projection = {
     targetKey,
     target: opts.target,
@@ -9460,6 +9572,7 @@ function computeTopicDetails(opts) {
     hasSevereMistake,
     mistakeBoost,
     openRetestCount: openRetests.length,
+    evidence,
     lastMissClass: latestDigest?.missClass ?? null,
     lastVerdictSnippet: latestDigest?.verdictSnippet || null,
     linkedSessionIds: opts.linkedSessionIds,
@@ -9500,7 +9613,7 @@ function buildInternalDashboardContext(input) {
   const manualLinkedByKey = /* @__PURE__ */ new Map();
   const inheritedErrorsByTopicKey = /* @__PURE__ */ new Map();
   const inheritedTeachByTopicKey = /* @__PURE__ */ new Map();
-  const inheritedQCountByTopicKey = /* @__PURE__ */ new Map();
+  const inheritedKeysByTopicKey = /* @__PURE__ */ new Map();
   const inheritedNodeKeysByCourseId = /* @__PURE__ */ new Map();
   const inheritedFallbackNodes = [];
   const topicKeysByContainer = /* @__PURE__ */ new Map();
@@ -9552,13 +9665,9 @@ function buildInternalDashboardContext(input) {
           if (node.childSessions.some((cs) => cs.kind !== "practice") || node.progression === "in_progress" || node.progression === "consolidated") {
             inheritedTeachByTopicKey.set(matchedTopic.key, true);
           }
-          const nodeQCount = input.questionCountByTargetKey?.[nodeKey] ?? 0;
-          if (nodeQCount > 0) {
-            inheritedQCountByTopicKey.set(
-              matchedTopic.key,
-              (inheritedQCountByTopicKey.get(matchedTopic.key) ?? 0) + nodeQCount
-            );
-          }
+          const inheritedKeys = inheritedKeysByTopicKey.get(matchedTopic.key) ?? [];
+          inheritedKeys.push(nodeKey);
+          inheritedKeysByTopicKey.set(matchedTopic.key, inheritedKeys);
         } else if (courseTopics.length === 0 || nodeSessionIds.length > 0 || node.activeErrors.length > 0 || node.progression !== "unstarted") {
           inheritedFallbackNodes.push({
             course,
@@ -9635,16 +9744,22 @@ function buildInternalDashboardContext(input) {
     }
   });
   const topicYieldBoostByKey = /* @__PURE__ */ new Map();
-  const qCounts = input.questionCountByTargetKey ?? {};
-  for (const [, keys] of topicKeysByContainer.entries()) {
-    let totalLinked = 0;
-    for (const k of keys) totalLinked += (qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0);
-    const qAvg = keys.length > 0 ? Math.max(1, totalLinked / keys.length) : 1;
-    for (const k of keys) {
-      topicYieldBoostByKey.set(
-        k,
-        computeTopicYieldBoost((qCounts[k] ?? 0) + (inheritedQCountByTopicKey.get(k) ?? 0), qAvg)
-      );
+  const questionCountsByContainer = /* @__PURE__ */ new Map();
+  for (const { containerId, targetKey } of input.questions ?? []) {
+    if (targetKey === null) continue;
+    const counts = questionCountsByContainer.get(containerId) ?? /* @__PURE__ */ new Map();
+    counts.set(targetKey, (counts.get(targetKey) ?? 0) + 1);
+    questionCountsByContainer.set(containerId, counts);
+  }
+  for (const [containerId, keys] of topicKeysByContainer) {
+    const linkedPathId = courseMap.get(containerId)?.linkedPathId;
+    const directCounts = questionCountsByContainer.get(containerId);
+    const pathCounts = linkedPathId && linkedPathId !== containerId ? questionCountsByContainer.get(linkedPathId) : void 0;
+    const countTarget = (key) => input.questions ? (directCounts?.get(key) ?? 0) + (pathCounts?.get(key) ?? 0) : input.questionCountByTargetKey?.[key] ?? 0;
+    const countForKey = (key) => (inheritedKeysByTopicKey.get(key) ?? []).reduce((total, inheritedKey) => total + countTarget(inheritedKey), countTarget(key));
+    const qAvg = keys.reduce((total, key) => total + countForKey(key), 0) / keys.length;
+    for (const key of keys) {
+      topicYieldBoostByKey.set(key, computeTopicYieldBoost(countForKey(key), qAvg));
     }
   }
   const digestsByChatId = input.digestCache.getDigestsForRelevantChats(
@@ -9954,8 +10069,24 @@ function buildInternalDashboardContext(input) {
     rawPaths: lpResult.paths,
     relevantChatIds,
     topicYieldBoostByKey,
-    inheritedNodeKeysByCourseId
+    inheritedKeysByTopicKey,
+    inheritedNodeKeysByCourseId,
+    inheritedFallbackNodes
   };
+}
+function getTargetExamFocus(targetKey, containerId, course, dashboard, questions, styleProfileByContainer) {
+  const containerIds = [.../* @__PURE__ */ new Set([course?.id ?? containerId, course?.linkedPathId ?? containerId])];
+  const precomputedYieldBoost = dashboard.topicYieldBoostByKey.get(targetKey);
+  const topicCountInContainer = precomputedYieldBoost === void 0 ? dashboard.rawPaths.find((p) => p.id === containerId)?.modules.reduce((count, mod) => count + mod.nodes.length, 0) ?? 0 : 0;
+  return buildTopicExamFocusSummary({
+    targetKey,
+    inheritedTargetKeys: dashboard.inheritedKeysByTopicKey.get(targetKey),
+    containerIds,
+    questions,
+    styleProfile: containerIds.map((id) => styleProfileByContainer[id]).find((profile) => profile && sanitizeReferenceText(profile, MAX_STYLE_PROFILE_LEN)),
+    topicCountInContainer,
+    precomputedYieldBoost
+  });
 }
 function reasonHu(proj) {
   switch (proj.reasonTag) {
@@ -9972,8 +10103,11 @@ function reasonHu(proj) {
   }
 }
 function prepareSmartPracticeLaunch(input) {
-  const { contextsByKey, rawPaths } = buildInternalDashboardContext(input);
+  const dashboard = buildInternalDashboardContext(input);
+  const { contextsByKey, rawPaths } = dashboard;
   const key = targetKeyOf(input.target);
+  let containerId;
+  let focusCourse;
   let containerName = "";
   let topicTitle = "";
   let goalOrNotes = "";
@@ -9987,9 +10121,11 @@ function prepareSmartPracticeLaunch(input) {
     if (!topic) throw new Error(`Nem tal\xE1lhat\xF3 t\xE9tel: "${input.target.topicId}".`);
     const course = input.state.courses.find((c) => c.id === topic.courseId);
     if (!course) throw new Error(`Nem tal\xE1lhat\xF3 tant\xE1rgy: "${topic.courseId}".`);
+    containerId = course.id;
+    focusCourse = course;
     containerName = course.name;
     topicTitle = topic.title;
-    goalOrNotes = topic.notes.trim().slice(0, 800);
+    goalOrNotes = formatLaunchNotes(topic.notes);
     examDate = course.examDate;
     directNodeIds = topic.linkedNodeIds;
     linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
@@ -10007,9 +10143,11 @@ function prepareSmartPracticeLaunch(input) {
     }
     if (!foundNode) throw new Error(`Nem tal\xE1lhat\xF3 tanul\xE1si csom\xF3pont: "${targetRef.nodeId}".`);
     const linkedCourse = input.state.courses.find((c) => c.linkedPathId === foundPath.id);
+    containerId = foundPath.id;
+    focusCourse = linkedCourse;
     containerName = linkedCourse?.name ?? foundPath.title;
     topicTitle = foundNode.title;
-    goalOrNotes = foundNode.goal.trim().slice(0, 800);
+    goalOrNotes = formatLaunchNotes(foundNode.goal);
     sourceAnchor = foundNode.sourceAnchor;
     progression = foundNode.progression;
     examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
@@ -10046,6 +10184,15 @@ function prepareSmartPracticeLaunch(input) {
     if (sourceAnchor) lines2.push(`Forr\xE1shely: ${sourceAnchor}`);
     if (progression) lines2.push(`Halad\xE1si \xE1llapot: ${progression}`);
     if (goalOrNotes) lines2.push(`C\xE9l / jegyzet: ${goalOrNotes}`);
+    const examFocus = getTargetExamFocus(
+      key,
+      containerId,
+      focusCourse,
+      dashboard,
+      input.questions ?? [],
+      input.styleProfileByContainer ?? {}
+    );
+    if (examFocus) lines2.push("", formatExamFocusBlock(examFocus));
     return {
       target: input.target,
       sessionKind: "teach",
@@ -10345,6 +10492,23 @@ function buildRoadmapInputsFromDashboard(opts) {
   }
   return { exams, calibration, validTargetKeys, topicMetaByKey };
 }
+function buildExamFocusLookup(state, bank, dashboard) {
+  const courseById = new Map(state.courses.map((course) => [course.id, course]));
+  const courseByPathId = new Map(state.courses.filter((course) => course.linkedPathId).map((course) => [course.linkedPathId, course]));
+  const questionsByContainer = /* @__PURE__ */ new Map();
+  for (const question of bank.questions) {
+    const questions = questionsByContainer.get(question.containerId) ?? [];
+    questions.push(question);
+    questionsByContainer.set(question.containerId, questions);
+  }
+  return (targetKey, containerId) => {
+    const course = (targetKey.startsWith("topic:") ? courseById : courseByPathId).get(containerId);
+    const questions = questionsByContainer.get(course?.id ?? containerId) ?? [];
+    const linkedPathId = course?.linkedPathId;
+    const allQuestions = linkedPathId && linkedPathId !== course?.id ? [...questions, ...questionsByContainer.get(linkedPathId) ?? []] : questions;
+    return getTargetExamFocus(targetKey, containerId, course, dashboard, allQuestions, bank.styleProfileByContainer);
+  };
+}
 function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync) {
   const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
   const practiceSettings = resolvePracticeSettings(state);
@@ -10371,7 +10535,7 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
     getSession: (id) => ctx.learning.getSession(id),
     digestCache,
     externalSync,
-    questionCountByTargetKey: questionBankSummary.questionCountByTargetKey
+    questions: qBankState.questions
   });
   const telemetrySnap = telemetryCache.getSnapshot(
     sessions,
@@ -10627,7 +10791,7 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
     name: p.name,
     statement: p.statement
   })).sort((a, b) => a.name.localeCompare(b.name, "hu"));
-  return {
+  const snapshot = {
     todayIso,
     state,
     aiSettings: resolveAiSettings(state),
@@ -10644,6 +10808,7 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
     adaptiveRoadmap,
     questionBankSummary
   };
+  return { snapshot, dashboard: dashInternal };
 }
 function mergeTopicNotes(existingNotes, noteAppend) {
   const trimmedAppend = noteAppend.trim();
@@ -10694,7 +10859,8 @@ function activate(ctx) {
     }
     return valid;
   };
-  const snapshotFor = (todayIso) => buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync);
+  const snapshotWithDashboardFor = (todayIso) => buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync);
+  const snapshotFor = (todayIso) => snapshotWithDashboardFor(todayIso).snapshot;
   let queue = Promise.resolve();
   function enqueue(task) {
     const next = queue.then(async () => {
@@ -10802,7 +10968,7 @@ function activate(ctx) {
             });
             const usageState = questionUsageStore.load();
             const selected = selectRotatedReferenceSamples(matching, usageState.entries, req.count);
-            if (selected.length > 0) {
+            if (toolCtx.agent === "practice" && selected.length > 0) {
               questionUsageStore.recordServed(selected.map((q) => q.id));
             }
             let containerId = selected[0]?.containerId ?? "";
@@ -10939,9 +11105,9 @@ function activate(ctx) {
             };
           },
           getRoadmapContext: (todayIsoArg) => {
-            const snap = snapshotFor(todayIsoArg ?? localTodayIso());
+            const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
             const gpsByContainer = /* @__PURE__ */ new Map();
-            for (const ex of snap.adaptiveRoadmap.exams) {
+            for (const ex of snapshot.adaptiveRoadmap.exams) {
               gpsByContainer.set(ex.containerId, {
                 status: ex.status,
                 marginDays: ex.marginDays,
@@ -10949,8 +11115,20 @@ function activate(ctx) {
               });
             }
             return {
-              syncedPaths: snap.smartDashboard.syncedPaths,
-              gpsByContainer
+              syncedPaths: snapshot.smartDashboard.syncedPaths,
+              attachedPathNodes: dashboard.inheritedFallbackNodes.map(({ course, rawPath, moduleTitle, node }) => ({
+                pathId: rawPath.id,
+                pathTitle: rawPath.title,
+                examDate: course.examDate,
+                daysUntilExam: diffCalendarDays(snapshot.todayIso, course.examDate),
+                gpsContainerId: course.id,
+                moduleTitle,
+                node
+              })),
+              gpsByContainer,
+              getExamFocus: buildExamFocusLookup(state, qBankState, dashboard),
+              getTopicSessionIds: (topicId) => dashboard.contextsByKey.get("topic:" + topicId)?.projection.linkedSessionIds,
+              questionCountByContainer: snapshot.questionBankSummary.questionCountByContainer
             };
           }
         },
@@ -11350,8 +11528,25 @@ function activate(ctx) {
         todayIso
       );
       const title = buildSessionTitle(course.name, topic.title);
-      const prompt = kind === "practice" ? buildPracticePrompt(course, topic, metrics) : buildStudyPrompt(course, topic, metrics);
-      const { propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+      const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+      let prompt;
+      if (kind === "teach") {
+        const dashboard = buildInternalDashboardContext({
+          state,
+          todayIso,
+          sessions,
+          sessionMap,
+          metricsByCourse: { [course.id]: metrics },
+          getSession: (id) => ctx.learning.getSession(id),
+          digestCache,
+          externalSync,
+          questions: qBankState.questions
+        });
+        const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKeyOf({ kind: "topic", topicId }), course.id);
+        prompt = buildStudyPrompt(course, topic, metrics, examFocus);
+      } else {
+        prompt = buildPracticePrompt(course, topic, metrics);
+      }
       const propIds = /* @__PURE__ */ new Set();
       for (const id of topic.linkedNodeIds) {
         if (propositionMap.has(id)) propIds.add(id);
@@ -11780,6 +11975,8 @@ function activate(ctx) {
         sessionKind,
         propositionMap,
         propIdsByChatId,
+        questions: qBankState.questions,
+        styleProfileByContainer: qBankState.styleProfileByContainer,
         referenceQuestions: rotatedSamples,
         containerStyleProfile
       });
@@ -11906,7 +12103,6 @@ function activate(ctx) {
         const todayIso = resolveTodayIso(input.todayIso);
         const baseRevision = state.revision;
         const practiceSettings = resolvePracticeSettings(state);
-        const qSummary = summarizeQuestionBank(qBankState);
         const { sessions, sessionMap } = buildGraphIndexes(ctx);
         const metricsByCourse = {};
         for (const course of state.courses) {
@@ -11925,7 +12121,7 @@ function activate(ctx) {
           getSession: (id) => ctx.learning.getSession(id),
           digestCache,
           externalSync,
-          questionCountByTargetKey: qSummary.questionCountByTargetKey
+          questions: qBankState.questions
         });
         const telemetrySnap = telemetryCache.getSnapshot(
           sessions,

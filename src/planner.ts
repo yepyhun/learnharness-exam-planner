@@ -1,12 +1,14 @@
 import {
 	DEFAULT_BUFFER_DAYS,
 	MAX_SESSION_TITLE_LEN,
+	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	type Course,
 	type CourseMetrics,
 	type PaceStatus,
 	type TodayFocusItem,
 	type Topic,
+	type TopicExamFocusSummary,
 	type TopicStatus,
 } from "./types.ts";
 
@@ -348,7 +350,32 @@ const STATUS_LABEL_HU: Record<TopicStatus, string> = {
 	needs_review: "Ismétlendő",
 };
 
-export function buildStudyPrompt(course: Course, topic: Topic, metrics: CourseMetrics | undefined): string {
+export function truncateCleanAtBoundary(text: string, maxLen: number, suffix = "..."): string {
+	const trimmed = text.trim();
+	if (trimmed.length <= maxLen) return trimmed;
+	if (maxLen <= suffix.length) return trimmed.slice(0, maxLen);
+	const limit = maxLen - suffix.length;
+	const candidate = trimmed.slice(0, limit);
+	const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
+	const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
+	return cut + suffix;
+}
+
+export function formatLaunchNotes(raw: string, maxLen = MAX_TOPIC_NOTES_LEN): string {
+	return truncateCleanAtBoundary(raw, maxLen, "\n[truncated; call exam_planner_get_context]");
+}
+
+export function formatExamFocusBlock(examFocus: TopicExamFocusSummary): string {
+	const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
+	return "<exam_focus>\n" + json + "\n</exam_focus>";
+}
+
+export function buildStudyPrompt(
+	course: Course,
+	topic: Topic,
+	metrics: CourseMetrics | undefined,
+	examFocus?: TopicExamFocusSummary | null,
+): string {
 	const lines: string[] = [
 		`Vizsgafelkészülés — ${course.name}`,
 		`Tétel: ${topic.title}`,
@@ -358,6 +385,7 @@ export function buildStudyPrompt(course: Course, topic: Topic, metrics: CourseMe
 	if (topic.notes.trim()) {
 		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
 	}
+	if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
 	return lines.join("\n");
 }
 

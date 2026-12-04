@@ -19,6 +19,7 @@ import {
 	type SyncedLearningPath,
 	type SyncedLearningPathNode,
 	type Topic,
+	type TopicExamFocusSummary,
 	type TopicProgressProposal,
 	type TopicStatus,
 } from "./types.ts";
@@ -35,6 +36,10 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
 	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
+	"9. Ha teacher fázisban exam_planner_propose_progress-t hívsz olyan témánál, ahol még nem volt önálló Practice, ne javasolj túlzó (4–5/5) magabiztosságot pusztán olvasás/kvíz alapján, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.",
+	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
+	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 4–5/5 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
+	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
 ].join("\n");
 
 const STATUS_HU: Record<TopicStatus, string> = {
@@ -132,6 +137,7 @@ export interface AgentToolDeps {
 	learning: PluginBackendContext["learning"];
 	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
 	sampleQuestions?: (req: SampleQuestionsRequest) => SampleQuestionsResult;
+	getExamFocus?: (targetKey: string, containerId: string) => TopicExamFocusSummary | null;
 	searchSource?: (req: SearchSourceRequest) => SearchSourceResult;
 	readSection?: (req: ReadSectionRequest) => ReadSectionResult;
 	getTodayIso?: () => string;
@@ -139,7 +145,11 @@ export interface AgentToolDeps {
 	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
 	getRoadmapContext?: (todayIso?: string) => {
 		syncedPaths: readonly SyncedLearningPath[];
+		attachedPathNodes?: readonly LinkedPathNodeMatch[];
 		gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
+		getExamFocus?: AgentToolDeps["getExamFocus"];
+		getTopicSessionIds?: (topicId: string) => readonly string[] | undefined;
+		questionCountByContainer?: Readonly<Record<string, number>>;
 	};
 }
 
@@ -426,7 +436,11 @@ function buildDetailedTopicView(
 }
 
 interface LinkedPathNodeMatch {
-	path: SyncedLearningPath;
+	pathId: string;
+	pathTitle: string;
+	examDate: string | null;
+	daysUntilExam: number | null;
+	gpsContainerId: string;
 	moduleTitle: string;
 	node: SyncedLearningPathNode;
 }
@@ -435,17 +449,28 @@ function findLinkedPathNodes(
 	paths: readonly SyncedLearningPath[],
 	state: ExamPlannerState,
 	chatId: string,
+	attachedPathNodes: readonly LinkedPathNodeMatch[] = [],
 ): LinkedPathNodeMatch[] {
-	const matches: LinkedPathNodeMatch[] = [];
+	const isLinked = (pathId: string, node: SyncedLearningPathNode) => {
+		const key = `lp:${pathId}:${node.id}`;
+		return node.childSessions.some((cs) => cs.chatId === chatId)
+			|| (state.externalSessionLinks?.[key] ?? []).includes(chatId);
+	};
+	const matches = attachedPathNodes.filter(({ pathId, node }) => isLinked(pathId, node));
 	for (const sp of paths) {
 		if (sp.config.hidden) continue;
 		for (const mod of sp.modules) {
 			for (const node of mod.nodes) {
-				const key = `lp:${sp.id}:${node.id}`;
-				const linkedByChild = node.childSessions.some((cs) => cs.chatId === chatId);
-				const linkedByExt = (state.externalSessionLinks?.[key] ?? []).includes(chatId);
-				if (linkedByChild || linkedByExt) {
-					matches.push({ path: sp, moduleTitle: mod.title, node });
+				if (isLinked(sp.id, node)) {
+					matches.push({
+						pathId: sp.id,
+						pathTitle: sp.title,
+						examDate: sp.config.examDate,
+						daysUntilExam: sp.daysUntilExam,
+						gpsContainerId: sp.id,
+						moduleTitle: mod.title,
+						node,
+					});
 				}
 			}
 		}
@@ -456,19 +481,20 @@ function findLinkedPathNodes(
 export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolContext): NativeTool[] {
 	const snapshotState = deps.getState();
 	const initialTodayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
-	const initialSyncedPaths = deps.getRoadmapContext
-		? deps.getRoadmapContext(initialTodayIso).syncedPaths
-		: deps.getSyncedPaths
-			? deps.getSyncedPaths(initialTodayIso)
-			: [];
+	const initialRoadmap = deps.getRoadmapContext?.(initialTodayIso);
+	const initialSyncedPaths = initialRoadmap?.syncedPaths ?? deps.getSyncedPaths?.(initialTodayIso) ?? [];
 	const visiblePathsSnapshot = initialSyncedPaths.filter((p) => !p.config.hidden);
 	if (snapshotState.courses.length === 0 && visiblePathsSnapshot.length === 0) {
 		return [];
 	}
 
 	const courseMap = new Map(snapshotState.courses.map((c) => [c.id, c]));
-	const linkedTopics = snapshotState.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
-	const linkedPathNodesSnapshot = findLinkedPathNodes(visiblePathsSnapshot, snapshotState, context.chatId);
+	const linkedTopics = snapshotState.topics.filter((t) =>
+		(initialRoadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds).includes(context.chatId),
+	);
+	const linkedPathNodesSnapshot = findLinkedPathNodes(
+		visiblePathsSnapshot, snapshotState, context.chatId, initialRoadmap?.attachedPathNodes,
+	);
 
 	let getContextDescription =
 		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, Learning Path ütemterv, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
@@ -482,9 +508,9 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		);
 	}
 	for (const m of linkedPathNodesSnapshot.slice(0, Math.max(0, 3 - activeBindings.length))) {
-		const examPart = m.path.config.examDate ? `vizsga: ${m.path.config.examDate}` : "nincs vizsgadátum";
+		const examPart = m.examDate ? `vizsga: ${m.examDate}` : "nincs vizsgadátum";
 		activeBindings.push(
-			`"${m.node.title}" (Learning Path: ${m.path.title}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
+			`"${m.node.title}" (Learning Path: ${m.pathTitle}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
 		);
 	}
 	const totalBindings = linkedTopics.length + linkedPathNodesSnapshot.length;
@@ -512,17 +538,14 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 			const state = deps.getState();
 			const todayIso = deps.getTodayIso ? deps.getTodayIso() : localTodayIso();
-			let allSyncedPaths: readonly SyncedLearningPath[];
-			let gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
-			if (deps.getRoadmapContext) {
-				const rmCtx = deps.getRoadmapContext(todayIso);
-				allSyncedPaths = rmCtx.syncedPaths;
-				gpsByContainer = rmCtx.gpsByContainer;
-			} else {
-				allSyncedPaths = deps.getSyncedPaths ? deps.getSyncedPaths(todayIso) : [];
-				gpsByContainer = deps.getGpsStatusByContainer ? deps.getGpsStatusByContainer(todayIso) : new Map();
-			}
-			const visiblePaths = allSyncedPaths.filter((p) => !p.config.hidden);
+			const roadmap = deps.getRoadmapContext?.(todayIso);
+			const paths = roadmap?.syncedPaths ?? deps.getSyncedPaths?.(todayIso) ?? [];
+			const gpsByContainer = roadmap?.gpsByContainer ?? deps.getGpsStatusByContainer?.(todayIso) ?? new Map();
+			const getExamFocus = roadmap?.getExamFocus ?? deps.getExamFocus;
+			const countByContainer = roadmap?.questionCountByContainer;
+			const courseQuestionCount = (id: string, linkedPathId?: string) =>
+				(countByContainer?.[id] ?? 0) + (linkedPathId && linkedPathId !== id ? countByContainer?.[linkedPathId] ?? 0 : 0);
+			const visiblePaths = paths.filter((p) => !p.config.hidden);
 
 			const coursesById = new Map(state.courses.map((c) => [c.id, c]));
 			const metricsByCourse: Record<string, CourseMetrics> = {};
@@ -541,8 +564,27 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const { propMap, propIdsByChat } = buildPropositionLookup(deps.learning);
 
 			const includeNotes = params.includeNotes !== false;
-			const currentLinked = state.topics.filter((t) => t.linkedSessionIds.includes(context.chatId));
-			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId);
+			const sessionIdsForTopic = (t: Topic) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
+			const detailedTopic = (topic: Topic) => {
+				const course = coursesById.get(topic.courseId);
+				const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
+				return {
+					...buildDetailedTopicView(
+						{ ...topic, linkedSessionIds: [...sessionIdsForTopic(topic)] },
+						course?.name ?? "",
+						course?.examDate ?? "",
+						metricsByCourse[topic.courseId],
+						sessionMap,
+						propMap,
+						propIdsByChat,
+						includeNotes,
+						course?.sources,
+					),
+					...(examFocus ? { examFocus } : {}),
+				};
+			};
+			const currentLinked = state.topics.filter((t) => sessionIdsForTopic(t).includes(context.chatId));
+			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId, roadmap?.attachedPathNodes);
 			const requestedScope = params.scope ?? "auto";
 			const resolvedScope =
 				requestedScope === "auto"
@@ -565,6 +607,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					totalTopics: m.totalTopics,
 					dailyQuota: m.dailyQuota,
 					progressPct: m.progressPct,
+					questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
 					...(compactSources ? { sources: compactSources } : {}),
 					...(gps ? { gpsStatus: gps } : {}),
 				};
@@ -584,6 +627,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					secureNodes: sp.secureNodes,
 					dueNodes: sp.dueNodes,
 					unstartedNodes: sp.unstartedNodes,
+					questionBankCount: countByContainer?.[sp.id] ?? 0,
 					...(gps ? { gpsStatus: gps } : {}),
 				};
 			});
@@ -592,34 +636,23 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			let summaryText: string;
 
 			if (resolvedScope === "linked") {
-				const detailed = currentLinked.map((t) => {
-					const c = coursesById.get(t.courseId);
-					return buildDetailedTopicView(
-						t,
-						c?.name ?? "",
-						c?.examDate ?? "",
-						c ? metricsByCourse[c.id] : undefined,
-						sessionMap,
-						propMap,
-						propIdsByChat,
-						includeNotes,
-						c?.sources,
-					);
-				});
+				const detailed = currentLinked.map(detailedTopic);
 				const detailedPathNodes = currentLinkedPaths.map((m) => {
-					const gps = gpsByContainer.get(m.path.id) ?? null;
+					const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
+					const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
 					return {
-						pathId: m.path.id,
-						pathTitle: m.path.title,
+						pathId: m.pathId,
+						pathTitle: m.pathTitle,
 						moduleTitle: m.moduleTitle,
 						nodeId: m.node.id,
 						title: m.node.title,
 						goal: m.node.goal,
 						sourceAnchor: m.node.sourceAnchor,
 						progression: m.node.progression,
-						examDate: m.path.config.examDate,
-						daysUntilExam: m.path.daysUntilExam,
+						examDate: m.examDate,
+						daysUntilExam: m.daysUntilExam,
 						activeErrors: m.node.activeErrors,
+						...(examFocus ? { examFocus } : {}),
 						gpsStatus: gps,
 					};
 				});
@@ -688,19 +721,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								: true,
 						)
 						.sort((a, b) => a.order - b.order)
-						.map((t) =>
-							buildDetailedTopicView(
-								t,
-								targetCourse.name,
-								targetCourse.examDate,
-								metricsByCourse[targetCourse.id],
-								sessionMap,
-								propMap,
-								propIdsByChat,
-								includeNotes,
-								targetCourse.sources,
-							),
-						);
+						.map(detailedTopic);
 					payload = {
 						scope: "course",
 						todayIso,
@@ -708,6 +729,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						course: {
 							...targetCourse,
 							metrics: metricsByCourse[targetCourse.id],
+							questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId),
 						},
 						topics: matchingTopics,
 					};
@@ -725,20 +747,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						.filter((t) => (params.statusFilter ? t.status === params.statusFilter : true))
 						.slice(0, 20);
 				}
-				const detailed = matched.map((t) => {
-					const c = coursesById.get(t.courseId);
-					return buildDetailedTopicView(
-						t,
-						c?.name ?? "",
-						c?.examDate ?? "",
-						c ? metricsByCourse[c.id] : undefined,
-						sessionMap,
-						propMap,
-						propIdsByChat,
-						includeNotes,
-						c?.sources,
-					);
-				});
+				const detailed = matched.map(detailedTopic);
 				payload = {
 					scope: "topic",
 					todayIso,

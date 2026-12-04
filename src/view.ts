@@ -36,6 +36,7 @@ import {
 	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
+	type TopicEvidenceSummary,
 	type TopicProgressProposal,
 	type TopicStatus,
 } from "./types.ts";
@@ -61,6 +62,62 @@ type CourseSubTab = "topics" | "questions";
 type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
 
 const MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB nyers PDF (<26 MiB Proxy limit)
+
+export interface TopicEvidenceBadgeDescriptor {
+	label: string;
+	tone: "muted" | "warn" | "info" | "ok";
+	tooltip: string;
+}
+
+export function describeTopicEvidenceBadge(
+	topic: Pick<Topic, "status" | "confidence">,
+	evidence: TopicEvidenceSummary | null | undefined,
+): TopicEvidenceBadgeDescriptor | null {
+	const highSelfConfidence = topic.status === "understood" || topic.confidence >= 4;
+	if (!evidence || evidence.level === "none") {
+		if (highSelfConfidence) {
+			return {
+				label: "Még nincs gyakorlás",
+				tone: "warn",
+				tooltip:
+					"Önálló Gyakorlás nélkül a 'megértettem' érzés becsapós lehet — kattints a Gyakorlás gombra!",
+			};
+		}
+		return null;
+	}
+	if (evidence.level === "reading_only") {
+		if (highSelfConfidence) {
+			return {
+				label: "Csak olvasva · nincs próba",
+				tone: "warn",
+				tooltip:
+					"Olvasás és feleletválasztós kvíz után könnyű azt hinni, hogy már megy — próbáld ki önállóan is a Gyakorlás gombbal!",
+			};
+		}
+		return {
+			label: "Csak olvasva",
+			tone: "muted",
+			tooltip: "Tanulás már volt, önálló gyakorló feladat még nem.",
+		};
+	}
+	if (evidence.level === "assisted") {
+		const details: string[] = [];
+		if (evidence.hasOpenRetest) details.push("nyitott újrateszt van függőben");
+		if (evidence.hasSevereMistake) details.push("aktív súlyos hiba van nyitva");
+		if (evidence.independentCount === 0) details.push("még nincs segítség nélküli megoldás");
+		const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+		return {
+			label: "Segítséggel gyakorolva",
+			tone: "info",
+			tooltip: `${evidence.independentCount}/${evidence.totalPracticeCount} önálló megoldás${suffix}.`,
+		};
+	}
+	return {
+		label: "Önállóan bizonyítva",
+		tone: "ok",
+		tooltip: `${evidence.independentCount} önálló, segítség nélküli megoldás (${evidence.totalPracticeCount} feladatból).`,
+	};
+}
 
 export interface PluginCallLike {
 	call: <T = unknown>(operation: string, input?: unknown) => Promise<T>;
@@ -2666,6 +2723,16 @@ export function mountPlannerView(
 					createEl("span", { className: "ep-reason-pill", text: PRACTICE_REASON_LABELS[proj.reasonTag] }),
 				);
 			}
+		}
+		const evidenceBadge = describeTopicEvidenceBadge(topic, proj?.evidence);
+		if (evidenceBadge) {
+			titleLine.appendChild(
+				createEl("span", {
+					className: `ep-evidence-pill ep-evidence-${evidenceBadge.tone}`,
+					text: evidenceBadge.label,
+					title: evidenceBadge.tooltip,
+				}),
+			);
 		}
 		titleCol.appendChild(titleLine);
 		if (topic.notes.trim()) {
