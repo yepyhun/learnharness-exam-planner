@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { truncateCleanAtBoundary } from "./planner.ts";
 import { validateQuestionImageRef } from "./question-bank.ts";
 import { buildMarkdownSourceIndex, type SourceIndex } from "./source-index.ts";
 import {
@@ -206,17 +207,6 @@ function sanitizeMultilineCardText(raw: string): string {
 		.join("\n")
 		.replace(/\n{3,}/g, "\n\n")
 		.trim();
-}
-
-function truncateCleanAtBoundary(text: string, maxLen: number): string {
-	const trimmed = text.trim();
-	if (trimmed.length <= maxLen) return trimmed;
-	if (maxLen <= 3) return trimmed.slice(0, maxLen);
-	const limit = maxLen - 3;
-	const candidate = trimmed.slice(0, limit);
-	const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
-	const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
-	return `${cut}...`;
 }
 
 function isMeaningfulFileStem(humanStem: string): boolean {
