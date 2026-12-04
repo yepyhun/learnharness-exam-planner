@@ -22,6 +22,7 @@ import { buildSessionTitle, diffCalendarDays } from "./planner.ts";
 import {
 	PracticeDigestCache,
 	aggregateDailyRatings,
+	classifyProblemDigest,
 	getOpenRetestDigests,
 	type PracticeProblemDigest,
 } from "./practice-extractor.ts";
@@ -55,6 +56,8 @@ import {
 	type SyncedLearningPathNode,
 	type TodaySummaryLine,
 	type Topic,
+	type TopicEvidenceLevel,
+	type TopicEvidenceSummary,
 	type UnboundMistakeSummary,
 } from "./types.ts";
 
@@ -84,11 +87,65 @@ function safeStudyDayFromIso(iso: string | null | undefined, dayStartHour: numbe
 	return studyDay(ms, dayStartHour);
 }
 
+export interface ComputeTopicEvidenceInput {
+	digests: readonly PracticeProblemDigest[];
+	hasTeachActivity: boolean;
+	openRetestCount: number;
+	hasSevereMistake: boolean;
+}
+
+export function computeTopicEvidence(input: ComputeTopicEvidenceInput): TopicEvidenceSummary {
+	const totalPracticeCount = input.digests.length;
+	let independentCount = 0;
+	for (const d of input.digests) {
+		if (classifyProblemDigest(d) === 3) {
+			independentCount += 1;
+		}
+	}
+	const hasOpenRetest = input.openRetestCount > 0;
+	const hasSevereMistake = input.hasSevereMistake;
+	let level: TopicEvidenceLevel;
+	if (totalPracticeCount === 0) {
+		level = input.hasTeachActivity ? "reading_only" : "none";
+	} else {
+		level = independentCount > 0 && !hasOpenRetest && !hasSevereMistake ? "independent" : "assisted";
+	}
+	return {
+		level,
+		independentCount,
+		totalPracticeCount,
+		hasOpenRetest,
+		hasSevereMistake,
+	};
+}
+
+function formatEvidenceTooltipPart(evidence: TopicEvidenceSummary): string | null {
+	switch (evidence.level) {
+		case "independent":
+			return `Bizonyíték: ${evidence.independentCount}/${evidence.totalPracticeCount} önálló`;
+		case "assisted":
+			if (evidence.hasOpenRetest) {
+				return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló, nyitott újrateszt)`;
+			}
+			if (evidence.hasSevereMistake) {
+				return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló, aktív súlyos hiba)`;
+			}
+			return `Bizonyíték: segítséggel (${evidence.independentCount}/${evidence.totalPracticeCount} önálló)`;
+		case "reading_only":
+			return "Bizonyíték: csak olvasva (még nincs önálló próba)";
+		case "none":
+			return null;
+	}
+}
+
 function formatTooltip(proj: PracticeTopicProjection): string {
+	const evidencePart = formatEvidenceTooltipPart(proj.evidence);
 	if (proj.reps === 0) {
-		return proj.lifecycle === "unpracticed"
-			? "Első gyakorlás (még nincs FSRS előzmény)"
-			: "Még el nem kezdett téma";
+		const base =
+			proj.lifecycle === "unpracticed"
+				? "Első gyakorlás (még nincs FSRS előzmény)"
+				: "Még el nem kezdett téma";
+		return evidencePart ? `${base} · ${evidencePart}` : base;
 	}
 	const parts: string[] = [
 		`S=${proj.stability.toFixed(1)}n`,
@@ -98,6 +155,7 @@ function formatTooltip(proj: PracticeTopicProjection): string {
 	if (proj.rExamSkip !== null) parts.push(`R(vizsga)=${Math.round(proj.rExamSkip * 100)}%`);
 	if (proj.deltaRExam > 0) parts.push(`ΔR=+${Math.round(proj.deltaRExam * 100)}%`);
 	if (proj.dueDay) parts.push(`esedékes=${proj.dueDay}`);
+	if (evidencePart) parts.push(evidencePart);
 	return parts.join(" · ");
 }
 
@@ -272,6 +330,12 @@ function computeTopicDetails(opts: {
 	const adjustedPriorityScore = Number((readiness.priorityScore + yieldBonus).toFixed(8));
 
 	const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1]! : null;
+	const evidence = computeTopicEvidence({
+		digests: opts.digests,
+		hasTeachActivity: opts.hasTeachActivity,
+		openRetestCount: openRetests.length,
+		hasSevereMistake,
+	});
 	const projection: PracticeTopicProjection = {
 		targetKey,
 		target: opts.target,
@@ -305,6 +369,7 @@ function computeTopicDetails(opts: {
 		hasSevereMistake,
 		mistakeBoost,
 		openRetestCount: openRetests.length,
+		evidence,
 		lastMissClass: latestDigest?.missClass ?? null,
 		lastVerdictSnippet: latestDigest?.verdictSnippet || null,
 		linkedSessionIds: opts.linkedSessionIds,
