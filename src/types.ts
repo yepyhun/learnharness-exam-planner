@@ -13,10 +13,14 @@ export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5] as 
 
 export const MAX_COURSES = 100;
 export const MAX_TOPICS = 5000;
-export const MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+export const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 export const MAX_COURSE_NAME_LEN = 120;
 export const MAX_TOPIC_TITLE_LEN = 300;
-export const MAX_TOPIC_NOTES_LEN = 5000;
+export const MAX_TOPIC_NOTES_LEN = 32_000;
+export const MAX_COURSE_NOTES_LEN = 12_000;
+export const LAUNCH_TOPIC_NOTES_BUDGET = 8_000;
+export const LAUNCH_COURSE_NOTES_BUDGET = 4_000;
+export const CONTEXT_MULTI_TOPIC_NOTE_SNIPPET = 600;
 export const MAX_BUFFER_DAYS = 365;
 export const MAX_DAILY_TARGET = 100;
 export const DEFAULT_BUFFER_DAYS = 3;
@@ -49,7 +53,7 @@ export const MAX_SUBJECT_ALIASES = 10;
 export const MAX_SUBJECT_ALIAS_LEN = 80;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
-export const MAX_PROPOSAL_NOTE_APPEND_LEN = 2000;
+export const MAX_PROPOSAL_NOTE_APPEND_LEN = 4_000;
 export const MAX_PENDING_PROPOSALS = 50;
 export const MAX_CLOSED_PROPOSALS = 100;
 export const MAX_SYLLABUS_RAW_CHARS = 300_000;
@@ -395,6 +399,7 @@ export interface Course {
 	examDate: string;
 	bufferDays: number;
 	dailyTarget: number;
+	courseNotes?: string;
 	sources?: CourseSourceRef[];
 	linkedPathId?: string;
 	subjectAliases?: string[];
@@ -582,6 +587,7 @@ export interface SaveCourseInput {
 	examDate: string;
 	bufferDays?: number;
 	dailyTarget?: number;
+	courseNotes?: string | null;
 	linkedPathId?: string | null;
 	subjectAliases?: string[];
 	todayIso?: string;

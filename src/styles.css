@@ -1936,6 +1936,25 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 	}
 }
 
+.ep-notes-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.4rem;
+	margin-top: 0.25rem;
+	color: var(--muted-foreground);
+}
+
+.ep-notes-budget-hint {
+	color: var(--lh-warning, #ca8a04);
+}
+
+.ep-notes-over {
+	color: var(--destructive, #ef4444);
+	font-weight: 600;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.ep-mom-bar-godlike::after {
 		animation: none;

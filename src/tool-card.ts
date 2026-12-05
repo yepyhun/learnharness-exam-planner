@@ -2,6 +2,8 @@ import type { PluginFrontendContext, PluginToolRenderProps } from "learnharness-
 import { localTodayIso } from "./planner.ts";
 import {
 	CONFIDENCE_LEVELS,
+	MAX_PROPOSAL_NOTE_APPEND_LEN,
+	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
 	type ConfidenceLevel,
@@ -46,6 +48,14 @@ function readDetails<T extends object>(tool: PluginToolRenderProps): T | null {
 function statusLabel(status: TopicStatus | undefined): string {
 	if (!status) return "—";
 	return TOPIC_STATUS_META[status]?.label ?? status;
+}
+
+function computeMergedNoteLength(existingNotes: string, noteAppend: string): number {
+	const trimmedAppend = noteAppend.trim();
+	if (!trimmedAppend) return existingNotes.length;
+	const trimmedExisting = existingNotes.trimEnd();
+	if (!trimmedExisting) return trimmedAppend.length;
+	return trimmedExisting.length + 2 + trimmedAppend.length;
 }
 
 const SCOPE_LABELS_HU: Record<string, string> = {
@@ -268,20 +278,34 @@ function mountProposeProgressCard(
 				className: "ep-textarea ep-proposal-note",
 				attrs: {
 					rows: "2",
-					maxlength: "2000",
+					maxlength: String(MAX_PROPOSAL_NOTE_APPEND_LEN),
 					placeholder: "Opcionális jegyzet-kiegészítés (a meglévő jegyzethez fűződik hozzá)...",
 				},
 			});
 			noteArea.value = draftNoteAppend;
 			noteArea.disabled = busy;
+			const noteHeadroom = createEl("div", { className: "ep-notes-meta ep-small ep-tabular" });
+			const syncNoteHeadroom = (): void => {
+				const existingNotes = loaded?.currentTopic?.notes ?? "";
+				const mergedLen = computeMergedNoteLength(existingNotes, draftNoteAppend);
+				const remaining = MAX_TOPIC_NOTES_LEN - mergedLen;
+				noteHeadroom.classList.toggle("ep-notes-over", remaining < 0);
+				if (remaining < 0) {
+					noteHeadroom.textContent = `Kiegészítés: ${draftNoteAppend.length} / ${MAX_PROPOSAL_NOTE_APPEND_LEN} · Túllépés: ${Math.abs(remaining)} kar. (max. ${MAX_TOPIC_NOTES_LEN})`;
+				} else {
+					noteHeadroom.textContent = `Kiegészítés: ${draftNoteAppend.length} / ${MAX_PROPOSAL_NOTE_APPEND_LEN} · Maradék tételjegyzet-keret: ${remaining} kar.`;
+				}
+			};
+			syncNoteHeadroom();
 			noteArea.addEventListener(
 				"input",
 				() => {
 					draftNoteAppend = noteArea.value;
+					syncNoteHeadroom();
 				},
 				{ signal: rSignal },
 			);
-			card.appendChild(noteArea);
+			card.append(noteArea, noteHeadroom);
 
 			const actions = createEl("div", { className: "ep-proposal-actions" });
 			const approveSlot = createEl("span");

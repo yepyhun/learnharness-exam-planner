@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isValidCalendarDate } from "./planner.ts";
@@ -11,6 +11,7 @@ import {
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
 	MAX_COURSE_NAME_LEN,
+	MAX_COURSE_NOTES_LEN,
 	MAX_COURSES,
 	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_DAILY_PRACTICE_CAP,
@@ -205,10 +206,20 @@ export function validateConfidence(confidence: unknown): ConfidenceLevel {
 	return confidence as ConfidenceLevel;
 }
 
-export function validateTopicNotes(notes: unknown): string {
+export function validateTopicNotes(notes: unknown, options?: { allowOversized?: boolean }): string {
 	if (typeof notes !== "string") throw new Error("A jegyzet szöveg kell legyen.");
-	if (notes.length > MAX_TOPIC_NOTES_LEN) {
+	if (!options?.allowOversized && notes.length > MAX_TOPIC_NOTES_LEN) {
 		throw new Error(`A jegyzet legfeljebb ${MAX_TOPIC_NOTES_LEN} karakter lehet.`);
+	}
+	return notes;
+}
+
+export function validateCourseNotes(notes: unknown, options?: { allowOversized?: boolean }): string | undefined {
+	if (notes === undefined || notes === null) return undefined;
+	if (typeof notes !== "string") throw new Error("A tantárgyi irányelvek szöveg kell legyen.");
+	if (!notes.trim()) return undefined;
+	if (!options?.allowOversized && notes.length > MAX_COURSE_NOTES_LEN) {
+		throw new Error(`A tantárgyi irányelvek legfeljebb ${MAX_COURSE_NOTES_LEN} karakter lehet.`);
 	}
 	return notes;
 }
@@ -464,7 +475,7 @@ export function validateSubjectAliases(raw: unknown): string[] {
 	return out;
 }
 
-export function validateCourseRecord(raw: unknown): Course {
+export function validateCourseRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Course {
 	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tantárgy");
 	const name = validateCourseName(raw.name);
@@ -477,6 +488,12 @@ export function validateCourseRecord(raw: unknown): Course {
 	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
 	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
 	const course: Course = { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+	if (raw.courseNotes !== undefined) {
+		const courseNotes = validateCourseNotes(raw.courseNotes, { allowOversized: options?.allowOversizedNotes });
+		if (courseNotes !== undefined) {
+			course.courseNotes = courseNotes;
+		}
+	}
 	if (raw.sources !== undefined) {
 		course.sources = validateCourseSources(raw.sources, id);
 	}
@@ -495,7 +512,7 @@ export function validateCourseRecord(raw: unknown): Course {
 	return course;
 }
 
-export function validateTopicRecord(raw: unknown): Topic {
+export function validateTopicRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Topic {
 	if (!isPlainObject(raw)) throw new Error("A tétel rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tétel");
 	const courseId = validateNonEmptyId(raw.courseId, "courseId");
@@ -505,7 +522,7 @@ export function validateTopicRecord(raw: unknown): Topic {
 	const title = validateTopicTitle(raw.title);
 	const status = validateTopicStatus(raw.status);
 	const confidence = validateConfidence(raw.confidence);
-	const notes = validateTopicNotes(raw.notes);
+	const notes = validateTopicNotes(raw.notes, { allowOversized: options?.allowOversizedNotes });
 	let lastReviewedAt: string | null;
 	if (raw.lastReviewedAt === null) {
 		lastReviewedAt = null;
@@ -541,6 +558,7 @@ export function validateTopicRecord(raw: unknown): Topic {
 export function validateCoursesAndTopics(
 	rawCourses: unknown,
 	rawTopics: unknown,
+	options?: { allowOversizedNotes?: boolean },
 ): { courses: Course[]; topics: Topic[] } {
 	if (!Array.isArray(rawCourses)) throw new Error("A courses mező tömb kell legyen.");
 	if (!Array.isArray(rawTopics)) throw new Error("A topics mező tömb kell legyen.");
@@ -555,7 +573,7 @@ export function validateCoursesAndTopics(
 	const linkedPathIds = new Set<string>();
 	const courses: Course[] = [];
 	for (const item of rawCourses) {
-		const course = validateCourseRecord(item);
+		const course = validateCourseRecord(item, options);
 		if (courseIds.has(course.id)) {
 			throw new Error(`Duplikált tantárgy azonosító: "${course.id}".`);
 		}
@@ -572,7 +590,7 @@ export function validateCoursesAndTopics(
 	const topicIds = new Set<string>();
 	const topics: Topic[] = [];
 	for (const item of rawTopics) {
-		const topic = validateTopicRecord(item);
+		const topic = validateTopicRecord(item, options);
 		if (topicIds.has(topic.id)) {
 			throw new Error(`Duplikált tétel azonosító: "${topic.id}".`);
 		}
@@ -1259,13 +1277,21 @@ export function withStatePreserved(
 	return next;
 }
 
-export function validateStateRecords(raw: unknown): ExamPlannerState {
+export interface ValidateStateDetailedResult {
+	state: ExamPlannerState;
+	oversizedNoteCount: number;
+}
+
+export function validateStateRecordsDetailed(
+	raw: unknown,
+	options?: { allowOversizedNotes?: boolean },
+): ValidateStateDetailedResult {
 	if (!isPlainObject(raw)) throw new Error("Az állapotfájl gyökere objektum kell legyen.");
 	if (raw.version !== 1) throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
 	if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) {
 		throw new Error("Érvénytelen revision számláló.");
 	}
-	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics);
+	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics, options);
 	const result: ExamPlannerState = {
 		version: 1,
 		revision: raw.revision,
@@ -1306,7 +1332,22 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 	if (raw.momentum !== undefined) {
 		result.momentum = validateMomentumState(raw.momentum);
 	}
-	return result;
+	let oversizedNoteCount = 0;
+	for (const course of courses) {
+		if (course.courseNotes !== undefined && course.courseNotes.length > MAX_COURSE_NOTES_LEN) {
+			oversizedNoteCount += 1;
+		}
+	}
+	for (const topic of topics) {
+		if (topic.notes.length > MAX_TOPIC_NOTES_LEN) {
+			oversizedNoteCount += 1;
+		}
+	}
+	return { state: result, oversizedNoteCount };
+}
+
+export function validateStateRecords(raw: unknown): ExamPlannerState {
+	return validateStateRecordsDetailed(raw).state;
 }
 
 export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload {
@@ -1314,7 +1355,8 @@ export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload
 		throw new Error("A backup bemenet JSON szöveg kell legyen.");
 	}
 	if (Buffer.byteLength(rawJson, "utf8") > MAX_BACKUP_BYTES) {
-		throw new Error("A backup fájl meghaladja a 2 MiB méretkorlátot.");
+		const limitMiB = Math.round(MAX_BACKUP_BYTES / (1024 * 1024));
+		throw new Error(`A backup fájl meghaladja a ${limitMiB} MiB méretkorlátot.`);
 	}
 	let parsed: unknown;
 	try {
@@ -1385,9 +1427,67 @@ export function assertSafeChildFile(rootDir: string, filePath: string): void {
 	}
 }
 
+export interface FileFingerprint {
+	exists: boolean;
+	size: number;
+	mtimeMs: number;
+	sha256: string;
+}
+
+export const TRANSIENT_IO_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOENT"]);
+
+export function isTransientIoError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return typeof code === "string" && TRANSIENT_IO_ERROR_CODES.has(code);
+}
+
+export function fingerprintFromBuffer(buf: Buffer, mtimeMs: number): FileFingerprint {
+	return {
+		exists: true,
+		size: buf.byteLength,
+		mtimeMs,
+		sha256: createHash("sha256").update(buf).digest("hex"),
+	};
+}
+
+export function missingFileFingerprint(): FileFingerprint {
+	return { exists: false, size: 0, mtimeMs: 0, sha256: "" };
+}
+
+export function fingerprintsEqual(a: FileFingerprint, b: FileFingerprint): boolean {
+	return a.exists === b.exists && a.sha256 === b.sha256;
+}
+
+export function computeFileFingerprint(dataDirectory: string, filePath: string, maxBytes?: number): FileFingerprint {
+	assertNotSymlinkDirectory(dataDirectory);
+	assertSafeChildFile(dataDirectory, filePath);
+	const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+	if (!stat) {
+		return missingFileFingerprint();
+	}
+	if (maxBytes !== undefined && stat.size > maxBytes) {
+		throw new Error(`A fájl meghaladja a megengedett méretkorlátot (${stat.size} > ${maxBytes}).`);
+	}
+	const buf = fs.readFileSync(filePath);
+	return fingerprintFromBuffer(buf, stat.mtimeMs);
+}
+
 export interface StoreLoadResult {
 	state: ExamPlannerState;
 	recoveryWarning: RecoveryWarning | null;
+}
+
+export type StoreReloadResult =
+	| { changed: false }
+	| { changed: true; result: StoreLoadResult }
+	| { changed: true; error: string };
+
+function buildOversizedNotesWarning(oversizedNoteCount: number): RecoveryWarning {
+	return {
+		corruptBackupFile: "",
+		reason: `${oversizedNoteCount} tétel vagy tantárgy jegyzete meghaladja a szerkesztési limitet (tétel: ${MAX_TOPIC_NOTES_LEN}, tantárgy: ${MAX_COURSE_NOTES_LEN} karakter). A teljes tartalom érintetlenül betöltődött; a promptok automatikusan kivonatolják.`,
+		recoveredAt: new Date().toISOString(),
+	};
 }
 
 export function writeFileAtomicSync(dataDirectory: string, targetPath: string, serialized: string): void {
@@ -1427,11 +1527,101 @@ export class ExamPlannerStore {
 	readonly dataDirectory: string;
 	readonly statePath: string;
 	readonly backupPath: string;
+	private lastFingerprint: FileFingerprint | null = null;
 
 	constructor(dataDirectory: string) {
 		this.dataDirectory = path.resolve(dataDirectory);
 		this.statePath = path.join(this.dataDirectory, STATE_FILENAME);
 		this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
+	}
+
+	getLastFingerprint(): FileFingerprint | null {
+		return this.lastFingerprint ? { ...this.lastFingerprint } : null;
+	}
+
+	hasExternalDiskChange(): boolean {
+		if (!this.lastFingerprint) return false;
+		try {
+			const current = computeFileFingerprint(this.dataDirectory, this.statePath);
+			return !fingerprintsEqual(this.lastFingerprint, current);
+		} catch {
+			return true;
+		}
+	}
+
+	reloadIfChangedOnDisk(): StoreReloadResult {
+		let stat: fs.Stats | undefined;
+		let rawBuf: Buffer;
+		let nextFp: FileFingerprint;
+		try {
+			assertNotSymlinkDirectory(this.dataDirectory);
+			assertSafeChildFile(this.dataDirectory, this.statePath);
+			stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+			if (!stat) {
+				if (!this.lastFingerprint || !this.lastFingerprint.exists) {
+					return { changed: false };
+				}
+				return {
+					changed: true,
+					error: "Az exam-planner.json fájl külsőleg törölve lett a lemezről.",
+				};
+			}
+			rawBuf = fs.readFileSync(this.statePath);
+			nextFp = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+		} catch (error) {
+			if (isTransientIoError(error)) {
+				return {
+					changed: true,
+					error:
+						error instanceof Error
+							? `Átmeneti lemezolvasási hiba (exam-planner.json): ${error.message}`
+							: "Átmeneti lemezolvasási hiba (exam-planner.json).",
+				};
+			}
+			throw error;
+		}
+
+		if (this.lastFingerprint && fingerprintsEqual(this.lastFingerprint, nextFp)) {
+			return { changed: false };
+		}
+
+		const rawText = rawBuf.toString("utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawText);
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? `Hibás JSON: ${error.message}` : "Hibás JSON szintaxis.",
+			};
+		}
+
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const rawVersion = (parsed as Record<string, unknown>).version;
+			if (typeof rawVersion === "number" && rawVersion > 1) {
+				return {
+					changed: true,
+					error: `Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+				};
+			}
+		}
+
+		try {
+			assertNoForbiddenKeys(parsed);
+			const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+			this.lastFingerprint = nextFp;
+			const recoveryWarning =
+				detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+			return {
+				changed: true,
+				result: { state: detailed.state, recoveryWarning },
+			};
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
+			};
+		}
 	}
 
 	load(): StoreLoadResult {
@@ -1440,10 +1630,12 @@ export class ExamPlannerStore {
 
 		const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
 		if (!stat) {
+			this.lastFingerprint = missingFileFingerprint();
 			return { state: createEmptyState(), recoveryWarning: null };
 		}
 
-		const rawText = fs.readFileSync(this.statePath, "utf8");
+		const rawBuf = fs.readFileSync(this.statePath);
+		const rawText = rawBuf.toString("utf8");
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(rawText);
@@ -1465,8 +1657,11 @@ export class ExamPlannerStore {
 
 		try {
 			assertNoForbiddenKeys(parsed);
-			const state = validateStateRecords(parsed);
-			return { state, recoveryWarning: null };
+			const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+			this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+			const recoveryWarning =
+				detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+			return { state: detailed.state, recoveryWarning };
 		} catch (error) {
 			return this.recoverCorruptFile(
 				error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
@@ -1496,7 +1691,7 @@ export class ExamPlannerStore {
 		}
 		try {
 			assertNoForbiddenKeys(parsed);
-			return validateStateRecords(parsed);
+			return validateStateRecordsDetailed(parsed, { allowOversizedNotes: true }).state;
 		} catch {
 			return null;
 		}
@@ -1539,7 +1734,7 @@ export class ExamPlannerStore {
 	}
 
 	save(state: ExamPlannerState): void {
-		const validated = validateStateRecords(state);
+		const validated = validateStateRecordsDetailed(state, { allowOversizedNotes: true }).state;
 		assertNotSymlinkDirectory(this.dataDirectory);
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
 		assertNotSymlinkDirectory(this.dataDirectory);
@@ -1555,15 +1750,17 @@ export class ExamPlannerStore {
 				const prevRaw = fs.readFileSync(this.statePath, "utf8");
 				const prevParsed = JSON.parse(prevRaw);
 				assertNoForbiddenKeys(prevParsed);
-				validateStateRecords(prevParsed);
+				validateStateRecordsDetailed(prevParsed, { allowOversizedNotes: true });
 				writeFileAtomicSync(this.dataDirectory, this.backupPath, prevRaw);
 			} catch {
 				// Ha az előző főfájl sérült volt, ne írjuk felül vele a jó .bak-ot
 			}
 		}
 
-		// 2. Atomi csere a főfájlra
+		// 2. Atomi csere a főfájlra + fingerprint frissítés
 		writeFileAtomicSync(this.dataDirectory, this.statePath, serialized);
+		const savedStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 
 		// 3. Sikeres mentés után a .bak is tartsa a legfrissebb last-known-good állapotot
 		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);

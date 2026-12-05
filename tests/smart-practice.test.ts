@@ -609,10 +609,10 @@ describe("lh-bc4 teach launch and note boundaries", () => {
 			}
 		});
 
-		for (const size of [2500, 5400]) {
+		for (const size of [2500, 8502]) {
 			it("S4 formats a " + size + "-character Learning Path goal in " + sessionKind, async () => {
 				const dataDir = makeTempDir();
-				const goal = size === 2500 ? "sample ".repeat(355) + "terminal-marker" : "sampleword\n".repeat(490) + "final-goal";
+				const goal = size === 2500 ? "sample ".repeat(355) + "terminal-marker" : "sampleword\n".repeat(772) + "final-goal";
 				assert.equal(goal.length, size);
 				writeJson(path.join(dataDir, "plugins", "learning-path", "data", "paths", "fixture.json"), {
 					schemaVersion: 1,
@@ -636,7 +636,7 @@ describe("lh-bc4 teach launch and note boundaries", () => {
 						const suffix = "\n[truncated; call exam_planner_get_context]";
 						const rendered = /Cél \/ jegyzet(?:-kivonat)?: ([\s\S]+)/.exec(launch.prompt)![1]!;
 						assert.ok(rendered.endsWith(suffix), "Long goal ends with the context retrieval hint");
-						assert.ok(rendered.length <= 5000 && rendered.length > 4900);
+						assert.ok(rendered.length <= 8000 && rendered.length > 7900);
 						const retained = rendered.slice(0, -suffix.length);
 						assert.ok(retained.endsWith("sampleword") && goal.startsWith(retained + "\n"));
 					}
