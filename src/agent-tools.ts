@@ -6,6 +6,7 @@ import type {
 	PluginToolContext,
 	PluginTools,
 } from "learnharness-plugin-api";
+import { formatConfidenceRubricPromptLines, getConfidenceEntry, isConfidenceLevel } from "./confidence.ts";
 import { buildTodayFocus, calculateCourseMetrics, localTodayIso, truncateCleanAtBoundary } from "./planner.ts";
 import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
 import {
@@ -37,9 +38,14 @@ export const EXAM_PLANNER_INSTRUCTIONS = [
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
 	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
-	"9. Ha teacher fázisban exam_planner_propose_progress-t hívsz olyan témánál, ahol még nem volt önálló Practice, ne javasolj túlzó (4–5/5) magabiztosságot pusztán olvasás/kvíz alapján, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.",
+	"9. A magabiztosság 1–10-es kalibrált skálán működik. Ha exam_planner_propose_progress-t hívsz:\n" +
+		"  - Teach-only (önálló, segítség nélküli Practice bizonyíték nélkül): legfeljebb 6/10, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.\n" +
+		"  - 7–10/10 kizárólag önálló, segítség nélküli Practice bizonyítékkal adható.\n" +
+		"  - Azonos napi első sikeres Practice után: legfeljebb 9/10.\n" +
+		"  - 10/10 kizárólag több nap kihagyás utáni, előzetes átnézés nélküli hibátlan felidézés (delayed cold recall) után adható.\n" +
+		formatConfidenceRubricPromptLines(),
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
-	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 4–5/5 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
+	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
 	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
 ].join("\n");
 
@@ -307,8 +313,8 @@ const PROPOSE_PROGRESS_SCHEMA = {
 		proposedConfidence: {
 			type: "integer",
 			minimum: 1,
-			maximum: 5,
-			description: "Javasolt magabiztossági szint (1..5).",
+			maximum: 10,
+			description: "Javasolt magabiztossági szint (1..10). Teach-only max 6, önálló Practice 7–9, többnapos átnézés nélküli felidézés 10.",
 		},
 		reason: {
 			type: "string",
@@ -453,6 +459,7 @@ function buildDetailedTopicView(
 		title: topic.title,
 		status: topic.status,
 		confidence: topic.confidence,
+		confidenceLabel: getConfidenceEntry(topic.confidence).label,
 		lastReviewedAt: topic.lastReviewedAt,
 		...notesFields,
 		...(courseNotes !== undefined ? { courseNotes } : {}),
@@ -532,7 +539,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		const cName = c?.name ?? "Ismeretlen tantárgy";
 		const examDate = c?.examDate ?? "?";
 		activeBindings.push(
-			`"${t.title}" (${cName}, vizsga: ${examDate}, állapot: ${STATUS_HU[t.status]}, magabiztosság: ${t.confidence}/5, topicId: "${t.id}")`,
+			`"${t.title}" (${cName}, vizsga: ${examDate}, állapot: ${STATUS_HU[t.status]}, magabiztosság: ${t.confidence}/10 (${getConfidenceEntry(t.confidence).label}), topicId: "${t.id}")`,
 		);
 	}
 	for (const m of linkedPathNodesSnapshot.slice(0, Math.max(0, 3 - activeBindings.length))) {
@@ -717,6 +724,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					title: item.topic.title,
 					status: item.topic.status,
 					confidence: item.topic.confidence,
+					confidenceLabel: getConfidenceEntry(item.topic.confidence).label,
 					...(includeNotes && item.topic.notes ? formatContextTopicNotes(item.topic.notes, "snippet") : {}),
 				}));
 				payload = {
@@ -802,7 +810,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			}
 
 			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				content: [{ type: "text", text: JSON.stringify({ confidenceScale: 10, ...payload }, null, 2) }],
 				details: {
 					scope: resolvedScope,
 					summary: summaryText,
@@ -1052,13 +1060,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			) {
 				throw new Error("Érvénytelen proposedStatus.");
 			}
-			if (
-				typeof params.proposedConfidence !== "number" ||
-				!Number.isInteger(params.proposedConfidence) ||
-				params.proposedConfidence < 1 ||
-				params.proposedConfidence > 5
-			) {
-				throw new Error("A proposedConfidence 1 és 5 közötti egész szám legyen.");
+			if (!isConfidenceLevel(params.proposedConfidence)) {
+				throw new Error("A proposedConfidence 1 és 10 közötti egész szám legyen.");
 			}
 			if (typeof params.reason !== "string" || !params.reason.trim()) {
 				throw new Error("Hiányzó indoklás (reason).");
@@ -1085,6 +1088,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					},
 				],
 				details: {
+					confidenceScale: 10,
 					proposalId: proposal.id,
 					topicId: proposal.topicId,
 					topicTitle: proposal.topicTitleSnapshot,

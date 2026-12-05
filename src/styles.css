@@ -329,31 +329,293 @@
 	gap: 0.4rem;
 }
 
-.ep-conf-group {
+.ep-conf-pill {
 	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	max-width: 100%;
+	padding: 0.22rem 0.55rem;
 	border: 1px solid var(--border);
 	border-radius: var(--radius, 8px);
+	background: var(--card);
+	color: var(--foreground);
+	font-size: 0.78rem;
+	line-height: 1.25;
+	cursor: pointer;
+	transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ep-conf-pill:hover:not(:disabled) {
+	background: var(--accent);
+}
+
+.ep-conf-pill:focus-visible {
+	outline: 2px solid var(--ring, var(--lh-info, #3b82f6));
+	outline-offset: 1px;
+}
+
+.ep-conf-pill-score {
+	font-weight: 700;
+	flex-shrink: 0;
+}
+
+.ep-conf-pill-label {
+	max-width: 15rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--muted-foreground);
+}
+
+.ep-conf-pill-caret {
+	font-size: 0.7rem;
+	opacity: 0.75;
+	flex-shrink: 0;
+}
+
+@media (max-width: 960px) {
+	.ep-conf-pill-label {
+		display: none;
+	}
+}
+
+/* Band tint tokens (light & dark high-contrast via color-mix) */
+.ep-conf-pill[data-band="unstarted"] {
+	border-color: var(--border);
+	background: color-mix(in srgb, var(--muted-foreground, #64748b) 8%, var(--card));
+}
+
+.ep-conf-pill[data-band="passive"] {
+	border-color: color-mix(in srgb, var(--lh-warning, #d97706) 45%, var(--border));
+	background: color-mix(in srgb, var(--lh-warning, #d97706) 10%, var(--card));
+}
+
+.ep-conf-pill[data-band="teach_ready"] {
+	border-color: color-mix(in srgb, var(--lh-info, #3b82f6) 45%, var(--border));
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 10%, var(--card));
+}
+
+.ep-conf-pill[data-band="practice_proven"] {
+	border-color: color-mix(in srgb, var(--lh-success, #16a34a) 50%, var(--border));
+	background: color-mix(in srgb, var(--lh-success, #16a34a) 12%, var(--card));
+}
+
+.ep-conf-pill[data-band="mastered"] {
+	border-color: color-mix(in srgb, var(--lh-success, #10b981) 70%, var(--border));
+	background: color-mix(in srgb, var(--lh-success, #10b981) 18%, var(--card));
+}
+
+.ep-conf-popover {
+	position: fixed;
+	z-index: 1200;
+	width: min(440px, calc(100vw - 24px));
+	background: var(--card);
+	color: var(--foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 10px);
+	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+	display: flex;
+	flex-direction: column;
 	overflow: hidden;
 }
 
-.ep-conf-btn {
-	background: var(--card);
+.ep-conf-popover-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.35rem;
+	padding: 0.55rem 0.75rem;
+	border-bottom: 1px solid var(--border);
+	background: color-mix(in srgb, var(--accent) 40%, var(--card));
+}
+
+.ep-conf-popover-title {
+	font-size: 0.82rem;
+	font-weight: 700;
+}
+
+.ep-conf-popover-legend {
+	font-size: 0.72rem;
 	color: var(--muted-foreground);
-	border: none;
-	border-right: 1px solid var(--border);
-	padding: 0.2rem 0.42rem;
-	font-size: 0.75rem;
+}
+
+.ep-conf-listbox {
+	max-height: min(360px, 55vh);
+	overflow-y: auto;
+	padding: 0.3rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+}
+
+.ep-conf-divider {
+	margin: 0.35rem 0.4rem 0.25rem;
+	padding-top: 0.35rem;
+	border-top: 1px dashed var(--border);
+	font-size: 0.7rem;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: var(--lh-success, #16a34a);
+}
+
+.ep-conf-option {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.55rem;
+	width: 100%;
+	padding: 0.4rem 0.55rem;
+	border: 1px solid transparent;
+	border-radius: calc(var(--radius, 8px) - 2px);
+	background: transparent;
+	color: var(--foreground);
+	text-align: left;
+	font-size: 0.8rem;
+	line-height: 1.3;
 	cursor: pointer;
 }
 
-.ep-conf-btn:last-child {
-	border-right: none;
+.ep-conf-option:hover,
+.ep-conf-option-focused {
+	background: var(--accent);
 }
 
-.ep-conf-active {
-	background: var(--accent);
-	color: var(--foreground);
+.ep-conf-option-selected {
+	border-color: color-mix(in srgb, var(--lh-info, #3b82f6) 55%, var(--border));
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 10%, var(--card));
+	font-weight: 600;
+}
+
+.ep-conf-opt-num {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 1.6rem;
+	height: 1.35rem;
+	padding: 0 0.25rem;
+	border-radius: 999px;
+	font-size: 0.74rem;
 	font-weight: 700;
+	flex-shrink: 0;
+	background: color-mix(in srgb, var(--muted-foreground, #64748b) 16%, transparent);
+	color: var(--foreground);
+}
+
+.ep-conf-opt-num[data-band="passive"] {
+	background: color-mix(in srgb, var(--lh-warning, #d97706) 20%, transparent);
+}
+
+.ep-conf-opt-num[data-band="teach_ready"] {
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 20%, transparent);
+}
+
+.ep-conf-opt-num[data-band="practice_proven"] {
+	background: color-mix(in srgb, var(--lh-success, #16a34a) 22%, transparent);
+}
+
+.ep-conf-opt-num[data-band="mastered"] {
+	background: color-mix(in srgb, var(--lh-success, #10b981) 32%, transparent);
+}
+
+.ep-conf-opt-label {
+	flex: 1 1 auto;
+	min-width: 0;
+	white-space: normal;
+}
+
+.ep-conf-popover-criterion,
+.ep-conf-criterion {
+	padding: 0.5rem 0.7rem;
+	font-size: 0.78rem;
+	line-height: 1.38;
+	color: var(--muted-foreground);
+	border-left: 3px solid var(--border);
+	background: color-mix(in srgb, var(--muted-foreground, #64748b) 6%, var(--card));
+}
+
+.ep-conf-popover-criterion {
+	border-top: 1px solid var(--border);
+}
+
+.ep-conf-criterion {
+	border-radius: 0 calc(var(--radius, 8px) - 2px) calc(var(--radius, 8px) - 2px) 0;
+}
+
+.ep-conf-popover-criterion[data-band="passive"],
+.ep-conf-criterion[data-band="passive"] {
+	border-left-color: var(--lh-warning, #d97706);
+	background: color-mix(in srgb, var(--lh-warning, #d97706) 8%, var(--card));
+}
+
+.ep-conf-popover-criterion[data-band="teach_ready"],
+.ep-conf-criterion[data-band="teach_ready"] {
+	border-left-color: var(--lh-info, #3b82f6);
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 8%, var(--card));
+}
+
+.ep-conf-popover-criterion[data-band="practice_proven"],
+.ep-conf-criterion[data-band="practice_proven"] {
+	border-left-color: var(--lh-success, #16a34a);
+	background: color-mix(in srgb, var(--lh-success, #16a34a) 9%, var(--card));
+}
+
+.ep-conf-popover-criterion[data-band="mastered"],
+.ep-conf-criterion[data-band="mastered"] {
+	border-left-color: var(--lh-success, #10b981);
+	background: color-mix(in srgb, var(--lh-success, #10b981) 14%, var(--card));
+}
+
+.ep-conf-widget {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4rem;
+	width: 100%;
+	min-width: 0;
+}
+
+.ep-conf-stepper-row {
+	display: flex;
+	align-items: center;
+	gap: 0.35rem;
+	width: 100%;
+	min-width: 0;
+}
+
+.ep-proposal-conf-row {
+	flex: 1 1 260px;
+	width: auto;
+}
+
+.ep-conf-step-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2rem;
+	height: 2rem;
+	flex-shrink: 0;
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	background: var(--card);
+	color: var(--foreground);
+	font-size: 0.95rem;
+	font-weight: 700;
+	cursor: pointer;
+}
+
+.ep-conf-step-btn:hover:not(:disabled) {
+	background: var(--accent);
+}
+
+.ep-conf-step-btn:disabled {
+	opacity: 0.42;
+	cursor: not-allowed;
+}
+
+.ep-conf-select {
+	flex: 1 1 220px;
+	min-width: 0;
+	max-width: 100%;
 }
 
 .ep-links-row {
