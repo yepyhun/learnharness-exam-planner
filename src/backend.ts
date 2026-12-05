@@ -130,6 +130,7 @@ import {
 	BACKUP_FORMAT,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	EXAM_PLANNER_STATE_VERSION,
 	FOCUS_REPORT_FILENAME,
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_COURSES,
@@ -3082,7 +3083,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const backup: ExamPlannerBackupPayload = {
 				format: BACKUP_FORMAT,
-				version: 1,
+				version: EXAM_PLANNER_STATE_VERSION,
 				exportedAt: new Date().toISOString(),
 				courses: state.courses,
 				topics: state.topics,

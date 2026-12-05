@@ -1,3 +1,4 @@
+import { getConfidenceEntry } from "./confidence.ts";
 import {
 	DEFAULT_BUFFER_DAYS,
 	LAUNCH_COURSE_NOTES_BUDGET,
@@ -442,7 +443,7 @@ export function buildStudyPrompt(
 		`Vizsgafelkészülés — ${course.name}`,
 		`Tétel: ${topic.title}`,
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
-		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
+		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
 	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
 	if (courseNotes) {
@@ -465,7 +466,7 @@ export function buildPracticePrompt(course: Course, topic: Topic, metrics: Cours
 		`Vizsgagyakorlás — ${course.name}`,
 		`Tétel: ${topic.title}`,
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
-		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
+		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
 	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
 	if (courseNotes) {

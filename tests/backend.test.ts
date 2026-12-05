@@ -645,4 +645,42 @@ describe("EARS-3, EARS-4, EARS-5: Backend RPC, enqueue sorosítás, propositions
 			dispose?.();
 		}
 	});
+
+	it("lh-bp8: export-backup v2-t és 1–10 confidence-t exportál, majd import-backup veszteségmentesen visszaállítja", async () => {
+		const dir = makeTempDir();
+		const harness = createBackendHarness({ dataDirectory: dir });
+		const dispose = activate(harness.ctx);
+		try {
+			const c = await harness.call("save-course", {
+				name: "Valószínűségszámítás",
+				color: "#22c55e",
+				examDate: "2026-06-30",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			await harness.call("save-topic", {
+				courseId,
+				title: "Centrális határeloszlás-tétel",
+				status: "understood",
+				confidence: 8,
+				todayIso: "2026-06-01",
+			});
+
+			const exported = await harness.call<{ backup: { version: number; topics: Array<{ confidence: number }> }; json: string }>(
+				"export-backup",
+			);
+			assert.equal(exported.backup.version, 2);
+			assert.equal(exported.backup.topics[0]!.confidence, 8);
+
+			const imported = await harness.call("import-backup", {
+				mode: "replace",
+				rawJson: exported.json,
+				todayIso: "2026-06-01",
+			});
+			assert.equal(imported.state.version, 2);
+			assert.equal(imported.state.topics[0]!.confidence, 8);
+		} finally {
+			dispose?.();
+		}
+	});
 });

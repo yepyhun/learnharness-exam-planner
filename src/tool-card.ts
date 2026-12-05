@@ -1,7 +1,8 @@
 import type { PluginFrontendContext, PluginToolRenderProps } from "learnharness-plugin-api";
+import { formatConfidenceOption, isConfidenceLevel } from "./confidence.ts";
+import { createConfidenceSelectWidget } from "./confidence-ui.ts";
 import { localTodayIso } from "./planner.ts";
 import {
-	CONFIDENCE_LEVELS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
@@ -15,6 +16,7 @@ import {
 import { TOPIC_STATUS_META, createEl, formatErrorMessage } from "./ui-helpers.ts";
 
 interface ProposalToolDetails {
+	confidenceScale?: number;
 	proposalId?: string;
 	topicId?: string;
 	topicTitle?: string;
@@ -111,7 +113,7 @@ function mountProposeProgressCard(
 	// Szerkeszthető draft mezők (csak első betöltéskor vagy státusz-váltáskor szinkronizálódnak)
 	let draftInitialized = false;
 	let draftStatus: TopicStatus = details?.proposedStatus ?? "in_progress";
-	let draftConfidence: ConfidenceLevel = details?.proposedConfidence ?? 3;
+	let draftConfidence: ConfidenceLevel = isConfidenceLevel(details?.proposedConfidence) ? details.proposedConfidence : 5;
 	let draftNoteAppend = "";
 	let draftLinkSession = true;
 
@@ -192,8 +194,14 @@ function mountProposeProgressCard(
 		}
 
 		if (!proposal) {
+			const isV2Details = details?.confidenceScale === 10;
+			const fmtArchivedConf = (val: number | undefined): string => {
+				if (typeof val !== "number") return "?/10";
+				if (!isV2Details && val <= 5) return `${val}/5 · archív`;
+				return `${val}/10`;
+			};
 			const fallbackLine = details?.proposedStatus
-				? `Javasolt: ${statusLabel(details.beforeStatus)} (${details.beforeConfidence ?? "?"}/5) → ${statusLabel(details.proposedStatus)} (${details.proposedConfidence ?? "?"}/5)`
+				? `Javasolt: ${statusLabel(details.beforeStatus)} (${fmtArchivedConf(details.beforeConfidence)}) → ${statusLabel(details.proposedStatus)} (${fmtArchivedConf(details.proposedConfidence)})`
 				: "A javaslat már nincs a tárolóban (törölt tétel vagy archivált állapot).";
 			card.appendChild(createEl("div", { className: "ep-muted ep-small", text: fallbackLine }));
 		} else if (proposal.status === "applied") {
@@ -202,14 +210,16 @@ function mountProposeProgressCard(
 			card.appendChild(
 				createEl("div", {
 					className: "ep-small",
-					text: `Alkalmazva: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) → ${statusLabel(appliedSt)} (${appliedCf}/5)`,
+					text: `Alkalmazva: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/10) → ${statusLabel(appliedSt)} (${appliedCf}/10)`,
+					title: `${formatConfidenceOption(proposal.beforeConfidence)} → ${formatConfidenceOption(appliedCf)}`,
 				}),
 			);
 		} else if (proposal.status === "dismissed") {
 			card.appendChild(
 				createEl("div", {
 					className: "ep-muted ep-small",
-					text: `Elvetve (eredeti javaslat: ${statusLabel(proposal.proposedStatus)}, ${proposal.proposedConfidence}/5).`,
+					text: `Elvetve (eredeti javaslat: ${statusLabel(proposal.proposedStatus)}, ${proposal.proposedConfidence}/10).`,
+					title: formatConfidenceOption(proposal.proposedConfidence),
 				}),
 			);
 		} else if (!loaded?.topicExists) {
@@ -224,7 +234,8 @@ function mountProposeProgressCard(
 			card.appendChild(
 				createEl("div", {
 					className: "ep-muted ep-small",
-					text: `Jelenlegi: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) → Javasolt: ${statusLabel(proposal.proposedStatus)} (${proposal.proposedConfidence}/5)`,
+					text: `Jelenlegi: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/10) → Javasolt: ${statusLabel(proposal.proposedStatus)} (${proposal.proposedConfidence}/10)`,
+					title: `${formatConfidenceOption(proposal.beforeConfidence)} → ${formatConfidenceOption(proposal.proposedConfidence)}`,
 				}),
 			);
 
@@ -249,30 +260,18 @@ function mountProposeProgressCard(
 			);
 			editGrid.appendChild(statusSelect);
 
-			const confGroup = createEl("div", {
-				className: "ep-conf-group",
-				attrs: { role: "group", "aria-label": "Javasolt magabiztosság" },
+			const confWidget = createConfidenceSelectWidget({
+				value: draftConfidence,
+				disabled: busy,
+				ariaLabel: "Javasolt magabiztosság",
+				signal: rSignal,
+				onChange: (next) => {
+					draftConfidence = next;
+				},
 			});
-			for (const lvl of CONFIDENCE_LEVELS) {
-				const btn = createEl("button", {
-					className: `ep-conf-btn${lvl <= draftConfidence ? " ep-conf-active" : ""}`,
-					text: String(lvl),
-					title: `Magabiztosság: ${lvl}/5`,
-					attrs: { type: "button" },
-				});
-				btn.disabled = busy;
-				btn.addEventListener(
-					"click",
-					() => {
-						draftConfidence = lvl;
-						render();
-					},
-					{ signal: rSignal },
-				);
-				confGroup.appendChild(btn);
-			}
-			editGrid.appendChild(confGroup);
-			card.appendChild(editGrid);
+			confWidget.stepperRow.className = "ep-conf-stepper-row ep-proposal-conf-row";
+			editGrid.appendChild(confWidget.stepperRow);
+			card.append(editGrid, confWidget.criterionEl);
 
 			const noteArea = createEl("textarea", {
 				className: "ep-textarea ep-proposal-note",

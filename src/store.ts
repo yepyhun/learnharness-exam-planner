@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { migrateConfidenceV1ToV2 } from "./confidence.ts";
 import { isValidCalendarDate } from "./planner.ts";
 import {
 	BACKUP_FORMAT,
 	CONFIDENCE_LEVELS,
 	DEFAULT_AI_SETTINGS,
 	DEFAULT_PRACTICE_SETTINGS,
+	EXAM_PLANNER_STATE_VERSION,
+	LEGACY_CONFIDENCE_LEVELS,
 	MAX_BACKUP_BYTES,
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
@@ -58,6 +61,7 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type LegacyConfidenceLevel,
 	type MomentumAwayInterval,
 	type MomentumDailyRollup,
 	type MomentumPauseInterval,
@@ -201,9 +205,20 @@ export function validateTopicStatus(status: unknown): TopicStatus {
 
 export function validateConfidence(confidence: unknown): ConfidenceLevel {
 	if (typeof confidence !== "number" || !(CONFIDENCE_LEVELS as readonly number[]).includes(confidence)) {
-		throw new Error("A magabiztosság 1 és 5 közötti egész szám legyen.");
+		throw new Error("A magabiztosság 1 és 10 közötti egész szám legyen.");
 	}
 	return confidence as ConfidenceLevel;
+}
+
+export function validateLegacyConfidence1to5(confidence: unknown): LegacyConfidenceLevel {
+	if (typeof confidence !== "number" || !(LEGACY_CONFIDENCE_LEVELS as readonly number[]).includes(confidence)) {
+		throw new Error("A v1 magabiztosság 1 és 5 közötti egész szám legyen.");
+	}
+	return confidence as LegacyConfidenceLevel;
+}
+
+export function resolveConfidenceForScale(raw: unknown, scale: 5 | 10 = 10): ConfidenceLevel {
+	return scale === 5 ? migrateConfidenceV1ToV2(validateLegacyConfidence1to5(raw)) : validateConfidence(raw);
 }
 
 export function validateTopicNotes(notes: unknown, options?: { allowOversized?: boolean }): string {
@@ -512,7 +527,10 @@ export function validateCourseRecord(raw: unknown, options?: { allowOversizedNot
 	return course;
 }
 
-export function validateTopicRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Topic {
+export function validateTopicRecord(
+	raw: unknown,
+	options?: { allowOversizedNotes?: boolean; confidenceScale?: 5 | 10 },
+): Topic {
 	if (!isPlainObject(raw)) throw new Error("A tétel rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tétel");
 	const courseId = validateNonEmptyId(raw.courseId, "courseId");
@@ -521,7 +539,7 @@ export function validateTopicRecord(raw: unknown, options?: { allowOversizedNote
 	}
 	const title = validateTopicTitle(raw.title);
 	const status = validateTopicStatus(raw.status);
-	const confidence = validateConfidence(raw.confidence);
+	const confidence = resolveConfidenceForScale(raw.confidence, options?.confidenceScale ?? 10);
 	const notes = validateTopicNotes(raw.notes, { allowOversized: options?.allowOversizedNotes });
 	let lastReviewedAt: string | null;
 	if (raw.lastReviewedAt === null) {
@@ -558,7 +576,7 @@ export function validateTopicRecord(raw: unknown, options?: { allowOversizedNote
 export function validateCoursesAndTopics(
 	rawCourses: unknown,
 	rawTopics: unknown,
-	options?: { allowOversizedNotes?: boolean },
+	options?: { allowOversizedNotes?: boolean; confidenceScale?: 5 | 10 },
 ): { courses: Course[]; topics: Topic[] } {
 	if (!Array.isArray(rawCourses)) throw new Error("A courses mező tömb kell legyen.");
 	if (!Array.isArray(rawTopics)) throw new Error("A topics mező tömb kell legyen.");
@@ -669,8 +687,12 @@ export function validateProposalStatus(status: unknown): ProposalStatus {
 	return status as ProposalStatus;
 }
 
-export function validateProposalRecord(raw: unknown): TopicProgressProposal {
+export function validateProposalRecord(
+	raw: unknown,
+	options?: { confidenceScale?: 5 | 10 },
+): TopicProgressProposal {
 	if (!isPlainObject(raw)) throw new Error("A proposal rekord objektum kell legyen.");
+	const scale = options?.confidenceScale ?? 10;
 	const id = validateNonEmptyId(raw.id, "proposal");
 	const status = validateProposalStatus(raw.status);
 	const chatId = validateNonEmptyId(raw.chatId, "chatId");
@@ -680,9 +702,9 @@ export function validateProposalRecord(raw: unknown): TopicProgressProposal {
 	const topicTitleSnapshot = validateTopicTitle(raw.topicTitleSnapshot);
 	const courseNameSnapshot = validateCourseName(raw.courseNameSnapshot);
 	const beforeStatus = validateTopicStatus(raw.beforeStatus);
-	const beforeConfidence = validateConfidence(raw.beforeConfidence);
+	const beforeConfidence = resolveConfidenceForScale(raw.beforeConfidence, scale);
 	const proposedStatus = validateTopicStatus(raw.proposedStatus);
-	const proposedConfidence = validateConfidence(raw.proposedConfidence);
+	const proposedConfidence = resolveConfidenceForScale(raw.proposedConfidence, scale);
 	const noteAppend = validateProposalNoteAppend(raw.noteAppend);
 	const reason = validateProposalReason(raw.reason);
 	if (typeof raw.linkCurrentSession !== "boolean") {
@@ -714,7 +736,7 @@ export function validateProposalRecord(raw: unknown): TopicProgressProposal {
 		record.appliedStatus = validateTopicStatus(raw.appliedStatus);
 	}
 	if (raw.appliedConfidence !== undefined) {
-		record.appliedConfidence = validateConfidence(raw.appliedConfidence);
+		record.appliedConfidence = resolveConfidenceForScale(raw.appliedConfidence, scale);
 	}
 	return record;
 }
@@ -1202,7 +1224,7 @@ export function withStatePreserved(
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
-		version: 1,
+		version: EXAM_PLANNER_STATE_VERSION,
 		revision: patch.revision ?? prev.revision + 1,
 		courses: patch.courses ?? prev.courses,
 		topics: patch.topics ?? prev.topics,
@@ -1280,6 +1302,7 @@ export function withStatePreserved(
 export interface ValidateStateDetailedResult {
 	state: ExamPlannerState;
 	oversizedNoteCount: number;
+	migratedFromVersion: 1 | null;
 }
 
 export function validateStateRecordsDetailed(
@@ -1287,13 +1310,20 @@ export function validateStateRecordsDetailed(
 	options?: { allowOversizedNotes?: boolean },
 ): ValidateStateDetailedResult {
 	if (!isPlainObject(raw)) throw new Error("Az állapotfájl gyökere objektum kell legyen.");
-	if (raw.version !== 1) throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
+	if (raw.version !== 1 && raw.version !== EXAM_PLANNER_STATE_VERSION) {
+		throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
+	}
+	const migratedFromVersion: 1 | null = raw.version === 1 ? 1 : null;
+	const confidenceScale: 5 | 10 = raw.version === 1 ? 5 : 10;
 	if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) {
 		throw new Error("Érvénytelen revision számláló.");
 	}
-	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics, options);
+	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics, {
+		allowOversizedNotes: options?.allowOversizedNotes,
+		confidenceScale,
+	});
 	const result: ExamPlannerState = {
-		version: 1,
+		version: EXAM_PLANNER_STATE_VERSION,
 		revision: raw.revision,
 		courses,
 		topics,
@@ -1308,7 +1338,7 @@ export function validateStateRecordsDetailed(
 		const seenProposalIds = new Set<string>();
 		const validatedProposals: TopicProgressProposal[] = [];
 		for (const item of raw.proposals) {
-			const proposal = validateProposalRecord(item);
+			const proposal = validateProposalRecord(item, { confidenceScale });
 			if (seenProposalIds.has(proposal.id)) {
 				throw new Error(`Duplikált proposal azonosító: "${proposal.id}".`);
 			}
@@ -1343,7 +1373,7 @@ export function validateStateRecordsDetailed(
 			oversizedNoteCount += 1;
 		}
 	}
-	return { state: result, oversizedNoteCount };
+	return { state: result, oversizedNoteCount, migratedFromVersion };
 }
 
 export function validateStateRecords(raw: unknown): ExamPlannerState {
@@ -1371,14 +1401,15 @@ export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload
 	if (parsed.format !== BACKUP_FORMAT) {
 		throw new Error(`Ismeretlen backup formátum (elvárt: "${BACKUP_FORMAT}").`);
 	}
-	if (parsed.version !== 1) {
+	if (parsed.version !== 1 && parsed.version !== EXAM_PLANNER_STATE_VERSION) {
 		throw new Error(`Nem támogatott backup verzió: ${String(parsed.version)}.`);
 	}
+	const confidenceScale: 5 | 10 = parsed.version === 1 ? 5 : 10;
 	const exportedAt = validateIsoTimestamp(parsed.exportedAt, "exportedAt");
-	const { courses, topics } = validateCoursesAndTopics(parsed.courses, parsed.topics);
+	const { courses, topics } = validateCoursesAndTopics(parsed.courses, parsed.topics, { confidenceScale });
 	const payload: ExamPlannerBackupPayload = {
 		format: BACKUP_FORMAT,
-		version: 1,
+		version: EXAM_PLANNER_STATE_VERSION,
 		exportedAt,
 		courses,
 		topics,
@@ -1397,7 +1428,7 @@ export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload
 
 export function createEmptyState(): ExamPlannerState {
 	return {
-		version: 1,
+		version: EXAM_PLANNER_STATE_VERSION,
 		revision: 0,
 		courses: [],
 		topics: [],
@@ -1598,10 +1629,10 @@ export class ExamPlannerStore {
 
 		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
 			const rawVersion = (parsed as Record<string, unknown>).version;
-			if (typeof rawVersion === "number" && rawVersion > 1) {
+			if (typeof rawVersion === "number" && rawVersion > EXAM_PLANNER_STATE_VERSION) {
 				return {
 					changed: true,
-					error: `Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+					error: `Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v${EXAM_PLANNER_STATE_VERSION}).`,
 				};
 			}
 		}
@@ -1619,7 +1650,7 @@ export class ExamPlannerStore {
 		} catch (error) {
 			return {
 				changed: true,
-				error: error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
+				error: error instanceof Error ? error.message : "Érvénytelen adatstruktúra.",
 			};
 		}
 	}
@@ -1645,28 +1676,42 @@ export class ExamPlannerStore {
 			);
 		}
 
-		// KÜLÖN ÁG: version > 1 esetén fail-closed throw, 0 írás és 0 átnevezés!
+		// KÜLÖN ÁG: version > 2 esetén fail-closed throw, 0 írás és 0 átnevezés!
 		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
 			const rawVersion = (parsed as Record<string, unknown>).version;
-			if (typeof rawVersion === "number" && rawVersion > 1) {
+			if (typeof rawVersion === "number" && rawVersion > EXAM_PLANNER_STATE_VERSION) {
 				throw new Error(
-					`Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1). Frissítsd a plugint; az adatfájl érintetlen maradt.`,
+					`Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v${EXAM_PLANNER_STATE_VERSION}). Frissítsd a plugint; az adatfájl érintetlen maradt.`,
 				);
 			}
 		}
 
+		let detailed: ValidateStateDetailedResult;
 		try {
 			assertNoForbiddenKeys(parsed);
-			const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
-			this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
-			const recoveryWarning =
-				detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
-			return { state: detailed.state, recoveryWarning };
+			detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
 		} catch (error) {
 			return this.recoverCorruptFile(
-				error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
+				error instanceof Error ? error.message : "Érvénytelen adatstruktúra.",
 			);
 		}
+
+		// A v1->v2 egyszeri mentés SZIGORÚAN a recoverCorruptFile try/catch-en KÍVÜL fut,
+		// így I/O vagy symlink hiba esetén fail-closed propagál 0 .corrupt-* karanténnal.
+		if (detailed.migratedFromVersion === 1) {
+			const v1BackupPath = path.join(this.dataDirectory, "exam-planner.v1-backup.json");
+			assertSafeChildFile(this.dataDirectory, v1BackupPath);
+			if (!fs.lstatSync(v1BackupPath, { throwIfNoEntry: false })) {
+				writeFileAtomicSync(this.dataDirectory, v1BackupPath, rawText);
+			}
+			this.save(detailed.state);
+		} else {
+			this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+		}
+
+		const recoveryWarning =
+			detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+		return { state: detailed.state, recoveryWarning };
 	}
 
 	private tryLoadLastKnownGoodBackup(): ExamPlannerState | null {
@@ -1683,9 +1728,9 @@ export class ExamPlannerStore {
 		}
 		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
 			const rawVersion = (parsed as Record<string, unknown>).version;
-			if (typeof rawVersion === "number" && rawVersion > 1) {
+			if (typeof rawVersion === "number" && rawVersion > EXAM_PLANNER_STATE_VERSION) {
 				throw new Error(
-					`A biztonsági .bak fájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+					`A biztonsági .bak fájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v${EXAM_PLANNER_STATE_VERSION}).`,
 				);
 			}
 		}

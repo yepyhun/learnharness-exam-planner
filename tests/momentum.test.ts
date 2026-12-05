@@ -1029,7 +1029,7 @@ describe("S5: Backward Compat, Zero-Write Reads & 04:00 Rollover", () => {
 	it("loads legacy exam-planner.json without momentum, omits momentum in withStatePreserved, and clamps overnight pauses in memory", () => {
 		const dir = makeTempDir();
 		const legacyState: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 3,
 			courses: [],
 			topics: [],
@@ -2171,7 +2171,7 @@ describe("lh-7u1 S4: Backward Compat, Validation, Day Rollover & Non-Blocking re
 		const dir = makeTempDir("ep-compat-");
 		const store = new ExamPlannerStore(dir);
 		const legacy: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [],
 			topics: [],
@@ -3455,7 +3455,7 @@ describe("lh-7bc S4: Semantic Dirty-Check, Atomic Write Failure Resilience & Sto
 	it("skips unchanged focus-report writes (mtime unchanged), retries after write error without breaking RPCs, and validates/omits persisted fields", async () => {
 		// 1. Store validation & withStatePreserved omission
 		const preserved = withStatePreserved(
-			{ version: 1, revision: 1, courses: [], topics: [] },
+			{ version: 2, revision: 1, courses: [], topics: [] },
 			{
 				momentum: {
 					studyDay: "2026-06-15",

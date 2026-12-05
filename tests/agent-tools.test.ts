@@ -734,4 +734,58 @@ describe("lh-bc4 exam focus in native tools", () => {
 			dispose();
 		}
 	});
+
+	it("lh-bp8: exam_planner_propose_progress elfogadja a 6..10 szinteket és elutasítja a 0 / 11 értékeket", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const c = await h.call("save-course", {
+				name: "Diszkrét matematika",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Gráfelmélet",
+				status: "in_progress",
+				confidence: 6,
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-conf-10", agent: "teacher" });
+			const propose = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
+			const res = await propose.execute(
+				"tc-conf-9",
+				{ topicId, proposedStatus: "understood", proposedConfidence: 9, reason: "Önálló időnyomásos gyakorlás hibátlan." },
+				new AbortController().signal,
+			);
+			assert.equal((res.details as { proposedConfidence?: number }).proposedConfidence, 9);
+			assert.equal((res.details as { confidenceScale?: number }).confidenceScale, 10);
+
+			await assert.rejects(
+				() =>
+					propose.execute(
+						"tc-conf-0",
+						{ topicId, proposedStatus: "in_progress", proposedConfidence: 0, reason: "invalid" },
+						new AbortController().signal,
+					),
+				/1 és 10/,
+			);
+			await assert.rejects(
+				() =>
+					propose.execute(
+						"tc-conf-11",
+						{ topicId, proposedStatus: "understood", proposedConfidence: 11, reason: "invalid" },
+						new AbortController().signal,
+					),
+				/1 és 10/,
+			);
+		} finally {
+			dispose();
+		}
+	});
 });

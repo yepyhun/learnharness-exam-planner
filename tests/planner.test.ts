@@ -218,4 +218,21 @@ describe("EARS-1: Dátum-matematika és ütemterv-metrikák", () => {
 		assert.doesNotMatch(prac, /^1\.\s/m);
 		assert.doesNotMatch(prac, /^2\.\s/m);
 	});
+
+	it("lh-bp8: 1–10 averageConfidence és buildTodayFocus tie-breaker (confidence 6 < 8)", () => {
+		const today = "2026-06-10";
+		const course = makeCourse({ id: "c-10", examDate: "2026-06-11", bufferDays: 0, dailyTarget: 3 });
+		const t8 = makeTopic({ id: "t-8", courseId: "c-10", order: 0, status: "needs_review", confidence: 8 });
+		const t6 = makeTopic({ id: "t-6", courseId: "c-10", order: 1, status: "needs_review", confidence: 6 });
+		const t10 = makeTopic({ id: "t-10", courseId: "c-10", order: 2, status: "understood", confidence: 10 });
+
+		const metrics = calculateCourseMetrics(course, [t8, t6, t10], today);
+		assert.equal(metrics.averageConfidence, 8);
+
+		const focus = buildTodayFocus([course], [t8, t6, t10], { "c-10": metrics });
+		assert.deepEqual(
+			focus.map((item) => item.topic.id),
+			["t-6", "t-8"],
+		);
+	});
 });

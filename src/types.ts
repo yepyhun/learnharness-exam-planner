@@ -1,5 +1,6 @@
 export type TopicStatus = "not_started" | "in_progress" | "understood" | "needs_review";
-export type ConfidenceLevel = 1 | 2 | 3 | 4 | 5;
+export type ConfidenceLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+export type LegacyConfidenceLevel = 1 | 2 | 3 | 4 | 5;
 export type PaceStatus = "empty" | "done" | "expired" | "urgent" | "behind" | "on_track";
 
 export const TOPIC_STATUSES: readonly TopicStatus[] = [
@@ -9,7 +10,13 @@ export const TOPIC_STATUSES: readonly TopicStatus[] = [
 	"needs_review",
 ] as const;
 
-export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5] as const;
+export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+export const LEGACY_CONFIDENCE_LEVELS: readonly LegacyConfidenceLevel[] = [1, 2, 3, 4, 5] as const;
+export const CONFIDENCE_SCALE_MAX = 10 as const;
+export const LEGACY_CONFIDENCE_SCALE_MAX = 5 as const;
+export const TEACH_ONLY_CONFIDENCE_CAP = 6 as const;
+export const HIGH_SELF_CONFIDENCE_THRESHOLD = 7 as const;
+export const EXAM_PLANNER_STATE_VERSION = 2 as const;
 
 export const MAX_COURSES = 100;
 export const MAX_TOPICS = 5000;
@@ -441,7 +448,7 @@ export interface RoadmapOverlayState {
 }
 
 export interface ExamPlannerState {
-	version: 1;
+	version: typeof EXAM_PLANNER_STATE_VERSION;
 	revision: number;
 	courses: Course[];
 	topics: Topic[];
@@ -598,7 +605,7 @@ export interface PlannerSnapshot {
 
 export interface ExamPlannerBackupPayload {
 	format: typeof BACKUP_FORMAT;
-	version: 1;
+	version: typeof EXAM_PLANNER_STATE_VERSION;
 	exportedAt: string;
 	courses: Course[];
 	topics: Topic[];
