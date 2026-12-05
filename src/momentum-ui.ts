@@ -5,12 +5,23 @@ import type {
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
+	MOMENTUM_IDLE_GAP_MS,
+	MOMENTUM_MAX_DAILY_ACTIVE_MINUTES,
 	MOMENTUM_PAUSED_LABEL,
 	MOMENTUM_TIERS,
 	formatMultiplier,
 	formatPillLabel,
+	projectLiveMomentum,
 } from "./momentum.ts";
-import type { MomentumSnapshot } from "./types.ts";
+import {
+	MAX_MOMENTUM_AWAY_BATCH,
+	MAX_MOMENTUM_AWAY_INTERVALS,
+	MOMENTUM_AWAY_MIN_MS,
+	MOMENTUM_MICRO_GLANCE_MIN_MS,
+	type MomentumAwayInterval,
+	type MomentumFocusMetrics,
+	type MomentumSnapshot,
+} from "./types.ts";
 import { createEl } from "./ui-helpers.ts";
 
 const RING_RADIUS = 6;
@@ -18,6 +29,70 @@ const RING_CIRCUMFERENCE = Number((2 * Math.PI * RING_RADIUS).toFixed(2)); // 37
 const GOLD_ACCENT = "#ca8a04";
 const FRICTION_AMBER = "#f59e0b";
 const ODOMETER_DURATION_MS = 250;
+const LIVE_PILL_TICK_MS = 30_000;
+const POPOVER_CLOCK_TICK_MS = 1_000;
+const AWAY_FLUSH_DEBOUNCE_MS = 1_500;
+const AWAY_SAFETY_FLUSH_MS = 60_000;
+const ROUTE_POLL_FALLBACK_MS = 2_000;
+const BOOT_TELEMETRY_DELAY_MS = 1_500;
+const STATE_CHANGE_HYDRATE_DEBOUNCE_MS = 80;
+const BOOT_ID_STORAGE_KEY = "ep_mom_boot_v1";
+const OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
+
+function generateOpaqueId(): string {
+	try {
+		if (typeof globalThis.crypto?.randomUUID === "function") {
+			return globalThis.crypto.randomUUID();
+		}
+	} catch {
+		// fallback below
+	}
+	return `b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface SessionStorageLike {
+	getItem: (key: string) => string | null;
+	setItem: (key: string, value: string) => void;
+}
+
+/**
+ * Resolves a tab-scoped bootId from sessionStorage ("ep_mom_boot_v1") so F5 reloads / StrictMode
+ * / plugin re-enables in the same tab deduplicate to 1 appOpenCount while new tabs get distinct IDs.
+ * Fails silently to a per-activation UUID in Node/sandboxed WebViews where sessionStorage is absent.
+ */
+export function resolveTabBootId(storage?: SessionStorageLike | null): string {
+	const target: SessionStorageLike | null =
+		storage !== undefined
+			? storage
+			: (() => {
+					try {
+						return typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null;
+					} catch {
+						return null;
+					}
+				})();
+	if (target) {
+		try {
+			const existing = target.getItem(BOOT_ID_STORAGE_KEY);
+			if (typeof existing === "string" && OPAQUE_ID_RE.test(existing)) {
+				return existing;
+			}
+			const created = generateOpaqueId().slice(0, 64);
+			target.setItem(BOOT_ID_STORAGE_KEY, created);
+			return created;
+		} catch {
+			// sessionStorage blocked or quota exceeded -> fallback
+		}
+	}
+	return generateOpaqueId().slice(0, 64);
+}
+
+const EMPTY_FOCUS: MomentumFocusMetrics = {
+	currentFocusBlockMinutes: 0,
+	longestFocusBlockMinutes: 0,
+	interruptionCount: 0,
+	awayMinutes: 0,
+};
 
 export interface ProgressRingOptions {
 	isGodlike?: boolean;
@@ -47,9 +122,21 @@ export function buildProgressRingSvg(
 	return (
 		`<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">` +
 		`<circle cx="8" cy="8" r="${RING_RADIUS}" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/>` +
-		`<circle cx="8" cy="8" r="${RING_RADIUS}" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" ` +
+		`<circle class="ep-mom-ring-arc" cx="8" cy="8" r="${RING_RADIUS}" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" ` +
 		`stroke-dasharray="${RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 8 8)"/>` +
 		frictionDot +
+		`</svg>`
+	);
+}
+
+/**
+ * Minimal neutral 16x16 bare SVG hollow ring + center dot for hidden/stealth mode (0 accent, 0 friction dot, no xmlns).
+ */
+export function buildStealthRingSvg(): string {
+	return (
+		`<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">` +
+		`<circle cx="8" cy="8" r="${RING_RADIUS}" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.6"/>` +
+		`<circle cx="8" cy="8" r="1.6" fill="currentColor" fill-opacity="0.55"/>` +
 		`</svg>`
 	);
 }
@@ -98,7 +185,7 @@ export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge")
 
 		const closeTimer = setTimeout(() => {
 			try {
-				void audioCtx.close?.();
+				void Promise.resolve(audioCtx.close?.()).catch(() => undefined);
 			} catch {
 				// fail-silent
 			}
@@ -163,6 +250,41 @@ function formatHuCheckCount(value: number): string {
 	const rounded = Math.round(value * 100) / 100;
 	if (Number.isInteger(rounded)) return String(rounded);
 	return rounded.toFixed(1).replace(".", ",");
+}
+
+export function formatFocusClockMMSS(totalSeconds: number): string {
+	const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+	const mins = Math.floor(safe / 60);
+	const secs = safe % 60;
+	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Computes monotonic focus-block seconds from baseSnapshot + unrounded elapsed ms so the 1s popover clock
+ * never stalls or skips seconds, while freezing cleanly on pause/warmup/AI-thinking/away.
+ */
+export function computeLiveFocusClockSeconds(
+	baseSnapshot: MomentumSnapshot,
+	nowMs: number,
+	options: { isAiThinking: boolean; isActive: boolean },
+): { totalSeconds: number; isLiveTicking: boolean } {
+	const focus = baseSnapshot.focus ?? EMPTY_FOCUS;
+	const baseSeconds = Math.max(0, Math.round(focus.currentFocusBlockMinutes * 60));
+	const frozen =
+		baseSnapshot.paused ||
+		baseSnapshot.isWarmup ||
+		options.isAiThinking ||
+		!options.isActive;
+	if (frozen || !Number.isFinite(nowMs) || nowMs <= baseSnapshot.computedAtMs) {
+		return { totalSeconds: baseSeconds, isLiveTicking: !frozen };
+	}
+	const clampedElapsedMs = Math.min(MOMENTUM_IDLE_GAP_MS, Math.max(0, nowMs - baseSnapshot.computedAtMs));
+	const elapsedSeconds = Math.floor(clampedElapsedMs / 1000);
+	const maxSeconds = MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60;
+	return {
+		totalSeconds: Math.min(maxSeconds, baseSeconds + elapsedSeconds),
+		isLiveTicking: true,
+	};
 }
 
 export function formatExamReadinessLine(snap: Pick<MomentumSnapshot, "examReadinessPct" | "todayDeltaPct">): string | null {
@@ -235,23 +357,440 @@ export function isMomentumSnapshot(data: unknown): data is MomentumSnapshot {
 	);
 }
 
+/**
+ * Shared pathname parser: matches `/chat/<id>` and strictly excludes `/chat/new`.
+ */
+export function parseChatIdFromPathname(pathname: string): string | null {
+	if (typeof pathname !== "string" || !pathname) return null;
+	const match = pathname.match(/\/chat\/([^/?#]+)/);
+	if (!match || !match[1]) return null;
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(match[1]).trim();
+	} catch {
+		decoded = match[1].trim();
+	}
+	if (!decoded || decoded.toLowerCase() === "new") return null;
+	return decoded;
+}
+
 export function resolveActiveChatId(
 	ctx: PluginFrontendContext,
 	actionCtx?: PluginActionContext,
 ): string | null {
-	if (actionCtx && actionCtx.surface === "session" && typeof actionCtx.sessionId === "string" && actionCtx.sessionId.trim()) {
-		return actionCtx.sessionId.trim();
+	if (actionCtx && actionCtx.surface === "session" && typeof actionCtx.sessionId === "string") {
+		const trimmed = actionCtx.sessionId.trim();
+		if (trimmed && trimmed.toLowerCase() !== "new") {
+			return trimmed;
+		}
 	}
 	try {
 		const pathname = typeof ctx.app?.pathname === "function" ? ctx.app.pathname() : "";
-		const match = pathname.match(/\/chat\/([^/?#]+)/);
-		if (match && match[1]) {
-			return decodeURIComponent(match[1]);
-		}
+		return parseChatIdFromPathname(pathname);
 	} catch {
 		// ignore pathname read errors
 	}
 	return null;
+}
+
+export interface FocusTelemetryWindowLike {
+	addEventListener?: (type: string, listener: () => void, options?: { signal?: AbortSignal }) => void;
+	navigation?: {
+		addEventListener?: (type: string, listener: () => void, options?: { signal?: AbortSignal }) => void;
+	};
+}
+
+export interface FocusTelemetryDocumentLike {
+	visibilityState?: string;
+	hasFocus?: () => boolean;
+	addEventListener?: (type: string, listener: () => void, options?: { signal?: AbortSignal }) => void;
+}
+
+export interface FocusTelemetryBatch {
+	microGlances?: MomentumAwayInterval[];
+	appOpenDelta?: number;
+	lessonOpenDelta?: number;
+	bootId?: string;
+	batchId: string;
+}
+
+export interface FocusTelemetryOptions {
+	getPathname: () => string;
+	onFlush: (intervals: MomentumAwayInterval[]) => Promise<boolean>;
+	onFlushTelemetry?: (batch: FocusTelemetryBatch) => Promise<boolean>;
+	onActiveChange?: (isActive: boolean, chatId: string | null) => void;
+	isPaused?: () => boolean;
+	bootId?: string;
+	bootTelemetryDelayMs?: number;
+	now?: () => number;
+	windowTarget?: FocusTelemetryWindowLike | null;
+	documentTarget?: FocusTelemetryDocumentLike | null;
+	debounceMs?: number;
+	safetyFlushMs?: number;
+	routePollMs?: number;
+}
+
+export interface FocusTelemetryTracker {
+	getIsActive: () => boolean;
+	getCurrentChatId: () => string | null;
+	getEngaged: () => boolean;
+	getPendingCount: () => number;
+	getPendingTelemetryCount: () => number;
+	checkRouteNow: () => void;
+	flushNow: () => Promise<boolean>;
+	flushTelemetryNow: () => Promise<boolean>;
+	dispose: () => void;
+}
+
+/**
+ * Passive focus & window-switch telemetry tracker using native window/document events + 2s visible pathname fallback.
+ * - Engages ONLY on first active lesson state (`/chat/<id>` excluding `/chat/new`, focused & visible)
+ * - Once engaged, `/plugins/*` while focused & visible counts as active (0 false interruptions)
+ * - `onFlush` / `getPendingCount()` stay strictly for >= 15s away intervals (`record-away`)
+ * - Optional `onFlushTelemetry` batches micro-glances (1s..14.999s), appOpenDelta (bootId), and lessonOpenDelta with retry-safe batchId
+ */
+export function createFocusTelemetryTracker(options: FocusTelemetryOptions): FocusTelemetryTracker {
+	const nowFn = options.now ?? (() => Date.now());
+	const debounceMs = options.debounceMs ?? AWAY_FLUSH_DEBOUNCE_MS;
+	const safetyFlushMs = options.safetyFlushMs ?? AWAY_SAFETY_FLUSH_MS;
+	const routePollMs = options.routePollMs ?? ROUTE_POLL_FALLBACK_MS;
+	const bootTelemetryDelayMs = options.bootTelemetryDelayMs ?? 0;
+
+	const win: FocusTelemetryWindowLike | null =
+		options.windowTarget !== undefined
+			? options.windowTarget
+			: typeof globalThis.window !== "undefined"
+				? (globalThis.window as unknown as FocusTelemetryWindowLike)
+				: null;
+	const doc: FocusTelemetryDocumentLike | null =
+		options.documentTarget !== undefined
+			? options.documentTarget
+			: typeof globalThis.document !== "undefined"
+				? (globalThis.document as unknown as FocusTelemetryDocumentLike)
+				: null;
+
+	const abortController = new AbortController();
+	const signal = abortController.signal;
+
+	const safePathname = (): string => {
+		try {
+			return options.getPathname() ?? "";
+		} catch {
+			return "";
+		}
+	};
+
+	let isWindowFocused = typeof doc?.hasFocus === "function" ? Boolean(doc.hasFocus()) : true;
+	let isDocVisible = typeof doc?.visibilityState === "string" ? doc.visibilityState !== "hidden" : true;
+	let lastPath = safePathname();
+	let currentChatId = parseChatIdFromPathname(lastPath);
+	let lastObservedChatId: string | null = currentChatId;
+	let engagedInLesson = currentChatId !== null && isWindowFocused && isDocVisible;
+	let isActive = engagedInLesson;
+	let awayStartMs: number | null = null;
+	let pendingBuffer: MomentumAwayInterval[] = [];
+	let pendingMicroGlances: MomentumAwayInterval[] = [];
+	let pendingAppOpenDelta = options.onFlushTelemetry && options.bootId ? 1 : 0;
+	let pendingLessonOpens = options.onFlushTelemetry && currentChatId !== null ? 1 : 0;
+	let pendingRetryBatch: FocusTelemetryBatch | null = null;
+	let flushing = false;
+	let flushingTelemetry = false;
+	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let bootTimer: ReturnType<typeof setTimeout> | null = null;
+	let safetyTimer: ReturnType<typeof setInterval> | null = null;
+	let routePollTimer: ReturnType<typeof setInterval> | null = null;
+
+	function computeNextActive(path: string, chatId: string | null): boolean {
+		if (!engagedInLesson) {
+			if (chatId !== null && isWindowFocused && isDocVisible) {
+				engagedInLesson = true;
+				return true;
+			}
+			return false;
+		}
+		const onActiveRoute = chatId !== null || path.startsWith("/plugins/");
+		return onActiveRoute && isWindowFocused && isDocVisible;
+	}
+
+	function enqueueInterval(interval: MomentumAwayInterval): void {
+		if (interval.endMs - interval.startMs < MOMENTUM_AWAY_MIN_MS) return;
+		pendingBuffer.push(interval);
+		if (pendingBuffer.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+			pendingBuffer.splice(0, pendingBuffer.length - MAX_MOMENTUM_AWAY_INTERVALS);
+		}
+	}
+
+	function enqueueMicroGlance(interval: MomentumAwayInterval): void {
+		const dur = interval.endMs - interval.startMs;
+		if (dur < MOMENTUM_MICRO_GLANCE_MIN_MS || dur >= MOMENTUM_AWAY_MIN_MS) return;
+		if (options.isPaused?.()) return;
+		pendingMicroGlances.push(interval);
+		if (pendingMicroGlances.length > MAX_MOMENTUM_AWAY_BATCH) {
+			pendingMicroGlances.splice(0, pendingMicroGlances.length - MAX_MOMENTUM_AWAY_BATCH);
+		}
+	}
+
+	function getPendingTelemetryCount(): number {
+		return (
+			(pendingRetryBatch ? 1 : 0) +
+			pendingMicroGlances.length +
+			pendingAppOpenDelta +
+			pendingLessonOpens
+		);
+	}
+
+	function clearDebounceTimer(): void {
+		if (debounceTimer !== null) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+	}
+
+	function clearBootTimer(): void {
+		if (bootTimer !== null) {
+			clearTimeout(bootTimer);
+			bootTimer = null;
+		}
+	}
+
+	function scheduleDebouncedFlush(): void {
+		if (signal.aborted || pendingBuffer.length === 0) return;
+		clearDebounceTimer();
+		debounceTimer = setTimeout(() => {
+			debounceTimer = null;
+			if (!signal.aborted) {
+				void flushNow();
+			}
+		}, debounceMs);
+		(debounceTimer as { unref?: () => void }).unref?.();
+	}
+
+	async function flushNow(): Promise<boolean> {
+		if (signal.aborted || flushing || pendingBuffer.length === 0) return false;
+		clearDebounceTimer();
+		flushing = true;
+		const batch = pendingBuffer.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+		let ok = false;
+		try {
+			ok = await options.onFlush(batch);
+		} catch {
+			ok = false;
+		} finally {
+			flushing = false;
+		}
+		if (!ok) {
+			pendingBuffer = [...batch, ...pendingBuffer];
+			if (pendingBuffer.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+				pendingBuffer.splice(0, pendingBuffer.length - MAX_MOMENTUM_AWAY_INTERVALS);
+			}
+		} else if (pendingBuffer.length > 0 && !signal.aborted) {
+			void flushNow();
+		}
+		return ok;
+	}
+
+	async function flushTelemetryNow(): Promise<boolean> {
+		if (signal.aborted || flushingTelemetry || !options.onFlushTelemetry || getPendingTelemetryCount() === 0) {
+			return false;
+		}
+		clearBootTimer();
+		flushingTelemetry = true;
+
+		let batch: FocusTelemetryBatch;
+		if (pendingRetryBatch !== null) {
+			batch = pendingRetryBatch;
+			pendingRetryBatch = null;
+		} else {
+			const micro = pendingMicroGlances.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+			const appDelta = Math.min(10, pendingAppOpenDelta);
+			const lessonDelta = Math.min(MAX_MOMENTUM_AWAY_BATCH, pendingLessonOpens);
+			pendingAppOpenDelta -= appDelta;
+			pendingLessonOpens -= lessonDelta;
+			batch = {
+				batchId: generateOpaqueId().slice(0, 64),
+				...(micro.length > 0 ? { microGlances: micro } : {}),
+				...(appDelta > 0 ? { appOpenDelta: appDelta, ...(options.bootId ? { bootId: options.bootId } : {}) } : {}),
+				...(lessonDelta > 0 ? { lessonOpenDelta: lessonDelta } : {}),
+			};
+		}
+
+		let ok = false;
+		try {
+			ok = await options.onFlushTelemetry(batch);
+		} catch {
+			ok = false;
+		} finally {
+			flushingTelemetry = false;
+		}
+
+		if (!ok) {
+			pendingRetryBatch = batch;
+		} else if (getPendingTelemetryCount() > 0 && !signal.aborted) {
+			void flushTelemetryNow();
+		}
+		return ok;
+	}
+
+	function evaluateState(): void {
+		if (signal.aborted) return;
+		const path = safePathname();
+		const nextChatId = parseChatIdFromPathname(path);
+		const prevActive = isActive;
+		const prevChatId = currentChatId;
+		lastPath = path;
+		currentChatId = nextChatId;
+
+		if (options.onFlushTelemetry && nextChatId !== null && nextChatId !== lastObservedChatId) {
+			pendingLessonOpens += 1;
+		}
+		lastObservedChatId = nextChatId;
+
+		const nextActive = computeNextActive(path, nextChatId);
+		isActive = nextActive;
+
+		if (engagedInLesson) {
+			if (prevActive && !nextActive) {
+				if (awayStartMs === null) {
+					awayStartMs = nowFn();
+				}
+			} else if (!prevActive && nextActive) {
+				if (awayStartMs !== null) {
+					const startMs = awayStartMs;
+					const endMs = nowFn();
+					awayStartMs = null;
+					const dur = endMs - startMs;
+					if (dur >= MOMENTUM_AWAY_MIN_MS) {
+						enqueueInterval({ startMs, endMs });
+						scheduleDebouncedFlush();
+					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+						enqueueMicroGlance({ startMs, endMs });
+					}
+				}
+			}
+		}
+
+		if (prevActive !== nextActive || prevChatId !== nextChatId) {
+			options.onActiveChange?.(nextActive, nextChatId);
+		}
+	}
+
+	if (win && typeof win.addEventListener === "function") {
+		win.addEventListener(
+			"blur",
+			() => {
+				isWindowFocused = false;
+				evaluateState();
+			},
+			{ signal },
+		);
+		win.addEventListener(
+			"focus",
+			() => {
+				isWindowFocused = true;
+				evaluateState();
+			},
+			{ signal },
+		);
+		win.addEventListener("popstate", () => evaluateState(), { signal });
+		win.addEventListener("hashchange", () => evaluateState(), { signal });
+		win.addEventListener(
+			"pagehide",
+			() => {
+				if (awayStartMs !== null) {
+					const startMs = awayStartMs;
+					const endMs = nowFn();
+					awayStartMs = null;
+					const dur = endMs - startMs;
+					if (dur >= MOMENTUM_AWAY_MIN_MS) {
+						enqueueInterval({ startMs, endMs });
+					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+						enqueueMicroGlance({ startMs, endMs });
+					}
+				}
+				if (pendingBuffer.length > 0) {
+					void flushNow();
+				}
+				if (getPendingTelemetryCount() > 0) {
+					void flushTelemetryNow();
+				}
+			},
+			{ signal },
+		);
+		if (win.navigation && typeof win.navigation.addEventListener === "function") {
+			win.navigation.addEventListener("navigatesuccess", () => evaluateState(), { signal });
+		}
+	}
+
+	if (doc && typeof doc.addEventListener === "function") {
+		doc.addEventListener(
+			"visibilitychange",
+			() => {
+				isDocVisible = typeof doc.visibilityState === "string" ? doc.visibilityState !== "hidden" : true;
+				evaluateState();
+			},
+			{ signal },
+		);
+	}
+
+	if (routePollMs > 0) {
+		routePollTimer = setInterval(() => {
+			if (signal.aborted || !isDocVisible) return;
+			const p = safePathname();
+			if (p !== lastPath) {
+				evaluateState();
+			}
+		}, routePollMs);
+		(routePollTimer as { unref?: () => void }).unref?.();
+	}
+
+	if (safetyFlushMs > 0) {
+		safetyTimer = setInterval(() => {
+			if (signal.aborted) return;
+			if (pendingBuffer.length > 0) {
+				void flushNow();
+			}
+			if (getPendingTelemetryCount() > 0) {
+				void flushTelemetryNow();
+			}
+		}, safetyFlushMs);
+		(safetyTimer as { unref?: () => void }).unref?.();
+	}
+
+	if (options.onFlushTelemetry && bootTelemetryDelayMs > 0 && getPendingTelemetryCount() > 0) {
+		bootTimer = setTimeout(() => {
+			bootTimer = null;
+			if (!signal.aborted) {
+				void flushTelemetryNow();
+			}
+		}, bootTelemetryDelayMs);
+		(bootTimer as { unref?: () => void }).unref?.();
+	}
+
+	const dispose = () => {
+		abortController.abort();
+		clearDebounceTimer();
+		clearBootTimer();
+		if (routePollTimer !== null) {
+			clearInterval(routePollTimer);
+			routePollTimer = null;
+		}
+		if (safetyTimer !== null) {
+			clearInterval(safetyTimer);
+			safetyTimer = null;
+		}
+	};
+
+	return {
+		getIsActive: () => isActive,
+		getCurrentChatId: () => currentChatId,
+		getEngaged: () => engagedInLesson,
+		getPendingCount: () => pendingBuffer.length,
+		getPendingTelemetryCount,
+		checkRouteNow: evaluateState,
+		flushNow,
+		flushTelemetryNow,
+		dispose,
+	};
 }
 
 /**
@@ -317,6 +856,17 @@ export function renderMomentumCompactBar(snap: MomentumSnapshot): HTMLElement {
 
 	wrapper.appendChild(mainRow);
 
+	const focus = snap.focus;
+	if (focus) {
+		wrapper.appendChild(
+			createEl("div", {
+				className: "ep-mom-focus-summary ep-muted ep-small ep-tabular",
+				text: `Fókuszblokk: ${Math.round(focus.currentFocusBlockMinutes)} p · Legjobb ma: ${Math.round(focus.longestFocusBlockMinutes)} p · ${focus.interruptionCount} ablakváltás`,
+				attrs: { "data-ep-momentum-focus-summary": "true" },
+			}),
+		);
+	}
+
 	if (snap.helperFriction.active && snap.helperFriction.message) {
 		wrapper.appendChild(
 			createEl("div", {
@@ -336,6 +886,7 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 		activeChatId: null,
 		paused: false,
 		soundEnabled: false,
+		pillHidden: false,
 		isWarmup: true,
 		hasActiveExams: false,
 		activeMinutes: 0,
@@ -361,7 +912,53 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 		examReadinessPct: null,
 		todayDeltaPct: null,
 		helperFriction: { active: false, minutes: 0, message: null },
+		focus: { ...EMPTY_FOCUS },
 	};
+}
+
+function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string {
+	const f = snap.focus ?? EMPTY_FOCUS;
+	return JSON.stringify([
+		snap.paused,
+		snap.soundEnabled,
+		snap.pillHidden,
+		snap.isWarmup,
+		snap.paceMultiplier,
+		snap.pacePct,
+		snap.tier.id,
+		snap.todayProgressPct,
+		snap.todayRingPct,
+		snap.isOvercharged,
+		Math.round(snap.activeMinutes),
+		snap.todayTargetMinutes,
+		snap.cleanStreak,
+		snap.examReadinessPct,
+		snap.todayDeltaPct,
+		snap.vsPersonalPct,
+		snap.passedChecks,
+		snap.totalChecks,
+		snap.helperFriction.active,
+		snap.helperFriction.minutes,
+		snap.helperFriction.message,
+		Math.round(f.longestFocusBlockMinutes),
+		f.interruptionCount,
+		busy,
+	]);
+}
+
+export interface MomentumTopBarOptions {
+	liveTickMs?: number;
+	clockTickMs?: number;
+	awayDebounceMs?: number;
+	awaySafetyFlushMs?: number;
+	routePollMs?: number;
+	bootTelemetryDelayMs?: number;
+	stateChangeDebounceMs?: number;
+	bootId?: string;
+	sessionStorageTarget?: SessionStorageLike | null;
+	now?: () => number;
+	windowTarget?: FocusTelemetryWindowLike | null;
+	documentTarget?: FocusTelemetryDocumentLike | null;
 }
 
 export interface MomentumTopBarController {
@@ -369,23 +966,61 @@ export interface MomentumTopBarController {
 	getLatestSnapshot: () => MomentumSnapshot;
 }
 
-export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopBarController {
-	let currentSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
+export function registerMomentumTopBar(
+	ctx: PluginFrontendContext,
+	options: MomentumTopBarOptions = {},
+): MomentumTopBarController {
+	const nowFn = options.now ?? (() => Date.now());
+	const liveTickMs = options.liveTickMs ?? LIVE_PILL_TICK_MS;
+	const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
+	const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
+
+	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
+	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
 	let openDialogHandle: PluginWidgetHandle<unknown> | null = null;
 	let openDialogContainer: HTMLElement | null = null;
 	let openDialogSignal: AbortSignal | null = null;
 	let openDialogRenderAbort: AbortController | null = null;
 	let activeDialogChatId: string | null = null;
+	let openClockEl: HTMLElement | null = null;
+	let openLiveDotEl: HTMLElement | null = null;
+	let openClockTimer: ReturnType<typeof setInterval> | null = null;
+	let lastRenderedPopoverSig = "";
 	let actionBusy = false;
 	let pendingWaveHighlight = false;
 	let pendingOdometerFrom: number | null = null;
+	let stateChangeHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+	const thinkingChatIds = new Set<string>();
+
+	const safeGetPathname = (): string => {
+		try {
+			return typeof ctx.app?.pathname === "function" ? ctx.app.pathname() : "";
+		} catch {
+			return "";
+		}
+	};
+
+	let activeRouteChatId: string | null = parseChatIdFromPathname(safeGetPathname());
+
+	function isCurrentChatAiThinking(): boolean {
+		const activeId = activeRouteChatId ?? activeDialogChatId ?? baseSnapshot.activeChatId;
+		return activeId !== null && thinkingChatIds.has(activeId);
+	}
 
 	const pillAction: PluginAction = {
 		id: "exam-planner-momentum",
-		name: currentSnapshot.pillLabel,
-		icon: buildProgressRingSvg(currentSnapshot.todayRingPct, currentSnapshot.tier.accent),
+		name: displaySnapshot.pillLabel,
+		icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
 		run: (actionCtx) => {
+			if (baseSnapshot.pillHidden) {
+				void runMomentumUpdate({
+					action: "toggle-hidden",
+					pillHidden: false,
+					activeChatId: resolveActiveChatId(ctx, actionCtx),
+				});
+				return;
+			}
 			openPopover(actionCtx);
 		},
 	};
@@ -398,14 +1033,102 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		sessions: ["teaching", "practice"],
 	});
 
-	function updatePillChrome(snap: MomentumSnapshot): void {
-		pillAction.name = snap.pillLabel;
-		pillAction.icon = buildProgressRingSvg(snap.todayRingPct, snap.tier.accent, {
-			isGodlike: !snap.paused && snap.tier.id === "godlike",
-			isOvercharged: snap.isOvercharged,
-			hasFriction: snap.helperFriction.active,
-			paused: snap.paused,
+	function clearOpenClockTimer(): void {
+		if (openClockTimer !== null) {
+			clearInterval(openClockTimer);
+			openClockTimer = null;
+		}
+		openClockEl = null;
+		openLiveDotEl = null;
+	}
+
+	function cancelStateChangeHydrate(): void {
+		if (stateChangeHydrateTimer !== null) {
+			clearTimeout(stateChangeHydrateTimer);
+			stateChangeHydrateTimer = null;
+		}
+	}
+
+	function updateOpenClockDom(): void {
+		if (!openClockEl || !openDialogSignal || openDialogSignal.aborted) return;
+		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+			isAiThinking: isCurrentChatAiThinking(),
+			isActive: telemetry.getIsActive(),
 		});
+		openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+		if (openLiveDotEl) {
+			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+		}
+	}
+
+	const bootId = options.bootId ?? resolveTabBootId(options.sessionStorageTarget);
+	const bootTelemetryDelayMs = options.bootTelemetryDelayMs ?? BOOT_TELEMETRY_DELAY_MS;
+
+	const telemetry = createFocusTelemetryTracker({
+		getPathname: safeGetPathname,
+		now: nowFn,
+		windowTarget: options.windowTarget,
+		documentTarget: options.documentTarget,
+		debounceMs: options.awayDebounceMs,
+		safetyFlushMs: options.awaySafetyFlushMs,
+		routePollMs: options.routePollMs,
+		bootId,
+		bootTelemetryDelayMs,
+		isPaused: () => baseSnapshot.paused,
+		onFlush: async (intervals) => {
+			if (ctx.signal.aborted || intervals.length === 0) return false;
+			try {
+				const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", {
+					action: "record-away",
+					awayIntervals: intervals,
+					activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId,
+				});
+				if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+					applySnapshot(snap);
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		onFlushTelemetry: async (batch) => {
+			if (ctx.signal.aborted) return false;
+			try {
+				const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", {
+					action: "record-telemetry",
+					...batch,
+					activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId,
+				});
+				if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+					applySnapshot(snap);
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		onActiveChange: (_nextActive, nextChatId) => {
+			if (nextChatId !== activeRouteChatId && activeRouteChatId !== null) {
+				thinkingChatIds.delete(activeRouteChatId);
+			}
+			activeRouteChatId = nextChatId;
+			updateOpenClockDom();
+		},
+	});
+
+	function updatePillChrome(snap: MomentumSnapshot): void {
+		if (snap.pillHidden) {
+			pillAction.name = "";
+			pillAction.icon = buildStealthRingSvg();
+		} else {
+			pillAction.name = snap.pillLabel;
+			pillAction.icon = buildProgressRingSvg(snap.todayRingPct, snap.tier.accent, {
+				isGodlike: !snap.paused && snap.tier.id === "godlike",
+				isOvercharged: snap.isOvercharged,
+				hasFriction: snap.helperFriction.active,
+				paused: snap.paused,
+			});
+		}
 		ctx.refreshActions();
 	}
 
@@ -415,7 +1138,8 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		openDialogRenderAbort = new AbortController();
 		const renderSignal = openDialogRenderAbort.signal;
 
-		const snap = currentSnapshot;
+		const snap = displaySnapshot;
+		const focus = snap.focus ?? EMPTY_FOCUS;
 		const isGodlike = !snap.paused && snap.tier.id === "godlike";
 		const root = createEl("div", {
 			className: "ep-mom-dialog",
@@ -496,6 +1220,35 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 
 		// 2. Subordinated Secondary Metrics (flat hairline layout, zero card-in-card soup)
 		const metaLines: HTMLElement[] = [];
+
+		// Live 1s focus-block line (updated in-place without DOM rebuilds)
+		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+			isAiThinking: isCurrentChatAiThinking(),
+			isActive: telemetry.getIsActive(),
+		});
+		const focusLine = createEl("div", {
+			className: "ep-mom-meta-line ep-mom-focus-line ep-tabular",
+			attrs: { "data-ep-momentum-focus-line": "true" },
+		});
+		const liveDot = createEl("span", {
+			className: `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`,
+			attrs: { "aria-hidden": "true", "data-ep-momentum-live-dot": "true" },
+		});
+		const clockEl = createEl("span", {
+			text: formatFocusClockMMSS(clockState.totalSeconds),
+			attrs: { "data-ep-momentum-focus-clock": "true" },
+		});
+		const bestMin = Math.round(focus.longestFocusBlockMinutes);
+		focusLine.append(
+			liveDot,
+			createEl("span", { text: "Fókuszblokk: " }),
+			clockEl,
+			createEl("span", { text: ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} ablakváltás` }),
+		);
+		openClockEl = clockEl;
+		openLiveDotEl = liveDot;
+		metaLines.push(focusLine);
+
 		const readinessLine = formatExamReadinessLine(snap);
 		if (readinessLine) {
 			metaLines.push(
@@ -545,8 +1298,9 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		const actions = createEl("div", { className: "ep-mom-actions" });
 		const pauseSlot = createEl("span");
 		const soundSlot = createEl("span");
+		const hideSlot = createEl("span");
 		const plannerSlot = createEl("span");
-		actions.append(pauseSlot, soundSlot, plannerSlot);
+		actions.append(pauseSlot, soundSlot, hideSlot, plannerSlot);
 
 		ctx.ui.mountButton(
 			pauseSlot,
@@ -585,6 +1339,27 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		);
 
 		ctx.ui.mountButton(
+			hideSlot,
+			{
+				label: "Elrejtés",
+				variant: "ghost",
+				size: "sm",
+				disabled: actionBusy,
+				title: "Felső tempó jelvény elrejtése (háttérmérés tovább fut)",
+				onClick: () => {
+					const targetChatId = activeDialogChatId ?? snap.activeChatId;
+					closePopover();
+					void runMomentumUpdate({
+						action: "toggle-hidden",
+						pillHidden: true,
+						activeChatId: targetChatId,
+					});
+				},
+			},
+			{ signal: renderSignal },
+		);
+
+		ctx.ui.mountButton(
 			plannerSlot,
 			{
 				label: "Vizsgatervező",
@@ -599,10 +1374,13 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		);
 
 		root.appendChild(actions);
+		lastRenderedPopoverSig = popoverDisplaySignature(snap, actionBusy);
 		openDialogContainer.replaceChildren(root);
 	}
 
 	function closePopover(): void {
+		clearOpenClockTimer();
+		lastRenderedPopoverSig = "";
 		openDialogRenderAbort?.abort();
 		openDialogRenderAbort = null;
 		const handle = openDialogHandle;
@@ -613,23 +1391,42 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		handle?.dispose();
 	}
 
-	function applySnapshot(next: MomentumSnapshot): void {
-		const prev = currentSnapshot;
-		if (hasHydrated) {
+	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
+		const isLiveProjection = opts.isLiveProjection === true;
+		const prev = displaySnapshot;
+		if (hasHydrated && !isLiveProjection) {
 			const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
 			const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
 			if (crossedGodlike) {
 				pendingOdometerFrom = prev.paceMultiplier;
-				if (next.soundEnabled) playMomentumChime("godlike");
-			} else if (crossedOvercharge) {
+			}
+			if (crossedOvercharge) {
 				pendingWaveHighlight = true;
-				if (next.soundEnabled) playMomentumChime("overcharge");
+			}
+			if (next.soundEnabled) {
+				if (crossedGodlike) {
+					playMomentumChime("godlike");
+				} else if (crossedOvercharge) {
+					playMomentumChime("overcharge");
+				}
 			}
 		}
-		hasHydrated = true;
-		currentSnapshot = next;
+		if (!isLiveProjection) {
+			hasHydrated = true;
+			baseSnapshot = next;
+		}
+		displaySnapshot = next;
 		updatePillChrome(next);
 		if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
+			const nextSig = popoverDisplaySignature(next, actionBusy);
+			if (
+				nextSig === lastRenderedPopoverSig &&
+				!pendingWaveHighlight &&
+				pendingOdometerFrom === null
+			) {
+				updateOpenClockDom();
+				return;
+			}
 			renderPopoverContent(false);
 		}
 	}
@@ -673,7 +1470,8 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 		if (openDialogHandle) {
 			closePopover();
 		}
-		activeDialogChatId = resolveActiveChatId(ctx, actionCtx);
+		const targetChatId = resolveActiveChatId(ctx, actionCtx);
+		activeDialogChatId = targetChatId;
 		openDialogHandle = ctx.ui.openDialog(
 			{
 				title: "Napi tempó és haladás",
@@ -683,6 +1481,8 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 					dialogSignal.addEventListener(
 						"abort",
 						() => {
+							clearOpenClockTimer();
+							lastRenderedPopoverSig = "";
 							openDialogRenderAbort?.abort();
 							openDialogRenderAbort = null;
 							openDialogContainer = null;
@@ -693,8 +1493,14 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 						{ once: true },
 					);
 					renderPopoverContent(true);
+					if (clockTickMs > 0) {
+						openClockTimer = setInterval(updateOpenClockDom, clockTickMs);
+						(openClockTimer as { unref?: () => void }).unref?.();
+					}
 				},
 				onClose: () => {
+					clearOpenClockTimer();
+					lastRenderedPopoverSig = "";
 					openDialogRenderAbort?.abort();
 					openDialogRenderAbort = null;
 					openDialogContainer = null;
@@ -705,24 +1511,98 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 			},
 			{ signal: ctx.signal },
 		);
-		void hydrate(activeDialogChatId);
+
+		const hasAway = telemetry.getPendingCount() > 0;
+		const hasTel = telemetry.getPendingTelemetryCount() > 0;
+		if (hasAway || hasTel) {
+			void Promise.all([
+				hasAway ? telemetry.flushNow() : Promise.resolve(false),
+				hasTel ? telemetry.flushTelemetryNow() : Promise.resolve(false),
+			]).then(([awayOk, telOk]) => {
+				if (!awayOk && !telOk && !ctx.signal.aborted) {
+					void hydrate(targetChatId);
+				}
+			});
+		} else {
+			void hydrate(targetChatId);
+		}
 	}
 
 	const unsubNotif = ctx.onNotification((event) => {
 		if (ctx.signal.aborted) return;
 		if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
+			cancelStateChangeHydrate();
 			applySnapshot(event.data);
+		} else if (event.topic === "state-changed") {
+			cancelStateChangeHydrate();
+			stateChangeHydrateTimer = setTimeout(() => {
+				stateChangeHydrateTimer = null;
+				if (!ctx.signal.aborted) {
+					void hydrate();
+				}
+			}, stateChangeDebounceMs);
+			(stateChangeHydrateTimer as { unref?: () => void }).unref?.();
 		}
 	});
 
+	const unsubAppEvent =
+		typeof ctx.onAppEvent === "function"
+			? ctx.onAppEvent((event) => {
+					if (ctx.signal.aborted || !event || typeof event !== "object") return;
+					if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
+						thinkingChatIds.add(event.chatId);
+						updateOpenClockDom();
+					} else if (
+						(event.type === "turn-settled" || event.type === "record-changed") &&
+						typeof event.chatId === "string" &&
+						event.chatId
+					) {
+						thinkingChatIds.delete(event.chatId);
+						updateOpenClockDom();
+					}
+				})
+			: () => undefined;
+
 	const unsubResync = ctx.onResync(() => {
+		thinkingChatIds.clear();
 		void hydrate();
 	});
+
+	let liveTickTimer: ReturnType<typeof setInterval> | null = null;
+	if (liveTickMs > 0) {
+		liveTickTimer = setInterval(() => {
+			if (ctx.signal.aborted || !hasHydrated) return;
+			if (baseSnapshot.pillHidden) return;
+			const projected = projectLiveMomentum(baseSnapshot, nowFn(), {
+				isAiThinking: isCurrentChatAiThinking(),
+				isActive: telemetry.getIsActive(),
+			});
+			if (projected === displaySnapshot) return;
+			if (
+				projected.pillLabel === displaySnapshot.pillLabel &&
+				projected.todayRingPct === displaySnapshot.todayRingPct &&
+				projected.activeMinutes === displaySnapshot.activeMinutes &&
+				projected.focus.currentFocusBlockMinutes === displaySnapshot.focus.currentFocusBlockMinutes &&
+				projected.focus.longestFocusBlockMinutes === displaySnapshot.focus.longestFocusBlockMinutes
+			) {
+				return;
+			}
+			applySnapshot(projected, { isLiveProjection: true });
+		}, liveTickMs);
+		(liveTickTimer as { unref?: () => void }).unref?.();
+	}
 
 	void hydrate();
 
 	const dispose = () => {
+		if (liveTickTimer !== null) {
+			clearInterval(liveTickTimer);
+			liveTickTimer = null;
+		}
+		cancelStateChangeHydrate();
+		telemetry.dispose();
 		closePopover();
+		unsubAppEvent();
 		unsubResync();
 		unsubNotif();
 		unregisterPlacement();
@@ -731,6 +1611,6 @@ export function registerMomentumTopBar(ctx: PluginFrontendContext): MomentumTopB
 
 	return {
 		dispose,
-		getLatestSnapshot: () => currentSnapshot,
+		getLatestSnapshot: () => displaySnapshot,
 	};
 }

@@ -4,9 +4,25 @@ import { parseCalendarDate } from "./planner.ts";
 import {
 	DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES,
 	DEFAULT_DAY_START_HOUR,
+	FOCUS_REPORT_SCHEMA_VERSION,
 	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
+	MAX_FOCUS_REPORT_BYTES,
+	MAX_MOMENTUM_AWAY_INTERVALS,
+	MAX_MOMENTUM_DAILY_HISTORY,
+	MAX_MOMENTUM_MICRO_GLANCES,
+	MAX_MOMENTUM_OPENS_PER_DAY,
+	MAX_REPORT_AWAY_INTERVALS,
 	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
+	MOMENTUM_AWAY_MIN_MS,
+	MOMENTUM_MICRO_GLANCE_MIN_MS,
 	type AdaptiveRoadmapSnapshot,
+	type FocusReport,
+	type FocusReportAwayItem,
+	type FocusReportRolling7d,
+	type FocusReportToday,
+	type MomentumAwayInterval,
+	type MomentumDailyRollup,
+	type MomentumFocusMetrics,
 	type MomentumHelperFriction,
 	type MomentumPauseInterval,
 	type MomentumPersistedState,
@@ -270,14 +286,46 @@ export function normalizePauseIntervals(
 	return { intervals: merged, isPausedNow };
 }
 
-export function pauseOverlapMs(
-	mergedPauses: readonly NormalizedPauseInterval[],
+export function mergeIntervals(
+	intervals: readonly NormalizedPauseInterval[],
+): NormalizedPauseInterval[] {
+	if (!Array.isArray(intervals) || intervals.length === 0) return [];
+	const valid: NormalizedPauseInterval[] = [];
+	for (const item of intervals) {
+		if (
+			item &&
+			typeof item.startMs === "number" &&
+			typeof item.endMs === "number" &&
+			Number.isFinite(item.startMs) &&
+			Number.isFinite(item.endMs) &&
+			item.endMs > item.startMs
+		) {
+			valid.push({ startMs: item.startMs, endMs: item.endMs });
+		}
+	}
+	if (valid.length === 0) return [];
+	valid.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+	const merged: NormalizedPauseInterval[] = [valid[0]!];
+	for (let i = 1; i < valid.length; i += 1) {
+		const curr = valid[i]!;
+		const last = merged[merged.length - 1]!;
+		if (curr.startMs <= last.endMs) {
+			if (curr.endMs > last.endMs) last.endMs = curr.endMs;
+		} else {
+			merged.push({ startMs: curr.startMs, endMs: curr.endMs });
+		}
+	}
+	return merged;
+}
+
+export function intervalOverlapMs(
+	merged: readonly NormalizedPauseInterval[],
 	startMs: number,
 	endMs: number,
 ): number {
-	if (endMs <= startMs || mergedPauses.length === 0) return 0;
+	if (endMs <= startMs || merged.length === 0) return 0;
 	let total = 0;
-	for (const p of mergedPauses) {
+	for (const p of merged) {
 		if (p.endMs <= startMs) continue;
 		if (p.startMs >= endMs) break;
 		const lo = Math.max(startMs, p.startMs);
@@ -285,6 +333,90 @@ export function pauseOverlapMs(
 		if (hi > lo) total += hi - lo;
 	}
 	return total;
+}
+
+export function pauseOverlapMs(
+	mergedPauses: readonly NormalizedPauseInterval[],
+	startMs: number,
+	endMs: number,
+): number {
+	return intervalOverlapMs(mergedPauses, startMs, endMs);
+}
+
+/** Subtracts merged non-overlapping `subtrahend` intervals from `base` intervals. */
+export function subtractIntervals(
+	base: readonly NormalizedPauseInterval[],
+	subtrahend: readonly NormalizedPauseInterval[],
+): NormalizedPauseInterval[] {
+	if (base.length === 0) return [];
+	const mergedBase = mergeIntervals(base);
+	if (subtrahend.length === 0) return mergedBase;
+	const mergedSub = mergeIntervals(subtrahend);
+	if (mergedSub.length === 0) return mergedBase;
+
+	const out: NormalizedPauseInterval[] = [];
+	for (const b of mergedBase) {
+		let cursor = b.startMs;
+		for (const s of mergedSub) {
+			if (s.endMs <= cursor) continue;
+			if (s.startMs >= b.endMs) break;
+			if (s.startMs > cursor) {
+				out.push({ startMs: cursor, endMs: Math.min(s.startMs, b.endMs) });
+			}
+			cursor = Math.max(cursor, s.endMs);
+			if (cursor >= b.endMs) break;
+		}
+		if (cursor < b.endMs) {
+			out.push({ startMs: cursor, endMs: b.endMs });
+		}
+	}
+	return out;
+}
+
+/**
+ * Normalizes away intervals purely in memory (0 read writes):
+ * - Prunes wrong studyDay or pre-04:00 overnight startMs
+ * - Clamps endMs <= min(safeNow, dayEndMs), merges overlaps
+ * - Subtracts pauses and keeps only unpaused segments >= 15s (MOMENTUM_AWAY_MIN_MS)
+ */
+export function normalizeAwayIntervals(
+	awayIntervals: readonly MomentumAwayInterval[] | undefined,
+	options: {
+		nowMs: number;
+		todayKey: string;
+		dayStartHour?: number;
+		persistedStudyDay?: string;
+		mergedPauses?: readonly NormalizedPauseInterval[];
+	},
+): NormalizedPauseInterval[] {
+	if (!Array.isArray(awayIntervals) || awayIntervals.length === 0) {
+		return [];
+	}
+	if (options.persistedStudyDay && options.persistedStudyDay !== options.todayKey) {
+		return [];
+	}
+	const safeNow = finiteOr(options.nowMs, Date.now());
+	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+	const upperBound = Math.min(safeNow, dayEndMs);
+
+	const rawValid: NormalizedPauseInterval[] = [];
+	for (const entry of awayIntervals) {
+		if (!entry || typeof entry !== "object") continue;
+		const s = entry.startMs;
+		const e = entry.endMs;
+		if (typeof s !== "number" || !Number.isFinite(s) || s < dayStartMs) continue;
+		if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+		const ce = Math.min(e, upperBound);
+		if (ce > s) {
+			rawValid.push({ startMs: s, endMs: ce });
+		}
+	}
+
+	if (rawValid.length === 0) return [];
+	const mergedAway = mergeIntervals(rawValid);
+	const mergedPauses = options.mergedPauses ?? [];
+	const unpaused = mergedPauses.length > 0 ? subtractIntervals(mergedAway, mergedPauses) : mergedAway;
+	return unpaused.filter((seg) => seg.endMs - seg.startMs >= MOMENTUM_AWAY_MIN_MS);
 }
 
 /** Strips surrounding quote debris, trims, lowercases quiz/explain type role. */
@@ -479,26 +611,18 @@ function extractFallbackPracticeDigests(
 	return digests;
 }
 
-/**
- * Computes active milliseconds for a single session on `todayKey` with `>10m` idle drop,
- * pause subtraction, and pre-probe / probe / recall / predict exclusion on teaching chats.
- */
-export function computeMomentumActiveMs(
+function collectSessionEligibleSpans(
 	session: Pick<MomentumSessionInput, "kind" | "messages">,
 	todayKey: string,
-	options: {
-		dayStartHour?: number;
-		mergedPauses?: readonly NormalizedPauseInterval[];
-	} = {},
-): number {
+	safeHour: number,
+	mergedPauses: readonly NormalizedPauseInterval[],
+): NormalizedPauseInterval[] {
 	const messages = session.messages;
-	if (!Array.isArray(messages) || messages.length === 0) return 0;
+	if (!Array.isArray(messages) || messages.length === 0) return [];
 
-	const safeHour = sanitizeDayStartHour(options.dayStartHour);
-	const mergedPauses = options.mergedPauses ?? [];
 	const isPractice = session.kind === "practice";
 	const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
-	if (startIdx >= messages.length) return 0;
+	if (startIdx >= messages.length) return [];
 
 	const toolCallsById = isPractice ? new Map<string, ParsedToolCallInfo>() : buildToolCallLookup(messages);
 	const points: number[] = [];
@@ -524,22 +648,198 @@ export function computeMomentumActiveMs(
 		points.push(ts);
 	}
 
-	if (!hasHumanInteraction || points.length < 2) return 0;
+	if (!hasHumanInteraction || points.length < 2) return [];
 
 	points.sort((a, b) => a - b);
-	let activeMs = 0;
+	const spans: NormalizedPauseInterval[] = [];
 	for (let i = 1; i < points.length; i += 1) {
 		const prev = points[i - 1]!;
 		const curr = points[i]!;
 		const rawDelta = curr - prev;
 		if (rawDelta <= 0) continue;
-		const unpaused = rawDelta - pauseOverlapMs(mergedPauses, prev, curr);
+		const unpaused = rawDelta - intervalOverlapMs(mergedPauses, prev, curr);
 		if (unpaused > 0 && unpaused <= MOMENTUM_IDLE_GAP_MS) {
-			activeMs += unpaused;
+			spans.push({ startMs: prev, endMs: curr });
 		}
+	}
+	return spans;
+}
+
+/**
+ * Computes on-screen active milliseconds for a single session on `todayKey` with `>10m` idle drop,
+ * pause + away subtraction (0 double-subtraction), and pre-probe / probe / recall / predict exclusion.
+ */
+export function computeMomentumActiveMs(
+	session: Pick<MomentumSessionInput, "kind" | "messages">,
+	todayKey: string,
+	options: {
+		dayStartHour?: number;
+		mergedPauses?: readonly NormalizedPauseInterval[];
+		mergedAway?: readonly NormalizedPauseInterval[];
+	} = {},
+): number {
+	const safeHour = sanitizeDayStartHour(options.dayStartHour);
+	const mergedPauses = options.mergedPauses ?? [];
+	const mergedAway = options.mergedAway ?? [];
+	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+	if (spans.length === 0) return 0;
+
+	const mergedExcluded =
+		mergedAway.length > 0 ? mergeIntervals([...mergedPauses, ...mergedAway]) : mergedPauses;
+	let activeMs = 0;
+	for (const span of spans) {
+		const rawDelta = span.endMs - span.startMs;
+		const onScreen = Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
+		activeMs += onScreen;
 	}
 
 	return Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, activeMs);
+}
+
+/**
+ * Computes focus-block metrics over the exact eligible intra-session spans, guaranteeing
+ * `0 <= currentFocusBlockMinutes <= longestFocusBlockMinutes <= activeMinutes` algebraically.
+ */
+export function computeFocusMetrics(input: {
+	eligibleSpans: readonly NormalizedPauseInterval[];
+	mergedPauses: readonly NormalizedPauseInterval[];
+	effectiveAway: readonly NormalizedPauseInterval[];
+	nowMs: number;
+	cappedTotalActiveMs: number;
+}): MomentumFocusMetrics {
+	const safeNow = finiteOr(input.nowMs, Date.now());
+	const safeCap = Math.max(0, finiteOr(input.cappedTotalActiveMs, 0));
+	const mergedPauses = input.mergedPauses;
+	const effectiveAway = input.effectiveAway;
+
+	const interruptionCount = effectiveAway.length;
+	let cappedAwayMs = 0;
+	for (const a of effectiveAway) {
+		cappedAwayMs += Math.min(Math.max(0, a.endMs - a.startMs), MOMENTUM_IDLE_GAP_MS);
+	}
+	const awayMinutes = round2(cappedAwayMs / 60_000);
+
+	const mergedSpans = mergeIntervals(input.eligibleSpans);
+	if (mergedSpans.length === 0) {
+		return {
+			currentFocusBlockMinutes: 0,
+			longestFocusBlockMinutes: 0,
+			interruptionCount,
+			awayMinutes,
+		};
+	}
+
+	let runningMs = 0;
+	let bestMs = 0;
+
+	for (let i = 0; i < mergedSpans.length; i += 1) {
+		const span = mergedSpans[i]!;
+		if (i > 0) {
+			const prevEnd = mergedSpans[i - 1]!.endMs;
+			const gapUnpaused = span.startMs - prevEnd - intervalOverlapMs(mergedPauses, prevEnd, span.startMs);
+			const gapInterrupted = effectiveAway.some((a) => a.endMs > prevEnd && a.startMs < span.startMs);
+			if (gapUnpaused > MOMENTUM_IDLE_GAP_MS || gapInterrupted) {
+				bestMs = Math.max(bestMs, runningMs);
+				runningMs = 0;
+			}
+		}
+
+		let cursor = span.startMs;
+		for (const a of effectiveAway) {
+			if (a.endMs <= span.startMs) continue;
+			if (a.startMs >= span.endMs) break;
+			if (a.startMs > cursor) {
+				const segEnd = Math.min(a.startMs, span.endMs);
+				runningMs += Math.max(0, segEnd - cursor - intervalOverlapMs(mergedPauses, cursor, segEnd));
+			}
+			bestMs = Math.max(bestMs, runningMs);
+			runningMs = 0;
+			cursor = Math.max(cursor, a.endMs);
+			if (cursor >= span.endMs) break;
+		}
+		if (cursor < span.endMs) {
+			runningMs += Math.max(0, span.endMs - cursor - intervalOverlapMs(mergedPauses, cursor, span.endMs));
+		}
+		bestMs = Math.max(bestMs, runningMs);
+	}
+
+	const lastEnd = mergedSpans[mergedSpans.length - 1]!.endMs;
+	let curMs = runningMs;
+	if (safeNow > lastEnd) {
+		const trailingUnpaused = safeNow - lastEnd - intervalOverlapMs(mergedPauses, lastEnd, safeNow);
+		const trailingAway = effectiveAway.some((a) => a.endMs > lastEnd && a.startMs < safeNow);
+		if (trailingUnpaused > MOMENTUM_IDLE_GAP_MS || trailingAway) {
+			curMs = 0;
+		}
+	}
+
+	bestMs = Math.min(Math.max(0, bestMs), safeCap);
+	curMs = Math.min(Math.max(0, curMs), bestMs);
+
+	return {
+		currentFocusBlockMinutes: round2(curMs / 60_000),
+		longestFocusBlockMinutes: round2(bestMs / 60_000),
+		interruptionCount,
+		awayMinutes,
+	};
+}
+
+export interface ProjectLiveMomentumOptions {
+	isAiThinking?: boolean;
+	isActive?: boolean;
+}
+
+/**
+ * Pure frontend live projection between backend events (0 RPCs, 0 disk I/O).
+ * Caps passive elapsed time at 10m (MOMENTUM_IDLE_GAP_MS), freezes when paused/warmup/AI-thinking/away,
+ * keeps todayProgressPct/todayRingPct/isOvercharged anchored to snapshot, and preserves 0 <= cur <= best <= activeMinutes.
+ */
+export function projectLiveMomentum(
+	snapshot: MomentumSnapshot,
+	nowMs: number,
+	options: ProjectLiveMomentumOptions = {},
+): MomentumSnapshot {
+	if (
+		snapshot.paused ||
+		snapshot.isWarmup ||
+		options.isAiThinking === true ||
+		options.isActive === false ||
+		!Number.isFinite(nowMs) ||
+		nowMs <= snapshot.computedAtMs
+	) {
+		return snapshot;
+	}
+
+	const elapsedMin = clamp(nowMs - snapshot.computedAtMs, 0, MOMENTUM_IDLE_GAP_MS) / 60_000;
+	const nextActive = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
+	const added = Math.max(0, nextActive - snapshot.activeMinutes);
+	const nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
+	const nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+
+	const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
+	const activeVelocity = snapshot.todayProgressTEU / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+	const paceMultiplier = round2(clamp((activeVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+	const pacePct = Math.round(paceMultiplier * 100);
+	const tier = classifyMomentumTier(pacePct);
+	const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
+	const vsPersonalPct =
+		snapshot.historicalVelocity > 0 ? Math.round((activeVelocity / snapshot.historicalVelocity - 1) * 100) : null;
+
+	return {
+		...snapshot,
+		activeMinutes: nextActive,
+		activeVelocity: round2(activeVelocity),
+		paceMultiplier,
+		pacePct,
+		tier,
+		pillLabel,
+		vsPersonalPct,
+		focus: {
+			...snapshot.focus,
+			currentFocusBlockMinutes: nextCur,
+			longestFocusBlockMinutes: nextBest,
+		},
+	};
 }
 
 export function computeCheckAccuracyFactor(passed: number, total: number): number {
@@ -712,7 +1012,17 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
 	});
+	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
+		nowMs: safeNow,
+		todayKey,
+		dayStartHour: safeHour,
+		persistedStudyDay: persisted?.studyDay,
+		mergedPauses,
+	});
+	const mergedExcluded =
+		effectiveAway.length > 0 ? mergeIntervals([...mergedPauses, ...effectiveAway]) : mergedPauses;
 	const soundEnabled = persisted?.soundEnabled === true;
+	const pillHidden = persisted?.pillHidden === true;
 	const budgetMin = clamp(
 		Math.round(finiteOr(persisted?.dailyMinutesBudget, DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES)),
 		MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
@@ -721,6 +1031,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	// 1. Scan all sessions on todayKey
 	let totalActiveMs = 0;
+	const allEligibleSpans: NormalizedPauseInterval[] = [];
 	let passedChecks = 0;
 	let totalChecks = 0;
 	let postProbeSubstantiveTurns = 0;
@@ -732,10 +1043,14 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
-		totalActiveMs += computeMomentumActiveMs(session, todayKey, {
-			dayStartHour: safeHour,
-			mergedPauses,
-		});
+		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+		let sessionActiveMs = 0;
+		for (const span of sessionSpans) {
+			allEligibleSpans.push(span);
+			const rawDelta = span.endMs - span.startMs;
+			sessionActiveMs += Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
+		}
+		totalActiveMs += Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, sessionActiveMs);
 
 		const isPractice = session.kind === "practice";
 		if (isPractice) {
@@ -847,7 +1162,15 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		}
 	}
 
-	const activeMinutes = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, totalActiveMs / 60_000));
+	const cappedTotalActiveMs = Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, totalActiveMs);
+	const activeMinutes = round2(cappedTotalActiveMs / 60_000);
+	const focus = computeFocusMetrics({
+		eligibleSpans: allEligibleSpans,
+		mergedPauses,
+		effectiveAway,
+		nowMs: safeNow,
+		cappedTotalActiveMs,
+	});
 	const checkAccuracyFactor = computeCheckAccuracyFactor(passedChecks, totalChecks);
 	const cleanStreak = computeCleanStreak(streakEvents);
 
@@ -938,6 +1261,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		activeChatId,
 		paused: isPausedNow,
 		soundEnabled,
+		pillHidden,
 		isWarmup,
 		hasActiveExams,
 		activeMinutes,
@@ -963,5 +1287,420 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		examReadinessPct,
 		todayDeltaPct,
 		helperFriction,
+		focus,
 	};
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+	return UTF8_ENCODER.encode(text).length;
+}
+
+function shiftCalendarDay(dayIso: string, deltaDays: number): string {
+	const parsed = parseCalendarDate(dayIso);
+	if (!parsed) return dayIso;
+	const dt = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + deltaDays));
+	const y = dt.getUTCFullYear();
+	const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+	const d = String(dt.getUTCDate()).padStart(2, "0");
+	return `${y}-${m}-${d}`;
+}
+
+export function hasRollupActivity(rollup: MomentumDailyRollup): boolean {
+	return (
+		rollup.activeMin > 0 ||
+		rollup.bestFocusMin > 0 ||
+		rollup.awayCount > 0 ||
+		rollup.awayMin > 0 ||
+		rollup.microGlanceCount > 0 ||
+		rollup.appOpenCount > 0 ||
+		rollup.lessonOpenCount > 0 ||
+		rollup.completedTeu > 0
+	);
+}
+
+/**
+ * Evaluates raw micro-glance intervals individually against day bounds and merged pauses.
+ * Counts +1 iff clamped unpaused duration is in [1_000ms, 15_000ms) so a short pause inside
+ * one micro-glance never splits or double-counts it.
+ */
+export function countValidMicroGlances(
+	microGlances: readonly MomentumAwayInterval[] | undefined,
+	options: {
+		dayStartMs: number;
+		upperBoundMs: number;
+		mergedPauses: readonly NormalizedPauseInterval[];
+	},
+): number {
+	if (!Array.isArray(microGlances) || microGlances.length === 0) return 0;
+	let count = 0;
+	for (const entry of microGlances) {
+		if (!entry || typeof entry !== "object") continue;
+		const s = entry.startMs;
+		const e = entry.endMs;
+		if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) continue;
+		if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+		const cs = Math.max(s, options.dayStartMs);
+		const ce = Math.min(e, options.upperBoundMs);
+		if (ce <= cs) continue;
+		const unpausedMs = ce - cs - intervalOverlapMs(options.mergedPauses, cs, ce);
+		if (unpausedMs >= MOMENTUM_MICRO_GLANCE_MIN_MS && unpausedMs < MOMENTUM_AWAY_MIN_MS) {
+			count += 1;
+		}
+	}
+	return count;
+}
+
+export function buildDailyRollup(
+	snapshot: MomentumSnapshot,
+	counters: {
+		microGlanceCount?: number;
+		appOpenCount?: number;
+		lessonOpenCount?: number;
+	} = {},
+): MomentumDailyRollup {
+	return {
+		day: snapshot.studyDay,
+		activeMin: round2(Math.max(0, finiteOr(snapshot.activeMinutes, 0))),
+		bestFocusMin: round2(Math.max(0, finiteOr(snapshot.focus.longestFocusBlockMinutes, 0))),
+		awayCount: clamp(Math.round(finiteOr(snapshot.focus.interruptionCount, 0)), 0, MAX_MOMENTUM_AWAY_INTERVALS),
+		awayMin: round2(Math.max(0, finiteOr(snapshot.focus.awayMinutes, 0))),
+		microGlanceCount: clamp(Math.round(finiteOr(counters.microGlanceCount, 0)), 0, MAX_MOMENTUM_MICRO_GLANCES),
+		appOpenCount: clamp(Math.round(finiteOr(counters.appOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY),
+		lessonOpenCount: clamp(Math.round(finiteOr(counters.lessonOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY),
+		completedTeu: round2(Math.max(0, finiteOr(snapshot.todayProgressTEU, 0))),
+		progressPct: clamp(Math.round(finiteOr(snapshot.todayProgressPct, 0)), 0, 300),
+		pacePct: clamp(Math.round(finiteOr(snapshot.pacePct, 100)), 0, 300),
+		paceMultiplier: round2(clamp(finiteOr(snapshot.paceMultiplier, 1.0), 0, 3.0)),
+		tier: snapshot.tier.id,
+	};
+}
+
+/**
+ * Reconciles recomputed prior-day rollover rollup against cached `prev.todayRollup`:
+ * - If chats still have activity: uses recomputed activeMin/bestFocusMin/completedTeu (preserving
+ *   cached exam-relative progressPct/pacePct/paceMultiplier/tier when activeMin & completedTeu match
+ *   so later expired exams never rewrite historical pace).
+ * - If Day 1 chats were deleted (recomputed 0 while cached had activity): keeps cached rollup with max counters.
+ */
+export function reconcileRolloverRollup(
+	recomputed: MomentumDailyRollup,
+	cached: MomentumDailyRollup | undefined,
+): MomentumDailyRollup {
+	if (!cached || cached.day !== recomputed.day) {
+		return recomputed;
+	}
+	const microGlanceCount = Math.max(recomputed.microGlanceCount, cached.microGlanceCount);
+	const appOpenCount = Math.max(recomputed.appOpenCount, cached.appOpenCount);
+	const lessonOpenCount = Math.max(recomputed.lessonOpenCount, cached.lessonOpenCount);
+	const awayCount = Math.max(recomputed.awayCount, cached.awayCount);
+	const awayMin = round2(Math.max(recomputed.awayMin, cached.awayMin));
+
+	const recomputedHasChat = recomputed.activeMin > 0 || recomputed.completedTeu > 0;
+	const cachedHasChat = cached.activeMin > 0 || cached.completedTeu > 0;
+
+	if (!recomputedHasChat && cachedHasChat) {
+		return {
+			...cached,
+			awayCount,
+			awayMin,
+			microGlanceCount,
+			appOpenCount,
+			lessonOpenCount,
+		};
+	}
+
+	if (recomputedHasChat) {
+		const sameChatWork =
+			recomputed.activeMin === cached.activeMin && recomputed.completedTeu === cached.completedTeu;
+		return {
+			...recomputed,
+			awayCount,
+			awayMin,
+			microGlanceCount,
+			appOpenCount,
+			lessonOpenCount,
+			...(sameChatWork
+				? {
+						progressPct: cached.progressPct,
+						pacePct: cached.pacePct,
+						paceMultiplier: cached.paceMultiplier,
+						tier: cached.tier,
+					}
+				: {}),
+		};
+	}
+
+	return {
+		...recomputed,
+		awayCount,
+		awayMin,
+		microGlanceCount,
+		appOpenCount,
+		lessonOpenCount,
+	};
+}
+
+/**
+ * Upserts an optional finalized day rollup into `dailyHistory`, keeping unique days strictly `< currentStudyDay`,
+ * sorted newest-first, capped at 30 days, and never fabricating idle zero-rows.
+ */
+export function upsertDailyHistory(
+	existing: readonly MomentumDailyRollup[] | undefined,
+	entry: MomentumDailyRollup | null,
+	currentStudyDay: string,
+): MomentumDailyRollup[] {
+	const byDay = new Map<string, MomentumDailyRollup>();
+	if (Array.isArray(existing)) {
+		for (const item of existing) {
+			if (!item || typeof item.day !== "string") continue;
+			if (!parseCalendarDate(item.day) || item.day >= currentStudyDay) continue;
+			byDay.set(item.day, item);
+		}
+	}
+	if (entry && parseCalendarDate(entry.day) && entry.day < currentStudyDay && hasRollupActivity(entry)) {
+		byDay.set(entry.day, entry);
+	}
+	return [...byDay.values()]
+		.sort((a, b) => b.day.localeCompare(a.day))
+		.slice(0, MAX_MOMENTUM_DAILY_HISTORY);
+}
+
+/**
+ * Computes calendar 7-day rolling averages/totals over `[studyDay - 6d .. studyDay]`.
+ * Includes `todayRollup` iff it has any activity or open > 0. Returns all zeros when `daysTracked === 0`.
+ */
+export function computeRolling7d(
+	studyDay: string,
+	todayRollup: MomentumDailyRollup,
+	dailyHistory: readonly MomentumDailyRollup[],
+): FocusReportRolling7d {
+	const minDay = shiftCalendarDay(studyDay, -6);
+	const byDay = new Map<string, MomentumDailyRollup>();
+	for (const row of dailyHistory) {
+		if (!row || typeof row.day !== "string") continue;
+		if (row.day >= minDay && row.day < studyDay) {
+			byDay.set(row.day, row);
+		}
+	}
+	if (hasRollupActivity(todayRollup)) {
+		byDay.set(studyDay, todayRollup);
+	}
+
+	const rows = [...byDay.values()];
+	const daysTracked = rows.length;
+	if (daysTracked === 0) {
+		return {
+			daysTracked: 0,
+			avgActiveMin: 0,
+			avgBestFocusMin: 0,
+			avgAwayCount: 0,
+			avgMicroGlanceCount: 0,
+			totalAppOpens: 0,
+			totalLessonOpens: 0,
+		};
+	}
+
+	let sumActive = 0;
+	let sumBestFocus = 0;
+	let sumAway = 0;
+	let sumMicro = 0;
+	let totalAppOpens = 0;
+	let totalLessonOpens = 0;
+	for (const r of rows) {
+		sumActive += Math.max(0, finiteOr(r.activeMin, 0));
+		sumBestFocus += Math.max(0, finiteOr(r.bestFocusMin, 0));
+		sumAway += Math.max(0, finiteOr(r.awayCount, 0));
+		sumMicro += Math.max(0, finiteOr(r.microGlanceCount, 0));
+		totalAppOpens += Math.max(0, Math.round(finiteOr(r.appOpenCount, 0)));
+		totalLessonOpens += Math.max(0, Math.round(finiteOr(r.lessonOpenCount, 0)));
+	}
+
+	return {
+		daysTracked,
+		avgActiveMin: round2(sumActive / daysTracked),
+		avgBestFocusMin: round2(sumBestFocus / daysTracked),
+		avgAwayCount: round2(sumAway / daysTracked),
+		avgMicroGlanceCount: round2(sumMicro / daysTracked),
+		totalAppOpens,
+		totalLessonOpens,
+	};
+}
+
+/**
+ * Builds the zero-PII external-agent focus report (`focus-report.json`, schemaVersion 1).
+ * Contains ZERO chatIds, chat titles, messages, filesystem paths, bootIds, or batchIds.
+ */
+export function buildFocusReport(input: {
+	snapshot: MomentumSnapshot;
+	persisted?: MomentumPersistedState;
+	dayStartHour?: number;
+	generatedAt?: string;
+}): FocusReport {
+	const snap = input.snapshot;
+	const persisted = input.persisted;
+	const sameDay = persisted?.studyDay === snap.studyDay;
+	const safeHour = sanitizeDayStartHour(input.dayStartHour);
+	const safeNow = finiteOr(snap.computedAtMs, Date.now());
+
+	const { intervals: mergedPauses } = normalizePauseIntervals(persisted?.pauses, {
+		nowMs: safeNow,
+		todayKey: snap.studyDay,
+		dayStartHour: safeHour,
+		persistedStudyDay: persisted?.studyDay,
+	});
+	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
+		nowMs: safeNow,
+		todayKey: snap.studyDay,
+		dayStartHour: safeHour,
+		persistedStudyDay: persisted?.studyDay,
+		mergedPauses,
+	});
+
+	const awayItems: FocusReportAwayItem[] = effectiveAway
+		.slice(-MAX_REPORT_AWAY_INTERVALS)
+		.map((a) => ({
+			startIso: new Date(a.startMs).toISOString(),
+			endIso: new Date(a.endMs).toISOString(),
+			durSec: Math.max(1, Math.round((a.endMs - a.startMs) / 1000)),
+		}));
+
+	const microGlanceCount = sameDay
+		? clamp(Math.round(finiteOr(persisted?.microGlanceCount, 0)), 0, MAX_MOMENTUM_MICRO_GLANCES)
+		: 0;
+	const appOpenCount = sameDay
+		? clamp(Math.round(finiteOr(persisted?.appOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY)
+		: 0;
+	const lessonOpenCount = sameDay
+		? clamp(Math.round(finiteOr(persisted?.lessonOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY)
+		: 0;
+
+	const dailyHistory = upsertDailyHistory(persisted?.dailyHistory, null, snap.studyDay);
+	const todayRollup = buildDailyRollup(snap, {
+		microGlanceCount,
+		appOpenCount,
+		lessonOpenCount,
+	});
+	const rolling7d = computeRolling7d(snap.studyDay, todayRollup, dailyHistory);
+
+	const today: FocusReportToday = {
+		activeMin: todayRollup.activeMin,
+		currentFocusMin: round2(Math.max(0, finiteOr(snap.focus.currentFocusBlockMinutes, 0))),
+		bestFocusMin: todayRollup.bestFocusMin,
+		awayCount: todayRollup.awayCount,
+		awayMin: todayRollup.awayMin,
+		microGlanceCount,
+		appOpenCount,
+		lessonOpenCount,
+		completedTeu: todayRollup.completedTeu,
+		targetTeu: round2(Math.max(0, finiteOr(snap.todayTargetTEU, 0))),
+		progressPct: todayRollup.progressPct,
+		pacePct: todayRollup.pacePct,
+		paceMultiplier: todayRollup.paceMultiplier,
+		tier: todayRollup.tier,
+		paused: Boolean(snap.paused),
+		pillHidden: Boolean(snap.pillHidden),
+		awayIntervals: awayItems,
+	};
+
+	const generatedAt =
+		typeof input.generatedAt === "string" && input.generatedAt.trim().length > 0
+			? input.generatedAt
+			: new Date(safeNow).toISOString();
+
+	return {
+		schemaVersion: FOCUS_REPORT_SCHEMA_VERSION,
+		generatedAt,
+		studyDay: snap.studyDay,
+		today,
+		rolling7d,
+		dailyHistory,
+	};
+}
+
+function formatFocusReportJson(report: FocusReport, includeGeneratedAt: boolean): string {
+	const awayLines =
+		report.today.awayIntervals.length === 0
+			? "[]"
+			: `[\n${report.today.awayIntervals.map((a) => `      ${JSON.stringify(a)}`).join(",\n")}\n    ]`;
+	const historyLines =
+		report.dailyHistory.length === 0
+			? "[]"
+			: `[\n${report.dailyHistory.map((h) => `    ${JSON.stringify(h)}`).join(",\n")}\n  ]`;
+
+	const t = report.today;
+	const r7 = report.rolling7d;
+	const lines: string[] = [
+		"{",
+		`  "schemaVersion": ${report.schemaVersion},`,
+		...(includeGeneratedAt ? [`  "generatedAt": ${JSON.stringify(report.generatedAt)},`] : []),
+		`  "studyDay": ${JSON.stringify(report.studyDay)},`,
+		`  "today": {`,
+		`    "activeMin": ${t.activeMin},`,
+		`    "currentFocusMin": ${t.currentFocusMin},`,
+		`    "bestFocusMin": ${t.bestFocusMin},`,
+		`    "awayCount": ${t.awayCount},`,
+		`    "awayMin": ${t.awayMin},`,
+		`    "microGlanceCount": ${t.microGlanceCount},`,
+		`    "appOpenCount": ${t.appOpenCount},`,
+		`    "lessonOpenCount": ${t.lessonOpenCount},`,
+		`    "completedTeu": ${t.completedTeu},`,
+		`    "targetTeu": ${t.targetTeu},`,
+		`    "progressPct": ${t.progressPct},`,
+		`    "pacePct": ${t.pacePct},`,
+		`    "paceMultiplier": ${t.paceMultiplier},`,
+		`    "tier": ${JSON.stringify(t.tier)},`,
+		`    "paused": ${t.paused},`,
+		`    "pillHidden": ${t.pillHidden},`,
+		`    "awayIntervals": ${awayLines}`,
+		`  },`,
+		`  "rolling7d": ${JSON.stringify(r7)},`,
+		`  "dailyHistory": ${historyLines}`,
+		"}",
+	];
+	return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Serializes `FocusReport` with readable top-level sections + 1-line array items and enforces
+ * a strict `< 16_384` UTF-8 byte cap (trimming oldest `awayIntervals` only if needed).
+ * Returns `{ json, fingerprint }` where `fingerprint` excludes `generatedAt` for dirty-checking.
+ */
+export function serializeFocusReport(report: FocusReport): { json: string; fingerprint: string } {
+	let current: FocusReport = {
+		...report,
+		today: {
+			...report.today,
+			awayIntervals: report.today.awayIntervals.slice(-MAX_REPORT_AWAY_INTERVALS),
+		},
+		dailyHistory: report.dailyHistory.slice(0, MAX_MOMENTUM_DAILY_HISTORY),
+	};
+
+	let json = formatFocusReportJson(current, true);
+	while (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES && current.today.awayIntervals.length > 0) {
+		const dropCount = current.today.awayIntervals.length > 16 ? Math.ceil(current.today.awayIntervals.length / 4) : 1;
+		current = {
+			...current,
+			today: {
+				...current.today,
+				awayIntervals: current.today.awayIntervals.slice(dropCount),
+			},
+		};
+		json = formatFocusReportJson(current, true);
+	}
+
+	if (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES) {
+		let hist = [...current.dailyHistory];
+		while (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES && hist.length > 0) {
+			hist = hist.slice(0, -1);
+			current = { ...current, dailyHistory: hist };
+			json = `${JSON.stringify(current)}\n`;
+		}
+		const { generatedAt: _g, ...withoutGen } = current;
+		return { json, fingerprint: JSON.stringify(withoutGen) };
+	}
+
+	const fingerprint = formatFocusReportJson(current, false);
+	return { json, fingerprint };
 }
