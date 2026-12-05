@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isValidCalendarDate } from "./planner.ts";
@@ -11,12 +11,20 @@ import {
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
 	MAX_COURSE_NAME_LEN,
+	MAX_COURSE_NOTES_LEN,
 	MAX_COURSES,
+	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_DAILY_PRACTICE_CAP,
 	MAX_DAILY_TARGET,
 	MAX_EFFORT_WEIGHT,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
+	MAX_MOMENTUM_AWAY_INTERVALS,
+	MAX_MOMENTUM_DAILY_HISTORY,
+	MAX_MOMENTUM_MICRO_GLANCES,
+	MAX_MOMENTUM_OPENS_PER_DAY,
+	MAX_MOMENTUM_PAUSES,
+	MAX_MOMENTUM_SEEN_BOOT_IDS,
 	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
@@ -36,6 +44,7 @@ import {
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
 	MAX_TRIGGER_KEY_LEN,
+	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MIN_DAILY_PRACTICE_CAP,
 	MIN_EFFORT_WEIGHT,
 	MIN_TARGET_RETENTION,
@@ -49,6 +58,11 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type MomentumAwayInterval,
+	type MomentumDailyRollup,
+	type MomentumPauseInterval,
+	type MomentumPersistedState,
+	type MomentumTierId,
 	type PathOverlayConfig,
 	type PracticeFsrsSettings,
 	type ProposalStatus,
@@ -192,10 +206,20 @@ export function validateConfidence(confidence: unknown): ConfidenceLevel {
 	return confidence as ConfidenceLevel;
 }
 
-export function validateTopicNotes(notes: unknown): string {
+export function validateTopicNotes(notes: unknown, options?: { allowOversized?: boolean }): string {
 	if (typeof notes !== "string") throw new Error("A jegyzet szöveg kell legyen.");
-	if (notes.length > MAX_TOPIC_NOTES_LEN) {
+	if (!options?.allowOversized && notes.length > MAX_TOPIC_NOTES_LEN) {
 		throw new Error(`A jegyzet legfeljebb ${MAX_TOPIC_NOTES_LEN} karakter lehet.`);
+	}
+	return notes;
+}
+
+export function validateCourseNotes(notes: unknown, options?: { allowOversized?: boolean }): string | undefined {
+	if (notes === undefined || notes === null) return undefined;
+	if (typeof notes !== "string") throw new Error("A tantárgyi irányelvek szöveg kell legyen.");
+	if (!notes.trim()) return undefined;
+	if (!options?.allowOversized && notes.length > MAX_COURSE_NOTES_LEN) {
+		throw new Error(`A tantárgyi irányelvek legfeljebb ${MAX_COURSE_NOTES_LEN} karakter lehet.`);
 	}
 	return notes;
 }
@@ -451,7 +475,7 @@ export function validateSubjectAliases(raw: unknown): string[] {
 	return out;
 }
 
-export function validateCourseRecord(raw: unknown): Course {
+export function validateCourseRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Course {
 	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tantárgy");
 	const name = validateCourseName(raw.name);
@@ -464,6 +488,12 @@ export function validateCourseRecord(raw: unknown): Course {
 	const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
 	const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
 	const course: Course = { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+	if (raw.courseNotes !== undefined) {
+		const courseNotes = validateCourseNotes(raw.courseNotes, { allowOversized: options?.allowOversizedNotes });
+		if (courseNotes !== undefined) {
+			course.courseNotes = courseNotes;
+		}
+	}
 	if (raw.sources !== undefined) {
 		course.sources = validateCourseSources(raw.sources, id);
 	}
@@ -482,7 +512,7 @@ export function validateCourseRecord(raw: unknown): Course {
 	return course;
 }
 
-export function validateTopicRecord(raw: unknown): Topic {
+export function validateTopicRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Topic {
 	if (!isPlainObject(raw)) throw new Error("A tétel rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tétel");
 	const courseId = validateNonEmptyId(raw.courseId, "courseId");
@@ -492,7 +522,7 @@ export function validateTopicRecord(raw: unknown): Topic {
 	const title = validateTopicTitle(raw.title);
 	const status = validateTopicStatus(raw.status);
 	const confidence = validateConfidence(raw.confidence);
-	const notes = validateTopicNotes(raw.notes);
+	const notes = validateTopicNotes(raw.notes, { allowOversized: options?.allowOversizedNotes });
 	let lastReviewedAt: string | null;
 	if (raw.lastReviewedAt === null) {
 		lastReviewedAt = null;
@@ -528,6 +558,7 @@ export function validateTopicRecord(raw: unknown): Topic {
 export function validateCoursesAndTopics(
 	rawCourses: unknown,
 	rawTopics: unknown,
+	options?: { allowOversizedNotes?: boolean },
 ): { courses: Course[]; topics: Topic[] } {
 	if (!Array.isArray(rawCourses)) throw new Error("A courses mező tömb kell legyen.");
 	if (!Array.isArray(rawTopics)) throw new Error("A topics mező tömb kell legyen.");
@@ -542,7 +573,7 @@ export function validateCoursesAndTopics(
 	const linkedPathIds = new Set<string>();
 	const courses: Course[] = [];
 	for (const item of rawCourses) {
-		const course = validateCourseRecord(item);
+		const course = validateCourseRecord(item, options);
 		if (courseIds.has(course.id)) {
 			throw new Error(`Duplikált tantárgy azonosító: "${course.id}".`);
 		}
@@ -559,7 +590,7 @@ export function validateCoursesAndTopics(
 	const topicIds = new Set<string>();
 	const topics: Topic[] = [];
 	for (const item of rawTopics) {
-		const topic = validateTopicRecord(item);
+		const topic = validateTopicRecord(item, options);
 		if (topicIds.has(topic.id)) {
 			throw new Error(`Duplikált tétel azonosító: "${topic.id}".`);
 		}
@@ -916,6 +947,243 @@ export function pruneRoadmapOverlay(
 	};
 }
 
+const VALID_MOMENTUM_TIERS = new Set<MomentumTierId>([
+	"very_behind",
+	"behind",
+	"normal",
+	"accelerated",
+	"ultra",
+	"godlike",
+]);
+const OPAQUE_BOOT_ID_RE = /^[\x21-\x7e]{1,64}$/;
+
+function validateMomentumDailyRollup(raw: unknown, label: string): MomentumDailyRollup {
+	if (!isPlainObject(raw)) {
+		throw new Error(`A ${label} mező objektum kell legyen.`);
+	}
+	if (!isValidCalendarDate(raw.day)) {
+		throw new Error(`Érvénytelen ${label}.day dátum (valós YYYY-MM-DD szükséges).`);
+	}
+	const nonNegFinite = (val: unknown, field: string): number => {
+		if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+			throw new Error(`Érvénytelen ${label}.${field} érték.`);
+		}
+		return Number(val.toFixed(2));
+	};
+	const boundedInt = (val: unknown, field: string, max: number): number => {
+		if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > max) {
+			throw new Error(`Érvénytelen ${label}.${field} egész szám (0..${max}).`);
+		}
+		return val;
+	};
+	if (typeof raw.tier !== "string" || !VALID_MOMENTUM_TIERS.has(raw.tier as MomentumTierId)) {
+		throw new Error(`Érvénytelen ${label}.tier érték.`);
+	}
+	return {
+		day: raw.day,
+		activeMin: nonNegFinite(raw.activeMin, "activeMin"),
+		bestFocusMin: nonNegFinite(raw.bestFocusMin, "bestFocusMin"),
+		awayCount: boundedInt(raw.awayCount, "awayCount", MAX_MOMENTUM_AWAY_INTERVALS),
+		awayMin: nonNegFinite(raw.awayMin, "awayMin"),
+		microGlanceCount: boundedInt(raw.microGlanceCount, "microGlanceCount", MAX_MOMENTUM_MICRO_GLANCES),
+		appOpenCount: boundedInt(raw.appOpenCount, "appOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+		lessonOpenCount: boundedInt(raw.lessonOpenCount, "lessonOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+		completedTeu: nonNegFinite(raw.completedTeu, "completedTeu"),
+		progressPct: boundedInt(raw.progressPct, "progressPct", 300),
+		pacePct: boundedInt(raw.pacePct, "pacePct", 300),
+		paceMultiplier: nonNegFinite(raw.paceMultiplier, "paceMultiplier"),
+		tier: raw.tier as MomentumTierId,
+	};
+}
+
+export function validateMomentumState(raw: unknown): MomentumPersistedState {
+	if (!isPlainObject(raw)) {
+		throw new Error("A momentum mező objektum kell legyen.");
+	}
+	if (!isValidCalendarDate(raw.studyDay)) {
+		throw new Error("Érvénytelen momentum.studyDay dátum (valós YYYY-MM-DD szükséges).");
+	}
+	if (!Array.isArray(raw.pauses)) {
+		throw new Error("A momentum.pauses mező tömb kell legyen.");
+	}
+	if (raw.pauses.length > MAX_MOMENTUM_PAUSES) {
+		throw new Error(`Túl sok momentum pihenő-intervallum (max. ${MAX_MOMENTUM_PAUSES}).`);
+	}
+	const pauses: MomentumPauseInterval[] = [];
+	for (const entry of raw.pauses) {
+		if (!isPlainObject(entry)) {
+			throw new Error("Minden momentum pihenő-intervallum objektum kell legyen.");
+		}
+		if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+			throw new Error("Érvénytelen momentum pihenő startMs időbélyeg.");
+		}
+		let endMs: number | null;
+		if (entry.endMs === null) {
+			endMs = null;
+		} else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs >= entry.startMs) {
+			endMs = entry.endMs;
+		} else {
+			throw new Error("Érvénytelen momentum pihenő endMs időbélyeg.");
+		}
+		pauses.push({ startMs: entry.startMs, endMs });
+	}
+	const result: MomentumPersistedState = {
+		studyDay: raw.studyDay,
+		pauses,
+	};
+	if (raw.awayIntervals !== undefined) {
+		if (!Array.isArray(raw.awayIntervals)) {
+			throw new Error("A momentum.awayIntervals mező tömb kell legyen.");
+		}
+		if (raw.awayIntervals.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+			throw new Error(`Túl sok momentum ablakváltás-intervallum (max. ${MAX_MOMENTUM_AWAY_INTERVALS}).`);
+		}
+		const awayIntervals: MomentumAwayInterval[] = [];
+		for (const entry of raw.awayIntervals) {
+			if (!isPlainObject(entry)) {
+				throw new Error("Minden momentum ablakváltás-intervallum objektum kell legyen.");
+			}
+			if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+				throw new Error("Érvénytelen momentum ablakváltás startMs időbélyeg.");
+			}
+			if (
+				typeof entry.endMs !== "number" ||
+				!Number.isFinite(entry.endMs) ||
+				entry.endMs <= entry.startMs
+			) {
+				throw new Error("Érvénytelen momentum ablakváltás endMs időbélyeg.");
+			}
+			awayIntervals.push({ startMs: entry.startMs, endMs: entry.endMs });
+		}
+		if (awayIntervals.length > 0) {
+			result.awayIntervals = awayIntervals;
+		}
+	}
+	if (raw.microGlanceCount !== undefined) {
+		if (
+			typeof raw.microGlanceCount !== "number" ||
+			!Number.isInteger(raw.microGlanceCount) ||
+			raw.microGlanceCount < 0 ||
+			raw.microGlanceCount > MAX_MOMENTUM_MICRO_GLANCES
+		) {
+			throw new Error(
+				`A momentum.microGlanceCount 0 és ${MAX_MOMENTUM_MICRO_GLANCES} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.microGlanceCount > 0) {
+			result.microGlanceCount = raw.microGlanceCount;
+		}
+	}
+	if (raw.appOpenCount !== undefined) {
+		if (
+			typeof raw.appOpenCount !== "number" ||
+			!Number.isInteger(raw.appOpenCount) ||
+			raw.appOpenCount < 0 ||
+			raw.appOpenCount > MAX_MOMENTUM_OPENS_PER_DAY
+		) {
+			throw new Error(
+				`A momentum.appOpenCount 0 és ${MAX_MOMENTUM_OPENS_PER_DAY} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.appOpenCount > 0) {
+			result.appOpenCount = raw.appOpenCount;
+		}
+	}
+	if (raw.lessonOpenCount !== undefined) {
+		if (
+			typeof raw.lessonOpenCount !== "number" ||
+			!Number.isInteger(raw.lessonOpenCount) ||
+			raw.lessonOpenCount < 0 ||
+			raw.lessonOpenCount > MAX_MOMENTUM_OPENS_PER_DAY
+		) {
+			throw new Error(
+				`A momentum.lessonOpenCount 0 és ${MAX_MOMENTUM_OPENS_PER_DAY} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.lessonOpenCount > 0) {
+			result.lessonOpenCount = raw.lessonOpenCount;
+		}
+	}
+	if (raw.seenBootIds !== undefined) {
+		if (!Array.isArray(raw.seenBootIds)) {
+			throw new Error("A momentum.seenBootIds mező tömb kell legyen.");
+		}
+		if (raw.seenBootIds.length > MAX_MOMENTUM_SEEN_BOOT_IDS) {
+			throw new Error(`Túl sok momentum.seenBootIds elem (max. ${MAX_MOMENTUM_SEEN_BOOT_IDS}).`);
+		}
+		const seen = new Set<string>();
+		const bootIds: string[] = [];
+		for (const item of raw.seenBootIds) {
+			if (typeof item !== "string" || !OPAQUE_BOOT_ID_RE.test(item)) {
+				throw new Error("Érvénytelen momentum.seenBootIds azonosító.");
+			}
+			if (!seen.has(item)) {
+				seen.add(item);
+				bootIds.push(item);
+			}
+		}
+		if (bootIds.length > 0) {
+			result.seenBootIds = bootIds;
+		}
+	}
+	if (raw.todayRollup !== undefined) {
+		result.todayRollup = validateMomentumDailyRollup(raw.todayRollup, "momentum.todayRollup");
+	}
+	if (raw.dailyHistory !== undefined) {
+		if (!Array.isArray(raw.dailyHistory)) {
+			throw new Error("A momentum.dailyHistory mező tömb kell legyen.");
+		}
+		if (raw.dailyHistory.length > MAX_MOMENTUM_DAILY_HISTORY) {
+			throw new Error(`Túl sok momentum.dailyHistory nap (max. ${MAX_MOMENTUM_DAILY_HISTORY}).`);
+		}
+		const seenDays = new Set<string>();
+		const history: MomentumDailyRollup[] = [];
+		for (const entry of raw.dailyHistory) {
+			const rollup = validateMomentumDailyRollup(entry, "momentum.dailyHistory[]");
+			if (rollup.day >= raw.studyDay) {
+				throw new Error(`A momentum.dailyHistory nap (${rollup.day}) nem lehet >= studyDay (${raw.studyDay}).`);
+			}
+			if (seenDays.has(rollup.day)) {
+				throw new Error(`Duplikált momentum.dailyHistory nap: ${rollup.day}.`);
+			}
+			seenDays.add(rollup.day);
+			history.push(rollup);
+		}
+		history.sort((a, b) => b.day.localeCompare(a.day));
+		if (history.length > 0) {
+			result.dailyHistory = history;
+		}
+	}
+	if (raw.soundEnabled !== undefined) {
+		if (typeof raw.soundEnabled !== "boolean") {
+			throw new Error("A momentum.soundEnabled mező boolean kell legyen.");
+		}
+		result.soundEnabled = raw.soundEnabled;
+	}
+	if (raw.pillHidden !== undefined) {
+		if (typeof raw.pillHidden !== "boolean") {
+			throw new Error("A momentum.pillHidden mező boolean kell legyen.");
+		}
+		if (raw.pillHidden) {
+			result.pillHidden = true;
+		}
+	}
+	if (raw.dailyMinutesBudget !== undefined) {
+		if (
+			typeof raw.dailyMinutesBudget !== "number" ||
+			!Number.isFinite(raw.dailyMinutesBudget) ||
+			raw.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES ||
+			raw.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES
+		) {
+			throw new Error(
+				`A momentum.dailyMinutesBudget ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} és ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc közötti szám kell legyen.`,
+			);
+		}
+		result.dailyMinutesBudget = Math.round(raw.dailyMinutesBudget);
+	}
+	return result;
+}
+
 /** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el az opcionális mezőket,
  *  és hiányuk esetén nem injektálja őket (v1 store.test.ts deepEqual 100% kompatibilis). */
 export function withStatePreserved(
@@ -930,6 +1198,7 @@ export function withStatePreserved(
 		externalSessionLinks?: Record<string, string[]>;
 		practiceSettings?: PracticeFsrsSettings;
 		roadmapOverlay?: RoadmapOverlayState | null;
+		momentum?: MomentumPersistedState | null;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -968,16 +1237,61 @@ export function withStatePreserved(
 	if (roadmapOverlay !== undefined) {
 		next.roadmapOverlay = roadmapOverlay;
 	}
+	const rawMomentum =
+		patch.momentum === null
+			? undefined
+			: patch.momentum !== undefined
+				? patch.momentum
+				: prev.momentum;
+	if (rawMomentum !== undefined) {
+		const normalizedMomentum: MomentumPersistedState = {
+			studyDay: rawMomentum.studyDay,
+			pauses: rawMomentum.pauses,
+			...(rawMomentum.awayIntervals && rawMomentum.awayIntervals.length > 0
+				? { awayIntervals: rawMomentum.awayIntervals }
+				: {}),
+			...(typeof rawMomentum.microGlanceCount === "number" && rawMomentum.microGlanceCount > 0
+				? { microGlanceCount: rawMomentum.microGlanceCount }
+				: {}),
+			...(typeof rawMomentum.appOpenCount === "number" && rawMomentum.appOpenCount > 0
+				? { appOpenCount: rawMomentum.appOpenCount }
+				: {}),
+			...(typeof rawMomentum.lessonOpenCount === "number" && rawMomentum.lessonOpenCount > 0
+				? { lessonOpenCount: rawMomentum.lessonOpenCount }
+				: {}),
+			...(rawMomentum.seenBootIds && rawMomentum.seenBootIds.length > 0
+				? { seenBootIds: rawMomentum.seenBootIds }
+				: {}),
+			...(rawMomentum.todayRollup !== undefined ? { todayRollup: rawMomentum.todayRollup } : {}),
+			...(rawMomentum.dailyHistory && rawMomentum.dailyHistory.length > 0
+				? { dailyHistory: rawMomentum.dailyHistory }
+				: {}),
+			...(rawMomentum.soundEnabled !== undefined ? { soundEnabled: rawMomentum.soundEnabled } : {}),
+			...(rawMomentum.pillHidden === true ? { pillHidden: true } : {}),
+			...(rawMomentum.dailyMinutesBudget !== undefined
+				? { dailyMinutesBudget: rawMomentum.dailyMinutesBudget }
+				: {}),
+		};
+		next.momentum = normalizedMomentum;
+	}
 	return next;
 }
 
-export function validateStateRecords(raw: unknown): ExamPlannerState {
+export interface ValidateStateDetailedResult {
+	state: ExamPlannerState;
+	oversizedNoteCount: number;
+}
+
+export function validateStateRecordsDetailed(
+	raw: unknown,
+	options?: { allowOversizedNotes?: boolean },
+): ValidateStateDetailedResult {
 	if (!isPlainObject(raw)) throw new Error("Az állapotfájl gyökere objektum kell legyen.");
 	if (raw.version !== 1) throw new Error(`Nem támogatott állapotverzió: ${String(raw.version)}.`);
 	if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) {
 		throw new Error("Érvénytelen revision számláló.");
 	}
-	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics);
+	const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics, options);
 	const result: ExamPlannerState = {
 		version: 1,
 		revision: raw.revision,
@@ -1015,7 +1329,25 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 	if (raw.roadmapOverlay !== undefined) {
 		result.roadmapOverlay = validateRoadmapOverlay(raw.roadmapOverlay);
 	}
-	return result;
+	if (raw.momentum !== undefined) {
+		result.momentum = validateMomentumState(raw.momentum);
+	}
+	let oversizedNoteCount = 0;
+	for (const course of courses) {
+		if (course.courseNotes !== undefined && course.courseNotes.length > MAX_COURSE_NOTES_LEN) {
+			oversizedNoteCount += 1;
+		}
+	}
+	for (const topic of topics) {
+		if (topic.notes.length > MAX_TOPIC_NOTES_LEN) {
+			oversizedNoteCount += 1;
+		}
+	}
+	return { state: result, oversizedNoteCount };
+}
+
+export function validateStateRecords(raw: unknown): ExamPlannerState {
+	return validateStateRecordsDetailed(raw).state;
 }
 
 export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload {
@@ -1023,7 +1355,8 @@ export function validateBackupPayload(rawJson: string): ExamPlannerBackupPayload
 		throw new Error("A backup bemenet JSON szöveg kell legyen.");
 	}
 	if (Buffer.byteLength(rawJson, "utf8") > MAX_BACKUP_BYTES) {
-		throw new Error("A backup fájl meghaladja a 2 MiB méretkorlátot.");
+		const limitMiB = Math.round(MAX_BACKUP_BYTES / (1024 * 1024));
+		throw new Error(`A backup fájl meghaladja a ${limitMiB} MiB méretkorlátot.`);
 	}
 	let parsed: unknown;
 	try {
@@ -1094,9 +1427,67 @@ export function assertSafeChildFile(rootDir: string, filePath: string): void {
 	}
 }
 
+export interface FileFingerprint {
+	exists: boolean;
+	size: number;
+	mtimeMs: number;
+	sha256: string;
+}
+
+export const TRANSIENT_IO_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOENT"]);
+
+export function isTransientIoError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return typeof code === "string" && TRANSIENT_IO_ERROR_CODES.has(code);
+}
+
+export function fingerprintFromBuffer(buf: Buffer, mtimeMs: number): FileFingerprint {
+	return {
+		exists: true,
+		size: buf.byteLength,
+		mtimeMs,
+		sha256: createHash("sha256").update(buf).digest("hex"),
+	};
+}
+
+export function missingFileFingerprint(): FileFingerprint {
+	return { exists: false, size: 0, mtimeMs: 0, sha256: "" };
+}
+
+export function fingerprintsEqual(a: FileFingerprint, b: FileFingerprint): boolean {
+	return a.exists === b.exists && a.sha256 === b.sha256;
+}
+
+export function computeFileFingerprint(dataDirectory: string, filePath: string, maxBytes?: number): FileFingerprint {
+	assertNotSymlinkDirectory(dataDirectory);
+	assertSafeChildFile(dataDirectory, filePath);
+	const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+	if (!stat) {
+		return missingFileFingerprint();
+	}
+	if (maxBytes !== undefined && stat.size > maxBytes) {
+		throw new Error(`A fájl meghaladja a megengedett méretkorlátot (${stat.size} > ${maxBytes}).`);
+	}
+	const buf = fs.readFileSync(filePath);
+	return fingerprintFromBuffer(buf, stat.mtimeMs);
+}
+
 export interface StoreLoadResult {
 	state: ExamPlannerState;
 	recoveryWarning: RecoveryWarning | null;
+}
+
+export type StoreReloadResult =
+	| { changed: false }
+	| { changed: true; result: StoreLoadResult }
+	| { changed: true; error: string };
+
+function buildOversizedNotesWarning(oversizedNoteCount: number): RecoveryWarning {
+	return {
+		corruptBackupFile: "",
+		reason: `${oversizedNoteCount} tétel vagy tantárgy jegyzete meghaladja a szerkesztési limitet (tétel: ${MAX_TOPIC_NOTES_LEN}, tantárgy: ${MAX_COURSE_NOTES_LEN} karakter). A teljes tartalom érintetlenül betöltődött; a promptok automatikusan kivonatolják.`,
+		recoveredAt: new Date().toISOString(),
+	};
 }
 
 export function writeFileAtomicSync(dataDirectory: string, targetPath: string, serialized: string): void {
@@ -1136,11 +1527,101 @@ export class ExamPlannerStore {
 	readonly dataDirectory: string;
 	readonly statePath: string;
 	readonly backupPath: string;
+	private lastFingerprint: FileFingerprint | null = null;
 
 	constructor(dataDirectory: string) {
 		this.dataDirectory = path.resolve(dataDirectory);
 		this.statePath = path.join(this.dataDirectory, STATE_FILENAME);
 		this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
+	}
+
+	getLastFingerprint(): FileFingerprint | null {
+		return this.lastFingerprint ? { ...this.lastFingerprint } : null;
+	}
+
+	hasExternalDiskChange(): boolean {
+		if (!this.lastFingerprint) return false;
+		try {
+			const current = computeFileFingerprint(this.dataDirectory, this.statePath);
+			return !fingerprintsEqual(this.lastFingerprint, current);
+		} catch {
+			return true;
+		}
+	}
+
+	reloadIfChangedOnDisk(): StoreReloadResult {
+		let stat: fs.Stats | undefined;
+		let rawBuf: Buffer;
+		let nextFp: FileFingerprint;
+		try {
+			assertNotSymlinkDirectory(this.dataDirectory);
+			assertSafeChildFile(this.dataDirectory, this.statePath);
+			stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+			if (!stat) {
+				if (!this.lastFingerprint || !this.lastFingerprint.exists) {
+					return { changed: false };
+				}
+				return {
+					changed: true,
+					error: "Az exam-planner.json fájl külsőleg törölve lett a lemezről.",
+				};
+			}
+			rawBuf = fs.readFileSync(this.statePath);
+			nextFp = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+		} catch (error) {
+			if (isTransientIoError(error)) {
+				return {
+					changed: true,
+					error:
+						error instanceof Error
+							? `Átmeneti lemezolvasási hiba (exam-planner.json): ${error.message}`
+							: "Átmeneti lemezolvasási hiba (exam-planner.json).",
+				};
+			}
+			throw error;
+		}
+
+		if (this.lastFingerprint && fingerprintsEqual(this.lastFingerprint, nextFp)) {
+			return { changed: false };
+		}
+
+		const rawText = rawBuf.toString("utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawText);
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? `Hibás JSON: ${error.message}` : "Hibás JSON szintaxis.",
+			};
+		}
+
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const rawVersion = (parsed as Record<string, unknown>).version;
+			if (typeof rawVersion === "number" && rawVersion > 1) {
+				return {
+					changed: true,
+					error: `Az adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+				};
+			}
+		}
+
+		try {
+			assertNoForbiddenKeys(parsed);
+			const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+			this.lastFingerprint = nextFp;
+			const recoveryWarning =
+				detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+			return {
+				changed: true,
+				result: { state: detailed.state, recoveryWarning },
+			};
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
+			};
+		}
 	}
 
 	load(): StoreLoadResult {
@@ -1149,10 +1630,12 @@ export class ExamPlannerStore {
 
 		const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
 		if (!stat) {
+			this.lastFingerprint = missingFileFingerprint();
 			return { state: createEmptyState(), recoveryWarning: null };
 		}
 
-		const rawText = fs.readFileSync(this.statePath, "utf8");
+		const rawBuf = fs.readFileSync(this.statePath);
+		const rawText = rawBuf.toString("utf8");
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(rawText);
@@ -1174,8 +1657,11 @@ export class ExamPlannerStore {
 
 		try {
 			assertNoForbiddenKeys(parsed);
-			const state = validateStateRecords(parsed);
-			return { state, recoveryWarning: null };
+			const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+			this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+			const recoveryWarning =
+				detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+			return { state: detailed.state, recoveryWarning };
 		} catch (error) {
 			return this.recoverCorruptFile(
 				error instanceof Error ? error.message : "Érvénytelen v1 adatstruktúra.",
@@ -1205,7 +1691,7 @@ export class ExamPlannerStore {
 		}
 		try {
 			assertNoForbiddenKeys(parsed);
-			return validateStateRecords(parsed);
+			return validateStateRecordsDetailed(parsed, { allowOversizedNotes: true }).state;
 		} catch {
 			return null;
 		}
@@ -1248,7 +1734,7 @@ export class ExamPlannerStore {
 	}
 
 	save(state: ExamPlannerState): void {
-		const validated = validateStateRecords(state);
+		const validated = validateStateRecordsDetailed(state, { allowOversizedNotes: true }).state;
 		assertNotSymlinkDirectory(this.dataDirectory);
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
 		assertNotSymlinkDirectory(this.dataDirectory);
@@ -1264,15 +1750,17 @@ export class ExamPlannerStore {
 				const prevRaw = fs.readFileSync(this.statePath, "utf8");
 				const prevParsed = JSON.parse(prevRaw);
 				assertNoForbiddenKeys(prevParsed);
-				validateStateRecords(prevParsed);
+				validateStateRecordsDetailed(prevParsed, { allowOversizedNotes: true });
 				writeFileAtomicSync(this.dataDirectory, this.backupPath, prevRaw);
 			} catch {
 				// Ha az előző főfájl sérült volt, ne írjuk felül vele a jó .bak-ot
 			}
 		}
 
-		// 2. Atomi csere a főfájlra
+		// 2. Atomi csere a főfájlra + fingerprint frissítés
 		writeFileAtomicSync(this.dataDirectory, this.statePath, serialized);
+		const savedStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 
 		// 3. Sikeres mentés után a .bak is tartsa a legfrissebb last-known-good állapotot
 		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);

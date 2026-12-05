@@ -34,6 +34,8 @@ __export(backend_exports, {
 });
 module.exports = __toCommonJS(backend_exports);
 var import_node_crypto8 = require("node:crypto");
+var fs11 = __toESM(require("node:fs"), 1);
+var path11 = __toESM(require("node:path"), 1);
 
 // src/types.ts
 var TOPIC_STATUSES = [
@@ -45,10 +47,14 @@ var TOPIC_STATUSES = [
 var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
 var MAX_COURSES = 100;
 var MAX_TOPICS = 5e3;
-var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+var MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 var MAX_COURSE_NAME_LEN = 120;
 var MAX_TOPIC_TITLE_LEN = 300;
-var MAX_TOPIC_NOTES_LEN = 5e3;
+var MAX_TOPIC_NOTES_LEN = 32e3;
+var MAX_COURSE_NOTES_LEN = 12e3;
+var LAUNCH_TOPIC_NOTES_BUDGET = 8e3;
+var LAUNCH_COURSE_NOTES_BUDGET = 4e3;
+var CONTEXT_MULTI_TOPIC_NOTE_SNIPPET = 600;
 var MAX_BUFFER_DAYS = 365;
 var MAX_DAILY_TARGET = 100;
 var DEFAULT_BUFFER_DAYS = 3;
@@ -79,7 +85,7 @@ var MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
 var MAX_SUBJECT_ALIASES = 10;
 var MAX_SUBJECT_ALIAS_LEN = 80;
 var MAX_PROPOSAL_REASON_LEN = 500;
-var MAX_PROPOSAL_NOTE_APPEND_LEN = 2e3;
+var MAX_PROPOSAL_NOTE_APPEND_LEN = 4e3;
 var MAX_PENDING_PROPOSALS = 50;
 var MAX_CLOSED_PROPOSALS = 100;
 var MAX_SYLLABUS_RAW_CHARS = 3e5;
@@ -96,6 +102,23 @@ var DEFAULT_TARGET_RETENTION = 0.9;
 var MIN_TARGET_RETENTION = 0.8;
 var MAX_TARGET_RETENTION = 0.97;
 var DEFAULT_DAY_START_HOUR = 4;
+var DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES = 90;
+var MIN_DAILY_MOMENTUM_BUDGET_MINUTES = 30;
+var MAX_DAILY_MOMENTUM_BUDGET_MINUTES = 360;
+var MAX_MOMENTUM_PAUSES = 200;
+var MOMENTUM_AWAY_MIN_MS = 15e3;
+var MAX_MOMENTUM_AWAY_INTERVALS = 200;
+var MAX_MOMENTUM_AWAY_BATCH = 50;
+var MOMENTUM_MICRO_GLANCE_MIN_MS = 1e3;
+var MAX_MOMENTUM_MICRO_GLANCES = 1e3;
+var MAX_MOMENTUM_OPENS_PER_DAY = 500;
+var MAX_MOMENTUM_SEEN_BOOT_IDS = 32;
+var MAX_MOMENTUM_SEEN_BATCH_IDS = 128;
+var MAX_MOMENTUM_DAILY_HISTORY = 30;
+var FOCUS_REPORT_SCHEMA_VERSION = 1;
+var FOCUS_REPORT_FILENAME = "focus-report.json";
+var MAX_FOCUS_REPORT_BYTES = 16384;
+var MAX_REPORT_AWAY_INTERVALS = 80;
 var DEFAULT_PRACTICE_SETTINGS = {
   dailyPracticeCap: DEFAULT_DAILY_PRACTICE_CAP,
   targetRetention: DEFAULT_TARGET_RETENTION,
@@ -353,18 +376,62 @@ var STATUS_LABEL_HU = {
   understood: "\xC9rtem",
   needs_review: "Ism\xE9tlend\u0151"
 };
+function safeSlicePrefix(text, end) {
+  let safeEnd = Math.max(0, Math.min(end, text.length));
+  if (safeEnd > 0 && safeEnd < text.length) {
+    const lastCode = text.charCodeAt(safeEnd - 1);
+    if (lastCode >= 55296 && lastCode <= 56319) {
+      safeEnd -= 1;
+    }
+  }
+  return text.slice(0, safeEnd);
+}
 function truncateCleanAtBoundary(text, maxLen, suffix = "...") {
   const trimmed = text.trim();
+  if (maxLen <= 0) return "";
   if (trimmed.length <= maxLen) return trimmed;
-  if (maxLen <= suffix.length) return trimmed.slice(0, maxLen);
+  if (maxLen <= suffix.length) return safeSlicePrefix(trimmed, maxLen);
   const limit = maxLen - suffix.length;
-  const candidate = trimmed.slice(0, limit);
+  const candidate = safeSlicePrefix(trimmed, limit);
   const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
-  const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
+  const cut = lastBreak >= Math.floor(limit * 0.6) ? safeSlicePrefix(candidate, lastBreak).trimEnd() : candidate.trimEnd();
   return cut + suffix;
 }
-function formatLaunchNotes(raw, maxLen = MAX_TOPIC_NOTES_LEN) {
-  return truncateCleanAtBoundary(raw, maxLen, "\n[truncated; call exam_planner_get_context]");
+function formatLaunchNotes(raw, maxLen = LAUNCH_TOPIC_NOTES_BUDGET, topicId) {
+  const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
+  const suffix = cleanTopicId ? `
+[truncated; call exam_planner_get_context(scope:"topic", topicId:"${cleanTopicId}")]` : "\n[truncated; call exam_planner_get_context]";
+  return truncateCleanAtBoundary(raw, maxLen, suffix);
+}
+function formatLaunchCourseNotes(raw, maxLen = LAUNCH_COURSE_NOTES_BUDGET) {
+  return truncateCleanAtBoundary(raw, maxLen, '\n[truncated; call exam_planner_get_context(scope:"course")]');
+}
+function formatCompactSourceAnchors(anchors, sources, maxLen = 800) {
+  if (!anchors || anchors.length === 0) return "";
+  const titleById = /* @__PURE__ */ new Map();
+  for (const src of sources ?? []) {
+    titleById.set(src.id, src.title);
+  }
+  const parts = [];
+  for (const anchor of anchors) {
+    const title = titleById.get(anchor.sourceId) ?? anchor.sourceId;
+    const meta = [];
+    if (anchor.pageStart !== void 0 && anchor.pageEnd !== void 0 && anchor.pageEnd !== anchor.pageStart) {
+      meta.push(`p. ${anchor.pageStart}\u2013${anchor.pageEnd}`);
+    } else if (anchor.pageStart !== void 0) {
+      meta.push(`p. ${anchor.pageStart}`);
+    } else if (anchor.pageEnd !== void 0) {
+      meta.push(`p. ${anchor.pageEnd}`);
+    }
+    if (anchor.heading?.trim()) {
+      meta.push(`"${anchor.heading.trim()}"`);
+    }
+    if (anchor.note?.trim()) {
+      meta.push(anchor.note.trim());
+    }
+    parts.push(meta.length > 0 ? `${title} [${meta.join(", ")}]` : title);
+  }
+  return truncateCleanAtBoundary(parts.join("; "), maxLen, "\u2026");
 }
 function formatExamFocusBlock(examFocus) {
   const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
@@ -377,8 +444,17 @@ function buildStudyPrompt(course, topic, metrics, examFocus) {
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
     `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
   ];
-  if (topic.notes.trim()) {
-    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+  if (courseNotes) {
+    lines.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
+  }
+  const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+  if (sourceAnchors) {
+    lines.push(`Forr\xE1shelyek: ${sourceAnchors}`);
+  }
+  const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+  if (formattedNotes) {
+    lines.push(`Saj\xE1t jegyzetek: ${formattedNotes}`);
   }
   if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
   return lines.join("\n");
@@ -390,8 +466,17 @@ function buildPracticePrompt(course, topic, metrics) {
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
     `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
   ];
-  if (topic.notes.trim()) {
-    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+  if (courseNotes) {
+    lines.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
+  }
+  const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+  if (sourceAnchors) {
+    lines.push(`Forr\xE1shelyek: ${sourceAnchors}`);
+  }
+  const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+  if (formattedNotes) {
+    lines.push(`Saj\xE1t jegyzetek: ${formattedNotes}`);
   }
   return lines.join("\n");
 }
@@ -2091,7 +2176,21 @@ function summarizeCourseSources(sources) {
     ...s.sectionCount !== void 0 ? { sectionCount: s.sectionCount } : {}
   }));
 }
-function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sessionMap, propMap, propIdsByChat, includeNotes, courseSources) {
+function formatContextTopicNotes(notes, noteMode) {
+  if (noteMode === "full") {
+    return { notes };
+  }
+  const trimmed = notes.trim();
+  if (trimmed.length <= CONTEXT_MULTI_TOPIC_NOTE_SNIPPET) {
+    return { notes };
+  }
+  return {
+    notes: truncateCleanAtBoundary(notes, CONTEXT_MULTI_TOPIC_NOTE_SNIPPET, "\u2026"),
+    notesTruncated: true,
+    notesTotalLen: notes.length
+  };
+}
+function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sessionMap, propMap, propIdsByChat, includeNotes, courseSources, options) {
   const linkedSessions = topic.linkedSessionIds.map((id) => {
     const s = sessionMap.get(id);
     if (!s) return { id, missing: true };
@@ -2120,6 +2219,9 @@ function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sess
     return { id: p.id, name: p.name, statement: p.statement };
   });
   const compactSources = summarizeCourseSources(courseSources);
+  const noteMode = options?.noteMode ?? "full";
+  const notesFields = includeNotes ? formatContextTopicNotes(topic.notes, noteMode) : {};
+  const courseNotes = includeNotes && options?.includeCourseNotes && options.courseNotes?.trim() ? options.courseNotes : void 0;
   return {
     topicId: topic.id,
     courseId: topic.courseId,
@@ -2131,7 +2233,8 @@ function buildDetailedTopicView(topic, courseName, courseExamDate, metrics, sess
     status: topic.status,
     confidence: topic.confidence,
     lastReviewedAt: topic.lastReviewedAt,
-    ...includeNotes ? { notes: topic.notes } : {},
+    ...notesFields,
+    ...courseNotes !== void 0 ? { courseNotes } : {},
     ...topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {},
     ...compactSources ? { courseSources: compactSources } : {},
     linkedSessions,
@@ -2237,7 +2340,7 @@ function createExamPlannerTools(deps, context) {
       const { propMap, propIdsByChat } = buildPropositionLookup(deps.learning);
       const includeNotes = params.includeNotes !== false;
       const sessionIdsForTopic = (t) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
-      const detailedTopic = (topic) => {
+      const detailedTopic = (topic, viewOptions) => {
         const course = coursesById.get(topic.courseId);
         const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
         return {
@@ -2250,7 +2353,12 @@ function createExamPlannerTools(deps, context) {
             propMap,
             propIdsByChat,
             includeNotes,
-            course?.sources
+            course?.sources,
+            {
+              noteMode: viewOptions.noteMode,
+              includeCourseNotes: viewOptions.includeCourseNotes,
+              courseNotes: course?.courseNotes
+            }
           ),
           ...examFocus ? { examFocus } : {}
         };
@@ -2299,7 +2407,10 @@ function createExamPlannerTools(deps, context) {
       let payload;
       let summaryText;
       if (resolvedScope === "linked") {
-        const detailed = currentLinked.map(detailedTopic);
+        const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
+        const detailed = currentLinked.map(
+          (topic) => detailedTopic(topic, { noteMode: linkedNoteMode, includeCourseNotes: true })
+        );
         const detailedPathNodes = currentLinkedPaths.map((m) => {
           const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
           const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
@@ -2341,7 +2452,7 @@ function createExamPlannerTools(deps, context) {
           title: item.topic.title,
           status: item.topic.status,
           confidence: item.topic.confidence,
-          ...includeNotes && item.topic.notes ? { notes: item.topic.notes } : {}
+          ...includeNotes && item.topic.notes ? formatContextTopicNotes(item.topic.notes, "snippet") : {}
         }));
         payload = {
           scope: "today",
@@ -2375,13 +2486,15 @@ function createExamPlannerTools(deps, context) {
         } else {
           const matchingTopics = state.topics.filter((t) => t.courseId === targetCourse.id).filter((t) => params.statusFilter ? t.status === params.statusFilter : true).filter(
             (t) => q && !targetCourse.name.toLowerCase().includes(q) ? t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q) : true
-          ).sort((a, b) => a.order - b.order).map(detailedTopic);
+          ).sort((a, b) => a.order - b.order).map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false }));
+          const { courseNotes: targetCourseNotes, ...targetCourseRest } = targetCourse;
           payload = {
             scope: "course",
             todayIso,
             found: true,
             course: {
-              ...targetCourse,
+              ...targetCourseRest,
+              ...includeNotes && targetCourseNotes ? { courseNotes: targetCourseNotes } : {},
               metrics: metricsByCourse[targetCourse.id],
               questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId)
             },
@@ -2398,7 +2511,10 @@ function createExamPlannerTools(deps, context) {
         } else if (q) {
           matched = state.topics.filter((t) => t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q)).filter((t) => params.statusFilter ? t.status === params.statusFilter : true).slice(0, 20);
         }
-        const detailed = matched.map(detailedTopic);
+        const topicNoteMode = matched.length === 1 ? "full" : "snippet";
+        const detailed = matched.map(
+          (topic) => detailedTopic(topic, { noteMode: topicNoteMode, includeCourseNotes: true })
+        );
         payload = {
           scope: "topic",
           todayIso,
@@ -3544,10 +3660,19 @@ function validateConfidence(confidence) {
   }
   return confidence;
 }
-function validateTopicNotes(notes) {
+function validateTopicNotes(notes, options) {
   if (typeof notes !== "string") throw new Error("A jegyzet sz\xF6veg kell legyen.");
-  if (notes.length > MAX_TOPIC_NOTES_LEN) {
+  if (!options?.allowOversized && notes.length > MAX_TOPIC_NOTES_LEN) {
     throw new Error(`A jegyzet legfeljebb ${MAX_TOPIC_NOTES_LEN} karakter lehet.`);
+  }
+  return notes;
+}
+function validateCourseNotes(notes, options) {
+  if (notes === void 0 || notes === null) return void 0;
+  if (typeof notes !== "string") throw new Error("A tant\xE1rgyi ir\xE1nyelvek sz\xF6veg kell legyen.");
+  if (!notes.trim()) return void 0;
+  if (!options?.allowOversized && notes.length > MAX_COURSE_NOTES_LEN) {
+    throw new Error(`A tant\xE1rgyi ir\xE1nyelvek legfeljebb ${MAX_COURSE_NOTES_LEN} karakter lehet.`);
   }
   return notes;
 }
@@ -3774,7 +3899,7 @@ function validateSubjectAliases(raw) {
   }
   return out;
 }
-function validateCourseRecord(raw) {
+function validateCourseRecord(raw, options) {
   if (!isPlainObject(raw)) throw new Error("A tant\xE1rgy rekord objektum kell legyen.");
   const id = validateNonEmptyId(raw.id, "tant\xE1rgy");
   const name = validateCourseName(raw.name);
@@ -3787,6 +3912,12 @@ function validateCourseRecord(raw) {
   const createdAt = validateIsoTimestamp(raw.createdAt, "createdAt");
   const updatedAt = validateIsoTimestamp(raw.updatedAt, "updatedAt");
   const course = { id, name, color, examDate: raw.examDate, bufferDays, dailyTarget, createdAt, updatedAt };
+  if (raw.courseNotes !== void 0) {
+    const courseNotes = validateCourseNotes(raw.courseNotes, { allowOversized: options?.allowOversizedNotes });
+    if (courseNotes !== void 0) {
+      course.courseNotes = courseNotes;
+    }
+  }
   if (raw.sources !== void 0) {
     course.sources = validateCourseSources(raw.sources, id);
   }
@@ -3804,7 +3935,7 @@ function validateCourseRecord(raw) {
   }
   return course;
 }
-function validateTopicRecord(raw) {
+function validateTopicRecord(raw, options) {
   if (!isPlainObject(raw)) throw new Error("A t\xE9tel rekord objektum kell legyen.");
   const id = validateNonEmptyId(raw.id, "t\xE9tel");
   const courseId = validateNonEmptyId(raw.courseId, "courseId");
@@ -3814,7 +3945,7 @@ function validateTopicRecord(raw) {
   const title = validateTopicTitle(raw.title);
   const status = validateTopicStatus(raw.status);
   const confidence = validateConfidence(raw.confidence);
-  const notes = validateTopicNotes(raw.notes);
+  const notes = validateTopicNotes(raw.notes, { allowOversized: options?.allowOversizedNotes });
   let lastReviewedAt;
   if (raw.lastReviewedAt === null) {
     lastReviewedAt = null;
@@ -3846,7 +3977,7 @@ function validateTopicRecord(raw) {
   }
   return topic;
 }
-function validateCoursesAndTopics(rawCourses, rawTopics) {
+function validateCoursesAndTopics(rawCourses, rawTopics, options) {
   if (!Array.isArray(rawCourses)) throw new Error("A courses mez\u0151 t\xF6mb kell legyen.");
   if (!Array.isArray(rawTopics)) throw new Error("A topics mez\u0151 t\xF6mb kell legyen.");
   if (rawCourses.length > MAX_COURSES) {
@@ -3859,7 +3990,7 @@ function validateCoursesAndTopics(rawCourses, rawTopics) {
   const linkedPathIds = /* @__PURE__ */ new Set();
   const courses = [];
   for (const item of rawCourses) {
-    const course = validateCourseRecord(item);
+    const course = validateCourseRecord(item, options);
     if (courseIds.has(course.id)) {
       throw new Error(`Duplik\xE1lt tant\xE1rgy azonos\xEDt\xF3: "${course.id}".`);
     }
@@ -3875,7 +4006,7 @@ function validateCoursesAndTopics(rawCourses, rawTopics) {
   const topicIds = /* @__PURE__ */ new Set();
   const topics = [];
   for (const item of rawTopics) {
-    const topic = validateTopicRecord(item);
+    const topic = validateTopicRecord(item, options);
     if (topicIds.has(topic.id)) {
       throw new Error(`Duplik\xE1lt t\xE9tel azonos\xEDt\xF3: "${topic.id}".`);
     }
@@ -4172,6 +4303,216 @@ function pruneRoadmapOverlay(overlay, validTargetKeys) {
     effortWeights: kept
   };
 }
+var VALID_MOMENTUM_TIERS = /* @__PURE__ */ new Set([
+  "very_behind",
+  "behind",
+  "normal",
+  "accelerated",
+  "ultra",
+  "godlike"
+]);
+var OPAQUE_BOOT_ID_RE = /^[\x21-\x7e]{1,64}$/;
+function validateMomentumDailyRollup(raw, label) {
+  if (!isPlainObject(raw)) {
+    throw new Error(`A ${label} mez\u0151 objektum kell legyen.`);
+  }
+  if (!isValidCalendarDate(raw.day)) {
+    throw new Error(`\xC9rv\xE9nytelen ${label}.day d\xE1tum (val\xF3s YYYY-MM-DD sz\xFCks\xE9ges).`);
+  }
+  const nonNegFinite = (val, field) => {
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+      throw new Error(`\xC9rv\xE9nytelen ${label}.${field} \xE9rt\xE9k.`);
+    }
+    return Number(val.toFixed(2));
+  };
+  const boundedInt = (val, field, max) => {
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > max) {
+      throw new Error(`\xC9rv\xE9nytelen ${label}.${field} eg\xE9sz sz\xE1m (0..${max}).`);
+    }
+    return val;
+  };
+  if (typeof raw.tier !== "string" || !VALID_MOMENTUM_TIERS.has(raw.tier)) {
+    throw new Error(`\xC9rv\xE9nytelen ${label}.tier \xE9rt\xE9k.`);
+  }
+  return {
+    day: raw.day,
+    activeMin: nonNegFinite(raw.activeMin, "activeMin"),
+    bestFocusMin: nonNegFinite(raw.bestFocusMin, "bestFocusMin"),
+    awayCount: boundedInt(raw.awayCount, "awayCount", MAX_MOMENTUM_AWAY_INTERVALS),
+    awayMin: nonNegFinite(raw.awayMin, "awayMin"),
+    microGlanceCount: boundedInt(raw.microGlanceCount, "microGlanceCount", MAX_MOMENTUM_MICRO_GLANCES),
+    appOpenCount: boundedInt(raw.appOpenCount, "appOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+    lessonOpenCount: boundedInt(raw.lessonOpenCount, "lessonOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+    completedTeu: nonNegFinite(raw.completedTeu, "completedTeu"),
+    progressPct: boundedInt(raw.progressPct, "progressPct", 300),
+    pacePct: boundedInt(raw.pacePct, "pacePct", 300),
+    paceMultiplier: nonNegFinite(raw.paceMultiplier, "paceMultiplier"),
+    tier: raw.tier
+  };
+}
+function validateMomentumState(raw) {
+  if (!isPlainObject(raw)) {
+    throw new Error("A momentum mez\u0151 objektum kell legyen.");
+  }
+  if (!isValidCalendarDate(raw.studyDay)) {
+    throw new Error("\xC9rv\xE9nytelen momentum.studyDay d\xE1tum (val\xF3s YYYY-MM-DD sz\xFCks\xE9ges).");
+  }
+  if (!Array.isArray(raw.pauses)) {
+    throw new Error("A momentum.pauses mez\u0151 t\xF6mb kell legyen.");
+  }
+  if (raw.pauses.length > MAX_MOMENTUM_PAUSES) {
+    throw new Error(`T\xFAl sok momentum pihen\u0151-intervallum (max. ${MAX_MOMENTUM_PAUSES}).`);
+  }
+  const pauses = [];
+  for (const entry of raw.pauses) {
+    if (!isPlainObject(entry)) {
+      throw new Error("Minden momentum pihen\u0151-intervallum objektum kell legyen.");
+    }
+    if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+      throw new Error("\xC9rv\xE9nytelen momentum pihen\u0151 startMs id\u0151b\xE9lyeg.");
+    }
+    let endMs;
+    if (entry.endMs === null) {
+      endMs = null;
+    } else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs >= entry.startMs) {
+      endMs = entry.endMs;
+    } else {
+      throw new Error("\xC9rv\xE9nytelen momentum pihen\u0151 endMs id\u0151b\xE9lyeg.");
+    }
+    pauses.push({ startMs: entry.startMs, endMs });
+  }
+  const result = {
+    studyDay: raw.studyDay,
+    pauses
+  };
+  if (raw.awayIntervals !== void 0) {
+    if (!Array.isArray(raw.awayIntervals)) {
+      throw new Error("A momentum.awayIntervals mez\u0151 t\xF6mb kell legyen.");
+    }
+    if (raw.awayIntervals.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+      throw new Error(`T\xFAl sok momentum ablakv\xE1lt\xE1s-intervallum (max. ${MAX_MOMENTUM_AWAY_INTERVALS}).`);
+    }
+    const awayIntervals = [];
+    for (const entry of raw.awayIntervals) {
+      if (!isPlainObject(entry)) {
+        throw new Error("Minden momentum ablakv\xE1lt\xE1s-intervallum objektum kell legyen.");
+      }
+      if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+        throw new Error("\xC9rv\xE9nytelen momentum ablakv\xE1lt\xE1s startMs id\u0151b\xE9lyeg.");
+      }
+      if (typeof entry.endMs !== "number" || !Number.isFinite(entry.endMs) || entry.endMs <= entry.startMs) {
+        throw new Error("\xC9rv\xE9nytelen momentum ablakv\xE1lt\xE1s endMs id\u0151b\xE9lyeg.");
+      }
+      awayIntervals.push({ startMs: entry.startMs, endMs: entry.endMs });
+    }
+    if (awayIntervals.length > 0) {
+      result.awayIntervals = awayIntervals;
+    }
+  }
+  if (raw.microGlanceCount !== void 0) {
+    if (typeof raw.microGlanceCount !== "number" || !Number.isInteger(raw.microGlanceCount) || raw.microGlanceCount < 0 || raw.microGlanceCount > MAX_MOMENTUM_MICRO_GLANCES) {
+      throw new Error(
+        `A momentum.microGlanceCount 0 \xE9s ${MAX_MOMENTUM_MICRO_GLANCES} k\xF6z\xF6tti eg\xE9sz sz\xE1m kell legyen.`
+      );
+    }
+    if (raw.microGlanceCount > 0) {
+      result.microGlanceCount = raw.microGlanceCount;
+    }
+  }
+  if (raw.appOpenCount !== void 0) {
+    if (typeof raw.appOpenCount !== "number" || !Number.isInteger(raw.appOpenCount) || raw.appOpenCount < 0 || raw.appOpenCount > MAX_MOMENTUM_OPENS_PER_DAY) {
+      throw new Error(
+        `A momentum.appOpenCount 0 \xE9s ${MAX_MOMENTUM_OPENS_PER_DAY} k\xF6z\xF6tti eg\xE9sz sz\xE1m kell legyen.`
+      );
+    }
+    if (raw.appOpenCount > 0) {
+      result.appOpenCount = raw.appOpenCount;
+    }
+  }
+  if (raw.lessonOpenCount !== void 0) {
+    if (typeof raw.lessonOpenCount !== "number" || !Number.isInteger(raw.lessonOpenCount) || raw.lessonOpenCount < 0 || raw.lessonOpenCount > MAX_MOMENTUM_OPENS_PER_DAY) {
+      throw new Error(
+        `A momentum.lessonOpenCount 0 \xE9s ${MAX_MOMENTUM_OPENS_PER_DAY} k\xF6z\xF6tti eg\xE9sz sz\xE1m kell legyen.`
+      );
+    }
+    if (raw.lessonOpenCount > 0) {
+      result.lessonOpenCount = raw.lessonOpenCount;
+    }
+  }
+  if (raw.seenBootIds !== void 0) {
+    if (!Array.isArray(raw.seenBootIds)) {
+      throw new Error("A momentum.seenBootIds mez\u0151 t\xF6mb kell legyen.");
+    }
+    if (raw.seenBootIds.length > MAX_MOMENTUM_SEEN_BOOT_IDS) {
+      throw new Error(`T\xFAl sok momentum.seenBootIds elem (max. ${MAX_MOMENTUM_SEEN_BOOT_IDS}).`);
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const bootIds = [];
+    for (const item of raw.seenBootIds) {
+      if (typeof item !== "string" || !OPAQUE_BOOT_ID_RE.test(item)) {
+        throw new Error("\xC9rv\xE9nytelen momentum.seenBootIds azonos\xEDt\xF3.");
+      }
+      if (!seen.has(item)) {
+        seen.add(item);
+        bootIds.push(item);
+      }
+    }
+    if (bootIds.length > 0) {
+      result.seenBootIds = bootIds;
+    }
+  }
+  if (raw.todayRollup !== void 0) {
+    result.todayRollup = validateMomentumDailyRollup(raw.todayRollup, "momentum.todayRollup");
+  }
+  if (raw.dailyHistory !== void 0) {
+    if (!Array.isArray(raw.dailyHistory)) {
+      throw new Error("A momentum.dailyHistory mez\u0151 t\xF6mb kell legyen.");
+    }
+    if (raw.dailyHistory.length > MAX_MOMENTUM_DAILY_HISTORY) {
+      throw new Error(`T\xFAl sok momentum.dailyHistory nap (max. ${MAX_MOMENTUM_DAILY_HISTORY}).`);
+    }
+    const seenDays = /* @__PURE__ */ new Set();
+    const history = [];
+    for (const entry of raw.dailyHistory) {
+      const rollup = validateMomentumDailyRollup(entry, "momentum.dailyHistory[]");
+      if (rollup.day >= raw.studyDay) {
+        throw new Error(`A momentum.dailyHistory nap (${rollup.day}) nem lehet >= studyDay (${raw.studyDay}).`);
+      }
+      if (seenDays.has(rollup.day)) {
+        throw new Error(`Duplik\xE1lt momentum.dailyHistory nap: ${rollup.day}.`);
+      }
+      seenDays.add(rollup.day);
+      history.push(rollup);
+    }
+    history.sort((a, b) => b.day.localeCompare(a.day));
+    if (history.length > 0) {
+      result.dailyHistory = history;
+    }
+  }
+  if (raw.soundEnabled !== void 0) {
+    if (typeof raw.soundEnabled !== "boolean") {
+      throw new Error("A momentum.soundEnabled mez\u0151 boolean kell legyen.");
+    }
+    result.soundEnabled = raw.soundEnabled;
+  }
+  if (raw.pillHidden !== void 0) {
+    if (typeof raw.pillHidden !== "boolean") {
+      throw new Error("A momentum.pillHidden mez\u0151 boolean kell legyen.");
+    }
+    if (raw.pillHidden) {
+      result.pillHidden = true;
+    }
+  }
+  if (raw.dailyMinutesBudget !== void 0) {
+    if (typeof raw.dailyMinutesBudget !== "number" || !Number.isFinite(raw.dailyMinutesBudget) || raw.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES || raw.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES) {
+      throw new Error(
+        `A momentum.dailyMinutesBudget ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} \xE9s ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc k\xF6z\xF6tti sz\xE1m kell legyen.`
+      );
+    }
+    result.dailyMinutesBudget = Math.round(raw.dailyMinutesBudget);
+  }
+  return result;
+}
 function withStatePreserved(prev, patch) {
   const next = {
     version: 1,
@@ -4203,15 +4544,33 @@ function withStatePreserved(prev, patch) {
   if (roadmapOverlay !== void 0) {
     next.roadmapOverlay = roadmapOverlay;
   }
+  const rawMomentum = patch.momentum === null ? void 0 : patch.momentum !== void 0 ? patch.momentum : prev.momentum;
+  if (rawMomentum !== void 0) {
+    const normalizedMomentum = {
+      studyDay: rawMomentum.studyDay,
+      pauses: rawMomentum.pauses,
+      ...rawMomentum.awayIntervals && rawMomentum.awayIntervals.length > 0 ? { awayIntervals: rawMomentum.awayIntervals } : {},
+      ...typeof rawMomentum.microGlanceCount === "number" && rawMomentum.microGlanceCount > 0 ? { microGlanceCount: rawMomentum.microGlanceCount } : {},
+      ...typeof rawMomentum.appOpenCount === "number" && rawMomentum.appOpenCount > 0 ? { appOpenCount: rawMomentum.appOpenCount } : {},
+      ...typeof rawMomentum.lessonOpenCount === "number" && rawMomentum.lessonOpenCount > 0 ? { lessonOpenCount: rawMomentum.lessonOpenCount } : {},
+      ...rawMomentum.seenBootIds && rawMomentum.seenBootIds.length > 0 ? { seenBootIds: rawMomentum.seenBootIds } : {},
+      ...rawMomentum.todayRollup !== void 0 ? { todayRollup: rawMomentum.todayRollup } : {},
+      ...rawMomentum.dailyHistory && rawMomentum.dailyHistory.length > 0 ? { dailyHistory: rawMomentum.dailyHistory } : {},
+      ...rawMomentum.soundEnabled !== void 0 ? { soundEnabled: rawMomentum.soundEnabled } : {},
+      ...rawMomentum.pillHidden === true ? { pillHidden: true } : {},
+      ...rawMomentum.dailyMinutesBudget !== void 0 ? { dailyMinutesBudget: rawMomentum.dailyMinutesBudget } : {}
+    };
+    next.momentum = normalizedMomentum;
+  }
   return next;
 }
-function validateStateRecords(raw) {
+function validateStateRecordsDetailed(raw, options) {
   if (!isPlainObject(raw)) throw new Error("Az \xE1llapotf\xE1jl gy\xF6kere objektum kell legyen.");
   if (raw.version !== 1) throw new Error(`Nem t\xE1mogatott \xE1llapotverzi\xF3: ${String(raw.version)}.`);
   if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) {
     throw new Error("\xC9rv\xE9nytelen revision sz\xE1ml\xE1l\xF3.");
   }
-  const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics);
+  const { courses, topics } = validateCoursesAndTopics(raw.courses, raw.topics, options);
   const result = {
     version: 1,
     revision: raw.revision,
@@ -4249,14 +4608,29 @@ function validateStateRecords(raw) {
   if (raw.roadmapOverlay !== void 0) {
     result.roadmapOverlay = validateRoadmapOverlay(raw.roadmapOverlay);
   }
-  return result;
+  if (raw.momentum !== void 0) {
+    result.momentum = validateMomentumState(raw.momentum);
+  }
+  let oversizedNoteCount = 0;
+  for (const course of courses) {
+    if (course.courseNotes !== void 0 && course.courseNotes.length > MAX_COURSE_NOTES_LEN) {
+      oversizedNoteCount += 1;
+    }
+  }
+  for (const topic of topics) {
+    if (topic.notes.length > MAX_TOPIC_NOTES_LEN) {
+      oversizedNoteCount += 1;
+    }
+  }
+  return { state: result, oversizedNoteCount };
 }
 function validateBackupPayload(rawJson) {
   if (typeof rawJson !== "string") {
     throw new Error("A backup bemenet JSON sz\xF6veg kell legyen.");
   }
   if (Buffer.byteLength(rawJson, "utf8") > MAX_BACKUP_BYTES) {
-    throw new Error("A backup f\xE1jl meghaladja a 2 MiB m\xE9retkorl\xE1tot.");
+    const limitMiB = Math.round(MAX_BACKUP_BYTES / (1024 * 1024));
+    throw new Error(`A backup f\xE1jl meghaladja a ${limitMiB} MiB m\xE9retkorl\xE1tot.`);
   }
   let parsed;
   try {
@@ -4323,6 +4697,45 @@ function assertSafeChildFile(rootDir, filePath) {
     throw new Error(`Symlink vagy nem-f\xE1jl \xE1llapot\xFAtvonal elutas\xEDtva: ${filePath}`);
   }
 }
+var TRANSIENT_IO_ERROR_CODES = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "EACCES", "ENOENT"]);
+function isTransientIoError(error) {
+  const code = error?.code;
+  return typeof code === "string" && TRANSIENT_IO_ERROR_CODES.has(code);
+}
+function fingerprintFromBuffer(buf, mtimeMs) {
+  return {
+    exists: true,
+    size: buf.byteLength,
+    mtimeMs,
+    sha256: (0, import_node_crypto3.createHash)("sha256").update(buf).digest("hex")
+  };
+}
+function missingFileFingerprint() {
+  return { exists: false, size: 0, mtimeMs: 0, sha256: "" };
+}
+function fingerprintsEqual(a, b) {
+  return a.exists === b.exists && a.sha256 === b.sha256;
+}
+function computeFileFingerprint(dataDirectory, filePath, maxBytes) {
+  assertNotSymlinkDirectory(dataDirectory);
+  assertSafeChildFile(dataDirectory, filePath);
+  const stat = fs2.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) {
+    return missingFileFingerprint();
+  }
+  if (maxBytes !== void 0 && stat.size > maxBytes) {
+    throw new Error(`A f\xE1jl meghaladja a megengedett m\xE9retkorl\xE1tot (${stat.size} > ${maxBytes}).`);
+  }
+  const buf = fs2.readFileSync(filePath);
+  return fingerprintFromBuffer(buf, stat.mtimeMs);
+}
+function buildOversizedNotesWarning(oversizedNoteCount) {
+  return {
+    corruptBackupFile: "",
+    reason: `${oversizedNoteCount} t\xE9tel vagy tant\xE1rgy jegyzete meghaladja a szerkeszt\xE9si limitet (t\xE9tel: ${MAX_TOPIC_NOTES_LEN}, tant\xE1rgy: ${MAX_COURSE_NOTES_LEN} karakter). A teljes tartalom \xE9rintetlen\xFCl bet\xF6lt\u0151d\xF6tt; a promptok automatikusan kivonatolj\xE1k.`,
+    recoveredAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
 function writeFileAtomicSync(dataDirectory, targetPath, serialized) {
   assertSafeChildFile(dataDirectory, targetPath);
   const tmpPath = path2.join(dataDirectory, `.exam-planner.${(0, import_node_crypto3.randomUUID)()}.tmp`);
@@ -4356,19 +4769,100 @@ var ExamPlannerStore = class {
   dataDirectory;
   statePath;
   backupPath;
+  lastFingerprint = null;
   constructor(dataDirectory) {
     this.dataDirectory = path2.resolve(dataDirectory);
     this.statePath = path2.join(this.dataDirectory, STATE_FILENAME);
     this.backupPath = path2.join(this.dataDirectory, BACKUP_FILENAME);
+  }
+  getLastFingerprint() {
+    return this.lastFingerprint ? { ...this.lastFingerprint } : null;
+  }
+  hasExternalDiskChange() {
+    if (!this.lastFingerprint) return false;
+    try {
+      const current = computeFileFingerprint(this.dataDirectory, this.statePath);
+      return !fingerprintsEqual(this.lastFingerprint, current);
+    } catch {
+      return true;
+    }
+  }
+  reloadIfChangedOnDisk() {
+    let stat;
+    let rawBuf;
+    let nextFp;
+    try {
+      assertNotSymlinkDirectory(this.dataDirectory);
+      assertSafeChildFile(this.dataDirectory, this.statePath);
+      stat = fs2.lstatSync(this.statePath, { throwIfNoEntry: false });
+      if (!stat) {
+        if (!this.lastFingerprint || !this.lastFingerprint.exists) {
+          return { changed: false };
+        }
+        return {
+          changed: true,
+          error: "Az exam-planner.json f\xE1jl k\xFCls\u0151leg t\xF6r\xF6lve lett a lemezr\u0151l."
+        };
+      }
+      rawBuf = fs2.readFileSync(this.statePath);
+      nextFp = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+    } catch (error) {
+      if (isTransientIoError(error)) {
+        return {
+          changed: true,
+          error: error instanceof Error ? `\xC1tmeneti lemezolvas\xE1si hiba (exam-planner.json): ${error.message}` : "\xC1tmeneti lemezolvas\xE1si hiba (exam-planner.json)."
+        };
+      }
+      throw error;
+    }
+    if (this.lastFingerprint && fingerprintsEqual(this.lastFingerprint, nextFp)) {
+      return { changed: false };
+    }
+    const rawText = rawBuf.toString("utf8");
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      return {
+        changed: true,
+        error: error instanceof Error ? `Hib\xE1s JSON: ${error.message}` : "Hib\xE1s JSON szintaxis."
+      };
+    }
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rawVersion = parsed.version;
+      if (typeof rawVersion === "number" && rawVersion > 1) {
+        return {
+          changed: true,
+          error: `Az adatf\xE1jl \xFAjabb verzi\xF3j\xFA (version: ${String(rawVersion)}), mint amit ez a plugin t\xE1mogat (v1).`
+        };
+      }
+    }
+    try {
+      assertNoForbiddenKeys(parsed);
+      const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+      this.lastFingerprint = nextFp;
+      const recoveryWarning = detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+      return {
+        changed: true,
+        result: { state: detailed.state, recoveryWarning }
+      };
+    } catch (error) {
+      return {
+        changed: true,
+        error: error instanceof Error ? error.message : "\xC9rv\xE9nytelen v1 adatstrukt\xFAra."
+      };
+    }
   }
   load() {
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.statePath);
     const stat = fs2.lstatSync(this.statePath, { throwIfNoEntry: false });
     if (!stat) {
+      this.lastFingerprint = missingFileFingerprint();
       return { state: createEmptyState(), recoveryWarning: null };
     }
-    const rawText = fs2.readFileSync(this.statePath, "utf8");
+    const rawBuf = fs2.readFileSync(this.statePath);
+    const rawText = rawBuf.toString("utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawText);
@@ -4387,8 +4881,10 @@ var ExamPlannerStore = class {
     }
     try {
       assertNoForbiddenKeys(parsed);
-      const state = validateStateRecords(parsed);
-      return { state, recoveryWarning: null };
+      const detailed = validateStateRecordsDetailed(parsed, { allowOversizedNotes: true });
+      this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+      const recoveryWarning = detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+      return { state: detailed.state, recoveryWarning };
     } catch (error) {
       return this.recoverCorruptFile(
         error instanceof Error ? error.message : "\xC9rv\xE9nytelen v1 adatstrukt\xFAra."
@@ -4416,7 +4912,7 @@ var ExamPlannerStore = class {
     }
     try {
       assertNoForbiddenKeys(parsed);
-      return validateStateRecords(parsed);
+      return validateStateRecordsDetailed(parsed, { allowOversizedNotes: true }).state;
     } catch {
       return null;
     }
@@ -4453,7 +4949,7 @@ var ExamPlannerStore = class {
     };
   }
   save(state) {
-    const validated = validateStateRecords(state);
+    const validated = validateStateRecordsDetailed(state, { allowOversizedNotes: true }).state;
     assertNotSymlinkDirectory(this.dataDirectory);
     fs2.mkdirSync(this.dataDirectory, { recursive: true });
     assertNotSymlinkDirectory(this.dataDirectory);
@@ -4466,12 +4962,14 @@ var ExamPlannerStore = class {
         const prevRaw = fs2.readFileSync(this.statePath, "utf8");
         const prevParsed = JSON.parse(prevRaw);
         assertNoForbiddenKeys(prevParsed);
-        validateStateRecords(prevParsed);
+        validateStateRecordsDetailed(prevParsed, { allowOversizedNotes: true });
         writeFileAtomicSync(this.dataDirectory, this.backupPath, prevRaw);
       } catch {
       }
     }
     writeFileAtomicSync(this.dataDirectory, this.statePath, serialized);
+    const savedStat = fs2.lstatSync(this.statePath, { throwIfNoEntry: false });
+    this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
     writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
   }
 };
@@ -5187,22 +5685,109 @@ var QuestionBankStore = class {
   dataDirectory;
   filePath;
   backupPath;
+  lastFingerprint = null;
   constructor(dataDirectory) {
     this.dataDirectory = path3.resolve(dataDirectory);
     this.filePath = path3.join(this.dataDirectory, QBANK_FILENAME);
     this.backupPath = path3.join(this.dataDirectory, QBANK_BACKUP_FILENAME);
+  }
+  getLastFingerprint() {
+    return this.lastFingerprint ? { ...this.lastFingerprint } : null;
+  }
+  hasExternalDiskChange() {
+    if (!this.lastFingerprint) return false;
+    try {
+      const current = computeFileFingerprint(this.dataDirectory, this.filePath, MAX_QUESTION_BANK_BYTES);
+      return !fingerprintsEqual(this.lastFingerprint, current);
+    } catch {
+      return true;
+    }
+  }
+  reloadIfChangedOnDisk() {
+    let stat;
+    let rawBuf;
+    let nextFp;
+    try {
+      assertNotSymlinkDirectory(this.dataDirectory);
+      assertSafeChildFile(this.dataDirectory, this.filePath);
+      stat = fs3.lstatSync(this.filePath, { throwIfNoEntry: false });
+      if (!stat) {
+        if (!this.lastFingerprint || !this.lastFingerprint.exists) {
+          return { changed: false };
+        }
+        return {
+          changed: true,
+          error: "A question-bank.json f\xE1jl k\xFCls\u0151leg t\xF6r\xF6lve lett a lemezr\u0151l."
+        };
+      }
+      if (stat.size > MAX_QUESTION_BANK_BYTES) {
+        return {
+          changed: true,
+          error: "A question-bank.json meghaladja a 4 MiB m\xE9retkorl\xE1tot."
+        };
+      }
+      rawBuf = fs3.readFileSync(this.filePath);
+      nextFp = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+    } catch (error) {
+      if (isTransientIoError(error)) {
+        return {
+          changed: true,
+          error: error instanceof Error ? `\xC1tmeneti lemezolvas\xE1si hiba (question-bank.json): ${error.message}` : "\xC1tmeneti lemezolvas\xE1si hiba (question-bank.json)."
+        };
+      }
+      throw error;
+    }
+    if (this.lastFingerprint && fingerprintsEqual(this.lastFingerprint, nextFp)) {
+      return { changed: false };
+    }
+    const rawText = rawBuf.toString("utf8");
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      return {
+        changed: true,
+        error: error instanceof Error ? `Hib\xE1s JSON: ${error.message}` : "Hib\xE1s JSON szintaxis."
+      };
+    }
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rawVersion = parsed.version;
+      if (typeof rawVersion === "number" && rawVersion > 1) {
+        return {
+          changed: true,
+          error: `A k\xE9rd\xE9sbank adatf\xE1jl \xFAjabb verzi\xF3j\xFA (version: ${String(rawVersion)}), mint amit ez a plugin t\xE1mogat (v1).`
+        };
+      }
+    }
+    try {
+      assertNoForbiddenKeys(parsed);
+      const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+      this.lastFingerprint = nextFp;
+      const recoveryWarning = detailed.clampedStyleProfileContainers.length > 0 ? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers) : null;
+      return {
+        changed: true,
+        result: { state: detailed.state, recoveryWarning }
+      };
+    } catch (error) {
+      return {
+        changed: true,
+        error: error instanceof Error ? error.message : "\xC9rv\xE9nytelen v1 k\xE9rd\xE9sbank adatstrukt\xFAra."
+      };
+    }
   }
   load() {
     assertNotSymlinkDirectory(this.dataDirectory);
     assertSafeChildFile(this.dataDirectory, this.filePath);
     const stat = fs3.lstatSync(this.filePath, { throwIfNoEntry: false });
     if (!stat) {
+      this.lastFingerprint = missingFileFingerprint();
       return { state: createEmptyQuestionBankState(), recoveryWarning: null };
     }
     if (stat.size > MAX_QUESTION_BANK_BYTES) {
       return this.recoverCorruptFile("A question-bank.json meghaladja a 4 MiB m\xE9retkorl\xE1tot.");
     }
-    const rawText = fs3.readFileSync(this.filePath, "utf8");
+    const rawBuf = fs3.readFileSync(this.filePath);
+    const rawText = rawBuf.toString("utf8");
     let parsed;
     try {
       parsed = JSON.parse(rawText);
@@ -5222,6 +5807,7 @@ var QuestionBankStore = class {
     try {
       assertNoForbiddenKeys(parsed);
       const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+      this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
       const recoveryWarning = detailed.clampedStyleProfileContainers.length > 0 ? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers) : null;
       return { state: detailed.state, recoveryWarning };
     } catch (error) {
@@ -5311,6 +5897,8 @@ var QuestionBankStore = class {
       }
     }
     writeFileAtomicSync(this.dataDirectory, this.filePath, serialized);
+    const savedStat = fs3.lstatSync(this.filePath, { throwIfNoEntry: false });
+    this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
     writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
   }
 };
@@ -6716,6 +7304,9 @@ var ExamBundleService = class {
     const color = rawCourse.color !== void 0 ? validateHexColor(rawCourse.color) : existingCourse?.color ?? COURSE_COLOR_PALETTE[0];
     const bufferDays = rawCourse.bufferDays !== void 0 ? validateBufferDays(rawCourse.bufferDays) : existingCourse ? existingCourse.bufferDays : computeDefaultBufferDays(diffCalendarDays(todayIso, examDate));
     const dailyTarget = rawCourse.dailyTarget !== void 0 ? validateDailyTarget(rawCourse.dailyTarget) : existingCourse ? existingCourse.dailyTarget : DEFAULT_DAILY_TARGET;
+    const hasManifestCourseNotes = "courseNotes" in rawCourse && rawCourse.courseNotes !== void 0;
+    const manifestCourseNotes = hasManifestCourseNotes ? validateCourseNotes(rawCourse.courseNotes) : void 0;
+    const nextCourseNotes = hasManifestCourseNotes ? manifestCourseNotes : mode === "merge" ? existingCourse?.courseNotes : void 0;
     const sourceHints = parseManifestSourceHints(rawCourse.sources);
     const manifestStyleProfile = validateOptionalStyleProfile(rawCourse.styleProfile, "manifest.course.styleProfile") ?? validateOptionalStyleProfile(manifest.styleProfile, "manifest.styleProfile");
     const rawTopics = extractTopicsArray(extracted.topics);
@@ -7009,6 +7600,7 @@ var ExamBundleService = class {
       examDate,
       bufferDays,
       dailyTarget,
+      ...nextCourseNotes !== void 0 ? { courseNotes: nextCourseNotes } : {},
       ...nextCourseSources.length > 0 ? { sources: nextCourseSources } : {},
       ...existingCourse?.linkedPathId !== void 0 ? { linkedPathId: existingCourse.linkedPathId } : {},
       ...existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0 ? { subjectAliases: existingCourse.subjectAliases } : {},
@@ -7159,6 +7751,7 @@ var ExamBundleService = class {
         examDate: course.examDate,
         bufferDays: course.bufferDays,
         dailyTarget: course.dailyTarget,
+        ...course.courseNotes ? { courseNotes: course.courseNotes } : {},
         ...styleProfile ? { styleProfile } : {},
         ...manifestSources.length > 0 ? { sources: manifestSources } : {}
       }
@@ -8222,6 +8815,1198 @@ function matchMistrackerEntries(entries, targets) {
   return { byTargetKey, unbound };
 }
 
+// src/momentum.ts
+var MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1e3;
+var MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
+var MOMENTUM_MIN_RAMP_MINUTES = 5;
+var MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1e3;
+var MOMENTUM_SUBSTANTIVE_TURN_TEU = 0.04;
+var MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU = 0.35;
+var MOMENTUM_CHECK_PASS_TEU = 0.12;
+var MOMENTUM_CHECK_FAIL_TEU = 0.02;
+var MOMENTUM_PRACTICE_SOLVED_TEU = 0.15;
+var MOMENTUM_PRACTICE_HINTS_TEU = 0.1;
+var MOMENTUM_PRACTICE_OTHER_TEU = 0.03;
+var MOMENTUM_MILESTONE_FLOOR_TEU = 0.35;
+var MOMENTUM_PAUSED_LABEL = ["Sz\xFC", "n", "et"].join("");
+var MOMENTUM_TIERS = Object.freeze({
+  very_behind: Object.freeze({
+    id: "very_behind",
+    fullLabel: "Nagyon h\xFAzz bele!",
+    pillSuffix: "H\xFAzz!!",
+    accent: "var(--lh-error, #dc2626)",
+    isHighTier: false
+  }),
+  behind: Object.freeze({
+    id: "behind",
+    fullLabel: "H\xFAzz bele!",
+    pillSuffix: "H\xFAzz!",
+    accent: "var(--lh-warning, #d97706)",
+    isHighTier: false
+  }),
+  normal: Object.freeze({
+    id: "normal",
+    fullLabel: "Norm\xE1l",
+    pillSuffix: "Norm\xE1l",
+    accent: "var(--lh-success, #16a34a)",
+    isHighTier: false
+  }),
+  accelerated: Object.freeze({
+    id: "accelerated",
+    fullLabel: "Gyors\xEDtott \u2191",
+    pillSuffix: "\u2191",
+    accent: "#0d9488",
+    isHighTier: true
+  }),
+  ultra: Object.freeze({
+    id: "ultra",
+    fullLabel: "Ultra Speed \u2191",
+    pillSuffix: "Ultra \u2191",
+    accent: "#2563eb",
+    isHighTier: true
+  }),
+  godlike: Object.freeze({
+    id: "godlike",
+    fullLabel: "GODLIKE temp\xF3 \u2191",
+    pillSuffix: "GODLIKE",
+    accent: "#ca8a04",
+    isHighTier: true
+  })
+});
+var VALID_PRACTICE_OUTCOMES = /* @__PURE__ */ new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
+var HUMAN_CUSTOM_TYPES = /* @__PURE__ */ new Set(["practice-thinking", "plugin-problem-submission"]);
+var NON_SUBSTANTIVE_CUSTOM_TYPES = /* @__PURE__ */ new Set([
+  "probe-handoff",
+  "probe-skipped",
+  "plan-block",
+  "compaction",
+  "graph-context",
+  "side-question",
+  "side-question-told"
+]);
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function clamp3(v, min, max) {
+  return Math.min(Math.max(v, min), max);
+}
+function finiteOr(v, fallback) {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+function round1(v) {
+  return Number(v.toFixed(1));
+}
+function round22(v) {
+  return Number(v.toFixed(2));
+}
+function sanitizeDayStartHour(dayStartHour) {
+  if (typeof dayStartHour === "number" && Number.isInteger(dayStartHour) && dayStartHour >= 0 && dayStartHour <= 23) {
+    return dayStartHour;
+  }
+  return DEFAULT_DAY_START_HOUR;
+}
+function getStudyDayKey(ts, dayStartHour = DEFAULT_DAY_START_HOUR) {
+  const safeHour = sanitizeDayStartHour(dayStartHour);
+  if (typeof ts === "number" && Number.isFinite(ts)) {
+    const dt = new Date(ts);
+    if (Number.isFinite(dt.getTime())) {
+      return studyDay(ts, safeHour);
+    }
+  }
+  return studyDay(Date.now(), safeHour);
+}
+function studyDayWindowMs(todayKey, dayStartHour = DEFAULT_DAY_START_HOUR) {
+  const safeHour = sanitizeDayStartHour(dayStartHour);
+  const parsed = parseCalendarDate(todayKey);
+  if (!parsed) {
+    const fallbackKey = studyDay(Date.now(), safeHour);
+    const fp = parseCalendarDate(fallbackKey);
+    const start2 = new Date(fp.year, fp.month - 1, fp.day, safeHour, 0, 0, 0).getTime();
+    const end2 = new Date(fp.year, fp.month - 1, fp.day + 1, safeHour, 0, 0, 0).getTime();
+    return { startMs: start2, endMs: end2 };
+  }
+  const start = new Date(parsed.year, parsed.month - 1, parsed.day, safeHour, 0, 0, 0).getTime();
+  const end = new Date(parsed.year, parsed.month - 1, parsed.day + 1, safeHour, 0, 0, 0).getTime();
+  return { startMs: start, endMs: end };
+}
+function parseFiniteTimestamp(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed) && Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+function normalizePauseIntervals(pauses, options) {
+  if (!Array.isArray(pauses) || pauses.length === 0) {
+    return { intervals: [], isPausedNow: false };
+  }
+  const safeNow = finiteOr(options.nowMs, Date.now());
+  const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+  if (options.persistedStudyDay && options.persistedStudyDay !== options.todayKey) {
+    return { intervals: [], isPausedNow: false };
+  }
+  const rawValid = [];
+  let isPausedNow = false;
+  for (const entry of pauses) {
+    if (!entry || typeof entry !== "object") continue;
+    const s = entry.startMs;
+    if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) continue;
+    let e;
+    if (entry.endMs === null) {
+      if (s < dayStartMs) {
+        continue;
+      }
+      const clampedNow = Math.min(Math.max(s, safeNow), dayEndMs);
+      if (s <= dayEndMs) {
+        isPausedNow = true;
+      }
+      e = clampedNow;
+    } else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs > s) {
+      e = entry.endMs;
+    } else {
+      continue;
+    }
+    const cs = Math.max(s, dayStartMs);
+    const ce = Math.min(e, dayEndMs);
+    if (ce > cs) {
+      rawValid.push({ startMs: cs, endMs: ce });
+    }
+  }
+  if (rawValid.length === 0) {
+    return { intervals: [], isPausedNow };
+  }
+  rawValid.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged = [rawValid[0]];
+  for (let i = 1; i < rawValid.length; i += 1) {
+    const curr = rawValid[i];
+    const last = merged[merged.length - 1];
+    if (curr.startMs <= last.endMs) {
+      if (curr.endMs > last.endMs) last.endMs = curr.endMs;
+    } else {
+      merged.push({ startMs: curr.startMs, endMs: curr.endMs });
+    }
+  }
+  return { intervals: merged, isPausedNow };
+}
+function mergeIntervals(intervals) {
+  if (!Array.isArray(intervals) || intervals.length === 0) return [];
+  const valid = [];
+  for (const item of intervals) {
+    if (item && typeof item.startMs === "number" && typeof item.endMs === "number" && Number.isFinite(item.startMs) && Number.isFinite(item.endMs) && item.endMs > item.startMs) {
+      valid.push({ startMs: item.startMs, endMs: item.endMs });
+    }
+  }
+  if (valid.length === 0) return [];
+  valid.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged = [valid[0]];
+  for (let i = 1; i < valid.length; i += 1) {
+    const curr = valid[i];
+    const last = merged[merged.length - 1];
+    if (curr.startMs <= last.endMs) {
+      if (curr.endMs > last.endMs) last.endMs = curr.endMs;
+    } else {
+      merged.push({ startMs: curr.startMs, endMs: curr.endMs });
+    }
+  }
+  return merged;
+}
+function intervalOverlapMs(merged, startMs, endMs) {
+  if (endMs <= startMs || merged.length === 0) return 0;
+  let total = 0;
+  for (const p of merged) {
+    if (p.endMs <= startMs) continue;
+    if (p.startMs >= endMs) break;
+    const lo = Math.max(startMs, p.startMs);
+    const hi = Math.min(endMs, p.endMs);
+    if (hi > lo) total += hi - lo;
+  }
+  return total;
+}
+function pauseOverlapMs(mergedPauses, startMs, endMs) {
+  return intervalOverlapMs(mergedPauses, startMs, endMs);
+}
+function subtractIntervals(base, subtrahend) {
+  if (base.length === 0) return [];
+  const mergedBase = mergeIntervals(base);
+  if (subtrahend.length === 0) return mergedBase;
+  const mergedSub = mergeIntervals(subtrahend);
+  if (mergedSub.length === 0) return mergedBase;
+  const out = [];
+  for (const b of mergedBase) {
+    let cursor = b.startMs;
+    for (const s of mergedSub) {
+      if (s.endMs <= cursor) continue;
+      if (s.startMs >= b.endMs) break;
+      if (s.startMs > cursor) {
+        out.push({ startMs: cursor, endMs: Math.min(s.startMs, b.endMs) });
+      }
+      cursor = Math.max(cursor, s.endMs);
+      if (cursor >= b.endMs) break;
+    }
+    if (cursor < b.endMs) {
+      out.push({ startMs: cursor, endMs: b.endMs });
+    }
+  }
+  return out;
+}
+function normalizeAwayIntervals(awayIntervals, options) {
+  if (!Array.isArray(awayIntervals) || awayIntervals.length === 0) {
+    return [];
+  }
+  if (options.persistedStudyDay && options.persistedStudyDay !== options.todayKey) {
+    return [];
+  }
+  const safeNow = finiteOr(options.nowMs, Date.now());
+  const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+  const upperBound = Math.min(safeNow, dayEndMs);
+  const rawValid = [];
+  for (const entry of awayIntervals) {
+    if (!entry || typeof entry !== "object") continue;
+    const s = entry.startMs;
+    const e = entry.endMs;
+    if (typeof s !== "number" || !Number.isFinite(s) || s < dayStartMs) continue;
+    if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+    const ce = Math.min(e, upperBound);
+    if (ce > s) {
+      rawValid.push({ startMs: s, endMs: ce });
+    }
+  }
+  if (rawValid.length === 0) return [];
+  const mergedAway = mergeIntervals(rawValid);
+  const mergedPauses = options.mergedPauses ?? [];
+  const unpaused = mergedPauses.length > 0 ? subtractIntervals(mergedAway, mergedPauses) : mergedAway;
+  return unpaused.filter((seg) => seg.endMs - seg.startMs >= MOMENTUM_AWAY_MIN_MS);
+}
+function normalizeQuizType(raw) {
+  if (typeof raw !== "string") return void 0;
+  const cleaned = raw.trim().replace(/^["']+/, "").replace(/["']+$/, "").trim().toLowerCase();
+  if (cleaned === "predict" || cleaned === "check" || cleaned === "probe") {
+    return cleaned;
+  }
+  return void 0;
+}
+function buildToolCallLookup(messages) {
+  const map = /* @__PURE__ */ new Map();
+  for (const raw of messages) {
+    if (!isRecord(raw) || raw.role !== "assistant" || !Array.isArray(raw.content)) continue;
+    for (const block of raw.content) {
+      if (!isRecord(block) || block.type !== "toolCall") continue;
+      const id = typeof block.id === "string" ? block.id : "";
+      const name = typeof block.name === "string" ? block.name : "";
+      if (!id || !name) continue;
+      const args = isRecord(block.arguments) ? block.arguments : null;
+      map.set(id, { name, arguments: args });
+    }
+  }
+  return map;
+}
+function findPostProbeStartIndex(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  const abortedProbeDoneIds = /* @__PURE__ */ new Set();
+  for (let i = 0; i < messages.length; i += 1) {
+    const raw = messages[i];
+    if (!isRecord(raw)) continue;
+    if (raw.role === "assistant" && Array.isArray(raw.content)) {
+      const failed = raw.stopReason === "error" || raw.stopReason === "aborted";
+      if (failed) {
+        for (const block of raw.content) {
+          if (isRecord(block) && block.type === "toolCall" && block.name === "probe_done" && typeof block.id === "string") {
+            abortedProbeDoneIds.add(block.id);
+          }
+        }
+      }
+      continue;
+    }
+    if (raw.role === "custom" && raw.customType === "probe-skipped") {
+      return i + 1;
+    }
+    if (raw.role === "toolResult" && raw.isError !== true && raw.toolName === "probe_done") {
+      const callId = typeof raw.toolCallId === "string" ? raw.toolCallId : "";
+      const details = isRecord(raw.details) ? raw.details : null;
+      if (details?.ok !== false && (!callId || !abortedProbeDoneIds.has(callId))) {
+        return i + 1;
+      }
+    }
+  }
+  return messages.length;
+}
+function isExcludedDiagnosticToolCall(block) {
+  const name = typeof block.name === "string" ? block.name : "";
+  if (name === "probe" || name === "recall" || name === "probe_done") return true;
+  if (name === "quiz" || name === "explain") {
+    const args = isRecord(block.arguments) ? block.arguments : null;
+    const qType = normalizeQuizType(args?.type);
+    if (qType === "predict" || qType === "probe") return true;
+  }
+  return false;
+}
+function isExcludedTeachingMessage(m, toolCallsById) {
+  if (m.role === "custom") {
+    const ct = typeof m.customType === "string" ? m.customType : "";
+    return NON_SUBSTANTIVE_CUSTOM_TYPES.has(ct);
+  }
+  if (m.role === "assistant" && Array.isArray(m.content)) {
+    let totalCalls = 0;
+    let excludedCalls = 0;
+    for (const block of m.content) {
+      if (!isRecord(block) || block.type !== "toolCall") continue;
+      totalCalls += 1;
+      if (isExcludedDiagnosticToolCall(block)) {
+        excludedCalls += 1;
+      }
+    }
+    if (totalCalls > 0 && excludedCalls === totalCalls) {
+      return true;
+    }
+    return false;
+  }
+  if (m.role === "toolResult") {
+    const callId = typeof m.toolCallId === "string" ? m.toolCallId : "";
+    const matched = callId ? toolCallsById.get(callId) : void 0;
+    const toolName = typeof m.toolName === "string" ? m.toolName : matched?.name ?? "";
+    if (toolName === "probe" || toolName === "recall" || toolName === "probe_done") {
+      return true;
+    }
+    const details = isRecord(m.details) ? m.details : null;
+    if (toolName === "quiz" || toolName === "explain" || details?.kind === "quiz" || details?.kind === "explain") {
+      const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
+      if (qType === "predict" || qType === "probe") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function isHumanInteractiveMessage(m) {
+  if (m.role === "user" || m.role === "toolResult") return true;
+  if (m.role === "custom" && typeof m.customType === "string" && HUMAN_CUSTOM_TYPES.has(m.customType)) {
+    return true;
+  }
+  return false;
+}
+function hasSubstantiveUserContent(m) {
+  if (m.role !== "user") return false;
+  if (typeof m.content === "string") return m.content.trim().length > 0;
+  if (Array.isArray(m.content)) return m.content.length > 0;
+  return false;
+}
+function extractFallbackPracticeDigests(chatId, messages, dayStartHour) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const cleanIds = /* @__PURE__ */ new Set();
+  const tsById = /* @__PURE__ */ new Map();
+  for (const raw of messages) {
+    if (!isRecord(raw) || raw.role !== "toolResult" || raw.isError === true) continue;
+    if (typeof raw.toolCallId !== "string" || !raw.toolCallId) continue;
+    cleanIds.add(raw.toolCallId);
+    const ts = parseFiniteTimestamp(raw.timestamp);
+    if (ts !== null) tsById.set(raw.toolCallId, ts);
+  }
+  const digests = [];
+  for (const raw of messages) {
+    if (!isRecord(raw) || raw.role !== "assistant" || !Array.isArray(raw.content)) continue;
+    const msgTs = parseFiniteTimestamp(raw.timestamp);
+    for (const block of raw.content) {
+      if (!isRecord(block) || block.type !== "toolCall") continue;
+      const callId = typeof block.id === "string" ? block.id : "";
+      if (!callId || block.name !== "conclude" || !cleanIds.has(callId)) continue;
+      const args = isRecord(block.arguments) ? block.arguments : null;
+      const outcome = typeof args?.outcome === "string" ? args.outcome : "";
+      if (!VALID_PRACTICE_OUTCOMES.has(outcome)) continue;
+      const ts = tsById.get(callId) ?? msgTs;
+      if (ts === null) continue;
+      digests.push({
+        concludeCallId: callId,
+        chatId,
+        timestamp: ts,
+        studyDay: getStudyDayKey(ts, dayStartHour),
+        outcome
+      });
+    }
+  }
+  return digests;
+}
+function collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses) {
+  const messages = session.messages;
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const isPractice = session.kind === "practice";
+  const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
+  if (startIdx >= messages.length) return [];
+  const toolCallsById = isPractice ? /* @__PURE__ */ new Map() : buildToolCallLookup(messages);
+  const points = [];
+  let hasHumanInteraction = false;
+  for (let i = startIdx; i < messages.length; i += 1) {
+    const raw = messages[i];
+    if (!isRecord(raw)) continue;
+    if (!isPractice && isExcludedTeachingMessage(raw, toolCallsById)) {
+      continue;
+    }
+    if (isPractice && raw.role === "custom") {
+      const ct = typeof raw.customType === "string" ? raw.customType : "";
+      if (NON_SUBSTANTIVE_CUSTOM_TYPES.has(ct)) continue;
+    }
+    const ts = parseFiniteTimestamp(raw.timestamp);
+    if (ts === null) continue;
+    if (getStudyDayKey(ts, safeHour) !== todayKey) continue;
+    if (isHumanInteractiveMessage(raw)) {
+      hasHumanInteraction = true;
+    }
+    points.push(ts);
+  }
+  if (!hasHumanInteraction || points.length < 2) return [];
+  points.sort((a, b) => a - b);
+  const spans = [];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    const rawDelta = curr - prev;
+    if (rawDelta <= 0) continue;
+    const unpaused = rawDelta - intervalOverlapMs(mergedPauses, prev, curr);
+    if (unpaused > 0 && unpaused <= MOMENTUM_IDLE_GAP_MS) {
+      spans.push({ startMs: prev, endMs: curr });
+    }
+  }
+  return spans;
+}
+function computeFocusMetrics(input) {
+  const safeNow = finiteOr(input.nowMs, Date.now());
+  const safeCap = Math.max(0, finiteOr(input.cappedTotalActiveMs, 0));
+  const mergedPauses = input.mergedPauses;
+  const effectiveAway = input.effectiveAway;
+  const interruptionCount = effectiveAway.length;
+  let cappedAwayMs = 0;
+  for (const a of effectiveAway) {
+    cappedAwayMs += Math.min(Math.max(0, a.endMs - a.startMs), MOMENTUM_IDLE_GAP_MS);
+  }
+  const awayMinutes = round22(cappedAwayMs / 6e4);
+  const mergedSpans = mergeIntervals(input.eligibleSpans);
+  if (mergedSpans.length === 0) {
+    return {
+      currentFocusBlockMinutes: 0,
+      longestFocusBlockMinutes: 0,
+      interruptionCount,
+      awayMinutes
+    };
+  }
+  let runningMs = 0;
+  let bestMs = 0;
+  for (let i = 0; i < mergedSpans.length; i += 1) {
+    const span = mergedSpans[i];
+    if (i > 0) {
+      const prevEnd = mergedSpans[i - 1].endMs;
+      const gapUnpaused = span.startMs - prevEnd - intervalOverlapMs(mergedPauses, prevEnd, span.startMs);
+      const gapInterrupted = effectiveAway.some((a) => a.endMs > prevEnd && a.startMs < span.startMs);
+      if (gapUnpaused > MOMENTUM_IDLE_GAP_MS || gapInterrupted) {
+        bestMs = Math.max(bestMs, runningMs);
+        runningMs = 0;
+      }
+    }
+    let cursor = span.startMs;
+    for (const a of effectiveAway) {
+      if (a.endMs <= span.startMs) continue;
+      if (a.startMs >= span.endMs) break;
+      if (a.startMs > cursor) {
+        const segEnd = Math.min(a.startMs, span.endMs);
+        runningMs += Math.max(0, segEnd - cursor - intervalOverlapMs(mergedPauses, cursor, segEnd));
+      }
+      bestMs = Math.max(bestMs, runningMs);
+      runningMs = 0;
+      cursor = Math.max(cursor, a.endMs);
+      if (cursor >= span.endMs) break;
+    }
+    if (cursor < span.endMs) {
+      runningMs += Math.max(0, span.endMs - cursor - intervalOverlapMs(mergedPauses, cursor, span.endMs));
+    }
+    bestMs = Math.max(bestMs, runningMs);
+  }
+  const lastEnd = mergedSpans[mergedSpans.length - 1].endMs;
+  let curMs = runningMs;
+  if (safeNow > lastEnd) {
+    const trailingUnpaused = safeNow - lastEnd - intervalOverlapMs(mergedPauses, lastEnd, safeNow);
+    const trailingAway = effectiveAway.some((a) => a.endMs > lastEnd && a.startMs < safeNow);
+    if (trailingUnpaused > MOMENTUM_IDLE_GAP_MS || trailingAway) {
+      curMs = 0;
+    }
+  }
+  bestMs = Math.min(Math.max(0, bestMs), safeCap);
+  curMs = Math.min(Math.max(0, curMs), bestMs);
+  return {
+    currentFocusBlockMinutes: round22(curMs / 6e4),
+    longestFocusBlockMinutes: round22(bestMs / 6e4),
+    interruptionCount,
+    awayMinutes
+  };
+}
+function computeCheckAccuracyFactor(passed, total) {
+  if (!Number.isFinite(total) || total <= 0) return 1;
+  const safePassed = Number.isFinite(passed) ? clamp3(passed, 0, total) : 0;
+  return clamp3((safePassed + 1.6) / (total + 2) / 0.8, 0.35, 1);
+}
+function computeCleanStreak(events) {
+  if (!Array.isArray(events) || events.length === 0) return 0;
+  const ordered = [...events].sort((a, b) => a.timestamp - b.timestamp || a.seq - b.seq);
+  let streak = 0;
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (ordered[i].clean) {
+      streak += 1;
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+function classifyMomentumTier(pacePct) {
+  const safe = Number.isFinite(pacePct) ? pacePct : 100;
+  if (safe < 60) return MOMENTUM_TIERS.very_behind;
+  if (safe <= 84) return MOMENTUM_TIERS.behind;
+  if (safe <= 100) return MOMENTUM_TIERS.normal;
+  if (safe <= 119) return MOMENTUM_TIERS.accelerated;
+  if (safe <= 139) return MOMENTUM_TIERS.ultra;
+  return MOMENTUM_TIERS.godlike;
+}
+function formatMultiplier(paceMultiplier) {
+  const safe = clamp3(finiteOr(paceMultiplier, 1), 0, 3);
+  return `${safe.toFixed(2)}x`;
+}
+function formatPillLabel(todayProgressPct, paceMultiplier, pacePct, paused) {
+  const p = clamp3(Math.round(finiteOr(todayProgressPct, 0)), 0, 300);
+  if (paused) {
+    return `${p}% \xB7 ${MOMENTUM_PAUSED_LABEL}`;
+  }
+  const tier = classifyMomentumTier(pacePct);
+  const m = formatMultiplier(paceMultiplier);
+  return `${p}% \xB7 ${m} ${tier.pillSuffix}`;
+}
+function computeHelperFriction(activeSession, todayKey, options = {}) {
+  if (!activeSession) {
+    return { active: false, minutes: 0, message: null };
+  }
+  const safeHour = sanitizeDayStartHour(options.dayStartHour);
+  const mergedPauses = options.mergedPauses ?? [];
+  const messages = Array.isArray(activeSession.messages) ? activeSession.messages : [];
+  const isPractice = activeSession.kind === "practice";
+  const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
+  const toolCallsById = buildToolCallLookup(messages);
+  let lastAnchorTs = 0;
+  for (let i = startIdx; i < messages.length; i += 1) {
+    const raw = messages[i];
+    if (!isRecord(raw) || raw.role !== "toolResult" || raw.isError === true) continue;
+    const ts = parseFiniteTimestamp(raw.timestamp);
+    if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+    const callId = typeof raw.toolCallId === "string" ? raw.toolCallId : "";
+    const matched = callId ? toolCallsById.get(callId) : void 0;
+    const toolName = typeof raw.toolName === "string" ? raw.toolName : matched?.name ?? "";
+    const details = isRecord(raw.details) ? raw.details : null;
+    if (toolName === "conclude") {
+      const outcome = typeof matched?.arguments?.outcome === "string" ? matched.arguments.outcome : "";
+      if (!matched || VALID_PRACTICE_OUTCOMES.has(outcome)) {
+        if (ts > lastAnchorTs) lastAnchorTs = ts;
+      }
+    } else if (!isPractice && toolName === "quiz" && details?.dismissed !== true && typeof details?.correct === "boolean") {
+      const qType = normalizeQuizType(details.questionType) ?? normalizeQuizType(matched?.arguments?.type);
+      if (qType !== "predict" && qType !== "probe") {
+        if (ts > lastAnchorTs) lastAnchorTs = ts;
+      }
+    }
+  }
+  if (isPractice && Array.isArray(activeSession.practiceDigests)) {
+    for (const d of activeSession.practiceDigests) {
+      if (d.studyDay === todayKey && Number.isFinite(d.timestamp) && d.timestamp > lastAnchorTs) {
+        lastAnchorTs = d.timestamp;
+      }
+    }
+  }
+  const sidePoints = [];
+  const threads = Array.isArray(activeSession.sideChats) ? activeSession.sideChats : [];
+  for (const thread of threads) {
+    if (!thread || !Array.isArray(thread.messages)) continue;
+    for (const msg of thread.messages) {
+      const ts = parseFiniteTimestamp(msg?.at);
+      if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+        sidePoints.push(ts);
+      }
+    }
+  }
+  if (sidePoints.length === 0) {
+    for (const raw of messages) {
+      if (!isRecord(raw) || raw.role !== "custom") continue;
+      if (raw.customType !== "side-question" && raw.customType !== "side-question-told") continue;
+      const ts = parseFiniteTimestamp(raw.timestamp);
+      if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+        sidePoints.push(ts);
+      }
+    }
+  }
+  if (sidePoints.length < 2) {
+    return { active: false, minutes: 0, message: null };
+  }
+  sidePoints.sort((a, b) => a - b);
+  let sideActiveMs = 0;
+  for (let i = 1; i < sidePoints.length; i += 1) {
+    const prev = sidePoints[i - 1];
+    const curr = sidePoints[i];
+    const rawDelta = curr - prev;
+    if (rawDelta <= 0) continue;
+    const unpaused = rawDelta - pauseOverlapMs(mergedPauses, prev, curr);
+    if (unpaused > 0 && unpaused <= MOMENTUM_IDLE_GAP_MS) {
+      sideActiveMs += unpaused;
+    }
+  }
+  const minutes = Math.floor(sideActiveMs / 6e4);
+  if (sideActiveMs >= MOMENTUM_HELPER_FRICTION_MS) {
+    return {
+      active: true,
+      minutes,
+      message: `Mell\xE9ksz\xE1l: ${minutes} p \u2014 vizsgamagos r\xE9szlet, vagy tov\xE1bbl\xE9psz?`
+    };
+  }
+  return { active: false, minutes, message: null };
+}
+function computeMomentumSnapshot(input) {
+  const safeNow = finiteOr(input.nowMs, Date.now());
+  const safeHour = sanitizeDayStartHour(input.dayStartHour);
+  const todayKey = typeof input.todayKey === "string" && parseCalendarDate(input.todayKey) ? input.todayKey : getStudyDayKey(safeNow, safeHour);
+  const persisted = input.persisted;
+  const { intervals: mergedPauses, isPausedNow } = normalizePauseIntervals(persisted?.pauses, {
+    nowMs: safeNow,
+    todayKey,
+    dayStartHour: safeHour,
+    persistedStudyDay: persisted?.studyDay
+  });
+  const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
+    nowMs: safeNow,
+    todayKey,
+    dayStartHour: safeHour,
+    persistedStudyDay: persisted?.studyDay,
+    mergedPauses
+  });
+  const mergedExcluded = effectiveAway.length > 0 ? mergeIntervals([...mergedPauses, ...effectiveAway]) : mergedPauses;
+  const soundEnabled = persisted?.soundEnabled === true;
+  const pillHidden = persisted?.pillHidden === true;
+  const budgetMin = clamp3(
+    Math.round(finiteOr(persisted?.dailyMinutesBudget, DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES)),
+    MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
+    MAX_DAILY_MOMENTUM_BUDGET_MINUTES
+  );
+  let totalActiveMs = 0;
+  const allEligibleSpans = [];
+  let passedChecks = 0;
+  let totalChecks = 0;
+  let postProbeSubstantiveTurns = 0;
+  let todayPracticeDigestsCount = 0;
+  let todayProgressTEU = 0;
+  let streakSeq = 0;
+  const streakEvents = [];
+  const chatsWithTodayEvents = /* @__PURE__ */ new Set();
+  for (const session of input.sessions) {
+    if (!session || !Array.isArray(session.messages)) continue;
+    const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+    let sessionActiveMs = 0;
+    for (const span of sessionSpans) {
+      allEligibleSpans.push(span);
+      const rawDelta = span.endMs - span.startMs;
+      sessionActiveMs += Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
+    }
+    totalActiveMs += Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 6e4, sessionActiveMs);
+    const isPractice = session.kind === "practice";
+    if (isPractice) {
+      const digests = session.practiceDigests !== void 0 ? session.practiceDigests : extractFallbackPracticeDigests(session.chatId, session.messages, safeHour);
+      for (const d of digests) {
+        if (d.studyDay !== todayKey) continue;
+        todayPracticeDigestsCount += 1;
+        totalChecks += 1;
+        chatsWithTodayEvents.add(session.chatId);
+        if (d.outcome === "solved") {
+          passedChecks += 1;
+          todayProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
+          streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: true, seq: streakSeq++ });
+        } else if (d.outcome === "solvedWithHints") {
+          passedChecks += 0.65;
+          todayProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
+          streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
+        } else {
+          todayProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
+          streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
+        }
+      }
+      continue;
+    }
+    const startIdx = findPostProbeStartIndex(session.messages);
+    if (startIdx >= session.messages.length) continue;
+    const toolCallsById = buildToolCallLookup(session.messages);
+    let sessionSubstantiveTurns = 0;
+    for (let i = startIdx; i < session.messages.length; i += 1) {
+      const raw = session.messages[i];
+      if (!isRecord(raw)) continue;
+      const ts = parseFiniteTimestamp(raw.timestamp);
+      if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+      if (raw.role === "user") {
+        if (hasSubstantiveUserContent(raw)) {
+          sessionSubstantiveTurns += 1;
+          postProbeSubstantiveTurns += 1;
+          chatsWithTodayEvents.add(session.chatId);
+        }
+        continue;
+      }
+      if (raw.role !== "toolResult" || raw.isError === true) continue;
+      const callId = typeof raw.toolCallId === "string" ? raw.toolCallId : "";
+      const matched = callId ? toolCallsById.get(callId) : void 0;
+      const toolName = typeof raw.toolName === "string" ? raw.toolName : matched?.name ?? "";
+      const details = isRecord(raw.details) ? raw.details : null;
+      if (toolName === "probe" || toolName === "recall" || toolName === "probe_done") {
+        continue;
+      }
+      if (toolName === "quiz" && details?.dismissed !== true && typeof details?.correct === "boolean") {
+        const qType = normalizeQuizType(details.questionType) ?? normalizeQuizType(matched?.arguments?.type);
+        if (qType === "predict" || qType === "probe") {
+          continue;
+        }
+        totalChecks += 1;
+        chatsWithTodayEvents.add(session.chatId);
+        if (details.correct === true) {
+          passedChecks += 1;
+          todayProgressTEU += MOMENTUM_CHECK_PASS_TEU;
+          streakEvents.push({ timestamp: ts, clean: true, seq: streakSeq++ });
+        } else {
+          todayProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
+          streakEvents.push({ timestamp: ts, clean: false, seq: streakSeq++ });
+        }
+        continue;
+      }
+      if (toolName === "explain" || details?.kind === "explain") {
+        const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
+        if (qType === "predict" || qType === "probe") continue;
+        if (details?.dismissed === true) continue;
+        sessionSubstantiveTurns += 1;
+        postProbeSubstantiveTurns += 1;
+        chatsWithTodayEvents.add(session.chatId);
+      }
+    }
+    if (sessionSubstantiveTurns > 0) {
+      todayProgressTEU += Math.min(
+        MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU,
+        sessionSubstantiveTurns * MOMENTUM_SUBSTANTIVE_TURN_TEU
+      );
+    }
+  }
+  if (Array.isArray(input.topics)) {
+    for (const topic of input.topics) {
+      if (topic.lastReviewedAt !== todayKey || topic.status !== "understood") continue;
+      const hasTodayChat = Array.isArray(topic.linkedSessionIds) && topic.linkedSessionIds.some((sid) => chatsWithTodayEvents.has(sid));
+      if (!hasTodayChat) {
+        todayProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
+      }
+    }
+  }
+  const cappedTotalActiveMs = Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 6e4, totalActiveMs);
+  const activeMinutes = round22(cappedTotalActiveMs / 6e4);
+  const focus = computeFocusMetrics({
+    eligibleSpans: allEligibleSpans,
+    mergedPauses,
+    effectiveAway,
+    nowMs: safeNow,
+    cappedTotalActiveMs
+  });
+  const checkAccuracyFactor = computeCheckAccuracyFactor(passedChecks, totalChecks);
+  const cleanStreak = computeCleanStreak(streakEvents);
+  const activeExams = (input.roadmap?.exams ?? []).filter((e) => e.status !== "expired" && e.status !== "done");
+  const hasActiveExams = activeExams.length > 0;
+  const safeDailyCap = Math.max(0, finiteOr(input.dailyPracticeCap, 3));
+  const safeDueToday = Math.max(0, finiteOr(input.totalDueTodayCount, 0));
+  let examNewDailyTEU = 0;
+  let totalWorkTEU = 0;
+  let remainingWorkTEU = 0;
+  for (const exam of activeExams) {
+    const daysUntil = Math.max(0, finiteOr(exam.daysUntilExam, 0));
+    const buf = Math.max(0, finiteOr(exam.bufferDays, 0));
+    const studyDays = Math.max(1, daysUntil - Math.min(buf, Math.max(0, daysUntil - 1)));
+    const rem = Math.max(0, finiteOr(exam.remainingWorkTEU, 0));
+    const tot = Math.max(rem, finiteOr(exam.totalWorkTEU, 0));
+    examNewDailyTEU += rem / studyDays;
+    remainingWorkTEU += rem;
+    totalWorkTEU += tot;
+  }
+  const examReviewOverheadTEU = Math.min(safeDailyCap, safeDueToday) * PRACTICE_UNIT_TEU;
+  const requiredDailyTEU = examNewDailyTEU + examReviewOverheadTEU;
+  const requiredExamVelocity = hasActiveExams ? clamp3(requiredDailyTEU / (budgetMin / 60), 0.5, 4) : null;
+  const safeMinutesPerTEU = clamp3(finiteOr(input.roadmap?.calibration?.minutesPerTEU, 45), 15, 180);
+  const historicalVelocity = 60 / safeMinutesPerTEU;
+  const baselineVelocity = hasActiveExams ? requiredExamVelocity : historicalVelocity;
+  const isWarmup = postProbeSubstantiveTurns === 0 && totalChecks === 0 && todayPracticeDigestsCount === 0;
+  let activeVelocity;
+  let paceMultiplier;
+  let pacePct;
+  let vsPersonalPct;
+  if (isWarmup) {
+    activeVelocity = 0;
+    paceMultiplier = 1;
+    pacePct = 100;
+    vsPersonalPct = null;
+  } else {
+    activeVelocity = todayProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+    paceMultiplier = round22(clamp3(activeVelocity / baselineVelocity * checkAccuracyFactor, 0, 3));
+    pacePct = Math.round(paceMultiplier * 100);
+    vsPersonalPct = historicalVelocity > 0 ? Math.round((activeVelocity / historicalVelocity - 1) * 100) : null;
+  }
+  const tier = classifyMomentumTier(pacePct);
+  const todayTargetMinutes = budgetMin;
+  const todayTargetTEU = hasActiveExams ? Math.max(0.5, requiredDailyTEU) : Math.max(0.5, baselineVelocity * (todayTargetMinutes / 60));
+  const rawTodayPct = Math.max(
+    todayProgressTEU / todayTargetTEU,
+    0.75 * (activeMinutes / todayTargetMinutes) * checkAccuracyFactor
+  ) * 100;
+  const todayProgressPct = clamp3(Math.round(Number.isFinite(rawTodayPct) ? rawTodayPct : 0), 0, 300);
+  const todayRingPct = clamp3(todayProgressPct, 0, 100);
+  const isOvercharged = todayProgressPct >= 100;
+  let examReadinessPct = null;
+  let todayDeltaPct = null;
+  if (hasActiveExams && totalWorkTEU > 0) {
+    examReadinessPct = clamp3(Math.round((totalWorkTEU - remainingWorkTEU) / totalWorkTEU * 100), 0, 100);
+    todayDeltaPct = round1(clamp3(todayProgressTEU / Math.max(0.5, totalWorkTEU) * 100, 0, 100));
+  }
+  const activeChatId = input.activeChatId ?? null;
+  const activeSession = activeChatId ? input.sessions.find((s) => s.chatId === activeChatId) ?? null : null;
+  const helperFriction = computeHelperFriction(activeSession, todayKey, {
+    dayStartHour: safeHour,
+    mergedPauses
+  });
+  const pillLabel = formatPillLabel(todayProgressPct, paceMultiplier, pacePct, isPausedNow);
+  return {
+    studyDay: todayKey,
+    computedAtMs: safeNow,
+    activeChatId,
+    paused: isPausedNow,
+    soundEnabled,
+    pillHidden,
+    isWarmup,
+    hasActiveExams,
+    activeMinutes,
+    todayTargetMinutes,
+    todayProgressTEU: round22(todayProgressTEU),
+    todayTargetTEU: round22(todayTargetTEU),
+    todayProgressPct,
+    todayRingPct,
+    isOvercharged,
+    activeVelocity: round22(activeVelocity),
+    baselineVelocity: round22(baselineVelocity),
+    requiredExamVelocity: requiredExamVelocity !== null ? round22(requiredExamVelocity) : null,
+    historicalVelocity: round22(historicalVelocity),
+    vsPersonalPct,
+    checkAccuracyFactor: round22(checkAccuracyFactor),
+    passedChecks: round22(passedChecks),
+    totalChecks,
+    cleanStreak,
+    paceMultiplier,
+    pacePct,
+    tier,
+    pillLabel,
+    examReadinessPct,
+    todayDeltaPct,
+    helperFriction,
+    focus
+  };
+}
+var UTF8_ENCODER = new TextEncoder();
+function utf8ByteLength(text) {
+  return UTF8_ENCODER.encode(text).length;
+}
+function shiftCalendarDay(dayIso, deltaDays) {
+  const parsed = parseCalendarDate(dayIso);
+  if (!parsed) return dayIso;
+  const dt = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + deltaDays));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function hasRollupActivity(rollup) {
+  return rollup.activeMin > 0 || rollup.bestFocusMin > 0 || rollup.awayCount > 0 || rollup.awayMin > 0 || rollup.microGlanceCount > 0 || rollup.appOpenCount > 0 || rollup.lessonOpenCount > 0 || rollup.completedTeu > 0;
+}
+function countValidMicroGlances(microGlances, options) {
+  if (!Array.isArray(microGlances) || microGlances.length === 0) return 0;
+  let count = 0;
+  for (const entry of microGlances) {
+    if (!entry || typeof entry !== "object") continue;
+    const s = entry.startMs;
+    const e = entry.endMs;
+    if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) continue;
+    if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+    const cs = Math.max(s, options.dayStartMs);
+    const ce = Math.min(e, options.upperBoundMs);
+    if (ce <= cs) continue;
+    const unpausedMs = ce - cs - intervalOverlapMs(options.mergedPauses, cs, ce);
+    if (unpausedMs >= MOMENTUM_MICRO_GLANCE_MIN_MS && unpausedMs < MOMENTUM_AWAY_MIN_MS) {
+      count += 1;
+    }
+  }
+  return count;
+}
+function buildDailyRollup(snapshot, counters = {}) {
+  return {
+    day: snapshot.studyDay,
+    activeMin: round22(Math.max(0, finiteOr(snapshot.activeMinutes, 0))),
+    bestFocusMin: round22(Math.max(0, finiteOr(snapshot.focus.longestFocusBlockMinutes, 0))),
+    awayCount: clamp3(Math.round(finiteOr(snapshot.focus.interruptionCount, 0)), 0, MAX_MOMENTUM_AWAY_INTERVALS),
+    awayMin: round22(Math.max(0, finiteOr(snapshot.focus.awayMinutes, 0))),
+    microGlanceCount: clamp3(Math.round(finiteOr(counters.microGlanceCount, 0)), 0, MAX_MOMENTUM_MICRO_GLANCES),
+    appOpenCount: clamp3(Math.round(finiteOr(counters.appOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY),
+    lessonOpenCount: clamp3(Math.round(finiteOr(counters.lessonOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY),
+    completedTeu: round22(Math.max(0, finiteOr(snapshot.todayProgressTEU, 0))),
+    progressPct: clamp3(Math.round(finiteOr(snapshot.todayProgressPct, 0)), 0, 300),
+    pacePct: clamp3(Math.round(finiteOr(snapshot.pacePct, 100)), 0, 300),
+    paceMultiplier: round22(clamp3(finiteOr(snapshot.paceMultiplier, 1), 0, 3)),
+    tier: snapshot.tier.id
+  };
+}
+function reconcileRolloverRollup(recomputed, cached) {
+  if (!cached || cached.day !== recomputed.day) {
+    return recomputed;
+  }
+  const microGlanceCount = Math.max(recomputed.microGlanceCount, cached.microGlanceCount);
+  const appOpenCount = Math.max(recomputed.appOpenCount, cached.appOpenCount);
+  const lessonOpenCount = Math.max(recomputed.lessonOpenCount, cached.lessonOpenCount);
+  const awayCount = Math.max(recomputed.awayCount, cached.awayCount);
+  const awayMin = round22(Math.max(recomputed.awayMin, cached.awayMin));
+  const recomputedHasChat = recomputed.activeMin > 0 || recomputed.completedTeu > 0;
+  const cachedHasChat = cached.activeMin > 0 || cached.completedTeu > 0;
+  if (!recomputedHasChat && cachedHasChat) {
+    return {
+      ...cached,
+      awayCount,
+      awayMin,
+      microGlanceCount,
+      appOpenCount,
+      lessonOpenCount
+    };
+  }
+  if (recomputedHasChat) {
+    const sameChatWork = recomputed.activeMin === cached.activeMin && recomputed.completedTeu === cached.completedTeu;
+    return {
+      ...recomputed,
+      awayCount,
+      awayMin,
+      microGlanceCount,
+      appOpenCount,
+      lessonOpenCount,
+      ...sameChatWork ? {
+        progressPct: cached.progressPct,
+        pacePct: cached.pacePct,
+        paceMultiplier: cached.paceMultiplier,
+        tier: cached.tier
+      } : {}
+    };
+  }
+  return {
+    ...recomputed,
+    awayCount,
+    awayMin,
+    microGlanceCount,
+    appOpenCount,
+    lessonOpenCount
+  };
+}
+function upsertDailyHistory(existing, entry, currentStudyDay) {
+  const byDay = /* @__PURE__ */ new Map();
+  if (Array.isArray(existing)) {
+    for (const item of existing) {
+      if (!item || typeof item.day !== "string") continue;
+      if (!parseCalendarDate(item.day) || item.day >= currentStudyDay) continue;
+      byDay.set(item.day, item);
+    }
+  }
+  if (entry && parseCalendarDate(entry.day) && entry.day < currentStudyDay && hasRollupActivity(entry)) {
+    byDay.set(entry.day, entry);
+  }
+  return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day)).slice(0, MAX_MOMENTUM_DAILY_HISTORY);
+}
+function computeRolling7d(studyDay2, todayRollup, dailyHistory) {
+  const minDay = shiftCalendarDay(studyDay2, -6);
+  const byDay = /* @__PURE__ */ new Map();
+  for (const row of dailyHistory) {
+    if (!row || typeof row.day !== "string") continue;
+    if (row.day >= minDay && row.day < studyDay2) {
+      byDay.set(row.day, row);
+    }
+  }
+  if (hasRollupActivity(todayRollup)) {
+    byDay.set(studyDay2, todayRollup);
+  }
+  const rows = [...byDay.values()];
+  const daysTracked = rows.length;
+  if (daysTracked === 0) {
+    return {
+      daysTracked: 0,
+      avgActiveMin: 0,
+      avgBestFocusMin: 0,
+      avgAwayCount: 0,
+      avgMicroGlanceCount: 0,
+      totalAppOpens: 0,
+      totalLessonOpens: 0
+    };
+  }
+  let sumActive = 0;
+  let sumBestFocus = 0;
+  let sumAway = 0;
+  let sumMicro = 0;
+  let totalAppOpens = 0;
+  let totalLessonOpens = 0;
+  for (const r of rows) {
+    sumActive += Math.max(0, finiteOr(r.activeMin, 0));
+    sumBestFocus += Math.max(0, finiteOr(r.bestFocusMin, 0));
+    sumAway += Math.max(0, finiteOr(r.awayCount, 0));
+    sumMicro += Math.max(0, finiteOr(r.microGlanceCount, 0));
+    totalAppOpens += Math.max(0, Math.round(finiteOr(r.appOpenCount, 0)));
+    totalLessonOpens += Math.max(0, Math.round(finiteOr(r.lessonOpenCount, 0)));
+  }
+  return {
+    daysTracked,
+    avgActiveMin: round22(sumActive / daysTracked),
+    avgBestFocusMin: round22(sumBestFocus / daysTracked),
+    avgAwayCount: round22(sumAway / daysTracked),
+    avgMicroGlanceCount: round22(sumMicro / daysTracked),
+    totalAppOpens,
+    totalLessonOpens
+  };
+}
+function buildFocusReport(input) {
+  const snap = input.snapshot;
+  const persisted = input.persisted;
+  const sameDay = persisted?.studyDay === snap.studyDay;
+  const safeHour = sanitizeDayStartHour(input.dayStartHour);
+  const safeNow = finiteOr(snap.computedAtMs, Date.now());
+  const { intervals: mergedPauses } = normalizePauseIntervals(persisted?.pauses, {
+    nowMs: safeNow,
+    todayKey: snap.studyDay,
+    dayStartHour: safeHour,
+    persistedStudyDay: persisted?.studyDay
+  });
+  const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
+    nowMs: safeNow,
+    todayKey: snap.studyDay,
+    dayStartHour: safeHour,
+    persistedStudyDay: persisted?.studyDay,
+    mergedPauses
+  });
+  const awayItems = effectiveAway.slice(-MAX_REPORT_AWAY_INTERVALS).map((a) => ({
+    startIso: new Date(a.startMs).toISOString(),
+    endIso: new Date(a.endMs).toISOString(),
+    durSec: Math.max(1, Math.round((a.endMs - a.startMs) / 1e3))
+  }));
+  const microGlanceCount = sameDay ? clamp3(Math.round(finiteOr(persisted?.microGlanceCount, 0)), 0, MAX_MOMENTUM_MICRO_GLANCES) : 0;
+  const appOpenCount = sameDay ? clamp3(Math.round(finiteOr(persisted?.appOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY) : 0;
+  const lessonOpenCount = sameDay ? clamp3(Math.round(finiteOr(persisted?.lessonOpenCount, 0)), 0, MAX_MOMENTUM_OPENS_PER_DAY) : 0;
+  const dailyHistory = upsertDailyHistory(persisted?.dailyHistory, null, snap.studyDay);
+  const todayRollup = buildDailyRollup(snap, {
+    microGlanceCount,
+    appOpenCount,
+    lessonOpenCount
+  });
+  const rolling7d = computeRolling7d(snap.studyDay, todayRollup, dailyHistory);
+  const today = {
+    activeMin: todayRollup.activeMin,
+    currentFocusMin: round22(Math.max(0, finiteOr(snap.focus.currentFocusBlockMinutes, 0))),
+    bestFocusMin: todayRollup.bestFocusMin,
+    awayCount: todayRollup.awayCount,
+    awayMin: todayRollup.awayMin,
+    microGlanceCount,
+    appOpenCount,
+    lessonOpenCount,
+    completedTeu: todayRollup.completedTeu,
+    targetTeu: round22(Math.max(0, finiteOr(snap.todayTargetTEU, 0))),
+    progressPct: todayRollup.progressPct,
+    pacePct: todayRollup.pacePct,
+    paceMultiplier: todayRollup.paceMultiplier,
+    tier: todayRollup.tier,
+    paused: Boolean(snap.paused),
+    pillHidden: Boolean(snap.pillHidden),
+    awayIntervals: awayItems
+  };
+  const generatedAt = typeof input.generatedAt === "string" && input.generatedAt.trim().length > 0 ? input.generatedAt : new Date(safeNow).toISOString();
+  return {
+    schemaVersion: FOCUS_REPORT_SCHEMA_VERSION,
+    generatedAt,
+    studyDay: snap.studyDay,
+    today,
+    rolling7d,
+    dailyHistory
+  };
+}
+function formatFocusReportJson(report, includeGeneratedAt) {
+  const awayLines = report.today.awayIntervals.length === 0 ? "[]" : `[
+${report.today.awayIntervals.map((a) => `      ${JSON.stringify(a)}`).join(",\n")}
+    ]`;
+  const historyLines = report.dailyHistory.length === 0 ? "[]" : `[
+${report.dailyHistory.map((h) => `    ${JSON.stringify(h)}`).join(",\n")}
+  ]`;
+  const t = report.today;
+  const r7 = report.rolling7d;
+  const lines = [
+    "{",
+    `  "schemaVersion": ${report.schemaVersion},`,
+    ...includeGeneratedAt ? [`  "generatedAt": ${JSON.stringify(report.generatedAt)},`] : [],
+    `  "studyDay": ${JSON.stringify(report.studyDay)},`,
+    `  "today": {`,
+    `    "activeMin": ${t.activeMin},`,
+    `    "currentFocusMin": ${t.currentFocusMin},`,
+    `    "bestFocusMin": ${t.bestFocusMin},`,
+    `    "awayCount": ${t.awayCount},`,
+    `    "awayMin": ${t.awayMin},`,
+    `    "microGlanceCount": ${t.microGlanceCount},`,
+    `    "appOpenCount": ${t.appOpenCount},`,
+    `    "lessonOpenCount": ${t.lessonOpenCount},`,
+    `    "completedTeu": ${t.completedTeu},`,
+    `    "targetTeu": ${t.targetTeu},`,
+    `    "progressPct": ${t.progressPct},`,
+    `    "pacePct": ${t.pacePct},`,
+    `    "paceMultiplier": ${t.paceMultiplier},`,
+    `    "tier": ${JSON.stringify(t.tier)},`,
+    `    "paused": ${t.paused},`,
+    `    "pillHidden": ${t.pillHidden},`,
+    `    "awayIntervals": ${awayLines}`,
+    `  },`,
+    `  "rolling7d": ${JSON.stringify(r7)},`,
+    `  "dailyHistory": ${historyLines}`,
+    "}"
+  ];
+  return `${lines.join("\n")}
+`;
+}
+function serializeFocusReport(report) {
+  let current = {
+    ...report,
+    today: {
+      ...report.today,
+      awayIntervals: report.today.awayIntervals.slice(-MAX_REPORT_AWAY_INTERVALS)
+    },
+    dailyHistory: report.dailyHistory.slice(0, MAX_MOMENTUM_DAILY_HISTORY)
+  };
+  let json = formatFocusReportJson(current, true);
+  while (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES && current.today.awayIntervals.length > 0) {
+    const dropCount = current.today.awayIntervals.length > 16 ? Math.ceil(current.today.awayIntervals.length / 4) : 1;
+    current = {
+      ...current,
+      today: {
+        ...current.today,
+        awayIntervals: current.today.awayIntervals.slice(dropCount)
+      }
+    };
+    json = formatFocusReportJson(current, true);
+  }
+  if (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES) {
+    let hist = [...current.dailyHistory];
+    while (utf8ByteLength(json) >= MAX_FOCUS_REPORT_BYTES && hist.length > 0) {
+      hist = hist.slice(0, -1);
+      current = { ...current, dailyHistory: hist };
+      json = `${JSON.stringify(current)}
+`;
+    }
+    const { generatedAt: _g, ...withoutGen } = current;
+    return { json, fingerprint: JSON.stringify(withoutGen) };
+  }
+  const fingerprint = formatFocusReportJson(current, false);
+  return { json, fingerprint };
+}
+
 // src/practice-extractor.ts
 var import_node_crypto7 = require("node:crypto");
 var fs8 = __toESM(require("node:fs"), 1);
@@ -8231,7 +10016,7 @@ var VALID_OUTCOMES = /* @__PURE__ */ new Set(["solved", "solvedWithHints", "move
 var VALID_RUNGS = /* @__PURE__ */ new Set(["R0", "R1", "R2", "R3", "R4", "R5"]);
 var VALID_MISS_CLASSES = /* @__PURE__ */ new Set(["cue", "discrimination", "execution", "careless", "structural"]);
 var RUNG_ORDER = { R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5 };
-function parseFiniteTimestamp(raw) {
+function parseFiniteTimestamp2(raw) {
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
   if (typeof raw === "string") {
     const parsed = Date.parse(raw);
@@ -8249,7 +10034,7 @@ function collectCleanToolResults(messages) {
     if (m.isError === true) continue;
     if (typeof m.toolCallId !== "string" || !m.toolCallId) continue;
     cleanIds.add(m.toolCallId);
-    const ts = parseFiniteTimestamp(m.timestamp);
+    const ts = parseFiniteTimestamp2(m.timestamp);
     if (ts !== null) timestampsById.set(m.toolCallId, ts);
   }
   return { cleanIds, timestampsById };
@@ -8263,7 +10048,7 @@ function extractChatPracticeDigests(chatId, messages, dayStartHour = DEFAULT_DAY
     if (!raw || typeof raw !== "object") continue;
     const m = raw;
     if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
-    const msgTs = parseFiniteTimestamp(m.timestamp);
+    const msgTs = parseFiniteTimestamp2(m.timestamp);
     for (const blockRaw of m.content) {
       if (!blockRaw || typeof blockRaw !== "object") continue;
       const block = blockRaw;
@@ -9004,19 +10789,19 @@ var PRIOR_MINUTES_PER_TEU = 45;
 var BAYES_PRIOR_WEIGHT = 5;
 var EWMA_ALPHA = 0.3;
 var TELEMETRY_CACHE_FILENAME = "session-telemetry-cache.json";
-var HUMAN_CUSTOM_TYPES = /* @__PURE__ */ new Set(["practice-thinking", "plugin-problem-submission"]);
-function clamp3(v, min, max) {
+var HUMAN_CUSTOM_TYPES2 = /* @__PURE__ */ new Set(["practice-thinking", "plugin-problem-submission"]);
+function clamp4(v, min, max) {
   return Math.min(Math.max(v, min), max);
 }
 function clamp01(v) {
-  return clamp3(v, 0, 1);
+  return clamp4(v, 0, 1);
 }
-function round22(v) {
+function round23(v) {
   return Number(v.toFixed(2));
 }
 function isHumanInteractionMessage(m) {
   if (m.role === "user" || m.role === "toolResult") return true;
-  if (m.role === "custom" && typeof m.customType === "string" && HUMAN_CUSTOM_TYPES.has(m.customType)) {
+  if (m.role === "custom" && typeof m.customType === "string" && HUMAN_CUSTOM_TYPES2.has(m.customType)) {
     return true;
   }
   return false;
@@ -9069,7 +10854,7 @@ function computeChatActiveTime(messages, dayStartHour = DEFAULT_DAY_START_HOUR) 
   let lastActiveDay = null;
   const sortedDays = [...msByDay.keys()].sort((a, b) => a.localeCompare(b));
   for (const day of sortedDays) {
-    const capped = round22(Math.min(MAX_DAILY_ACTIVE_MINUTES, (msByDay.get(day) ?? 0) / 6e4));
+    const capped = round23(Math.min(MAX_DAILY_ACTIVE_MINUTES, (msByDay.get(day) ?? 0) / 6e4));
     if (capped > 0) {
       minutesByDay[day] = capped;
       totalMinutes += capped;
@@ -9077,7 +10862,7 @@ function computeChatActiveTime(messages, dayStartHour = DEFAULT_DAY_START_HOUR) 
     }
   }
   return {
-    activeMinutes: round22(totalMinutes),
+    activeMinutes: round23(totalMinutes),
     minutesByDay,
     lastActiveDay
   };
@@ -9090,23 +10875,23 @@ function computeTopicStuckness(input) {
   const lapseScore = Math.min(1, Math.max(0, input.lapses) / 3);
   const errorScore = Math.min(1, Math.max(0, input.severeMistakes + input.openRetests) / 3);
   const timeOverrunScore = !input.isSecure && input.minutesPerTEU > 0 && input.activeMinutes > 1.8 * input.minutesPerTEU ? Math.min(1, (input.activeMinutes / input.minutesPerTEU - 1.8) / 1.5) : 0;
-  const stuckness = round22(clamp01(0.35 * failRate + 0.25 * lapseScore + 0.25 * errorScore + 0.15 * timeOverrunScore));
+  const stuckness = round23(clamp01(0.35 * failRate + 0.25 * lapseScore + 0.25 * errorScore + 0.15 * timeOverrunScore));
   const isBottleneck = stuckness >= 0.55 || input.openRetests >= 2;
   return { stuckness, isBottleneck };
 }
 function computeRemainingWorkTEU(input) {
   if (input.isSecure) return 0;
-  const w = clamp3(
+  const w = clamp4(
     typeof input.effortWeight === "number" && Number.isFinite(input.effortWeight) ? input.effortWeight : 1,
     0.5,
     3
   );
   if (input.manualUnderstood && (input.practiceReps ?? 0) === 0 && !input.hasSevereMistake) {
-    return round22(0.25 * w);
+    return round23(0.25 * w);
   }
-  if (input.lifecycle === "unstarted") return round22(1 * w);
-  if (input.lifecycle === "unpracticed") return round22(0.45 * w);
-  return round22(0.35 * w * (1 + 0.5 * clamp01(input.stuckness ?? 0)));
+  if (input.lifecycle === "unstarted") return round23(1 * w);
+  if (input.lifecycle === "unpracticed") return round23(0.45 * w);
+  return round23(0.35 * w * (1 + 0.5 * clamp01(input.stuckness ?? 0)));
 }
 function medianOf(values) {
   if (values.length === 0) return PRIOR_MINUTES_PER_TEU;
@@ -9138,18 +10923,18 @@ function computeUserPaceCalibration(input) {
       ewma = EWMA_ALPHA * activeDayValues[i] + (1 - EWMA_ALPHA) * ewma;
     }
   }
-  const effectiveActiveDayMinutes = round22(
+  const effectiveActiveDayMinutes = round23(
     (BAYES_PRIOR_WEIGHT * PRIOR_ACTIVE_DAY_MINUTES + n * ewma) / (BAYES_PRIOR_WEIGHT + n)
   );
-  const observedFreq = n > 0 ? clamp3(n / 14, 0.35, 1) : PRIOR_STUDY_FREQ;
+  const observedFreq = n > 0 ? clamp4(n / 14, 0.35, 1) : PRIOR_STUDY_FREQ;
   const effectiveStudyFreq = Number(
     ((BAYES_PRIOR_WEIGHT * PRIOR_STUDY_FREQ + n * observedFreq) / (BAYES_PRIOR_WEIGHT + n)).toFixed(4)
   );
   const validCompleted = input.completedTopicMinutes.filter((v) => Number.isFinite(v) && v >= 5 && v <= 480);
   const m = validCompleted.length;
   const med = m > 0 ? medianOf(validCompleted) : PRIOR_MINUTES_PER_TEU;
-  const minutesPerTEU = round22(
-    clamp3((BAYES_PRIOR_WEIGHT * PRIOR_MINUTES_PER_TEU + m * med) / (BAYES_PRIOR_WEIGHT + m), 15, 180)
+  const minutesPerTEU = round23(
+    clamp4((BAYES_PRIOR_WEIGHT * PRIOR_MINUTES_PER_TEU + m * med) / (BAYES_PRIOR_WEIGHT + m), 15, 180)
   );
   const effectiveDailyCapacityTEU = computeEffectiveDailyCapacityTEU(
     effectiveActiveDayMinutes,
@@ -9171,7 +10956,7 @@ function computeUserPaceCalibration(input) {
   return {
     activeDaysLast14: n,
     completedTopicsCount: m,
-    ewmaActiveDayMinutes: round22(ewma),
+    ewmaActiveDayMinutes: round23(ewma),
     effectiveActiveDayMinutes,
     effectiveStudyFreq,
     minutesPerTEU,
@@ -10113,6 +11898,7 @@ function prepareSmartPracticeLaunch(input) {
   let goalOrNotes = "";
   let examDate = null;
   let sourceAnchor = null;
+  let topicSourceAnchors = "";
   let progression = null;
   let directNodeIds = [];
   let linkedSessionIds = [];
@@ -10125,7 +11911,8 @@ function prepareSmartPracticeLaunch(input) {
     focusCourse = course;
     containerName = course.name;
     topicTitle = topic.title;
-    goalOrNotes = formatLaunchNotes(topic.notes);
+    goalOrNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+    topicSourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
     examDate = course.examDate;
     directNodeIds = topic.linkedNodeIds;
     linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
@@ -10147,7 +11934,7 @@ function prepareSmartPracticeLaunch(input) {
     focusCourse = linkedCourse;
     containerName = linkedCourse?.name ?? foundPath.title;
     topicTitle = foundNode.title;
-    goalOrNotes = formatLaunchNotes(foundNode.goal);
+    goalOrNotes = formatLaunchNotes(foundNode.goal, LAUNCH_TOPIC_NOTES_BUDGET);
     sourceAnchor = foundNode.sourceAnchor;
     progression = foundNode.progression;
     examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
@@ -10157,6 +11944,7 @@ function prepareSmartPracticeLaunch(input) {
     ]);
     linkedSessionIds = [...merged];
   }
+  const courseNotes = focusCourse?.courseNotes ? formatLaunchCourseNotes(focusCourse.courseNotes) : "";
   const propIds = /* @__PURE__ */ new Set();
   for (const id of directNodeIds) {
     if (input.propositionMap.has(id)) propIds.add(id);
@@ -10181,7 +11969,9 @@ function prepareSmartPracticeLaunch(input) {
       const days = diffCalendarDays(input.todayIso, examDate);
       lines2.push(`Vizsga d\xE1tuma: ${examDate} (${days >= 0 ? `${days} nap van h\xE1tra` : `${Math.abs(days)} napja lej\xE1rt`})`);
     }
+    if (courseNotes) lines2.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
     if (sourceAnchor) lines2.push(`Forr\xE1shely: ${sourceAnchor}`);
+    if (topicSourceAnchors) lines2.push(`Forr\xE1shelyek: ${topicSourceAnchors}`);
     if (progression) lines2.push(`Halad\xE1si \xE1llapot: ${progression}`);
     if (goalOrNotes) lines2.push(`C\xE9l / jegyzet: ${goalOrNotes}`);
     const examFocus = getTargetExamFocus(
@@ -10209,8 +11999,14 @@ function prepareSmartPracticeLaunch(input) {
     const days = diffCalendarDays(input.todayIso, examDate);
     lines.push(`Vizsga d\xE1tuma: ${examDate} (${days >= 0 ? `${days} nap van h\xE1tra` : `${Math.abs(days)} napja lej\xE1rt`})`);
   }
+  if (courseNotes) {
+    lines.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
+  }
   if (sourceAnchor) {
     lines.push(`Forr\xE1shely: ${sourceAnchor}`);
+  }
+  if (topicSourceAnchors) {
+    lines.push(`Forr\xE1shelyek: ${topicSourceAnchors}`);
   }
   if (progression) {
     lines.push(`Halad\xE1si \xE1llapot: ${progression}`);
@@ -10509,7 +12305,46 @@ function buildExamFocusLookup(state, bank, dashboard) {
     return getTargetExamFocus(targetKey, containerId, course, dashboard, allQuestions, bank.styleProfileByContainer);
   };
 }
-function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync) {
+function loadTodayMomentumSessions(ctx, sessions, todayKey, dayStartHour, preferredActiveChatId, includeLaterUpdated = false) {
+  const dayWindow = includeLaterUpdated ? studyDayWindowMs(todayKey, dayStartHour) : null;
+  const todayList = sessions.filter((s) => {
+    const updatedMs = Date.parse(s.updatedAt);
+    if (!Number.isFinite(updatedMs)) return false;
+    if (dayWindow) {
+      return updatedMs >= dayWindow.startMs;
+    }
+    return getStudyDayKey(updatedMs, dayStartHour) === todayKey;
+  }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const idsToLoad = new Set(todayList.map((s) => s.id));
+  if (preferredActiveChatId) {
+    idsToLoad.add(preferredActiveChatId);
+  }
+  const momentumSessions = [];
+  const loadedIds = /* @__PURE__ */ new Set();
+  for (const id of idsToLoad) {
+    let record = null;
+    try {
+      record = ctx.learning.getSession(id);
+    } catch {
+      record = null;
+    }
+    if (!record) continue;
+    loadedIds.add(record.id);
+    const messages = Array.isArray(record.messages) ? record.messages : [];
+    const kind = record.kind ?? "teach";
+    momentumSessions.push({
+      chatId: record.id,
+      kind,
+      updatedAt: record.updatedAt,
+      messages,
+      sideChats: record.sideChats,
+      practiceDigests: kind === "practice" ? extractChatPracticeDigests(record.id, messages, dayStartHour) : void 0
+    });
+  }
+  const effectiveActiveChatId = preferredActiveChatId && loadedIds.has(preferredActiveChatId) ? preferredActiveChatId : todayList.find((s) => loadedIds.has(s.id))?.id ?? null;
+  return { momentumSessions, effectiveActiveChatId };
+}
+function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync, momentumOptions) {
   const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
   const practiceSettings = resolvePracticeSettings(state);
   const questionBankSummary = summarizeQuestionBank(qBankState);
@@ -10791,6 +12626,28 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
     name: p.name,
     statement: p.statement
   })).sort((a, b) => a.name.localeCompare(b.name, "hu"));
+  const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
+  const momentumTodayKey = momentumOptions?.explicitTodayIso ? todayIso : getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
+  const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions(
+    ctx,
+    sessions,
+    momentumTodayKey,
+    practiceSettings.dayStartHour,
+    momentumOptions?.activeChatId ?? null,
+    momentumOptions?.includeLaterUpdated === true
+  );
+  const momentum = computeMomentumSnapshot({
+    nowMs: momentumNowMs,
+    todayKey: momentumTodayKey,
+    dayStartHour: practiceSettings.dayStartHour,
+    activeChatId: effectiveActiveChatId,
+    sessions: momentumSessions,
+    roadmap: adaptiveRoadmap,
+    dailyPracticeCap: practiceSettings.dailyPracticeCap,
+    totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+    topics: state.topics,
+    persisted: momentumOptions?.persistedOverride !== void 0 ? momentumOptions.persistedOverride : state.momentum
+  });
   const snapshot = {
     todayIso,
     state,
@@ -10806,7 +12663,8 @@ function buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digest
     recoveryWarning,
     smartDashboard,
     adaptiveRoadmap,
-    questionBankSummary
+    questionBankSummary,
+    momentum
   };
   return { snapshot, dashboard: dashInternal };
 }
@@ -10829,12 +12687,11 @@ function activate(ctx) {
   const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
   const loaded = store.load();
   let state = loaded.state;
-  let recoveryWarning = loaded.recoveryWarning;
+  let stateRecoveryWarning = loaded.recoveryWarning;
   const qBankLoaded = questionBankStore.load();
   let qBankState = qBankLoaded.state;
-  if (!recoveryWarning && qBankLoaded.recoveryWarning) {
-    recoveryWarning = qBankLoaded.recoveryWarning;
-  }
+  let qBankRecoveryWarning = qBankLoaded.recoveryWarning;
+  const currentRecoveryWarning = () => stateRecoveryWarning ?? qBankRecoveryWarning;
   const telemetryCache = new SessionTelemetryCache(ctx.dataDirectory, {
     signal: ctx.signal,
     onHydrated: () => {
@@ -10844,6 +12701,17 @@ function activate(ctx) {
     }
   });
   let strategyInFlight = false;
+  let lastActiveChatId = null;
+  let momentumDebounceTimer = null;
+  let pendingMomentumChatId = null;
+  const clearMomentumTimer = () => {
+    if (momentumDebounceTimer) {
+      clearTimeout(momentumDebounceTimer);
+      momentumDebounceTimer = null;
+    }
+    pendingMomentumChatId = null;
+  };
+  ctx.signal.addEventListener("abort", clearMomentumTimer, { once: true });
   const collectCurrentValidTargetKeys = (nextState) => {
     const valid = /* @__PURE__ */ new Set();
     for (const t of nextState.topics) {
@@ -10859,14 +12727,187 @@ function activate(ctx) {
     }
     return valid;
   };
-  const snapshotWithDashboardFor = (todayIso) => buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync);
-  const snapshotFor = (todayIso) => snapshotWithDashboardFor(todayIso).snapshot;
+  const snapshotWithDashboardFor = (todayIso, momentumOptions) => buildSnapshot(
+    ctx,
+    state,
+    qBankState,
+    currentRecoveryWarning(),
+    todayIso,
+    digestCache,
+    telemetryCache,
+    externalSync,
+    momentumOptions ?? { activeChatId: lastActiveChatId }
+  );
+  const snapshotFor = (todayIso, momentumOptions) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
+  const computeCurrentMomentum = (opts) => {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const hasExplicitToday = typeof opts?.todayIso === "string" && opts.todayIso.trim().length > 0;
+    const practiceSettings = resolvePracticeSettings(state);
+    const effectiveTodayIso = hasExplicitToday ? resolveTodayIso(opts.todayIso) : getStudyDayKey(nowMs, practiceSettings.dayStartHour);
+    const preferredChatId = opts?.activeChatId ?? lastActiveChatId;
+    return snapshotFor(effectiveTodayIso, {
+      activeChatId: preferredChatId,
+      nowMs,
+      explicitTodayIso: hasExplicitToday,
+      persistedOverride: opts?.persistedOverride,
+      includeLaterUpdated: opts?.includeLaterUpdated
+    }).momentum;
+  };
+  const OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
+  let lastWrittenFocusReportFingerprint = null;
+  const seenBatchIdsSet = /* @__PURE__ */ new Set();
+  const seenBatchIdsQueue = [];
+  const rememberBatchId = (batchId) => {
+    if (seenBatchIdsSet.has(batchId)) return;
+    seenBatchIdsSet.add(batchId);
+    seenBatchIdsQueue.push(batchId);
+    while (seenBatchIdsQueue.length > MAX_MOMENTUM_SEEN_BATCH_IDS) {
+      const oldest = seenBatchIdsQueue.shift();
+      seenBatchIdsSet.delete(oldest);
+    }
+  };
+  const syncFocusReport = (snap, persisted) => {
+    if (ctx.signal.aborted) return;
+    try {
+      const practiceSettings = resolvePracticeSettings(state);
+      const report = buildFocusReport({
+        snapshot: snap,
+        persisted,
+        dayStartHour: practiceSettings.dayStartHour
+      });
+      const { json, fingerprint } = serializeFocusReport(report);
+      const reportPath = path11.join(ctx.dataDirectory, FOCUS_REPORT_FILENAME);
+      if (lastWrittenFocusReportFingerprint === fingerprint && fs11.existsSync(reportPath)) {
+        return;
+      }
+      assertNotSymlinkDirectory(ctx.dataDirectory);
+      fs11.mkdirSync(ctx.dataDirectory, { recursive: true });
+      assertNotSymlinkDirectory(ctx.dataDirectory);
+      writeFileAtomicSync(ctx.dataDirectory, reportPath, json);
+      lastWrittenFocusReportFingerprint = fingerprint;
+    } catch {
+    }
+  };
+  const finalizeStaleMomentumDay = (prev, targetStudyDay, dayStartHour) => {
+    const prevWindow = studyDayWindowMs(prev.studyDay, dayStartHour);
+    const prevFinalSnap = computeCurrentMomentum({
+      activeChatId: null,
+      todayIso: prev.studyDay,
+      nowMs: prevWindow.endMs,
+      persistedOverride: prev,
+      includeLaterUpdated: true
+    });
+    const recomputed = buildDailyRollup(prevFinalSnap, {
+      microGlanceCount: prev.microGlanceCount,
+      appOpenCount: prev.appOpenCount,
+      lessonOpenCount: prev.lessonOpenCount
+    });
+    const reconciled = reconcileRolloverRollup(recomputed, prev.todayRollup);
+    const nextHistory = upsertDailyHistory(prev.dailyHistory, reconciled, targetStudyDay);
+    return {
+      studyDay: targetStudyDay,
+      pauses: [],
+      ...nextHistory.length > 0 ? { dailyHistory: nextHistory } : {},
+      ...prev.soundEnabled !== void 0 ? { soundEnabled: prev.soundEnabled } : {},
+      ...prev.pillHidden === true ? { pillHidden: true } : {},
+      ...prev.dailyMinutesBudget !== void 0 ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}
+    };
+  };
+  const scheduleMomentumEmit = (chatId) => {
+    if (ctx.signal.aborted) return;
+    if (typeof chatId === "string" && chatId.trim().length > 0 && chatId.length <= 200) {
+      lastActiveChatId = chatId.trim();
+      pendingMomentumChatId = chatId.trim();
+    }
+    if (momentumDebounceTimer) {
+      clearTimeout(momentumDebounceTimer);
+    }
+    momentumDebounceTimer = setTimeout(() => {
+      momentumDebounceTimer = null;
+      if (ctx.signal.aborted) return;
+      const targetChatId = pendingMomentumChatId ?? lastActiveChatId;
+      pendingMomentumChatId = null;
+      try {
+        syncFromDiskIfChanged({ strictOnInvalid: false });
+        const nowMs = Date.now();
+        const practiceSettings = resolvePracticeSettings(state);
+        const todayKey = getStudyDayKey(nowMs, practiceSettings.dayStartHour);
+        if (state.momentum && state.momentum.studyDay < todayKey) {
+          void enqueue(() => {
+            const curNowMs = Date.now();
+            const curSettings = resolvePracticeSettings(state);
+            const curTodayKey = getStudyDayKey(curNowMs, curSettings.dayStartHour);
+            if (state.momentum && state.momentum.studyDay < curTodayKey) {
+              const rolled = finalizeStaleMomentumDay(state.momentum, curTodayKey, curSettings.dayStartHour);
+              const snap2 = computeCurrentMomentum({
+                activeChatId: targetChatId,
+                nowMs: curNowMs,
+                persistedOverride: rolled
+              });
+              const rollup = buildDailyRollup(snap2);
+              if (hasRollupActivity(rollup)) {
+                rolled.todayRollup = rollup;
+              }
+              const nextState = withStatePreserved(state, { momentum: rolled });
+              commit(nextState);
+              syncFocusReport(snap2, state.momentum);
+              ctx.events.emit("momentum-updated", snap2);
+              return;
+            }
+            const snap = computeCurrentMomentum({ activeChatId: targetChatId, nowMs: curNowMs });
+            syncFocusReport(snap, state.momentum);
+            ctx.events.emit("momentum-updated", snap);
+          }).catch(() => {
+          });
+          return;
+        }
+        const momentumSnap = computeCurrentMomentum({ activeChatId: targetChatId, nowMs });
+        syncFocusReport(momentumSnap, state.momentum);
+        ctx.events.emit("momentum-updated", momentumSnap);
+      } catch {
+      }
+    }, 200);
+    momentumDebounceTimer.unref?.();
+  };
+  const syncFromDiskIfChanged = (opts) => {
+    const stateReload = store.reloadIfChangedOnDisk();
+    const qBankReload = questionBankStore.reloadIfChangedOnDisk();
+    let adoptedAny = false;
+    if (stateReload.changed && "result" in stateReload) {
+      state = stateReload.result.state;
+      if (!stateRecoveryWarning || stateRecoveryWarning.corruptBackupFile === "") {
+        stateRecoveryWarning = stateReload.result.recoveryWarning;
+      }
+      adoptedAny = true;
+    }
+    if (qBankReload.changed && "result" in qBankReload) {
+      qBankState = qBankReload.result.state;
+      if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
+        qBankRecoveryWarning = qBankReload.result.recoveryWarning;
+      }
+      adoptedAny = true;
+    }
+    if (adoptedAny && !ctx.signal.aborted) {
+      ctx.events.emit("state-changed", { revision: state.revision });
+    }
+    if (stateReload.changed && "error" in stateReload && opts.strictOnInvalid) {
+      throw new Error(
+        `K\xFCls\u0151 \xE1llapotf\xE1jl-v\xE1ltoz\xE1s nem olvashat\xF3 biztons\xE1gosan, a ment\xE9s megszak\xEDtva: ${stateReload.error}`
+      );
+    }
+    if (qBankReload.changed && "error" in qBankReload && opts.strictOnInvalid) {
+      throw new Error(
+        `K\xFCls\u0151 k\xE9rd\xE9sbank-v\xE1ltoz\xE1s nem olvashat\xF3 biztons\xE1gosan, a ment\xE9s megszak\xEDtva: ${qBankReload.error}`
+      );
+    }
+  };
   let queue = Promise.resolve();
   function enqueue(task) {
     const next = queue.then(async () => {
       if (ctx.signal.aborted) {
         throw new Error("A plugin deaktiv\xE1lva lett, a m\u0171velet megszak\xEDtva.");
       }
+      syncFromDiskIfChanged({ strictOnInvalid: true });
       return await task();
     });
     queue = next.then(
@@ -10879,6 +12920,11 @@ function activate(ctx) {
     if (ctx.signal.aborted) {
       throw new Error("A plugin deaktiv\xE1lva lett, a ment\xE9s megszak\xEDtva.");
     }
+    if (store.hasExternalDiskChange()) {
+      throw new Error(
+        "K\xFCls\u0151 m\xF3dos\xEDt\xE1s \xE9szlelve az exam-planner.json f\xE1jlban a ment\xE9s el\u0151tt; a fel\xFCl\xEDr\xE1s megszak\xEDtva."
+      );
+    }
     store.save(nextState);
     state = nextState;
     ctx.events.emit("state-changed", { revision: state.revision });
@@ -10886,6 +12932,11 @@ function activate(ctx) {
   function commitQuestionBank(nextQBank) {
     if (ctx.signal.aborted) {
       throw new Error("A plugin deaktiv\xE1lva lett, a k\xE9rd\xE9sbank ment\xE9se megszak\xEDtva.");
+    }
+    if (questionBankStore.hasExternalDiskChange()) {
+      throw new Error(
+        "K\xFCls\u0151 m\xF3dos\xEDt\xE1s \xE9szlelve a question-bank.json f\xE1jlban a ment\xE9s el\u0151tt; a fel\xFCl\xEDr\xE1s megszak\xEDtva."
+      );
     }
     questionBankStore.save(nextQBank);
     qBankState = nextQBank;
@@ -10937,6 +12988,9 @@ function activate(ctx) {
         if (event.type === "turn-settled" || event.type === "record-changed") {
           digestCache.invalidateChat(event.chatId);
           telemetryCache.invalidateChat(event.chatId);
+          scheduleMomentumEmit(event.chatId);
+        } else if (event.type === "side-chats-changed") {
+          scheduleMomentumEmit(event.chatId);
         } else if (event.type === "plugin-message" && (event.pluginId === "learning-path" && event.topic === "paths-changed" || event.pluginId === "mistracker" && event.topic === "changed" || event.pluginId === "image-occlusion" || event.pluginId === "flashcards")) {
           ctx.events.emit("state-changed", { revision: state.revision });
         }
@@ -10954,10 +13008,14 @@ function activate(ctx) {
       agents: EXAM_PLANNER_AGENT_KINDS,
       create: (toolCtx) => createExamPlannerTools(
         {
-          getState: () => state,
+          getState: () => {
+            syncFromDiskIfChanged({ strictOnInvalid: false });
+            return state;
+          },
           learning: ctx.learning,
           createProposal,
           sampleQuestions: (req) => {
+            syncFromDiskIfChanged({ strictOnInvalid: false });
             const excludeSet = new Set(req.excludeIds ?? []);
             const wantedType = req.questionType ? req.questionType.trim().toLowerCase() : null;
             const matching = qBankState.questions.filter((q) => {
@@ -10997,6 +13055,7 @@ function activate(ctx) {
             };
           },
           searchSource: (req) => {
+            syncFromDiskIfChanged({ strictOnInvalid: false });
             const candidates = [];
             if (req.sourceId) {
               for (const c of state.courses) {
@@ -11064,6 +13123,7 @@ function activate(ctx) {
             };
           },
           readSection: (req) => {
+            syncFromDiskIfChanged({ strictOnInvalid: false });
             let foundCourse = null;
             let foundSource = null;
             for (const c of state.courses) {
@@ -11105,6 +13165,7 @@ function activate(ctx) {
             };
           },
           getRoadmapContext: (todayIsoArg) => {
+            syncFromDiskIfChanged({ strictOnInvalid: false });
             const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
             const gpsByContainer = /* @__PURE__ */ new Map();
             for (const ex of snapshot.adaptiveRoadmap.exams) {
@@ -11138,10 +13199,384 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("get-state", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
+      const hasExplicitToday = input.todayIso !== void 0;
       const todayIso = resolveTodayIso(input.todayIso);
-      return snapshotFor(todayIso);
+      return snapshotFor(todayIso, {
+        activeChatId: lastActiveChatId,
+        explicitTodayIso: hasExplicitToday
+      });
     })
+  );
+  unregisters.push(
+    ctx.handle("get-momentum", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
+      const input = asInputObject(rawInput);
+      let activeChatId = void 0;
+      if (typeof input.activeChatId === "string" && input.activeChatId.trim()) {
+        const trimmed = input.activeChatId.trim();
+        if (trimmed.length <= 200) {
+          lastActiveChatId = trimmed;
+          activeChatId = trimmed;
+        }
+      } else if (input.activeChatId === null) {
+        activeChatId = null;
+      }
+      const todayIso = typeof input.todayIso === "string" ? input.todayIso : void 0;
+      return computeCurrentMomentum({ activeChatId, todayIso });
+    })
+  );
+  unregisters.push(
+    ctx.handle(
+      "update-momentum-state",
+      (rawInput) => enqueue(() => {
+        const input = asInputObject(rawInput);
+        const action = input.action;
+        if (action !== "toggle-pause" && action !== "set-pause" && action !== "set-sound" && action !== "set-budget" && action !== "toggle-hidden" && action !== "record-away" && action !== "record-telemetry") {
+          throw new Error("\xC9rv\xE9nytelen momentum m\u0171velet.");
+        }
+        const nowMs = Date.now();
+        const practiceSettings = resolvePracticeSettings(state);
+        const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
+        const todayKey = hasExplicitToday ? resolveTodayIso(input.todayIso) : getStudyDayKey(nowMs, practiceSettings.dayStartHour);
+        if (typeof input.activeChatId === "string" && input.activeChatId.trim() && input.activeChatId.length <= 200) {
+          lastActiveChatId = input.activeChatId.trim();
+        }
+        const resolvedChatId = typeof input.activeChatId === "string" && input.activeChatId.trim() ? input.activeChatId.trim() : lastActiveChatId;
+        const prev = state.momentum;
+        if (prev && prev.studyDay > todayKey) {
+          const isPreferenceAction = action === "set-sound" || action === "set-budget" || action === "toggle-hidden";
+          if (!isPreferenceAction) {
+            return computeCurrentMomentum({
+              activeChatId: resolvedChatId,
+              todayIso: hasExplicitToday ? todayKey : void 0,
+              nowMs
+            });
+          }
+          const preserved = {
+            studyDay: prev.studyDay,
+            pauses: prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
+            ...prev.awayIntervals && prev.awayIntervals.length > 0 ? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) } : {},
+            ...typeof prev.microGlanceCount === "number" && prev.microGlanceCount > 0 ? { microGlanceCount: prev.microGlanceCount } : {},
+            ...typeof prev.appOpenCount === "number" && prev.appOpenCount > 0 ? { appOpenCount: prev.appOpenCount } : {},
+            ...typeof prev.lessonOpenCount === "number" && prev.lessonOpenCount > 0 ? { lessonOpenCount: prev.lessonOpenCount } : {},
+            ...prev.seenBootIds && prev.seenBootIds.length > 0 ? { seenBootIds: [...prev.seenBootIds] } : {},
+            ...prev.todayRollup !== void 0 ? { todayRollup: { ...prev.todayRollup } } : {},
+            ...prev.dailyHistory && prev.dailyHistory.length > 0 ? { dailyHistory: prev.dailyHistory.map((h) => ({ ...h })) } : {},
+            ...prev.soundEnabled !== void 0 ? { soundEnabled: prev.soundEnabled } : {},
+            ...prev.pillHidden === true ? { pillHidden: true } : {},
+            ...prev.dailyMinutesBudget !== void 0 ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}
+          };
+          if (action === "set-sound") {
+            if (typeof input.soundEnabled !== "boolean") {
+              throw new Error("A soundEnabled mez\u0151 logikai \xE9rt\xE9k (boolean) kell legyen.");
+            }
+            preserved.soundEnabled = input.soundEnabled;
+          } else if (action === "set-budget") {
+            if (typeof input.dailyMinutesBudget !== "number" || !Number.isFinite(input.dailyMinutesBudget) || input.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES || input.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES) {
+              throw new Error(
+                `A napi id\u0151keret ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} \xE9s ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc k\xF6z\xF6tti sz\xE1m kell legyen.`
+              );
+            }
+            preserved.dailyMinutesBudget = Math.round(input.dailyMinutesBudget);
+          } else if (action === "toggle-hidden") {
+            if (input.pillHidden !== void 0 && typeof input.pillHidden !== "boolean") {
+              throw new Error("A pillHidden mez\u0151 logikai \xE9rt\xE9k (boolean) kell legyen.");
+            }
+            const wantHidden = typeof input.pillHidden === "boolean" ? input.pillHidden : !(prev.pillHidden === true);
+            if (wantHidden) {
+              preserved.pillHidden = true;
+            } else {
+              delete preserved.pillHidden;
+            }
+          }
+          const nextState2 = withStatePreserved(state, { momentum: preserved });
+          commit(nextState2);
+          const prevWindow = studyDayWindowMs(preserved.studyDay, practiceSettings.dayStartHour);
+          const reportSnap = computeCurrentMomentum({
+            activeChatId: resolvedChatId,
+            todayIso: preserved.studyDay,
+            nowMs: nowMs < prevWindow.startMs ? prevWindow.endMs : nowMs
+          });
+          syncFocusReport(reportSnap, state.momentum);
+          const returnedSnap = computeCurrentMomentum({
+            activeChatId: resolvedChatId,
+            todayIso: hasExplicitToday ? todayKey : void 0,
+            nowMs
+          });
+          ctx.events.emit("momentum-updated", returnedSnap);
+          return returnedSnap;
+        }
+        const didRollover = Boolean(prev && prev.studyDay < todayKey);
+        const baseMomentum = didRollover ? finalizeStaleMomentumDay(prev, todayKey, practiceSettings.dayStartHour) : {
+          studyDay: todayKey,
+          pauses: prev ? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })) : [],
+          ...prev?.awayIntervals && prev.awayIntervals.length > 0 ? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) } : {},
+          ...typeof prev?.microGlanceCount === "number" && prev.microGlanceCount > 0 ? { microGlanceCount: prev.microGlanceCount } : {},
+          ...typeof prev?.appOpenCount === "number" && prev.appOpenCount > 0 ? { appOpenCount: prev.appOpenCount } : {},
+          ...typeof prev?.lessonOpenCount === "number" && prev.lessonOpenCount > 0 ? { lessonOpenCount: prev.lessonOpenCount } : {},
+          ...prev?.seenBootIds && prev.seenBootIds.length > 0 ? { seenBootIds: [...prev.seenBootIds] } : {},
+          ...prev?.todayRollup !== void 0 ? { todayRollup: { ...prev.todayRollup } } : {},
+          ...prev?.dailyHistory && prev.dailyHistory.length > 0 ? { dailyHistory: prev.dailyHistory.map((h) => ({ ...h })) } : {},
+          ...prev?.soundEnabled !== void 0 ? { soundEnabled: prev.soundEnabled } : {},
+          ...prev?.pillHidden === true ? { pillHidden: true } : {},
+          ...prev?.dailyMinutesBudget !== void 0 ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}
+        };
+        const nextMomentum = {
+          ...baseMomentum,
+          pauses: baseMomentum.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
+          ...baseMomentum.awayIntervals ? { awayIntervals: baseMomentum.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) } : {},
+          ...baseMomentum.seenBootIds ? { seenBootIds: [...baseMomentum.seenBootIds] } : {},
+          ...baseMomentum.dailyHistory ? { dailyHistory: baseMomentum.dailyHistory.map((h) => ({ ...h })) } : {}
+        };
+        const existingAway = nextMomentum.awayIntervals ?? [];
+        let snapNowMs = nowMs;
+        let batchIdToRemember = null;
+        const validateIntervalBatch = (rawList, fieldLabel, minLen) => {
+          if (!Array.isArray(rawList)) {
+            throw new Error(`A(z) ${fieldLabel} mez\u0151 t\xF6mb kell legyen.`);
+          }
+          if (rawList.length < minLen || rawList.length > MAX_MOMENTUM_AWAY_BATCH) {
+            throw new Error(
+              `A(z) ${fieldLabel} k\xF6teg m\xE9rete ${minLen} \xE9s ${MAX_MOMENTUM_AWAY_BATCH} k\xF6z\xF6tt kell legyen.`
+            );
+          }
+          const out = [];
+          for (const entry of rawList) {
+            if (!isPlainObject(entry)) {
+              throw new Error(`Minden ${fieldLabel} elem objektum kell legyen.`);
+            }
+            if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+              throw new Error(`\xC9rv\xE9nytelen ${fieldLabel} startMs id\u0151b\xE9lyeg.`);
+            }
+            if (typeof entry.endMs !== "number" || !Number.isFinite(entry.endMs) || entry.endMs <= entry.startMs) {
+              throw new Error(`\xC9rv\xE9nytelen ${fieldLabel} endMs id\u0151b\xE9lyeg.`);
+            }
+            out.push({ startMs: entry.startMs, endMs: entry.endMs });
+          }
+          return out;
+        };
+        const applyAwayBatch = (rawIntervals, dayStartMs, upperBound) => {
+          const accepted = [];
+          for (const entry of rawIntervals) {
+            const cs = Math.max(entry.startMs, dayStartMs);
+            const ce = Math.min(entry.endMs, upperBound);
+            if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
+              accepted.push({ startMs: cs, endMs: ce });
+            }
+          }
+          if (accepted.length === 0) {
+            return { changed: false, capped: existingAway };
+          }
+          const merged = mergeIntervals([...existingAway, ...accepted]);
+          const capped = merged.length > MAX_MOMENTUM_AWAY_INTERVALS ? merged.slice(merged.length - MAX_MOMENTUM_AWAY_INTERVALS) : merged;
+          const sameAsBefore = capped.length === existingAway.length && capped.every(
+            (c, idx) => c.startMs === existingAway[idx].startMs && c.endMs === existingAway[idx].endMs
+          );
+          return { changed: !sameAsBefore, capped };
+        };
+        if (action === "toggle-pause" || action === "set-pause") {
+          const openIdx = nextMomentum.pauses.findIndex((p) => p.endMs === null);
+          const wantPaused = action === "toggle-pause" ? openIdx === -1 : Boolean(input.paused);
+          if (wantPaused && openIdx === -1) {
+            while (nextMomentum.pauses.length >= MAX_MOMENTUM_PAUSES) {
+              nextMomentum.pauses.shift();
+            }
+            nextMomentum.pauses.push({ startMs: nowMs, endMs: null });
+          } else if (!wantPaused && openIdx !== -1) {
+            for (const p of nextMomentum.pauses) {
+              if (p.endMs === null) {
+                p.endMs = Math.max(p.startMs, nowMs);
+              }
+            }
+          }
+        } else if (action === "set-sound") {
+          if (typeof input.soundEnabled !== "boolean") {
+            throw new Error("A soundEnabled mez\u0151 logikai \xE9rt\xE9k (boolean) kell legyen.");
+          }
+          nextMomentum.soundEnabled = input.soundEnabled;
+        } else if (action === "set-budget") {
+          if (typeof input.dailyMinutesBudget !== "number" || !Number.isFinite(input.dailyMinutesBudget) || input.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES || input.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES) {
+            throw new Error(
+              `A napi id\u0151keret ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} \xE9s ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc k\xF6z\xF6tti sz\xE1m kell legyen.`
+            );
+          }
+          nextMomentum.dailyMinutesBudget = Math.round(input.dailyMinutesBudget);
+        } else if (action === "toggle-hidden") {
+          if (input.pillHidden !== void 0 && typeof input.pillHidden !== "boolean") {
+            throw new Error("A pillHidden mez\u0151 logikai \xE9rt\xE9k (boolean) kell legyen.");
+          }
+          const wantHidden = typeof input.pillHidden === "boolean" ? input.pillHidden : !(prev?.pillHidden === true);
+          if (wantHidden) {
+            nextMomentum.pillHidden = true;
+          } else {
+            delete nextMomentum.pillHidden;
+          }
+        } else if (action === "record-away") {
+          const rawAway = validateIntervalBatch(input.awayIntervals, "awayIntervals", 1);
+          const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(
+            todayKey,
+            practiceSettings.dayStartHour
+          );
+          const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
+          const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+          if (!changed && !didRollover) {
+            return computeCurrentMomentum({
+              activeChatId: resolvedChatId,
+              todayIso: hasExplicitToday ? todayKey : void 0,
+              nowMs: hasExplicitToday && nowMs < dayStartMs && capped.length > 0 ? capped[capped.length - 1].endMs : nowMs
+            });
+          }
+          if (capped.length > 0) {
+            nextMomentum.awayIntervals = capped;
+          }
+          if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
+            snapNowMs = capped[capped.length - 1].endMs;
+          }
+        } else if (action === "record-telemetry") {
+          let batchId = null;
+          if (input.batchId !== void 0) {
+            if (typeof input.batchId !== "string" || !OPAQUE_ID_RE.test(input.batchId)) {
+              throw new Error("\xC9rv\xE9nytelen batchId azonos\xEDt\xF3.");
+            }
+            batchId = input.batchId;
+          }
+          let bootId = null;
+          if (input.bootId !== void 0) {
+            if (typeof input.bootId !== "string" || !OPAQUE_ID_RE.test(input.bootId)) {
+              throw new Error("\xC9rv\xE9nytelen bootId azonos\xEDt\xF3.");
+            }
+            bootId = input.bootId;
+          }
+          let appOpenDelta = 0;
+          if (input.appOpenDelta !== void 0) {
+            if (typeof input.appOpenDelta !== "number" || !Number.isInteger(input.appOpenDelta) || input.appOpenDelta < 0 || input.appOpenDelta > 10) {
+              throw new Error("Az appOpenDelta 0 \xE9s 10 k\xF6z\xF6tti eg\xE9sz sz\xE1m kell legyen.");
+            }
+            appOpenDelta = input.appOpenDelta;
+          }
+          let lessonOpenDelta = 0;
+          if (input.lessonOpenDelta !== void 0) {
+            if (typeof input.lessonOpenDelta !== "number" || !Number.isInteger(input.lessonOpenDelta) || input.lessonOpenDelta < 0 || input.lessonOpenDelta > 50) {
+              throw new Error("A lessonOpenDelta 0 \xE9s 50 k\xF6z\xF6tti eg\xE9sz sz\xE1m kell legyen.");
+            }
+            lessonOpenDelta = input.lessonOpenDelta;
+          }
+          const rawMicro = input.microGlances !== void 0 ? validateIntervalBatch(input.microGlances, "microGlances", 0) : [];
+          const rawAway = input.awayIntervals !== void 0 ? validateIntervalBatch(input.awayIntervals, "awayIntervals", 0) : [];
+          if (input.awayIntervals === void 0 && input.microGlances === void 0 && input.appOpenDelta === void 0 && input.lessonOpenDelta === void 0) {
+            throw new Error("A record-telemetry h\xEDv\xE1shoz legal\xE1bb egy telemetria mez\u0151 sz\xFCks\xE9ges.");
+          }
+          const isDuplicateBatch = batchId !== null && seenBatchIdsSet.has(batchId);
+          if (isDuplicateBatch && !didRollover) {
+            return computeCurrentMomentum({
+              activeChatId: resolvedChatId,
+              todayIso: hasExplicitToday ? todayKey : void 0,
+              nowMs
+            });
+          }
+          const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(
+            todayKey,
+            practiceSettings.dayStartHour
+          );
+          const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
+          let telemetryChanged = false;
+          if (!isDuplicateBatch) {
+            if (rawAway.length > 0) {
+              const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+              if (changed) {
+                nextMomentum.awayIntervals = capped;
+                telemetryChanged = true;
+              }
+              if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
+                snapNowMs = capped[capped.length - 1].endMs;
+              }
+            }
+            if (rawMicro.length > 0) {
+              const { intervals: mergedPauses } = normalizePauseIntervals(nextMomentum.pauses, {
+                nowMs: upperBound,
+                todayKey,
+                dayStartHour: practiceSettings.dayStartHour,
+                persistedStudyDay: todayKey
+              });
+              const validMicro = countValidMicroGlances(rawMicro, {
+                dayStartMs,
+                upperBoundMs: upperBound,
+                mergedPauses
+              });
+              if (validMicro > 0) {
+                const prevMicro = nextMomentum.microGlanceCount ?? 0;
+                const nextMicro = Math.min(MAX_MOMENTUM_MICRO_GLANCES, prevMicro + validMicro);
+                if (nextMicro !== prevMicro) {
+                  nextMomentum.microGlanceCount = nextMicro;
+                  telemetryChanged = true;
+                }
+              }
+            }
+            if (appOpenDelta > 0) {
+              const seenBoots = nextMomentum.seenBootIds ? [...nextMomentum.seenBootIds] : [];
+              const alreadyCountedBoot = bootId !== null && seenBoots.includes(bootId);
+              if (!alreadyCountedBoot) {
+                if (bootId !== null) {
+                  seenBoots.push(bootId);
+                  while (seenBoots.length > MAX_MOMENTUM_SEEN_BOOT_IDS) {
+                    seenBoots.shift();
+                  }
+                  nextMomentum.seenBootIds = seenBoots;
+                  telemetryChanged = true;
+                }
+                const prevApp = nextMomentum.appOpenCount ?? 0;
+                const nextApp = Math.min(MAX_MOMENTUM_OPENS_PER_DAY, prevApp + appOpenDelta);
+                if (nextApp !== prevApp) {
+                  nextMomentum.appOpenCount = nextApp;
+                  telemetryChanged = true;
+                }
+              }
+            }
+            if (lessonOpenDelta > 0) {
+              const prevLesson = nextMomentum.lessonOpenCount ?? 0;
+              const nextLesson = Math.min(MAX_MOMENTUM_OPENS_PER_DAY, prevLesson + lessonOpenDelta);
+              if (nextLesson !== prevLesson) {
+                nextMomentum.lessonOpenCount = nextLesson;
+                telemetryChanged = true;
+              }
+            }
+          }
+          if (!telemetryChanged && !didRollover) {
+            if (batchId !== null) rememberBatchId(batchId);
+            return computeCurrentMomentum({
+              activeChatId: resolvedChatId,
+              todayIso: hasExplicitToday ? todayKey : void 0,
+              nowMs
+            });
+          }
+          batchIdToRemember = batchId;
+        }
+        const snap = computeCurrentMomentum({
+          activeChatId: resolvedChatId,
+          todayIso: hasExplicitToday ? todayKey : void 0,
+          nowMs: snapNowMs,
+          persistedOverride: nextMomentum
+        });
+        const todayRollup = buildDailyRollup(snap, {
+          microGlanceCount: nextMomentum.microGlanceCount,
+          appOpenCount: nextMomentum.appOpenCount,
+          lessonOpenCount: nextMomentum.lessonOpenCount
+        });
+        if (hasRollupActivity(todayRollup)) {
+          nextMomentum.todayRollup = todayRollup;
+        }
+        const nextState = withStatePreserved(state, { momentum: nextMomentum });
+        commit(nextState);
+        if (batchIdToRemember !== null) {
+          rememberBatchId(batchIdToRemember);
+        }
+        syncFocusReport(snap, state.momentum);
+        ctx.events.emit("momentum-updated", snap);
+        return snap;
+      })
+    )
   );
   unregisters.push(
     ctx.handle(
@@ -11157,6 +13592,8 @@ function activate(ctx) {
         const dailyTarget = input.dailyTarget === void 0 ? DEFAULT_DAILY_TARGET : validateDailyTarget(input.dailyTarget);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+        const hasCourseNotesInput = "courseNotes" in input;
+        const parsedCourseNotes = hasCourseNotesInput ? validateCourseNotes(input.courseNotes) : void 0;
         const hasLinkedPathInput = "linkedPathId" in input;
         const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : void 0;
         const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== void 0;
@@ -11179,6 +13616,7 @@ function activate(ctx) {
           }
           const prev = state.courses[idx];
           const bufferDays = input.bufferDays === void 0 ? prev.bufferDays : validateBufferDays(input.bufferDays);
+          const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
           const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
           const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
           const updated = {
@@ -11190,6 +13628,11 @@ function activate(ctx) {
             dailyTarget,
             updatedAt: nowIso
           };
+          if (nextCourseNotes !== void 0) {
+            updated.courseNotes = nextCourseNotes;
+          } else {
+            delete updated.courseNotes;
+          }
           if (nextLinkedPathId !== void 0) {
             updated.linkedPathId = nextLinkedPathId;
           } else {
@@ -11214,6 +13657,7 @@ function activate(ctx) {
             examDate: input.examDate,
             bufferDays,
             dailyTarget,
+            ...parsedCourseNotes !== void 0 ? { courseNotes: parsedCourseNotes } : {},
             ...parsedLinkedPathId !== void 0 ? { linkedPathId: parsedLinkedPathId } : {},
             ...parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {},
             createdAt: nowIso,
@@ -11504,6 +13948,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("prepare-session-launch", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       const todayIso = resolveTodayIso(input.todayIso);
       if (typeof input.topicId !== "string" || !input.topicId.trim()) {
@@ -11610,6 +14055,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("list-ai-models", async () => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const catalog = await ctx.inference.catalog();
       const aiSettings = resolveAiSettings(state);
       const models = listSelectableModels(catalog);
@@ -11665,6 +14111,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("extract-syllabus-topics", async (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.courseId !== "string" || !input.courseId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 courseId.");
@@ -11695,6 +14142,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("get-progress-proposal", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 proposalId.");
@@ -11921,6 +14369,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("prepare-smart-practice-launch", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       const todayIso = resolveTodayIso(input.todayIso);
       const sessionKind = input.sessionKind;
@@ -11991,6 +14440,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("export-backup", () => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const backup = {
         format: BACKUP_FORMAT,
         version: 1,
@@ -12050,7 +14500,7 @@ function activate(ctx) {
               `Az \xF6sszevont t\xE9telsz\xE1m meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`
             );
           }
-          validateCoursesAndTopics(nextCourses, nextTopics);
+          validateCoursesAndTopics(nextCourses, nextTopics, { allowOversizedNotes: true });
           if (state.pathConfigs !== void 0 || payload.pathConfigs !== void 0) {
             const mergedPaths = {
               ...state.pathConfigs ?? {},
@@ -12099,6 +14549,7 @@ function activate(ctx) {
       }
       strategyInFlight = true;
       try {
+        syncFromDiskIfChanged({ strictOnInvalid: false });
         const input = asInputObject(rawInput);
         const todayIso = resolveTodayIso(input.todayIso);
         const baseRevision = state.revision;
@@ -12263,6 +14714,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("get-question-bank", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.containerId !== "string" || !input.containerId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 containerId.");
@@ -12278,6 +14730,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("extract-exam-questions", async (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.containerId !== "string" || !input.containerId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 containerId.");
@@ -12435,6 +14888,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("export-question-bank", () => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const payload = {
         format: QUESTION_BANK_BACKUP_FORMAT,
         version: 1,
@@ -12462,8 +14916,8 @@ function activate(ctx) {
           throw new Error("Hi\xE1nyz\xF3 rawJson k\xE9rd\xE9sbank tartalom.");
         }
         const imported = validateQuestionBankBackupPayload(input.rawJson);
-        if (imported.recoveryWarning && !recoveryWarning) {
-          recoveryWarning = imported.recoveryWarning;
+        if (imported.recoveryWarning && !qBankRecoveryWarning) {
+          qBankRecoveryWarning = imported.recoveryWarning;
         }
         let nextQuestions;
         let nextProfiles;
@@ -12496,7 +14950,8 @@ function activate(ctx) {
       (rawInput) => enqueue(() => {
         const input = asInputObject(rawInput);
         const todayIso = resolveTodayIso(input.todayIso);
-        recoveryWarning = null;
+        stateRecoveryWarning = null;
+        qBankRecoveryWarning = null;
         ctx.events.emit("state-changed", { revision: state.revision });
         return snapshotFor(todayIso);
       })
@@ -12663,6 +15118,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("read-course-source-raw", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.courseId !== "string" || !input.courseId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 courseId.");
@@ -12749,6 +15205,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("bundle-export-begin", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.courseId !== "string" || !input.courseId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 courseId.");
@@ -12787,6 +15244,7 @@ function activate(ctx) {
   );
   unregisters.push(
     ctx.handle("read-course-assets-batch", (rawInput) => {
+      syncFromDiskIfChanged({ strictOnInvalid: false });
       const input = asInputObject(rawInput);
       if (typeof input.courseId !== "string" || !input.courseId.trim()) {
         throw new Error("Hi\xE1nyz\xF3 courseId.");
@@ -12842,6 +15300,8 @@ function activate(ctx) {
     })
   );
   return () => {
+    ctx.signal.removeEventListener("abort", clearMomentumTimer);
+    clearMomentumTimer();
     for (const unregister of unregisters) {
       unregister();
     }

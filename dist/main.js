@@ -6,8 +6,12 @@ var TOPIC_STATUSES = [
   "needs_review"
 ];
 var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
-var MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+var MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 var MAX_TOPIC_TITLE_LEN = 300;
+var MAX_TOPIC_NOTES_LEN = 32e3;
+var MAX_COURSE_NOTES_LEN = 12e3;
+var LAUNCH_TOPIC_NOTES_BUDGET = 8e3;
+var LAUNCH_COURSE_NOTES_BUDGET = 4e3;
 var DEFAULT_BUFFER_DAYS = 3;
 var DEFAULT_DAILY_TARGET = 0;
 var MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
@@ -17,11 +21,16 @@ var MAX_SOURCE_RAW_BYTES = 25 * 1024 * 1024;
 var MAX_RAW_SOURCE_READ_BYTES = 16 * 1024 * 1024;
 var MAX_ASSET_BATCH_ITEMS = 10;
 var MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
+var MAX_PROPOSAL_NOTE_APPEND_LEN = 4e3;
 var DEFAULT_DAILY_PRACTICE_CAP = 3;
 var MIN_DAILY_PRACTICE_CAP = 1;
 var MAX_DAILY_PRACTICE_CAP = 4;
 var DEFAULT_TARGET_RETENTION = 0.9;
 var DEFAULT_DAY_START_HOUR = 4;
+var MOMENTUM_AWAY_MIN_MS = 15e3;
+var MAX_MOMENTUM_AWAY_INTERVALS = 200;
+var MAX_MOMENTUM_AWAY_BATCH = 50;
+var MOMENTUM_MICRO_GLANCE_MIN_MS = 1e3;
 var DEFAULT_PRACTICE_SETTINGS = {
   dailyPracticeCap: DEFAULT_DAILY_PRACTICE_CAP,
   targetRetention: DEFAULT_TARGET_RETENTION,
@@ -125,6 +134,63 @@ var STATUS_LABEL_HU = {
   understood: "\xC9rtem",
   needs_review: "Ism\xE9tlend\u0151"
 };
+function safeSlicePrefix(text, end) {
+  let safeEnd = Math.max(0, Math.min(end, text.length));
+  if (safeEnd > 0 && safeEnd < text.length) {
+    const lastCode = text.charCodeAt(safeEnd - 1);
+    if (lastCode >= 55296 && lastCode <= 56319) {
+      safeEnd -= 1;
+    }
+  }
+  return text.slice(0, safeEnd);
+}
+function truncateCleanAtBoundary(text, maxLen, suffix = "...") {
+  const trimmed = text.trim();
+  if (maxLen <= 0) return "";
+  if (trimmed.length <= maxLen) return trimmed;
+  if (maxLen <= suffix.length) return safeSlicePrefix(trimmed, maxLen);
+  const limit = maxLen - suffix.length;
+  const candidate = safeSlicePrefix(trimmed, limit);
+  const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
+  const cut = lastBreak >= Math.floor(limit * 0.6) ? safeSlicePrefix(candidate, lastBreak).trimEnd() : candidate.trimEnd();
+  return cut + suffix;
+}
+function formatLaunchNotes(raw, maxLen = LAUNCH_TOPIC_NOTES_BUDGET, topicId) {
+  const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
+  const suffix = cleanTopicId ? `
+[truncated; call exam_planner_get_context(scope:"topic", topicId:"${cleanTopicId}")]` : "\n[truncated; call exam_planner_get_context]";
+  return truncateCleanAtBoundary(raw, maxLen, suffix);
+}
+function formatLaunchCourseNotes(raw, maxLen = LAUNCH_COURSE_NOTES_BUDGET) {
+  return truncateCleanAtBoundary(raw, maxLen, '\n[truncated; call exam_planner_get_context(scope:"course")]');
+}
+function formatCompactSourceAnchors(anchors, sources, maxLen = 800) {
+  if (!anchors || anchors.length === 0) return "";
+  const titleById = /* @__PURE__ */ new Map();
+  for (const src of sources ?? []) {
+    titleById.set(src.id, src.title);
+  }
+  const parts = [];
+  for (const anchor of anchors) {
+    const title = titleById.get(anchor.sourceId) ?? anchor.sourceId;
+    const meta = [];
+    if (anchor.pageStart !== void 0 && anchor.pageEnd !== void 0 && anchor.pageEnd !== anchor.pageStart) {
+      meta.push(`p. ${anchor.pageStart}\u2013${anchor.pageEnd}`);
+    } else if (anchor.pageStart !== void 0) {
+      meta.push(`p. ${anchor.pageStart}`);
+    } else if (anchor.pageEnd !== void 0) {
+      meta.push(`p. ${anchor.pageEnd}`);
+    }
+    if (anchor.heading?.trim()) {
+      meta.push(`"${anchor.heading.trim()}"`);
+    }
+    if (anchor.note?.trim()) {
+      meta.push(anchor.note.trim());
+    }
+    parts.push(meta.length > 0 ? `${title} [${meta.join(", ")}]` : title);
+  }
+  return truncateCleanAtBoundary(parts.join("; "), maxLen, "\u2026");
+}
 function formatExamFocusBlock(examFocus) {
   const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
   return "<exam_focus>\n" + json + "\n</exam_focus>";
@@ -136,8 +202,17 @@ function buildStudyPrompt(course, topic, metrics, examFocus) {
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
     `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
   ];
-  if (topic.notes.trim()) {
-    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+  if (courseNotes) {
+    lines.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
+  }
+  const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+  if (sourceAnchors) {
+    lines.push(`Forr\xE1shelyek: ${sourceAnchors}`);
+  }
+  const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+  if (formattedNotes) {
+    lines.push(`Saj\xE1t jegyzetek: ${formattedNotes}`);
   }
   if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
   return lines.join("\n");
@@ -149,11 +224,627 @@ function buildPracticePrompt(course, topic, metrics) {
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
     `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
   ];
-  if (topic.notes.trim()) {
-    lines.push(`Saj\xE1t jegyzetek: ${topic.notes.trim()}`);
+  const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+  if (courseNotes) {
+    lines.push(`Tant\xE1rgyi ir\xE1nyelvek: ${courseNotes}`);
+  }
+  const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+  if (sourceAnchors) {
+    lines.push(`Forr\xE1shelyek: ${sourceAnchors}`);
+  }
+  const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+  if (formattedNotes) {
+    lines.push(`Saj\xE1t jegyzetek: ${formattedNotes}`);
   }
   return lines.join("\n");
 }
+
+// src/fsrs-practice.ts
+var FSRS_W = Object.freeze([
+  0.212,
+  1.2931,
+  2.3065,
+  8.2956,
+  6.4133,
+  0.8334,
+  3.0194,
+  1e-3,
+  1.8722,
+  0.1666,
+  0.796,
+  1.4835,
+  0.0614,
+  0.2629,
+  1.6483,
+  0.6014,
+  1.8729,
+  0.5425,
+  0.0912,
+  0.0658,
+  0.1542
+]);
+var DAY_MS = 864e5;
+var round8 = (v) => Number(v.toFixed(8));
+var FSRS_DECAY = -FSRS_W[20];
+var FSRS_FACTOR = round8(Math.exp(Math.pow(FSRS_DECAY, -1) * Math.log(0.9)) - 1);
+function addCalendarDays(dayIso, deltaDays) {
+  const parsed = parseCalendarDate(dayIso);
+  if (!parsed) throw new RangeError(`\xC9rv\xE9nytelen d\xE1tum: ${dayIso}`);
+  const dt = new Date(parsed.utcMs + deltaDays * DAY_MS);
+  const y = String(dt.getUTCFullYear()).padStart(4, "0");
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+// src/adaptive-roadmap.ts
+var PRACTICE_UNIT_TEU = 0.3;
+function buildClientWhatIfInputs(base) {
+  return base.exams.map((ex) => ({
+    containerId: ex.containerId,
+    containerName: ex.containerName,
+    containerColor: ex.containerColor,
+    sourceKind: ex.sourceKind,
+    examDate: ex.examDate,
+    bufferDays: ex.bufferDays,
+    dailyTarget: ex.dailyTarget,
+    items: ex.remainingItems,
+    totalWorkTEUOverride: ex.totalWorkTEU,
+    examYieldMultiplier: ex.examYieldMultiplier,
+    daysSinceLastTeachActivity: ex.daysSinceLastTeachActivity
+  }));
+}
+function computeEffectiveDailyCapacityTEU(activeDayMinutes, effectiveStudyFreq, minutesPerTEU) {
+  const safeMinutes = Number.isFinite(activeDayMinutes) && activeDayMinutes > 0 ? activeDayMinutes : 0;
+  const safeFreq = Number.isFinite(effectiveStudyFreq) && effectiveStudyFreq > 0 ? effectiveStudyFreq : 0.35;
+  const safePerTeu = Number.isFinite(minutesPerTEU) && minutesPerTEU > 0 ? minutesPerTEU : 45;
+  return Number(Math.max(0.25, safeMinutes * safeFreq / safePerTeu).toFixed(4));
+}
+function round2(v) {
+  return Number(v.toFixed(2));
+}
+function detectStrategyTrigger(exams, appliedOverlay) {
+  const activeFuture = exams.filter((e) => e.status !== "expired" && e.status !== "done");
+  if (activeFuture.length === 0) return null;
+  const reasons = [];
+  const behindIds = [];
+  let totalBottlenecks = 0;
+  for (const ex of activeFuture) {
+    totalBottlenecks += ex.bottleneckCount;
+    if (ex.marginDays !== null && ex.marginDays < -2) {
+      behindIds.push(`${ex.containerId}:${ex.marginDays}`);
+    }
+  }
+  if (behindIds.length > 0) {
+    reasons.push(`${behindIds.length} vizsga 2 napn\xE1l nagyobb cs\xFAsz\xE1sban van`);
+  }
+  if (totalBottlenecks >= 2) {
+    reasons.push(`${totalBottlenecks} elakad\xE1si g\xF3c azonos\xEDtva`);
+  }
+  if (appliedOverlay) {
+    const weightedKeys = new Set(Object.keys(appliedOverlay.effortWeights));
+    const hasNewUnweightedExam = activeFuture.some(
+      (ex) => ex.remainingItems.length > 0 && !ex.remainingItems.some((item) => weightedKeys.has(item.targetKey))
+    );
+    if (hasNewUnweightedExam && Object.keys(appliedOverlay.effortWeights).length > 0) {
+      reasons.push("\xDAj, m\xE9g nem s\xFAlyozott vizsga jelent meg");
+    }
+  }
+  if (reasons.length === 0) return null;
+  const triggerKey = `v4:${behindIds.sort().join(",")}|bn:${totalBottlenecks}|ex:${activeFuture.map((e) => e.containerId).sort().join(",")}`;
+  return {
+    triggerKey,
+    reasons,
+    dismissed: appliedOverlay?.dismissedTriggerKey === triggerKey
+  };
+}
+function simulateMultiExamRoadmap(input) {
+  const effectiveMins = input.overrideActiveDayMinutes !== void 0 && Number.isFinite(input.overrideActiveDayMinutes) ? Math.max(15, Math.min(480, input.overrideActiveDayMinutes)) : input.calibration.effectiveActiveDayMinutes;
+  const totalCapacity = computeEffectiveDailyCapacityTEU(
+    effectiveMins,
+    input.calibration.effectiveStudyFreq,
+    input.calibration.minutesPerTEU
+  );
+  const states = input.exams.map((ex) => {
+    const daysUntilExam = diffCalendarDays(input.todayIso, ex.examDate);
+    let computedTotalWork = 0;
+    let remWork = 0;
+    let hasUnstarted = false;
+    for (const item of ex.items) {
+      const w = Number.isFinite(item.effortWeight) && item.effortWeight > 0 ? item.effortWeight : 1;
+      computedTotalWork += w;
+      const rw = Number.isFinite(item.remainingWorkTEU) && item.remainingWorkTEU > 0 ? item.remainingWorkTEU : 0;
+      remWork += rw;
+      if (item.lifecycle === "unstarted") hasUnstarted = true;
+    }
+    const totalWork = typeof ex.totalWorkTEUOverride === "number" && Number.isFinite(ex.totalWorkTEUOverride) && ex.totalWorkTEUOverride >= remWork ? ex.totalWorkTEUOverride : computedTotalWork;
+    const yieldMult = typeof ex.examYieldMultiplier === "number" && Number.isFinite(ex.examYieldMultiplier) ? Math.max(1, Math.min(1.25, ex.examYieldMultiplier)) : 1;
+    const daysSinceTeach = typeof ex.daysSinceLastTeachActivity === "number" && Number.isFinite(ex.daysSinceLastTeachActivity) ? Math.max(0, ex.daysSinceLastTeachActivity) : 0;
+    return {
+      input: ex,
+      daysUntilExam,
+      totalWorkTEU: totalWork,
+      initialRemainingTEU: remWork,
+      remainingWork: remWork,
+      examYieldMultiplier: yieldMult,
+      daysSinceLastTeachActivity: daysSinceTeach,
+      todayAllocTEU: 0,
+      totalAllocReceived: 0,
+      finishDay: remWork <= 1e-6 ? 0 : null,
+      unmetWorkAtExam: 0,
+      lastDayPriorityMass: 0,
+      todayShare: 0,
+      hasUnstarted
+    };
+  });
+  const activeFutureStates = states.filter((s) => s.daysUntilExam >= 0 && s.initialRemainingTEU > 1e-6);
+  if (activeFutureStates.length === 0) {
+    const reviewOverhead0 = Math.min(
+      totalCapacity * 0.45,
+      Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU
+    );
+    const newCap0 = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverhead0);
+    const projections2 = states.map((s) => buildFinalProjection(s, input, newCap0, 0));
+    return {
+      todayIso: input.todayIso,
+      hasActiveExams: false,
+      horizonDays: 180,
+      calibration: input.calibration,
+      totalDailyCapacityTEU: round2(totalCapacity),
+      reviewOverheadTodayTEU: round2(reviewOverhead0),
+      newCapacityTodayTEU: round2(newCap0),
+      exams: projections2,
+      dailyNewSlotAllocation: {},
+      trigger: null,
+      appliedOverlay: input.appliedOverlay ?? null,
+      hydratingTelemetry: Boolean(input.hydratingTelemetry)
+    };
+  }
+  const maxExamDays = activeFutureStates.reduce((acc, s) => Math.max(acc, s.daysUntilExam), 0);
+  const horizonDays = Math.min(365, Math.max(180, maxExamDays + 1));
+  const dueCountByDay = /* @__PURE__ */ new Map();
+  for (const s of activeFutureStates) {
+    for (const item of s.input.items) {
+      if (item.dueDay && !item.isSecure) {
+        dueCountByDay.set(item.dueDay, (dueCountByDay.get(item.dueDay) ?? 0) + 1);
+      }
+    }
+  }
+  let reviewOverheadToday = 0;
+  let newCapacityToday = totalCapacity;
+  for (let d = 0; d < horizonDays; d += 1) {
+    const dayIso = d === 0 ? input.todayIso : addCalendarDays(input.todayIso, d);
+    let dueCountD;
+    if (d === 0) {
+      dueCountD = Math.max(0, input.totalDueTodayCount);
+    } else {
+      let count = dueCountByDay.get(dayIso) ?? 0;
+      for (const s of activeFutureStates) {
+        const remToExam = s.daysUntilExam - d;
+        if (remToExam >= 0 && remToExam <= s.input.bufferDays && s.input.bufferDays > 0) {
+          const practicedCount = s.input.items.filter(
+            (item) => item.lifecycle === "practiced" && !item.isSecure
+          ).length;
+          if (practicedCount > 0) {
+            count += practicedCount / Math.max(1, s.input.bufferDays);
+          }
+        }
+      }
+      dueCountD = count;
+    }
+    const reviewOverheadD = Math.min(
+      totalCapacity * 0.45,
+      Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU
+    );
+    const cNewD = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverheadD);
+    if (d === 0) {
+      reviewOverheadToday = reviewOverheadD;
+      newCapacityToday = cNewD;
+    }
+    const activeToday = activeFutureStates.filter((s) => d <= s.daysUntilExam && s.remainingWork > 1e-6);
+    if (activeToday.length > 0) {
+      const manualActive = activeToday.filter((s) => s.input.dailyTarget >= 1);
+      const autoActive = activeToday.filter((s) => s.input.dailyTarget === 0);
+      const massByExam = /* @__PURE__ */ new Map();
+      for (const s of activeToday) {
+        const daysLeft = s.daysUntilExam - d;
+        const dRem = daysLeft <= s.input.bufferDays ? Math.max(1, daysLeft) : Math.max(1, daysLeft - s.input.bufferDays);
+        const rateNeeded = s.remainingWork / dRem;
+        const urgencyBoost = daysLeft <= s.input.bufferDays ? 1.5 : daysLeft <= 7 ? 1.25 : 1;
+        const mass = rateNeeded * urgencyBoost * s.examYieldMultiplier;
+        massByExam.set(s, mass);
+        if (d === 0) s.lastDayPriorityMass = mass;
+      }
+      const allocMap = /* @__PURE__ */ new Map();
+      let sumManualAlloc = 0;
+      if (manualActive.length > 0) {
+        const manualCap = autoActive.length > 0 ? cNewD * 0.8 : cNewD;
+        const needs = manualActive.map((s) => ({
+          s,
+          need: Math.min(s.remainingWork, s.input.dailyTarget)
+        }));
+        const totalNeed = needs.reduce((acc, x) => acc + x.need, 0);
+        if (totalNeed > 0) {
+          const scale = totalNeed > manualCap ? manualCap / totalNeed : 1;
+          for (const { s, need } of needs) {
+            const alloc = Math.min(s.remainingWork, need * scale);
+            allocMap.set(s, alloc);
+            sumManualAlloc += alloc;
+          }
+        }
+      }
+      if (autoActive.length > 0) {
+        let autoBudget = Math.max(0, cNewD - sumManualAlloc);
+        let pool = autoActive.filter((s) => s.remainingWork > 1e-6);
+        for (let iter = 0; iter < 12 && autoBudget > 1e-6 && pool.length > 0; iter += 1) {
+          const totalMass = pool.reduce((acc, s) => acc + (massByExam.get(s) ?? 0), 0);
+          if (totalMass <= 0) break;
+          let spent = 0;
+          const nextPool = [];
+          for (const s of pool) {
+            const currentAlloc = allocMap.get(s) ?? 0;
+            const capRem = Math.max(0, s.remainingWork - currentAlloc);
+            const share = autoBudget * ((massByExam.get(s) ?? 0) / totalMass);
+            const grant = Math.min(capRem, share);
+            allocMap.set(s, currentAlloc + grant);
+            spent += grant;
+            if (capRem - grant > 1e-6) {
+              nextPool.push(s);
+            }
+          }
+          if (spent <= 1e-9) break;
+          autoBudget = Math.max(0, autoBudget - spent);
+          pool = nextPool;
+        }
+      }
+      let totalAllocDay0 = 0;
+      for (const s of activeToday) {
+        const alloc = allocMap.get(s) ?? 0;
+        if (d === 0) {
+          s.todayAllocTEU = alloc;
+          totalAllocDay0 += alloc;
+        }
+        s.totalAllocReceived += alloc;
+        s.remainingWork = Math.max(0, s.remainingWork - alloc);
+        if (s.remainingWork <= 1e-6 && s.finishDay === null) {
+          s.finishDay = d;
+        }
+      }
+      if (d === 0 && totalAllocDay0 > 0) {
+        for (const s of activeToday) {
+          s.todayShare = s.todayAllocTEU / totalAllocDay0;
+        }
+      }
+    }
+    for (const s of activeFutureStates) {
+      if (d === s.daysUntilExam && s.remainingWork > 1e-6) {
+        s.unmetWorkAtExam = s.remainingWork;
+      }
+    }
+    const anyLeft = activeFutureStates.some((s) => d < s.daysUntilExam && s.remainingWork > 1e-6);
+    if (!anyLeft) break;
+  }
+  const totalNewSlots = Math.min(5, Math.max(1, Math.round(newCapacityToday)));
+  const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.initialRemainingTEU > 1e-6);
+  const slotMap = allocateDiscreteDailySlots(eligibleForSlots, totalNewSlots);
+  const projections = states.map((s) => buildFinalProjection(s, input, newCapacityToday, slotMap.get(s.input.containerId) ?? 0)).sort((a, b) => {
+    if (a.status === "expired" && b.status !== "expired") return 1;
+    if (a.status !== "expired" && b.status === "expired") return -1;
+    return a.daysUntilExam - b.daysUntilExam || a.containerName.localeCompare(b.containerName, "hu");
+  });
+  const dailyNewSlotAllocation = {};
+  for (const [k, v] of slotMap.entries()) {
+    if (v > 0) dailyNewSlotAllocation[k] = v;
+  }
+  const trigger = detectStrategyTrigger(projections, input.appliedOverlay ?? null);
+  return {
+    todayIso: input.todayIso,
+    hasActiveExams: true,
+    horizonDays,
+    calibration: input.calibration,
+    totalDailyCapacityTEU: round2(totalCapacity),
+    reviewOverheadTodayTEU: round2(reviewOverheadToday),
+    newCapacityTodayTEU: round2(newCapacityToday),
+    exams: projections,
+    dailyNewSlotAllocation,
+    trigger,
+    appliedOverlay: input.appliedOverlay ?? null,
+    hydratingTelemetry: Boolean(input.hydratingTelemetry)
+  };
+}
+function allocateDiscreteDailySlots(eligible, slots) {
+  const result = /* @__PURE__ */ new Map();
+  if (eligible.length === 0 || slots <= 0) return result;
+  if (slots < eligible.length) {
+    const ranked = [...eligible].sort((a, b) => {
+      const daysA = Math.max(0, a.input.daysSinceLastTeachActivity ?? 0);
+      const daysB = Math.max(0, b.input.daysSinceLastTeachActivity ?? 0);
+      const shareA = a.todayShare > 0 ? a.todayShare : 1 / eligible.length;
+      const shareB = b.todayShare > 0 ? b.todayShare : 1 / eligible.length;
+      const scoreA = (daysA + 1) * shareA;
+      const scoreB = (daysB + 1) * shareB;
+      if (Math.abs(scoreB - scoreA) > 1e-9) return scoreB - scoreA;
+      if (Math.abs(b.lastDayPriorityMass - a.lastDayPriorityMass) > 1e-9) {
+        return b.lastDayPriorityMass - a.lastDayPriorityMass;
+      }
+      if (a.daysUntilExam !== b.daysUntilExam) return a.daysUntilExam - b.daysUntilExam;
+      return a.input.containerId.localeCompare(b.input.containerId);
+    });
+    for (const s of ranked.slice(0, slots)) {
+      result.set(s.input.containerId, 1);
+    }
+    return result;
+  }
+  for (const s of eligible) {
+    result.set(s.input.containerId, 1);
+  }
+  let extra = slots - eligible.length;
+  if (extra > 0) {
+    const totalAlloc = eligible.reduce((acc, s) => acc + Math.max(0.01, s.todayAllocTEU), 0);
+    const remainders = eligible.map((s) => {
+      const exact = Math.max(0.01, s.todayAllocTEU) / totalAlloc * extra;
+      const floor = Math.floor(exact);
+      return { s, floor, frac: exact - floor };
+    });
+    let distributed = 0;
+    for (const r of remainders) {
+      if (r.floor > 0) {
+        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + r.floor);
+        distributed += r.floor;
+      }
+    }
+    const left = extra - distributed;
+    if (left > 0) {
+      remainders.sort(
+        (a, b) => b.frac - a.frac || b.s.lastDayPriorityMass - a.s.lastDayPriorityMass || a.s.daysUntilExam - b.s.daysUntilExam || a.s.input.containerId.localeCompare(b.s.input.containerId)
+      );
+      for (const r of remainders.slice(0, left)) {
+        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + 1);
+      }
+    }
+  }
+  return result;
+}
+function buildFinalProjection(s, input, cNew0, todayNewSlots) {
+  const mode = s.input.dailyTarget >= 1 ? "manual" : "auto";
+  const bottlenecks = s.input.items.filter((item) => item.isBottleneck && !item.isSecure).sort((a, b) => b.stuckness - a.stuckness || b.openRetestCount - a.openRetestCount || a.title.localeCompare(b.title, "hu"));
+  const remainingItems = s.input.items.filter((item) => !item.isSecure).sort((a, b) => {
+    if (a.isBottleneck !== b.isBottleneck) return a.isBottleneck ? -1 : 1;
+    if (a.dueToday !== b.dueToday) return a.dueToday ? -1 : 1;
+    return b.remainingWorkTEU - a.remainingWorkTEU || a.title.localeCompare(b.title, "hu");
+  });
+  const completedPct = s.totalWorkTEU <= 0 ? 100 : Math.max(0, Math.min(100, Math.round((s.totalWorkTEU - s.initialRemainingTEU) / s.totalWorkTEU * 100)));
+  if (s.daysUntilExam < 0) {
+    return {
+      containerId: s.input.containerId,
+      containerName: s.input.containerName,
+      containerColor: s.input.containerColor,
+      sourceKind: s.input.sourceKind,
+      examDate: s.input.examDate,
+      daysUntilExam: s.daysUntilExam,
+      bufferDays: s.input.bufferDays,
+      dailyTarget: s.input.dailyTarget,
+      mode,
+      status: "expired",
+      totalWorkTEU: round2(s.totalWorkTEU),
+      remainingWorkTEU: round2(s.initialRemainingTEU),
+      completedPct,
+      examYieldMultiplier: s.examYieldMultiplier,
+      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+      todayAllocTEU: 0,
+      todayNewSlots: 0,
+      etaDate: null,
+      marginDays: null,
+      unmetWorkAtExam: round2(s.initialRemainingTEU),
+      extraMinutesPerDayNeeded: 0,
+      bottleneckCount: bottlenecks.length,
+      bottlenecks,
+      remainingItems
+    };
+  }
+  if (s.initialRemainingTEU <= 1e-6) {
+    return {
+      containerId: s.input.containerId,
+      containerName: s.input.containerName,
+      containerColor: s.input.containerColor,
+      sourceKind: s.input.sourceKind,
+      examDate: s.input.examDate,
+      daysUntilExam: s.daysUntilExam,
+      bufferDays: s.input.bufferDays,
+      dailyTarget: s.input.dailyTarget,
+      mode,
+      status: "done",
+      totalWorkTEU: round2(s.totalWorkTEU),
+      remainingWorkTEU: 0,
+      completedPct: 100,
+      examYieldMultiplier: s.examYieldMultiplier,
+      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+      todayAllocTEU: 0,
+      todayNewSlots: 0,
+      etaDate: input.todayIso,
+      marginDays: s.daysUntilExam - s.input.bufferDays,
+      unmetWorkAtExam: 0,
+      extraMinutesPerDayNeeded: 0,
+      bottleneckCount: 0,
+      bottlenecks: [],
+      remainingItems: []
+    };
+  }
+  let etaDate;
+  let marginDays;
+  let unmetWorkAtExam;
+  let extraMinutesPerDayNeeded;
+  if (s.finishDay !== null && s.finishDay <= s.daysUntilExam && s.unmetWorkAtExam <= 1e-6) {
+    unmetWorkAtExam = 0;
+    etaDate = addCalendarDays(input.todayIso, s.finishDay);
+    marginDays = s.daysUntilExam - s.input.bufferDays - s.finishDay;
+    extraMinutesPerDayNeeded = 0;
+  } else {
+    unmetWorkAtExam = s.unmetWorkAtExam > 1e-6 ? s.unmetWorkAtExam : s.remainingWork;
+    const daysObserved = Math.max(1, s.daysUntilExam + 1);
+    const avgAlloc = s.totalAllocReceived / daysObserved;
+    const postExamRate = Math.max(0.25, avgAlloc > 0 ? avgAlloc : cNew0);
+    const virtualOverrunDays = Math.max(1, Math.ceil(unmetWorkAtExam / postExamRate));
+    const dFinishVirtual = s.daysUntilExam + virtualOverrunDays;
+    etaDate = addCalendarDays(input.todayIso, dFinishVirtual);
+    marginDays = s.daysUntilExam - s.input.bufferDays - dFinishVirtual;
+    extraMinutesPerDayNeeded = Math.max(
+      1,
+      Math.ceil(
+        unmetWorkAtExam / Math.max(1, s.daysUntilExam) * input.calibration.minutesPerTEU / Math.max(0.35, input.calibration.effectiveStudyFreq)
+      )
+    );
+  }
+  let status;
+  if (unmetWorkAtExam > 1e-6 || marginDays < 0) {
+    status = "behind";
+  } else if (marginDays < 2) {
+    status = "tight";
+  } else {
+    status = "on_track";
+  }
+  return {
+    containerId: s.input.containerId,
+    containerName: s.input.containerName,
+    containerColor: s.input.containerColor,
+    sourceKind: s.input.sourceKind,
+    examDate: s.input.examDate,
+    daysUntilExam: s.daysUntilExam,
+    bufferDays: s.input.bufferDays,
+    dailyTarget: s.input.dailyTarget,
+    mode,
+    status,
+    totalWorkTEU: round2(s.totalWorkTEU),
+    remainingWorkTEU: round2(s.initialRemainingTEU),
+    completedPct,
+    examYieldMultiplier: s.examYieldMultiplier,
+    daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
+    todayAllocTEU: round2(s.todayAllocTEU),
+    todayNewSlots,
+    etaDate,
+    marginDays,
+    unmetWorkAtExam: round2(unmetWorkAtExam),
+    extraMinutesPerDayNeeded,
+    bottleneckCount: bottlenecks.length,
+    bottlenecks,
+    remainingItems
+  };
+}
+
+// src/momentum.ts
+var MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1e3;
+var MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
+var MOMENTUM_MIN_RAMP_MINUTES = 5;
+var MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1e3;
+var MOMENTUM_PAUSED_LABEL = ["Sz\xFC", "n", "et"].join("");
+var MOMENTUM_TIERS = Object.freeze({
+  very_behind: Object.freeze({
+    id: "very_behind",
+    fullLabel: "Nagyon h\xFAzz bele!",
+    pillSuffix: "H\xFAzz!!",
+    accent: "var(--lh-error, #dc2626)",
+    isHighTier: false
+  }),
+  behind: Object.freeze({
+    id: "behind",
+    fullLabel: "H\xFAzz bele!",
+    pillSuffix: "H\xFAzz!",
+    accent: "var(--lh-warning, #d97706)",
+    isHighTier: false
+  }),
+  normal: Object.freeze({
+    id: "normal",
+    fullLabel: "Norm\xE1l",
+    pillSuffix: "Norm\xE1l",
+    accent: "var(--lh-success, #16a34a)",
+    isHighTier: false
+  }),
+  accelerated: Object.freeze({
+    id: "accelerated",
+    fullLabel: "Gyors\xEDtott \u2191",
+    pillSuffix: "\u2191",
+    accent: "#0d9488",
+    isHighTier: true
+  }),
+  ultra: Object.freeze({
+    id: "ultra",
+    fullLabel: "Ultra Speed \u2191",
+    pillSuffix: "Ultra \u2191",
+    accent: "#2563eb",
+    isHighTier: true
+  }),
+  godlike: Object.freeze({
+    id: "godlike",
+    fullLabel: "GODLIKE temp\xF3 \u2191",
+    pillSuffix: "GODLIKE",
+    accent: "#ca8a04",
+    isHighTier: true
+  })
+});
+function clamp(v, min, max) {
+  return Math.min(Math.max(v, min), max);
+}
+function finiteOr(v, fallback) {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+function round22(v) {
+  return Number(v.toFixed(2));
+}
+function projectLiveMomentum(snapshot, nowMs, options = {}) {
+  if (snapshot.paused || snapshot.isWarmup || options.isAiThinking === true || options.isActive === false || !Number.isFinite(nowMs) || nowMs <= snapshot.computedAtMs) {
+    return snapshot;
+  }
+  const elapsedMin = clamp(nowMs - snapshot.computedAtMs, 0, MOMENTUM_IDLE_GAP_MS) / 6e4;
+  const nextActive = round22(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
+  const added = Math.max(0, nextActive - snapshot.activeMinutes);
+  const nextCur = round22(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
+  const nextBest = round22(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+  const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
+  const activeVelocity = snapshot.todayProgressTEU / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+  const paceMultiplier = round22(clamp(activeVelocity / baselineVelocity * snapshot.checkAccuracyFactor, 0, 3));
+  const pacePct = Math.round(paceMultiplier * 100);
+  const tier = classifyMomentumTier(pacePct);
+  const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
+  const vsPersonalPct = snapshot.historicalVelocity > 0 ? Math.round((activeVelocity / snapshot.historicalVelocity - 1) * 100) : null;
+  return {
+    ...snapshot,
+    activeMinutes: nextActive,
+    activeVelocity: round22(activeVelocity),
+    paceMultiplier,
+    pacePct,
+    tier,
+    pillLabel,
+    vsPersonalPct,
+    focus: {
+      ...snapshot.focus,
+      currentFocusBlockMinutes: nextCur,
+      longestFocusBlockMinutes: nextBest
+    }
+  };
+}
+function classifyMomentumTier(pacePct) {
+  const safe = Number.isFinite(pacePct) ? pacePct : 100;
+  if (safe < 60) return MOMENTUM_TIERS.very_behind;
+  if (safe <= 84) return MOMENTUM_TIERS.behind;
+  if (safe <= 100) return MOMENTUM_TIERS.normal;
+  if (safe <= 119) return MOMENTUM_TIERS.accelerated;
+  if (safe <= 139) return MOMENTUM_TIERS.ultra;
+  return MOMENTUM_TIERS.godlike;
+}
+function formatMultiplier(paceMultiplier) {
+  const safe = clamp(finiteOr(paceMultiplier, 1), 0, 3);
+  return `${safe.toFixed(2)}x`;
+}
+function formatPillLabel(todayProgressPct, paceMultiplier, pacePct, paused) {
+  const p = clamp(Math.round(finiteOr(todayProgressPct, 0)), 0, 300);
+  if (paused) {
+    return `${p}% \xB7 ${MOMENTUM_PAUSED_LABEL}`;
+  }
+  const tier = classifyMomentumTier(pacePct);
+  const m = formatMultiplier(paceMultiplier);
+  return `${p}% \xB7 ${m} ${tier.pillSuffix}`;
+}
+var UTF8_ENCODER = new TextEncoder();
 
 // src/ui-helpers.ts
 var STATIC_CALENDAR_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/></svg>';
@@ -259,6 +950,1259 @@ async function copyTextWithDialogFallback(ctx, title, text, signal) {
     { signal }
   );
   return "dialog";
+}
+
+// src/momentum-ui.ts
+var RING_RADIUS = 6;
+var RING_CIRCUMFERENCE = Number((2 * Math.PI * RING_RADIUS).toFixed(2));
+var GOLD_ACCENT = "#ca8a04";
+var FRICTION_AMBER = "#f59e0b";
+var ODOMETER_DURATION_MS = 250;
+var LIVE_PILL_TICK_MS = 3e4;
+var POPOVER_CLOCK_TICK_MS = 1e3;
+var AWAY_FLUSH_DEBOUNCE_MS = 1500;
+var AWAY_SAFETY_FLUSH_MS = 6e4;
+var ROUTE_POLL_FALLBACK_MS = 2e3;
+var BOOT_TELEMETRY_DELAY_MS = 1500;
+var STATE_CHANGE_HYDRATE_DEBOUNCE_MS = 80;
+var BOOT_ID_STORAGE_KEY = "ep_mom_boot_v1";
+var OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
+function generateOpaqueId() {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+  } catch {
+  }
+  return `b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+function resolveTabBootId(storage) {
+  const target = storage !== void 0 ? storage : (() => {
+    try {
+      return typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (target) {
+    try {
+      const existing = target.getItem(BOOT_ID_STORAGE_KEY);
+      if (typeof existing === "string" && OPAQUE_ID_RE.test(existing)) {
+        return existing;
+      }
+      const created = generateOpaqueId().slice(0, 64);
+      target.setItem(BOOT_ID_STORAGE_KEY, created);
+      return created;
+    } catch {
+    }
+  }
+  return generateOpaqueId().slice(0, 64);
+}
+var EMPTY_FOCUS = {
+  currentFocusBlockMinutes: 0,
+  longestFocusBlockMinutes: 0,
+  interruptionCount: 0,
+  awayMinutes: 0
+};
+function buildProgressRingSvg(todayRingPct, accent, options = {}) {
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(todayRingPct) ? Math.round(todayRingPct) : 0));
+  const dashOffset = Number((RING_CIRCUMFERENCE * (1 - clamped / 100)).toFixed(2));
+  const strokeColor = options.paused ? "var(--muted-foreground)" : options.isGodlike || options.isOvercharged ? GOLD_ACCENT : accent;
+  const frictionDot = options.hasFriction ? `<circle cx="13.5" cy="2.5" r="2" fill="${FRICTION_AMBER}"/>` : "";
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="${RING_RADIUS}" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><circle class="ep-mom-ring-arc" cx="8" cy="8" r="${RING_RADIUS}" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 8 8)"/>` + frictionDot + `</svg>`;
+}
+function buildStealthRingSvg() {
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="${RING_RADIUS}" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.6"/><circle cx="8" cy="8" r="1.6" fill="currentColor" fill-opacity="0.55"/></svg>`;
+}
+function prefersReducedMotion() {
+  try {
+    return typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+function playMomentumChime(kind = "overcharge") {
+  try {
+    const g = globalThis;
+    const AudioCtor = g.AudioContext ?? g.webkitAudioContext;
+    if (typeof AudioCtor !== "function") return false;
+    const audioCtx = new AudioCtor();
+    const now = audioCtx.currentTime;
+    const notes = kind === "godlike" ? [880, 1318.5] : [784, 1046.5];
+    for (let i = 0; i < notes.length; i += 1) {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const start = now + i * 0.085;
+      const end = start + 0.135;
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(notes[i], start);
+      gain.gain.setValueAtTime(1e-4, start);
+      gain.gain.exponentialRampToValueAtTime(0.06, start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(1e-4, end);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(start);
+      osc.stop(end + 0.01);
+    }
+    const closeTimer = setTimeout(() => {
+      try {
+        void Promise.resolve(audioCtx.close?.()).catch(() => void 0);
+      } catch {
+      }
+    }, 320);
+    closeTimer.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+function animateMultiplierOdometer(el, fromVal, toVal, signal) {
+  const finalText = formatMultiplier(toVal);
+  if (prefersReducedMotion() || typeof globalThis.requestAnimationFrame !== "function" || Math.abs(toVal - fromVal) < 0.01) {
+    el.textContent = finalText;
+    return;
+  }
+  const startTs = typeof performance !== "undefined" ? performance.now() : Date.now();
+  let rafId = 0;
+  const stop = () => {
+    if (rafId && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  const step = (nowTs) => {
+    if (signal.aborted) return;
+    const elapsed = Math.max(0, nowTs - startTs);
+    const t = Math.min(1, elapsed / ODOMETER_DURATION_MS);
+    const eased = 1 - Math.pow(1 - t, 3);
+    const current = fromVal + (toVal - fromVal) * eased;
+    el.textContent = formatMultiplier(current);
+    if (t < 1) {
+      rafId = globalThis.requestAnimationFrame(step);
+    } else {
+      el.textContent = finalText;
+      signal.removeEventListener("abort", stop);
+    }
+  };
+  rafId = globalThis.requestAnimationFrame(step);
+}
+function formatHuDecimal1(value) {
+  return (Number.isFinite(value) ? value : 0).toFixed(1).replace(".", ",");
+}
+function formatHuCheckCount(value) {
+  const rounded = Math.round(value * 100) / 100;
+  if (Number.isInteger(rounded)) return String(rounded);
+  return rounded.toFixed(1).replace(".", ",");
+}
+function formatFocusClockMMSS(totalSeconds) {
+  const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+function computeLiveFocusClockSeconds(baseSnapshot, nowMs, options) {
+  const focus = baseSnapshot.focus ?? EMPTY_FOCUS;
+  const baseSeconds = Math.max(0, Math.round(focus.currentFocusBlockMinutes * 60));
+  const frozen = baseSnapshot.paused || baseSnapshot.isWarmup || options.isAiThinking || !options.isActive;
+  if (frozen || !Number.isFinite(nowMs) || nowMs <= baseSnapshot.computedAtMs) {
+    return { totalSeconds: baseSeconds, isLiveTicking: !frozen };
+  }
+  const clampedElapsedMs = Math.min(MOMENTUM_IDLE_GAP_MS, Math.max(0, nowMs - baseSnapshot.computedAtMs));
+  const elapsedSeconds = Math.floor(clampedElapsedMs / 1e3);
+  const maxSeconds = MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60;
+  return {
+    totalSeconds: Math.min(maxSeconds, baseSeconds + elapsedSeconds),
+    isLiveTicking: true
+  };
+}
+function formatExamReadinessLine(snap) {
+  if (snap.examReadinessPct === null || snap.todayDeltaPct === null) return null;
+  return `Vizsgak\xE9sz\xFClts\xE9g: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
+}
+function createStreakBadge(cleanStreak) {
+  if (cleanStreak < 2) return null;
+  let tierClass = "ep-mom-streak";
+  if (cleanStreak >= 10) {
+    tierClass += " ep-mom-streak-m10";
+  } else if (cleanStreak >= 5) {
+    tierClass += " ep-mom-streak-m5";
+  }
+  return createEl("span", {
+    className: tierClass,
+    text: `${cleanStreak}\xD7 tiszta sorozat`
+  });
+}
+function buildTodayBarElement(snap, options = {}) {
+  const isGodlike = !snap.paused && snap.tier.id === "godlike";
+  const barAccent = snap.paused ? "var(--muted-foreground)" : isGodlike || snap.isOvercharged ? GOLD_ACCENT : snap.tier.accent;
+  const trackClasses = ["ep-mom-bar-track"];
+  if (options.compact) trackClasses.push("ep-mom-bar-track-compact");
+  if (snap.isOvercharged) trackClasses.push("ep-mom-bar-overcharge");
+  if (options.waveHighlight) trackClasses.push("ep-mom-bar-wave");
+  const track = createEl("div", {
+    className: trackClasses.join(" "),
+    attrs: {
+      role: "progressbar",
+      "aria-valuemin": "0",
+      "aria-valuemax": "100",
+      "aria-valuenow": String(snap.todayRingPct),
+      "aria-label": `Mai c\xE9l halad\xE1s: ${snap.todayProgressPct}%`
+    }
+  });
+  const fillClasses = ["ep-mom-bar-fill"];
+  if (isGodlike) fillClasses.push("ep-mom-bar-godlike");
+  if (snap.isOvercharged) fillClasses.push("ep-mom-bar-fill-overcharge");
+  const fill = createEl("div", { className: fillClasses.join(" ") });
+  fill.style.width = `${snap.todayRingPct}%`;
+  fill.style.backgroundColor = barAccent;
+  track.appendChild(fill);
+  return track;
+}
+function isMomentumSnapshot(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const d = data;
+  return typeof d.studyDay === "string" && typeof d.pillLabel === "string" && typeof d.todayProgressPct === "number" && typeof d.pacePct === "number" && typeof d.tier === "object" && d.tier !== null;
+}
+function parseChatIdFromPathname(pathname) {
+  if (typeof pathname !== "string" || !pathname) return null;
+  const match = pathname.match(/\/chat\/([^/?#]+)/);
+  if (!match || !match[1]) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(match[1]).trim();
+  } catch {
+    decoded = match[1].trim();
+  }
+  if (!decoded || decoded.toLowerCase() === "new") return null;
+  return decoded;
+}
+function resolveActiveChatId(ctx, actionCtx) {
+  if (actionCtx && actionCtx.surface === "session" && typeof actionCtx.sessionId === "string") {
+    const trimmed = actionCtx.sessionId.trim();
+    if (trimmed && trimmed.toLowerCase() !== "new") {
+      return trimmed;
+    }
+  }
+  try {
+    const pathname = typeof ctx.app?.pathname === "function" ? ctx.app.pathname() : "";
+    return parseChatIdFromPathname(pathname);
+  } catch {
+  }
+  return null;
+}
+function createFocusTelemetryTracker(options) {
+  const nowFn = options.now ?? (() => Date.now());
+  const debounceMs = options.debounceMs ?? AWAY_FLUSH_DEBOUNCE_MS;
+  const safetyFlushMs = options.safetyFlushMs ?? AWAY_SAFETY_FLUSH_MS;
+  const routePollMs = options.routePollMs ?? ROUTE_POLL_FALLBACK_MS;
+  const bootTelemetryDelayMs = options.bootTelemetryDelayMs ?? 0;
+  const win = options.windowTarget !== void 0 ? options.windowTarget : typeof globalThis.window !== "undefined" ? globalThis.window : null;
+  const doc = options.documentTarget !== void 0 ? options.documentTarget : typeof globalThis.document !== "undefined" ? globalThis.document : null;
+  const abortController = new AbortController();
+  const signal = abortController.signal;
+  const safePathname = () => {
+    try {
+      return options.getPathname() ?? "";
+    } catch {
+      return "";
+    }
+  };
+  let isWindowFocused = typeof doc?.hasFocus === "function" ? Boolean(doc.hasFocus()) : true;
+  let isDocVisible = typeof doc?.visibilityState === "string" ? doc.visibilityState !== "hidden" : true;
+  let lastPath = safePathname();
+  let currentChatId = parseChatIdFromPathname(lastPath);
+  let lastObservedChatId = currentChatId;
+  let engagedInLesson = currentChatId !== null && isWindowFocused && isDocVisible;
+  let isActive = engagedInLesson;
+  let awayStartMs = null;
+  let pendingBuffer = [];
+  let pendingMicroGlances = [];
+  let pendingAppOpenDelta = options.onFlushTelemetry && options.bootId ? 1 : 0;
+  let pendingLessonOpens = options.onFlushTelemetry && currentChatId !== null ? 1 : 0;
+  let pendingRetryBatch = null;
+  let flushing = false;
+  let flushingTelemetry = false;
+  let debounceTimer = null;
+  let bootTimer = null;
+  let safetyTimer = null;
+  let routePollTimer = null;
+  function computeNextActive(path, chatId) {
+    if (!engagedInLesson) {
+      if (chatId !== null && isWindowFocused && isDocVisible) {
+        engagedInLesson = true;
+        return true;
+      }
+      return false;
+    }
+    const onActiveRoute = chatId !== null || path.startsWith("/plugins/");
+    return onActiveRoute && isWindowFocused && isDocVisible;
+  }
+  function enqueueInterval(interval) {
+    if (interval.endMs - interval.startMs < MOMENTUM_AWAY_MIN_MS) return;
+    pendingBuffer.push(interval);
+    if (pendingBuffer.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+      pendingBuffer.splice(0, pendingBuffer.length - MAX_MOMENTUM_AWAY_INTERVALS);
+    }
+  }
+  function enqueueMicroGlance(interval) {
+    const dur = interval.endMs - interval.startMs;
+    if (dur < MOMENTUM_MICRO_GLANCE_MIN_MS || dur >= MOMENTUM_AWAY_MIN_MS) return;
+    if (options.isPaused?.()) return;
+    pendingMicroGlances.push(interval);
+    if (pendingMicroGlances.length > MAX_MOMENTUM_AWAY_BATCH) {
+      pendingMicroGlances.splice(0, pendingMicroGlances.length - MAX_MOMENTUM_AWAY_BATCH);
+    }
+  }
+  function getPendingTelemetryCount() {
+    return (pendingRetryBatch ? 1 : 0) + pendingMicroGlances.length + pendingAppOpenDelta + pendingLessonOpens;
+  }
+  function clearDebounceTimer() {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+  function clearBootTimer() {
+    if (bootTimer !== null) {
+      clearTimeout(bootTimer);
+      bootTimer = null;
+    }
+  }
+  function scheduleDebouncedFlush() {
+    if (signal.aborted || pendingBuffer.length === 0) return;
+    clearDebounceTimer();
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (!signal.aborted) {
+        void flushNow();
+      }
+    }, debounceMs);
+    debounceTimer.unref?.();
+  }
+  async function flushNow() {
+    if (signal.aborted || flushing || pendingBuffer.length === 0) return false;
+    clearDebounceTimer();
+    flushing = true;
+    const batch = pendingBuffer.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+    let ok = false;
+    try {
+      ok = await options.onFlush(batch);
+    } catch {
+      ok = false;
+    } finally {
+      flushing = false;
+    }
+    if (!ok) {
+      pendingBuffer = [...batch, ...pendingBuffer];
+      if (pendingBuffer.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+        pendingBuffer.splice(0, pendingBuffer.length - MAX_MOMENTUM_AWAY_INTERVALS);
+      }
+    } else if (pendingBuffer.length > 0 && !signal.aborted) {
+      void flushNow();
+    }
+    return ok;
+  }
+  async function flushTelemetryNow() {
+    if (signal.aborted || flushingTelemetry || !options.onFlushTelemetry || getPendingTelemetryCount() === 0) {
+      return false;
+    }
+    clearBootTimer();
+    flushingTelemetry = true;
+    let batch;
+    if (pendingRetryBatch !== null) {
+      batch = pendingRetryBatch;
+      pendingRetryBatch = null;
+    } else {
+      const micro = pendingMicroGlances.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+      const appDelta = Math.min(10, pendingAppOpenDelta);
+      const lessonDelta = Math.min(MAX_MOMENTUM_AWAY_BATCH, pendingLessonOpens);
+      pendingAppOpenDelta -= appDelta;
+      pendingLessonOpens -= lessonDelta;
+      batch = {
+        batchId: generateOpaqueId().slice(0, 64),
+        ...micro.length > 0 ? { microGlances: micro } : {},
+        ...appDelta > 0 ? { appOpenDelta: appDelta, ...options.bootId ? { bootId: options.bootId } : {} } : {},
+        ...lessonDelta > 0 ? { lessonOpenDelta: lessonDelta } : {}
+      };
+    }
+    let ok = false;
+    try {
+      ok = await options.onFlushTelemetry(batch);
+    } catch {
+      ok = false;
+    } finally {
+      flushingTelemetry = false;
+    }
+    if (!ok) {
+      pendingRetryBatch = batch;
+    } else if (getPendingTelemetryCount() > 0 && !signal.aborted) {
+      void flushTelemetryNow();
+    }
+    return ok;
+  }
+  function evaluateState() {
+    if (signal.aborted) return;
+    const path = safePathname();
+    const nextChatId = parseChatIdFromPathname(path);
+    const prevActive = isActive;
+    const prevChatId = currentChatId;
+    lastPath = path;
+    currentChatId = nextChatId;
+    if (options.onFlushTelemetry && nextChatId !== null && nextChatId !== lastObservedChatId) {
+      pendingLessonOpens += 1;
+    }
+    lastObservedChatId = nextChatId;
+    const nextActive = computeNextActive(path, nextChatId);
+    isActive = nextActive;
+    if (engagedInLesson) {
+      if (prevActive && !nextActive) {
+        if (awayStartMs === null) {
+          awayStartMs = nowFn();
+        }
+      } else if (!prevActive && nextActive) {
+        if (awayStartMs !== null) {
+          const startMs = awayStartMs;
+          const endMs = nowFn();
+          awayStartMs = null;
+          const dur = endMs - startMs;
+          if (dur >= MOMENTUM_AWAY_MIN_MS) {
+            enqueueInterval({ startMs, endMs });
+            scheduleDebouncedFlush();
+          } else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+            enqueueMicroGlance({ startMs, endMs });
+          }
+        }
+      }
+    }
+    if (prevActive !== nextActive || prevChatId !== nextChatId) {
+      options.onActiveChange?.(nextActive, nextChatId);
+    }
+  }
+  if (win && typeof win.addEventListener === "function") {
+    win.addEventListener(
+      "blur",
+      () => {
+        isWindowFocused = false;
+        evaluateState();
+      },
+      { signal }
+    );
+    win.addEventListener(
+      "focus",
+      () => {
+        isWindowFocused = true;
+        evaluateState();
+      },
+      { signal }
+    );
+    win.addEventListener("popstate", () => evaluateState(), { signal });
+    win.addEventListener("hashchange", () => evaluateState(), { signal });
+    win.addEventListener(
+      "pagehide",
+      () => {
+        if (awayStartMs !== null) {
+          const startMs = awayStartMs;
+          const endMs = nowFn();
+          awayStartMs = null;
+          const dur = endMs - startMs;
+          if (dur >= MOMENTUM_AWAY_MIN_MS) {
+            enqueueInterval({ startMs, endMs });
+          } else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+            enqueueMicroGlance({ startMs, endMs });
+          }
+        }
+        if (pendingBuffer.length > 0) {
+          void flushNow();
+        }
+        if (getPendingTelemetryCount() > 0) {
+          void flushTelemetryNow();
+        }
+      },
+      { signal }
+    );
+    if (win.navigation && typeof win.navigation.addEventListener === "function") {
+      win.navigation.addEventListener("navigatesuccess", () => evaluateState(), { signal });
+    }
+  }
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener(
+      "visibilitychange",
+      () => {
+        isDocVisible = typeof doc.visibilityState === "string" ? doc.visibilityState !== "hidden" : true;
+        evaluateState();
+      },
+      { signal }
+    );
+  }
+  if (routePollMs > 0) {
+    routePollTimer = setInterval(() => {
+      if (signal.aborted || !isDocVisible) return;
+      const p = safePathname();
+      if (p !== lastPath) {
+        evaluateState();
+      }
+    }, routePollMs);
+    routePollTimer.unref?.();
+  }
+  if (safetyFlushMs > 0) {
+    safetyTimer = setInterval(() => {
+      if (signal.aborted) return;
+      if (pendingBuffer.length > 0) {
+        void flushNow();
+      }
+      if (getPendingTelemetryCount() > 0) {
+        void flushTelemetryNow();
+      }
+    }, safetyFlushMs);
+    safetyTimer.unref?.();
+  }
+  if (options.onFlushTelemetry && bootTelemetryDelayMs > 0 && getPendingTelemetryCount() > 0) {
+    bootTimer = setTimeout(() => {
+      bootTimer = null;
+      if (!signal.aborted) {
+        void flushTelemetryNow();
+      }
+    }, bootTelemetryDelayMs);
+    bootTimer.unref?.();
+  }
+  const dispose = () => {
+    abortController.abort();
+    clearDebounceTimer();
+    clearBootTimer();
+    if (routePollTimer !== null) {
+      clearInterval(routePollTimer);
+      routePollTimer = null;
+    }
+    if (safetyTimer !== null) {
+      clearInterval(safetyTimer);
+      safetyTimer = null;
+    }
+  };
+  return {
+    getIsActive: () => isActive,
+    getCurrentChatId: () => currentChatId,
+    getEngaged: () => engagedInLesson,
+    getPendingCount: () => pendingBuffer.length,
+    getPendingTelemetryCount,
+    checkRouteNow: evaluateState,
+    flushNow,
+    flushTelemetryNow,
+    dispose
+  };
+}
+function renderMomentumCompactBar(snap) {
+  const isGodlike = !snap.paused && snap.tier.id === "godlike";
+  const wrapper = createEl("div", {
+    className: `ep-mom-today-bar${isGodlike ? " ep-mom-today-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-today-bar-overcharge" : ""}`,
+    attrs: { "data-ep-momentum-bar": "true" }
+  });
+  const mainRow = createEl("div", { className: "ep-mom-today-row" });
+  const left = createEl("div", { className: "ep-mom-today-left" });
+  left.appendChild(createEl("span", { className: "ep-mom-micro-label", text: "MAI TEMP\xD3" }));
+  const multEl = createEl("span", {
+    className: `ep-mom-today-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`,
+    text: snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier)
+  });
+  multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+  left.appendChild(multEl);
+  const tierBadge = createEl("span", {
+    className: "ep-mom-tier-badge",
+    text: snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel
+  });
+  tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+  tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+  left.appendChild(tierBadge);
+  const streakBadge = createStreakBadge(snap.cleanStreak);
+  if (streakBadge) left.appendChild(streakBadge);
+  mainRow.appendChild(left);
+  const center = createEl("div", { className: "ep-mom-today-center" });
+  const pctRow = createEl("div", { className: "ep-mom-today-pct-row" });
+  pctRow.appendChild(
+    createEl("span", {
+      className: `ep-mom-today-pct ep-tabular${snap.isOvercharged ? " ep-mom-bonus-text" : ""}`,
+      text: snap.isOvercharged ? `${snap.todayProgressPct}% \xB7 B\xF3nusz` : `${snap.todayProgressPct}%`
+    })
+  );
+  pctRow.appendChild(
+    createEl("span", {
+      className: "ep-muted ep-small ep-tabular",
+      text: `${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`
+    })
+  );
+  center.append(pctRow, buildTodayBarElement(snap, { compact: true }));
+  mainRow.appendChild(center);
+  const readinessText = formatExamReadinessLine(snap);
+  if (readinessText) {
+    mainRow.appendChild(
+      createEl("div", {
+        className: "ep-mom-today-readiness ep-muted ep-small ep-tabular",
+        text: readinessText
+      })
+    );
+  }
+  wrapper.appendChild(mainRow);
+  const focus = snap.focus;
+  if (focus) {
+    wrapper.appendChild(
+      createEl("div", {
+        className: "ep-mom-focus-summary ep-muted ep-small ep-tabular",
+        text: `F\xF3kuszblokk: ${Math.round(focus.currentFocusBlockMinutes)} p \xB7 Legjobb ma: ${Math.round(focus.longestFocusBlockMinutes)} p \xB7 ${focus.interruptionCount} ablakv\xE1lt\xE1s`,
+        attrs: { "data-ep-momentum-focus-summary": "true" }
+      })
+    );
+  }
+  if (snap.helperFriction.active && snap.helperFriction.message) {
+    wrapper.appendChild(
+      createEl("div", {
+        className: "ep-mom-friction-line",
+        text: snap.helperFriction.message
+      })
+    );
+  }
+  return wrapper;
+}
+function createInitialPlaceholderSnapshot() {
+  return {
+    studyDay: "",
+    computedAtMs: Date.now(),
+    activeChatId: null,
+    paused: false,
+    soundEnabled: false,
+    pillHidden: false,
+    isWarmup: true,
+    hasActiveExams: false,
+    activeMinutes: 0,
+    todayTargetMinutes: 90,
+    todayProgressTEU: 0,
+    todayTargetTEU: 1.5,
+    todayProgressPct: 0,
+    todayRingPct: 0,
+    isOvercharged: false,
+    activeVelocity: 0,
+    baselineVelocity: 1.33,
+    requiredExamVelocity: null,
+    historicalVelocity: 1.33,
+    vsPersonalPct: null,
+    checkAccuracyFactor: 1,
+    passedChecks: 0,
+    totalChecks: 0,
+    cleanStreak: 0,
+    paceMultiplier: 1,
+    pacePct: 100,
+    tier: MOMENTUM_TIERS.normal,
+    pillLabel: formatPillLabel(0, 1, 100, false),
+    examReadinessPct: null,
+    todayDeltaPct: null,
+    helperFriction: { active: false, minutes: 0, message: null },
+    focus: { ...EMPTY_FOCUS }
+  };
+}
+function popoverDisplaySignature(snap, busy) {
+  const f = snap.focus ?? EMPTY_FOCUS;
+  return JSON.stringify([
+    snap.paused,
+    snap.soundEnabled,
+    snap.pillHidden,
+    snap.isWarmup,
+    snap.paceMultiplier,
+    snap.pacePct,
+    snap.tier.id,
+    snap.todayProgressPct,
+    snap.todayRingPct,
+    snap.isOvercharged,
+    Math.round(snap.activeMinutes),
+    snap.todayTargetMinutes,
+    snap.cleanStreak,
+    snap.examReadinessPct,
+    snap.todayDeltaPct,
+    snap.vsPersonalPct,
+    snap.passedChecks,
+    snap.totalChecks,
+    snap.helperFriction.active,
+    snap.helperFriction.minutes,
+    snap.helperFriction.message,
+    Math.round(f.longestFocusBlockMinutes),
+    f.interruptionCount,
+    busy
+  ]);
+}
+function registerMomentumTopBar(ctx, options = {}) {
+  const nowFn = options.now ?? (() => Date.now());
+  const liveTickMs = options.liveTickMs ?? LIVE_PILL_TICK_MS;
+  const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
+  const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
+  let baseSnapshot = createInitialPlaceholderSnapshot();
+  let displaySnapshot = baseSnapshot;
+  let hasHydrated = false;
+  let openDialogHandle = null;
+  let openDialogContainer = null;
+  let openDialogSignal = null;
+  let openDialogRenderAbort = null;
+  let activeDialogChatId = null;
+  let openClockEl = null;
+  let openLiveDotEl = null;
+  let openClockTimer = null;
+  let lastRenderedPopoverSig = "";
+  let actionBusy = false;
+  let pendingWaveHighlight = false;
+  let pendingOdometerFrom = null;
+  let stateChangeHydrateTimer = null;
+  const thinkingChatIds = /* @__PURE__ */ new Set();
+  const safeGetPathname = () => {
+    try {
+      return typeof ctx.app?.pathname === "function" ? ctx.app.pathname() : "";
+    } catch {
+      return "";
+    }
+  };
+  let activeRouteChatId = parseChatIdFromPathname(safeGetPathname());
+  function isCurrentChatAiThinking() {
+    const activeId = activeRouteChatId ?? activeDialogChatId ?? baseSnapshot.activeChatId;
+    return activeId !== null && thinkingChatIds.has(activeId);
+  }
+  const pillAction = {
+    id: "exam-planner-momentum",
+    name: displaySnapshot.pillLabel,
+    icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
+    run: (actionCtx) => {
+      if (baseSnapshot.pillHidden) {
+        void runMomentumUpdate({
+          action: "toggle-hidden",
+          pillHidden: false,
+          activeChatId: resolveActiveChatId(ctx, actionCtx)
+        });
+        return;
+      }
+      openPopover(actionCtx);
+    }
+  };
+  const unregisterAction = ctx.registerAction(pillAction);
+  const unregisterPlacement = ctx.placeAction({
+    id: "exam-planner-momentum-top-bar",
+    actionId: "exam-planner-momentum",
+    location: "top-bar",
+    sessions: ["teaching", "practice"]
+  });
+  function clearOpenClockTimer() {
+    if (openClockTimer !== null) {
+      clearInterval(openClockTimer);
+      openClockTimer = null;
+    }
+    openClockEl = null;
+    openLiveDotEl = null;
+  }
+  function cancelStateChangeHydrate() {
+    if (stateChangeHydrateTimer !== null) {
+      clearTimeout(stateChangeHydrateTimer);
+      stateChangeHydrateTimer = null;
+    }
+  }
+  function updateOpenClockDom() {
+    if (!openClockEl || !openDialogSignal || openDialogSignal.aborted) return;
+    const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+      isAiThinking: isCurrentChatAiThinking(),
+      isActive: telemetry.getIsActive()
+    });
+    openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+    if (openLiveDotEl) {
+      openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+    }
+  }
+  const bootId = options.bootId ?? resolveTabBootId(options.sessionStorageTarget);
+  const bootTelemetryDelayMs = options.bootTelemetryDelayMs ?? BOOT_TELEMETRY_DELAY_MS;
+  const telemetry = createFocusTelemetryTracker({
+    getPathname: safeGetPathname,
+    now: nowFn,
+    windowTarget: options.windowTarget,
+    documentTarget: options.documentTarget,
+    debounceMs: options.awayDebounceMs,
+    safetyFlushMs: options.awaySafetyFlushMs,
+    routePollMs: options.routePollMs,
+    bootId,
+    bootTelemetryDelayMs,
+    isPaused: () => baseSnapshot.paused,
+    onFlush: async (intervals) => {
+      if (ctx.signal.aborted || intervals.length === 0) return false;
+      try {
+        const snap = await ctx.call("update-momentum-state", {
+          action: "record-away",
+          awayIntervals: intervals,
+          activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId
+        });
+        if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+          applySnapshot(snap);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    onFlushTelemetry: async (batch) => {
+      if (ctx.signal.aborted) return false;
+      try {
+        const snap = await ctx.call("update-momentum-state", {
+          action: "record-telemetry",
+          ...batch,
+          activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId
+        });
+        if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+          applySnapshot(snap);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    onActiveChange: (_nextActive, nextChatId) => {
+      if (nextChatId !== activeRouteChatId && activeRouteChatId !== null) {
+        thinkingChatIds.delete(activeRouteChatId);
+      }
+      activeRouteChatId = nextChatId;
+      updateOpenClockDom();
+    }
+  });
+  function updatePillChrome(snap) {
+    if (snap.pillHidden) {
+      pillAction.name = "";
+      pillAction.icon = buildStealthRingSvg();
+    } else {
+      pillAction.name = snap.pillLabel;
+      pillAction.icon = buildProgressRingSvg(snap.todayRingPct, snap.tier.accent, {
+        isGodlike: !snap.paused && snap.tier.id === "godlike",
+        isOvercharged: snap.isOvercharged,
+        hasFriction: snap.helperFriction.active,
+        paused: snap.paused
+      });
+    }
+    ctx.refreshActions();
+  }
+  function renderPopoverContent(animateHero) {
+    if (!openDialogContainer || !openDialogSignal || openDialogSignal.aborted) return;
+    openDialogRenderAbort?.abort();
+    openDialogRenderAbort = new AbortController();
+    const renderSignal = openDialogRenderAbort.signal;
+    const snap = displaySnapshot;
+    const focus = snap.focus ?? EMPTY_FOCUS;
+    const isGodlike = !snap.paused && snap.tier.id === "godlike";
+    const root = createEl("div", {
+      className: "ep-mom-dialog",
+      attrs: { "data-ep-momentum-popover": "true" }
+    });
+    const hero = createEl("div", { className: "ep-mom-hero" });
+    const labelRow = createEl("div", { className: "ep-mom-label-row" });
+    labelRow.appendChild(
+      createEl("span", {
+        className: "ep-mom-micro-label",
+        text: snap.paused ? "NAPI TEMP\xD3 \xB7 SZ\xDCNET" : "NAPI TEMP\xD3"
+      })
+    );
+    const streakEl = createStreakBadge(snap.cleanStreak);
+    if (streakEl) labelRow.appendChild(streakEl);
+    hero.appendChild(labelRow);
+    const heroRow = createEl("div", { className: "ep-mom-hero-row" });
+    const multEl = createEl("span", {
+      className: `ep-mom-hero-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`,
+      text: snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier),
+      attrs: { "data-ep-momentum-multiplier": "true" }
+    });
+    multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+    heroRow.appendChild(multEl);
+    const tierBadge = createEl("span", {
+      className: `ep-mom-tier-badge ep-mom-tier-badge-lg${isGodlike ? " ep-mom-tier-godlike" : ""}`,
+      text: snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel,
+      attrs: { "data-ep-momentum-tier": snap.tier.id }
+    });
+    tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+    tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+    heroRow.appendChild(tierBadge);
+    hero.appendChild(heroRow);
+    if (!snap.paused && (animateHero || pendingOdometerFrom !== null)) {
+      const startVal = pendingOdometerFrom ?? Math.max(0, snap.paceMultiplier - 0.35);
+      pendingOdometerFrom = null;
+      animateMultiplierOdometer(multEl, startVal, snap.paceMultiplier, renderSignal);
+    }
+    const barBlock = createEl("div", { className: "ep-mom-bar-block" });
+    const barHead = createEl("div", { className: "ep-mom-bar-head" });
+    barHead.appendChild(createEl("span", { className: "ep-mom-micro-label", text: "MAI C\xC9L" }));
+    const barStat = createEl("span", { className: "ep-mom-bar-stat ep-tabular" });
+    barStat.appendChild(
+      createEl("span", {
+        className: snap.isOvercharged ? "ep-mom-bonus-text" : "",
+        text: snap.isOvercharged ? `${snap.todayProgressPct}% \xB7 B\xF3nusz` : `${snap.todayProgressPct}%`,
+        attrs: { "data-ep-momentum-today-pct": "true" }
+      })
+    );
+    barStat.appendChild(
+      createEl("span", {
+        className: "ep-muted ep-small",
+        text: ` \xB7 ${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`
+      })
+    );
+    barHead.appendChild(barStat);
+    barBlock.append(barHead, buildTodayBarElement(snap, { waveHighlight: pendingWaveHighlight }));
+    pendingWaveHighlight = false;
+    if (snap.isWarmup) {
+      barBlock.appendChild(
+        createEl("div", {
+          className: "ep-muted ep-small",
+          text: "Bemeleg\xEDt\xE9s \u2014 az els\u0151 tanul\xE1si blokk ut\xE1n indul az \xE9l\u0151 temp\xF3m\xE9r\xE9s."
+        })
+      );
+    }
+    hero.appendChild(barBlock);
+    root.appendChild(hero);
+    const metaLines = [];
+    const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+      isAiThinking: isCurrentChatAiThinking(),
+      isActive: telemetry.getIsActive()
+    });
+    const focusLine = createEl("div", {
+      className: "ep-mom-meta-line ep-mom-focus-line ep-tabular",
+      attrs: { "data-ep-momentum-focus-line": "true" }
+    });
+    const liveDot = createEl("span", {
+      className: `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`,
+      attrs: { "aria-hidden": "true", "data-ep-momentum-live-dot": "true" }
+    });
+    const clockEl = createEl("span", {
+      text: formatFocusClockMMSS(clockState.totalSeconds),
+      attrs: { "data-ep-momentum-focus-clock": "true" }
+    });
+    const bestMin = Math.round(focus.longestFocusBlockMinutes);
+    focusLine.append(
+      liveDot,
+      createEl("span", { text: "F\xF3kuszblokk: " }),
+      clockEl,
+      createEl("span", { text: ` \xB7 Legjobb ma: ${bestMin} p \xB7 ${focus.interruptionCount} ablakv\xE1lt\xE1s` })
+    );
+    openClockEl = clockEl;
+    openLiveDotEl = liveDot;
+    metaLines.push(focusLine);
+    const readinessLine = formatExamReadinessLine(snap);
+    if (readinessLine) {
+      metaLines.push(
+        createEl("div", {
+          className: "ep-mom-meta-line ep-tabular",
+          text: readinessLine,
+          attrs: { "data-ep-momentum-readiness": "true" }
+        })
+      );
+    }
+    if (snap.vsPersonalPct !== null && !snap.isWarmup) {
+      const sign = snap.vsPersonalPct >= 0 ? "+" : "";
+      metaLines.push(
+        createEl("div", {
+          className: "ep-mom-meta-line ep-muted ep-tabular",
+          text: `Saj\xE1t \xE1tlagodhoz k\xE9pest: ${sign}${snap.vsPersonalPct}%`
+        })
+      );
+    }
+    if (snap.totalChecks > 0) {
+      metaLines.push(
+        createEl("div", {
+          className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
+          text: `Ellen\u0151rz\xE9sek ma: ${formatHuCheckCount(snap.passedChecks)}/${snap.totalChecks}`
+        })
+      );
+    }
+    if (snap.helperFriction.active && snap.helperFriction.message) {
+      metaLines.push(
+        createEl("div", {
+          className: "ep-mom-friction-line",
+          text: snap.helperFriction.message,
+          attrs: { "data-ep-momentum-friction": "true" }
+        })
+      );
+    }
+    if (metaLines.length > 0) {
+      root.appendChild(createEl("hr", { className: "ep-mom-divider" }));
+      const metaList = createEl("div", { className: "ep-mom-meta-list" });
+      for (const line of metaLines) metaList.appendChild(line);
+      root.appendChild(metaList);
+    }
+    root.appendChild(createEl("hr", { className: "ep-mom-divider" }));
+    const actions = createEl("div", { className: "ep-mom-actions" });
+    const pauseSlot = createEl("span");
+    const soundSlot = createEl("span");
+    const hideSlot = createEl("span");
+    const plannerSlot = createEl("span");
+    actions.append(pauseSlot, soundSlot, hideSlot, plannerSlot);
+    ctx.ui.mountButton(
+      pauseSlot,
+      {
+        label: snap.paused ? "Folytat\xE1s" : `${MOMENTUM_PAUSED_LABEL} / Pihen\u0151`,
+        variant: snap.paused ? "default" : "secondary",
+        size: "sm",
+        disabled: actionBusy,
+        onClick: () => {
+          void runMomentumUpdate({
+            action: "toggle-pause",
+            activeChatId: activeDialogChatId ?? snap.activeChatId
+          });
+        }
+      },
+      { signal: renderSignal }
+    );
+    ctx.ui.mountButton(
+      soundSlot,
+      {
+        label: snap.soundEnabled ? "Hang: Be" : "Hang: Ki",
+        variant: "outline",
+        size: "sm",
+        disabled: actionBusy,
+        title: "R\xF6vid hangjelz\xE9s napi 100% vagy GODLIKE el\xE9r\xE9sekor",
+        onClick: () => {
+          void runMomentumUpdate({
+            action: "set-sound",
+            soundEnabled: !snap.soundEnabled,
+            activeChatId: activeDialogChatId ?? snap.activeChatId
+          });
+        }
+      },
+      { signal: renderSignal }
+    );
+    ctx.ui.mountButton(
+      hideSlot,
+      {
+        label: "Elrejt\xE9s",
+        variant: "ghost",
+        size: "sm",
+        disabled: actionBusy,
+        title: "Fels\u0151 temp\xF3 jelv\xE9ny elrejt\xE9se (h\xE1tt\xE9rm\xE9r\xE9s tov\xE1bb fut)",
+        onClick: () => {
+          const targetChatId = activeDialogChatId ?? snap.activeChatId;
+          closePopover();
+          void runMomentumUpdate({
+            action: "toggle-hidden",
+            pillHidden: true,
+            activeChatId: targetChatId
+          });
+        }
+      },
+      { signal: renderSignal }
+    );
+    ctx.ui.mountButton(
+      plannerSlot,
+      {
+        label: "Vizsgatervez\u0151",
+        variant: "ghost",
+        size: "sm",
+        onClick: () => {
+          closePopover();
+          ctx.app.openView("planner");
+        }
+      },
+      { signal: renderSignal }
+    );
+    root.appendChild(actions);
+    lastRenderedPopoverSig = popoverDisplaySignature(snap, actionBusy);
+    openDialogContainer.replaceChildren(root);
+  }
+  function closePopover() {
+    clearOpenClockTimer();
+    lastRenderedPopoverSig = "";
+    openDialogRenderAbort?.abort();
+    openDialogRenderAbort = null;
+    const handle = openDialogHandle;
+    openDialogHandle = null;
+    openDialogContainer = null;
+    openDialogSignal = null;
+    activeDialogChatId = null;
+    handle?.dispose();
+  }
+  function applySnapshot(next, opts = {}) {
+    const isLiveProjection = opts.isLiveProjection === true;
+    const prev = displaySnapshot;
+    if (hasHydrated && !isLiveProjection) {
+      const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
+      const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
+      if (crossedGodlike) {
+        pendingOdometerFrom = prev.paceMultiplier;
+      }
+      if (crossedOvercharge) {
+        pendingWaveHighlight = true;
+      }
+      if (next.soundEnabled) {
+        if (crossedGodlike) {
+          playMomentumChime("godlike");
+        } else if (crossedOvercharge) {
+          playMomentumChime("overcharge");
+        }
+      }
+    }
+    if (!isLiveProjection) {
+      hasHydrated = true;
+      baseSnapshot = next;
+    }
+    displaySnapshot = next;
+    updatePillChrome(next);
+    if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
+      const nextSig = popoverDisplaySignature(next, actionBusy);
+      if (nextSig === lastRenderedPopoverSig && !pendingWaveHighlight && pendingOdometerFrom === null) {
+        updateOpenClockDom();
+        return;
+      }
+      renderPopoverContent(false);
+    }
+  }
+  async function hydrate(explicitChatId) {
+    if (ctx.signal.aborted) return;
+    const chatId = explicitChatId !== void 0 ? explicitChatId : resolveActiveChatId(ctx);
+    try {
+      const snap = await ctx.call("get-momentum", { activeChatId: chatId });
+      if (ctx.signal.aborted) return;
+      if (isMomentumSnapshot(snap)) {
+        applySnapshot(snap);
+      }
+    } catch {
+    }
+  }
+  async function runMomentumUpdate(payload) {
+    if (actionBusy || ctx.signal.aborted) return;
+    actionBusy = true;
+    if (openDialogContainer) renderPopoverContent(false);
+    try {
+      const snap = await ctx.call("update-momentum-state", payload);
+      if (ctx.signal.aborted) return;
+      if (isMomentumSnapshot(snap)) {
+        applySnapshot(snap);
+      }
+    } catch {
+    } finally {
+      actionBusy = false;
+      if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
+        renderPopoverContent(false);
+      }
+    }
+  }
+  function openPopover(actionCtx) {
+    if (ctx.signal.aborted) return;
+    if (openDialogHandle) {
+      closePopover();
+    }
+    const targetChatId = resolveActiveChatId(ctx, actionCtx);
+    activeDialogChatId = targetChatId;
+    openDialogHandle = ctx.ui.openDialog(
+      {
+        title: "Napi temp\xF3 \xE9s halad\xE1s",
+        content: (container, dialogSignal) => {
+          openDialogContainer = container;
+          openDialogSignal = dialogSignal;
+          dialogSignal.addEventListener(
+            "abort",
+            () => {
+              clearOpenClockTimer();
+              lastRenderedPopoverSig = "";
+              openDialogRenderAbort?.abort();
+              openDialogRenderAbort = null;
+              openDialogContainer = null;
+              openDialogSignal = null;
+              openDialogHandle = null;
+              activeDialogChatId = null;
+            },
+            { once: true }
+          );
+          renderPopoverContent(true);
+          if (clockTickMs > 0) {
+            openClockTimer = setInterval(updateOpenClockDom, clockTickMs);
+            openClockTimer.unref?.();
+          }
+        },
+        onClose: () => {
+          clearOpenClockTimer();
+          lastRenderedPopoverSig = "";
+          openDialogRenderAbort?.abort();
+          openDialogRenderAbort = null;
+          openDialogContainer = null;
+          openDialogSignal = null;
+          openDialogHandle = null;
+          activeDialogChatId = null;
+        }
+      },
+      { signal: ctx.signal }
+    );
+    const hasAway = telemetry.getPendingCount() > 0;
+    const hasTel = telemetry.getPendingTelemetryCount() > 0;
+    if (hasAway || hasTel) {
+      void Promise.all([
+        hasAway ? telemetry.flushNow() : Promise.resolve(false),
+        hasTel ? telemetry.flushTelemetryNow() : Promise.resolve(false)
+      ]).then(([awayOk, telOk]) => {
+        if (!awayOk && !telOk && !ctx.signal.aborted) {
+          void hydrate(targetChatId);
+        }
+      });
+    } else {
+      void hydrate(targetChatId);
+    }
+  }
+  const unsubNotif = ctx.onNotification((event) => {
+    if (ctx.signal.aborted) return;
+    if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
+      cancelStateChangeHydrate();
+      applySnapshot(event.data);
+    } else if (event.topic === "state-changed") {
+      cancelStateChangeHydrate();
+      stateChangeHydrateTimer = setTimeout(() => {
+        stateChangeHydrateTimer = null;
+        if (!ctx.signal.aborted) {
+          void hydrate();
+        }
+      }, stateChangeDebounceMs);
+      stateChangeHydrateTimer.unref?.();
+    }
+  });
+  const unsubAppEvent = typeof ctx.onAppEvent === "function" ? ctx.onAppEvent((event) => {
+    if (ctx.signal.aborted || !event || typeof event !== "object") return;
+    if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
+      thinkingChatIds.add(event.chatId);
+      updateOpenClockDom();
+    } else if ((event.type === "turn-settled" || event.type === "record-changed") && typeof event.chatId === "string" && event.chatId) {
+      thinkingChatIds.delete(event.chatId);
+      updateOpenClockDom();
+    }
+  }) : () => void 0;
+  const unsubResync = ctx.onResync(() => {
+    thinkingChatIds.clear();
+    void hydrate();
+  });
+  let liveTickTimer = null;
+  if (liveTickMs > 0) {
+    liveTickTimer = setInterval(() => {
+      if (ctx.signal.aborted || !hasHydrated) return;
+      if (baseSnapshot.pillHidden) return;
+      const projected = projectLiveMomentum(baseSnapshot, nowFn(), {
+        isAiThinking: isCurrentChatAiThinking(),
+        isActive: telemetry.getIsActive()
+      });
+      if (projected === displaySnapshot) return;
+      if (projected.pillLabel === displaySnapshot.pillLabel && projected.todayRingPct === displaySnapshot.todayRingPct && projected.activeMinutes === displaySnapshot.activeMinutes && projected.focus.currentFocusBlockMinutes === displaySnapshot.focus.currentFocusBlockMinutes && projected.focus.longestFocusBlockMinutes === displaySnapshot.focus.longestFocusBlockMinutes) {
+        return;
+      }
+      applySnapshot(projected, { isLiveProjection: true });
+    }, liveTickMs);
+    liveTickTimer.unref?.();
+  }
+  void hydrate();
+  const dispose = () => {
+    if (liveTickTimer !== null) {
+      clearInterval(liveTickTimer);
+      liveTickTimer = null;
+    }
+    cancelStateChangeHydrate();
+    telemetry.dispose();
+    closePopover();
+    unsubAppEvent();
+    unsubResync();
+    unsubNotif();
+    unregisterPlacement();
+    unregisterAction();
+  };
+  return {
+    dispose,
+    getLatestSnapshot: () => displaySnapshot
+  };
 }
 
 // src/settings.ts
@@ -503,6 +2447,13 @@ function statusLabel(status) {
   if (!status) return "\u2014";
   return TOPIC_STATUS_META[status]?.label ?? status;
 }
+function computeMergedNoteLength(existingNotes, noteAppend) {
+  const trimmedAppend = noteAppend.trim();
+  if (!trimmedAppend) return existingNotes.length;
+  const trimmedExisting = existingNotes.trimEnd();
+  if (!trimmedExisting) return trimmedAppend.length;
+  return trimmedExisting.length + 2 + trimmedAppend.length;
+}
 var SCOPE_LABELS_HU = {
   auto: "automatikus",
   linked: "k\xF6t\xF6tt t\xE9tel",
@@ -693,20 +2644,34 @@ function mountProposeProgressCard(ctx, container, tool) {
         className: "ep-textarea ep-proposal-note",
         attrs: {
           rows: "2",
-          maxlength: "2000",
+          maxlength: String(MAX_PROPOSAL_NOTE_APPEND_LEN),
           placeholder: "Opcion\xE1lis jegyzet-kieg\xE9sz\xEDt\xE9s (a megl\xE9v\u0151 jegyzethez f\u0171z\u0151dik hozz\xE1)..."
         }
       });
       noteArea.value = draftNoteAppend;
       noteArea.disabled = busy;
+      const noteHeadroom = createEl("div", { className: "ep-notes-meta ep-small ep-tabular" });
+      const syncNoteHeadroom = () => {
+        const existingNotes = loaded?.currentTopic?.notes ?? "";
+        const mergedLen = computeMergedNoteLength(existingNotes, draftNoteAppend);
+        const remaining = MAX_TOPIC_NOTES_LEN - mergedLen;
+        noteHeadroom.classList.toggle("ep-notes-over", remaining < 0);
+        if (remaining < 0) {
+          noteHeadroom.textContent = `Kieg\xE9sz\xEDt\xE9s: ${draftNoteAppend.length} / ${MAX_PROPOSAL_NOTE_APPEND_LEN} \xB7 T\xFAll\xE9p\xE9s: ${Math.abs(remaining)} kar. (max. ${MAX_TOPIC_NOTES_LEN})`;
+        } else {
+          noteHeadroom.textContent = `Kieg\xE9sz\xEDt\xE9s: ${draftNoteAppend.length} / ${MAX_PROPOSAL_NOTE_APPEND_LEN} \xB7 Marad\xE9k t\xE9teljegyzet-keret: ${remaining} kar.`;
+        }
+      };
+      syncNoteHeadroom();
       noteArea.addEventListener(
         "input",
         () => {
           draftNoteAppend = noteArea.value;
+          syncNoteHeadroom();
         },
         { signal: rSignal }
       );
-      card.appendChild(noteArea);
+      card.append(noteArea, noteHeadroom);
       const actions = createEl("div", { className: "ep-proposal-actions" });
       const approveSlot = createEl("span");
       const dismissSlot = createEl("span");
@@ -1492,498 +3457,6 @@ function renderQuestionBankPanel(ctx, containerId, containerName, targets, signa
   return root;
 }
 
-// src/fsrs-practice.ts
-var FSRS_W = Object.freeze([
-  0.212,
-  1.2931,
-  2.3065,
-  8.2956,
-  6.4133,
-  0.8334,
-  3.0194,
-  1e-3,
-  1.8722,
-  0.1666,
-  0.796,
-  1.4835,
-  0.0614,
-  0.2629,
-  1.6483,
-  0.6014,
-  1.8729,
-  0.5425,
-  0.0912,
-  0.0658,
-  0.1542
-]);
-var DAY_MS = 864e5;
-var round8 = (v) => Number(v.toFixed(8));
-var FSRS_DECAY = -FSRS_W[20];
-var FSRS_FACTOR = round8(Math.exp(Math.pow(FSRS_DECAY, -1) * Math.log(0.9)) - 1);
-function addCalendarDays(dayIso, deltaDays) {
-  const parsed = parseCalendarDate(dayIso);
-  if (!parsed) throw new RangeError(`\xC9rv\xE9nytelen d\xE1tum: ${dayIso}`);
-  const dt = new Date(parsed.utcMs + deltaDays * DAY_MS);
-  const y = String(dt.getUTCFullYear()).padStart(4, "0");
-  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(dt.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-// src/adaptive-roadmap.ts
-var PRACTICE_UNIT_TEU = 0.3;
-function buildClientWhatIfInputs(base) {
-  return base.exams.map((ex) => ({
-    containerId: ex.containerId,
-    containerName: ex.containerName,
-    containerColor: ex.containerColor,
-    sourceKind: ex.sourceKind,
-    examDate: ex.examDate,
-    bufferDays: ex.bufferDays,
-    dailyTarget: ex.dailyTarget,
-    items: ex.remainingItems,
-    totalWorkTEUOverride: ex.totalWorkTEU,
-    examYieldMultiplier: ex.examYieldMultiplier,
-    daysSinceLastTeachActivity: ex.daysSinceLastTeachActivity
-  }));
-}
-function computeEffectiveDailyCapacityTEU(activeDayMinutes, effectiveStudyFreq, minutesPerTEU) {
-  const safeMinutes = Number.isFinite(activeDayMinutes) && activeDayMinutes > 0 ? activeDayMinutes : 0;
-  const safeFreq = Number.isFinite(effectiveStudyFreq) && effectiveStudyFreq > 0 ? effectiveStudyFreq : 0.35;
-  const safePerTeu = Number.isFinite(minutesPerTEU) && minutesPerTEU > 0 ? minutesPerTEU : 45;
-  return Number(Math.max(0.25, safeMinutes * safeFreq / safePerTeu).toFixed(4));
-}
-function round2(v) {
-  return Number(v.toFixed(2));
-}
-function detectStrategyTrigger(exams, appliedOverlay) {
-  const activeFuture = exams.filter((e) => e.status !== "expired" && e.status !== "done");
-  if (activeFuture.length === 0) return null;
-  const reasons = [];
-  const behindIds = [];
-  let totalBottlenecks = 0;
-  for (const ex of activeFuture) {
-    totalBottlenecks += ex.bottleneckCount;
-    if (ex.marginDays !== null && ex.marginDays < -2) {
-      behindIds.push(`${ex.containerId}:${ex.marginDays}`);
-    }
-  }
-  if (behindIds.length > 0) {
-    reasons.push(`${behindIds.length} vizsga 2 napn\xE1l nagyobb cs\xFAsz\xE1sban van`);
-  }
-  if (totalBottlenecks >= 2) {
-    reasons.push(`${totalBottlenecks} elakad\xE1si g\xF3c azonos\xEDtva`);
-  }
-  if (appliedOverlay) {
-    const weightedKeys = new Set(Object.keys(appliedOverlay.effortWeights));
-    const hasNewUnweightedExam = activeFuture.some(
-      (ex) => ex.remainingItems.length > 0 && !ex.remainingItems.some((item) => weightedKeys.has(item.targetKey))
-    );
-    if (hasNewUnweightedExam && Object.keys(appliedOverlay.effortWeights).length > 0) {
-      reasons.push("\xDAj, m\xE9g nem s\xFAlyozott vizsga jelent meg");
-    }
-  }
-  if (reasons.length === 0) return null;
-  const triggerKey = `v4:${behindIds.sort().join(",")}|bn:${totalBottlenecks}|ex:${activeFuture.map((e) => e.containerId).sort().join(",")}`;
-  return {
-    triggerKey,
-    reasons,
-    dismissed: appliedOverlay?.dismissedTriggerKey === triggerKey
-  };
-}
-function simulateMultiExamRoadmap(input) {
-  const effectiveMins = input.overrideActiveDayMinutes !== void 0 && Number.isFinite(input.overrideActiveDayMinutes) ? Math.max(15, Math.min(480, input.overrideActiveDayMinutes)) : input.calibration.effectiveActiveDayMinutes;
-  const totalCapacity = computeEffectiveDailyCapacityTEU(
-    effectiveMins,
-    input.calibration.effectiveStudyFreq,
-    input.calibration.minutesPerTEU
-  );
-  const states = input.exams.map((ex) => {
-    const daysUntilExam = diffCalendarDays(input.todayIso, ex.examDate);
-    let computedTotalWork = 0;
-    let remWork = 0;
-    let hasUnstarted = false;
-    for (const item of ex.items) {
-      const w = Number.isFinite(item.effortWeight) && item.effortWeight > 0 ? item.effortWeight : 1;
-      computedTotalWork += w;
-      const rw = Number.isFinite(item.remainingWorkTEU) && item.remainingWorkTEU > 0 ? item.remainingWorkTEU : 0;
-      remWork += rw;
-      if (item.lifecycle === "unstarted") hasUnstarted = true;
-    }
-    const totalWork = typeof ex.totalWorkTEUOverride === "number" && Number.isFinite(ex.totalWorkTEUOverride) && ex.totalWorkTEUOverride >= remWork ? ex.totalWorkTEUOverride : computedTotalWork;
-    const yieldMult = typeof ex.examYieldMultiplier === "number" && Number.isFinite(ex.examYieldMultiplier) ? Math.max(1, Math.min(1.25, ex.examYieldMultiplier)) : 1;
-    const daysSinceTeach = typeof ex.daysSinceLastTeachActivity === "number" && Number.isFinite(ex.daysSinceLastTeachActivity) ? Math.max(0, ex.daysSinceLastTeachActivity) : 0;
-    return {
-      input: ex,
-      daysUntilExam,
-      totalWorkTEU: totalWork,
-      initialRemainingTEU: remWork,
-      remainingWork: remWork,
-      examYieldMultiplier: yieldMult,
-      daysSinceLastTeachActivity: daysSinceTeach,
-      todayAllocTEU: 0,
-      totalAllocReceived: 0,
-      finishDay: remWork <= 1e-6 ? 0 : null,
-      unmetWorkAtExam: 0,
-      lastDayPriorityMass: 0,
-      todayShare: 0,
-      hasUnstarted
-    };
-  });
-  const activeFutureStates = states.filter((s) => s.daysUntilExam >= 0 && s.initialRemainingTEU > 1e-6);
-  if (activeFutureStates.length === 0) {
-    const reviewOverhead0 = Math.min(
-      totalCapacity * 0.45,
-      Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU
-    );
-    const newCap0 = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverhead0);
-    const projections2 = states.map((s) => buildFinalProjection(s, input, newCap0, 0));
-    return {
-      todayIso: input.todayIso,
-      hasActiveExams: false,
-      horizonDays: 180,
-      calibration: input.calibration,
-      totalDailyCapacityTEU: round2(totalCapacity),
-      reviewOverheadTodayTEU: round2(reviewOverhead0),
-      newCapacityTodayTEU: round2(newCap0),
-      exams: projections2,
-      dailyNewSlotAllocation: {},
-      trigger: null,
-      appliedOverlay: input.appliedOverlay ?? null,
-      hydratingTelemetry: Boolean(input.hydratingTelemetry)
-    };
-  }
-  const maxExamDays = activeFutureStates.reduce((acc, s) => Math.max(acc, s.daysUntilExam), 0);
-  const horizonDays = Math.min(365, Math.max(180, maxExamDays + 1));
-  const dueCountByDay = /* @__PURE__ */ new Map();
-  for (const s of activeFutureStates) {
-    for (const item of s.input.items) {
-      if (item.dueDay && !item.isSecure) {
-        dueCountByDay.set(item.dueDay, (dueCountByDay.get(item.dueDay) ?? 0) + 1);
-      }
-    }
-  }
-  let reviewOverheadToday = 0;
-  let newCapacityToday = totalCapacity;
-  for (let d = 0; d < horizonDays; d += 1) {
-    const dayIso = d === 0 ? input.todayIso : addCalendarDays(input.todayIso, d);
-    let dueCountD;
-    if (d === 0) {
-      dueCountD = Math.max(0, input.totalDueTodayCount);
-    } else {
-      let count = dueCountByDay.get(dayIso) ?? 0;
-      for (const s of activeFutureStates) {
-        const remToExam = s.daysUntilExam - d;
-        if (remToExam >= 0 && remToExam <= s.input.bufferDays && s.input.bufferDays > 0) {
-          const practicedCount = s.input.items.filter(
-            (item) => item.lifecycle === "practiced" && !item.isSecure
-          ).length;
-          if (practicedCount > 0) {
-            count += practicedCount / Math.max(1, s.input.bufferDays);
-          }
-        }
-      }
-      dueCountD = count;
-    }
-    const reviewOverheadD = Math.min(
-      totalCapacity * 0.45,
-      Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU
-    );
-    const cNewD = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverheadD);
-    if (d === 0) {
-      reviewOverheadToday = reviewOverheadD;
-      newCapacityToday = cNewD;
-    }
-    const activeToday = activeFutureStates.filter((s) => d <= s.daysUntilExam && s.remainingWork > 1e-6);
-    if (activeToday.length > 0) {
-      const manualActive = activeToday.filter((s) => s.input.dailyTarget >= 1);
-      const autoActive = activeToday.filter((s) => s.input.dailyTarget === 0);
-      const massByExam = /* @__PURE__ */ new Map();
-      for (const s of activeToday) {
-        const daysLeft = s.daysUntilExam - d;
-        const dRem = daysLeft <= s.input.bufferDays ? Math.max(1, daysLeft) : Math.max(1, daysLeft - s.input.bufferDays);
-        const rateNeeded = s.remainingWork / dRem;
-        const urgencyBoost = daysLeft <= s.input.bufferDays ? 1.5 : daysLeft <= 7 ? 1.25 : 1;
-        const mass = rateNeeded * urgencyBoost * s.examYieldMultiplier;
-        massByExam.set(s, mass);
-        if (d === 0) s.lastDayPriorityMass = mass;
-      }
-      const allocMap = /* @__PURE__ */ new Map();
-      let sumManualAlloc = 0;
-      if (manualActive.length > 0) {
-        const manualCap = autoActive.length > 0 ? cNewD * 0.8 : cNewD;
-        const needs = manualActive.map((s) => ({
-          s,
-          need: Math.min(s.remainingWork, s.input.dailyTarget)
-        }));
-        const totalNeed = needs.reduce((acc, x) => acc + x.need, 0);
-        if (totalNeed > 0) {
-          const scale = totalNeed > manualCap ? manualCap / totalNeed : 1;
-          for (const { s, need } of needs) {
-            const alloc = Math.min(s.remainingWork, need * scale);
-            allocMap.set(s, alloc);
-            sumManualAlloc += alloc;
-          }
-        }
-      }
-      if (autoActive.length > 0) {
-        let autoBudget = Math.max(0, cNewD - sumManualAlloc);
-        let pool = autoActive.filter((s) => s.remainingWork > 1e-6);
-        for (let iter = 0; iter < 12 && autoBudget > 1e-6 && pool.length > 0; iter += 1) {
-          const totalMass = pool.reduce((acc, s) => acc + (massByExam.get(s) ?? 0), 0);
-          if (totalMass <= 0) break;
-          let spent = 0;
-          const nextPool = [];
-          for (const s of pool) {
-            const currentAlloc = allocMap.get(s) ?? 0;
-            const capRem = Math.max(0, s.remainingWork - currentAlloc);
-            const share = autoBudget * ((massByExam.get(s) ?? 0) / totalMass);
-            const grant = Math.min(capRem, share);
-            allocMap.set(s, currentAlloc + grant);
-            spent += grant;
-            if (capRem - grant > 1e-6) {
-              nextPool.push(s);
-            }
-          }
-          if (spent <= 1e-9) break;
-          autoBudget = Math.max(0, autoBudget - spent);
-          pool = nextPool;
-        }
-      }
-      let totalAllocDay0 = 0;
-      for (const s of activeToday) {
-        const alloc = allocMap.get(s) ?? 0;
-        if (d === 0) {
-          s.todayAllocTEU = alloc;
-          totalAllocDay0 += alloc;
-        }
-        s.totalAllocReceived += alloc;
-        s.remainingWork = Math.max(0, s.remainingWork - alloc);
-        if (s.remainingWork <= 1e-6 && s.finishDay === null) {
-          s.finishDay = d;
-        }
-      }
-      if (d === 0 && totalAllocDay0 > 0) {
-        for (const s of activeToday) {
-          s.todayShare = s.todayAllocTEU / totalAllocDay0;
-        }
-      }
-    }
-    for (const s of activeFutureStates) {
-      if (d === s.daysUntilExam && s.remainingWork > 1e-6) {
-        s.unmetWorkAtExam = s.remainingWork;
-      }
-    }
-    const anyLeft = activeFutureStates.some((s) => d < s.daysUntilExam && s.remainingWork > 1e-6);
-    if (!anyLeft) break;
-  }
-  const totalNewSlots = Math.min(5, Math.max(1, Math.round(newCapacityToday)));
-  const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.initialRemainingTEU > 1e-6);
-  const slotMap = allocateDiscreteDailySlots(eligibleForSlots, totalNewSlots);
-  const projections = states.map((s) => buildFinalProjection(s, input, newCapacityToday, slotMap.get(s.input.containerId) ?? 0)).sort((a, b) => {
-    if (a.status === "expired" && b.status !== "expired") return 1;
-    if (a.status !== "expired" && b.status === "expired") return -1;
-    return a.daysUntilExam - b.daysUntilExam || a.containerName.localeCompare(b.containerName, "hu");
-  });
-  const dailyNewSlotAllocation = {};
-  for (const [k, v] of slotMap.entries()) {
-    if (v > 0) dailyNewSlotAllocation[k] = v;
-  }
-  const trigger = detectStrategyTrigger(projections, input.appliedOverlay ?? null);
-  return {
-    todayIso: input.todayIso,
-    hasActiveExams: true,
-    horizonDays,
-    calibration: input.calibration,
-    totalDailyCapacityTEU: round2(totalCapacity),
-    reviewOverheadTodayTEU: round2(reviewOverheadToday),
-    newCapacityTodayTEU: round2(newCapacityToday),
-    exams: projections,
-    dailyNewSlotAllocation,
-    trigger,
-    appliedOverlay: input.appliedOverlay ?? null,
-    hydratingTelemetry: Boolean(input.hydratingTelemetry)
-  };
-}
-function allocateDiscreteDailySlots(eligible, slots) {
-  const result = /* @__PURE__ */ new Map();
-  if (eligible.length === 0 || slots <= 0) return result;
-  if (slots < eligible.length) {
-    const ranked = [...eligible].sort((a, b) => {
-      const daysA = Math.max(0, a.input.daysSinceLastTeachActivity ?? 0);
-      const daysB = Math.max(0, b.input.daysSinceLastTeachActivity ?? 0);
-      const shareA = a.todayShare > 0 ? a.todayShare : 1 / eligible.length;
-      const shareB = b.todayShare > 0 ? b.todayShare : 1 / eligible.length;
-      const scoreA = (daysA + 1) * shareA;
-      const scoreB = (daysB + 1) * shareB;
-      if (Math.abs(scoreB - scoreA) > 1e-9) return scoreB - scoreA;
-      if (Math.abs(b.lastDayPriorityMass - a.lastDayPriorityMass) > 1e-9) {
-        return b.lastDayPriorityMass - a.lastDayPriorityMass;
-      }
-      if (a.daysUntilExam !== b.daysUntilExam) return a.daysUntilExam - b.daysUntilExam;
-      return a.input.containerId.localeCompare(b.input.containerId);
-    });
-    for (const s of ranked.slice(0, slots)) {
-      result.set(s.input.containerId, 1);
-    }
-    return result;
-  }
-  for (const s of eligible) {
-    result.set(s.input.containerId, 1);
-  }
-  let extra = slots - eligible.length;
-  if (extra > 0) {
-    const totalAlloc = eligible.reduce((acc, s) => acc + Math.max(0.01, s.todayAllocTEU), 0);
-    const remainders = eligible.map((s) => {
-      const exact = Math.max(0.01, s.todayAllocTEU) / totalAlloc * extra;
-      const floor = Math.floor(exact);
-      return { s, floor, frac: exact - floor };
-    });
-    let distributed = 0;
-    for (const r of remainders) {
-      if (r.floor > 0) {
-        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + r.floor);
-        distributed += r.floor;
-      }
-    }
-    const left = extra - distributed;
-    if (left > 0) {
-      remainders.sort(
-        (a, b) => b.frac - a.frac || b.s.lastDayPriorityMass - a.s.lastDayPriorityMass || a.s.daysUntilExam - b.s.daysUntilExam || a.s.input.containerId.localeCompare(b.s.input.containerId)
-      );
-      for (const r of remainders.slice(0, left)) {
-        result.set(r.s.input.containerId, (result.get(r.s.input.containerId) ?? 0) + 1);
-      }
-    }
-  }
-  return result;
-}
-function buildFinalProjection(s, input, cNew0, todayNewSlots) {
-  const mode = s.input.dailyTarget >= 1 ? "manual" : "auto";
-  const bottlenecks = s.input.items.filter((item) => item.isBottleneck && !item.isSecure).sort((a, b) => b.stuckness - a.stuckness || b.openRetestCount - a.openRetestCount || a.title.localeCompare(b.title, "hu"));
-  const remainingItems = s.input.items.filter((item) => !item.isSecure).sort((a, b) => {
-    if (a.isBottleneck !== b.isBottleneck) return a.isBottleneck ? -1 : 1;
-    if (a.dueToday !== b.dueToday) return a.dueToday ? -1 : 1;
-    return b.remainingWorkTEU - a.remainingWorkTEU || a.title.localeCompare(b.title, "hu");
-  });
-  const completedPct = s.totalWorkTEU <= 0 ? 100 : Math.max(0, Math.min(100, Math.round((s.totalWorkTEU - s.initialRemainingTEU) / s.totalWorkTEU * 100)));
-  if (s.daysUntilExam < 0) {
-    return {
-      containerId: s.input.containerId,
-      containerName: s.input.containerName,
-      containerColor: s.input.containerColor,
-      sourceKind: s.input.sourceKind,
-      examDate: s.input.examDate,
-      daysUntilExam: s.daysUntilExam,
-      bufferDays: s.input.bufferDays,
-      dailyTarget: s.input.dailyTarget,
-      mode,
-      status: "expired",
-      totalWorkTEU: round2(s.totalWorkTEU),
-      remainingWorkTEU: round2(s.initialRemainingTEU),
-      completedPct,
-      examYieldMultiplier: s.examYieldMultiplier,
-      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
-      todayAllocTEU: 0,
-      todayNewSlots: 0,
-      etaDate: null,
-      marginDays: null,
-      unmetWorkAtExam: round2(s.initialRemainingTEU),
-      extraMinutesPerDayNeeded: 0,
-      bottleneckCount: bottlenecks.length,
-      bottlenecks,
-      remainingItems
-    };
-  }
-  if (s.initialRemainingTEU <= 1e-6) {
-    return {
-      containerId: s.input.containerId,
-      containerName: s.input.containerName,
-      containerColor: s.input.containerColor,
-      sourceKind: s.input.sourceKind,
-      examDate: s.input.examDate,
-      daysUntilExam: s.daysUntilExam,
-      bufferDays: s.input.bufferDays,
-      dailyTarget: s.input.dailyTarget,
-      mode,
-      status: "done",
-      totalWorkTEU: round2(s.totalWorkTEU),
-      remainingWorkTEU: 0,
-      completedPct: 100,
-      examYieldMultiplier: s.examYieldMultiplier,
-      daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
-      todayAllocTEU: 0,
-      todayNewSlots: 0,
-      etaDate: input.todayIso,
-      marginDays: s.daysUntilExam - s.input.bufferDays,
-      unmetWorkAtExam: 0,
-      extraMinutesPerDayNeeded: 0,
-      bottleneckCount: 0,
-      bottlenecks: [],
-      remainingItems: []
-    };
-  }
-  let etaDate;
-  let marginDays;
-  let unmetWorkAtExam;
-  let extraMinutesPerDayNeeded;
-  if (s.finishDay !== null && s.finishDay <= s.daysUntilExam && s.unmetWorkAtExam <= 1e-6) {
-    unmetWorkAtExam = 0;
-    etaDate = addCalendarDays(input.todayIso, s.finishDay);
-    marginDays = s.daysUntilExam - s.input.bufferDays - s.finishDay;
-    extraMinutesPerDayNeeded = 0;
-  } else {
-    unmetWorkAtExam = s.unmetWorkAtExam > 1e-6 ? s.unmetWorkAtExam : s.remainingWork;
-    const daysObserved = Math.max(1, s.daysUntilExam + 1);
-    const avgAlloc = s.totalAllocReceived / daysObserved;
-    const postExamRate = Math.max(0.25, avgAlloc > 0 ? avgAlloc : cNew0);
-    const virtualOverrunDays = Math.max(1, Math.ceil(unmetWorkAtExam / postExamRate));
-    const dFinishVirtual = s.daysUntilExam + virtualOverrunDays;
-    etaDate = addCalendarDays(input.todayIso, dFinishVirtual);
-    marginDays = s.daysUntilExam - s.input.bufferDays - dFinishVirtual;
-    extraMinutesPerDayNeeded = Math.max(
-      1,
-      Math.ceil(
-        unmetWorkAtExam / Math.max(1, s.daysUntilExam) * input.calibration.minutesPerTEU / Math.max(0.35, input.calibration.effectiveStudyFreq)
-      )
-    );
-  }
-  let status;
-  if (unmetWorkAtExam > 1e-6 || marginDays < 0) {
-    status = "behind";
-  } else if (marginDays < 2) {
-    status = "tight";
-  } else {
-    status = "on_track";
-  }
-  return {
-    containerId: s.input.containerId,
-    containerName: s.input.containerName,
-    containerColor: s.input.containerColor,
-    sourceKind: s.input.sourceKind,
-    examDate: s.input.examDate,
-    daysUntilExam: s.daysUntilExam,
-    bufferDays: s.input.bufferDays,
-    dailyTarget: s.input.dailyTarget,
-    mode,
-    status,
-    totalWorkTEU: round2(s.totalWorkTEU),
-    remainingWorkTEU: round2(s.initialRemainingTEU),
-    completedPct,
-    examYieldMultiplier: s.examYieldMultiplier,
-    daysSinceLastTeachActivity: s.daysSinceLastTeachActivity,
-    todayAllocTEU: round2(s.todayAllocTEU),
-    todayNewSlots,
-    etaDate,
-    marginDays,
-    unmetWorkAtExam: round2(unmetWorkAtExam),
-    extraMinutesPerDayNeeded,
-    bottleneckCount: bottlenecks.length,
-    bottlenecks,
-    remainingItems
-  };
-}
-
 // src/roadmap-view.ts
 function formatGpsBadge(ex) {
   if (ex.status === "done") {
@@ -2743,6 +4216,9 @@ function renderTodayView(ctx, snap, signal, callbacks) {
     section.appendChild(empty);
     return section;
   }
+  if (snap.momentum) {
+    section.appendChild(renderMomentumCompactBar(snap.momentum));
+  }
   const trigger = snap.adaptiveRoadmap?.trigger;
   if (trigger && !trigger.dismissed && callbacks.onOpenRoadmapStrategy) {
     const bar = createEl("div", { className: "ep-strategy-trigger-bar" });
@@ -2932,6 +4408,27 @@ function renderTodayView(ctx, snap, signal, callbacks) {
 
 // src/view.ts
 var MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024;
+function formatCharCount(value) {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+function createNotesMetaRow(textarea, opts) {
+  const metaRow = createEl("div", { className: "ep-notes-meta" });
+  const counterEl = createEl("span", { className: "ep-muted ep-small ep-tabular" });
+  const budgetEl = createEl("span", {
+    className: "ep-notes-budget-hint ep-small",
+    text: `Prompt-keret: ${formatCharCount(opts.softBudget)} kar. (a teljes jegyzet megmarad, a t\xF6bbit az AI lek\xE9ri)`
+  });
+  const syncMeta = () => {
+    const len = textarea.value.length;
+    counterEl.textContent = `${formatCharCount(len)} / ${formatCharCount(opts.maxLen)} karakter`;
+    counterEl.classList.toggle("ep-notes-over", len > opts.maxLen);
+    budgetEl.hidden = len <= opts.softBudget;
+  };
+  syncMeta();
+  textarea.addEventListener("input", syncMeta, { signal: opts.signal });
+  metaRow.append(counterEl, budgetEl);
+  return metaRow;
+}
 function describeTopicEvidenceBadge(topic, evidence) {
   const highSelfConfidence = topic.status === "understood" || topic.confidence >= 4;
   if (!evidence || evidence.level === "none") {
@@ -4162,6 +5659,20 @@ function mountPlannerView(ctx, container, mountSignal) {
             }
           });
           aliasesInput.value = (editing?.subjectAliases ?? []).join(", ");
+          const courseNotesInput = createEl("textarea", {
+            className: "ep-textarea",
+            attrs: {
+              rows: "3",
+              maxlength: String(MAX_COURSE_NOTES_LEN),
+              placeholder: "Tant\xE1rgyi ir\xE1nyelvek, vizsgast\xEDlus, tan\xEDt\xE1si preferenci\xE1k (opcion\xE1lis)..."
+            }
+          });
+          courseNotesInput.value = editing?.courseNotes ?? "";
+          const courseNotesMeta = createNotesMetaRow(courseNotesInput, {
+            maxLen: MAX_COURSE_NOTES_LEN,
+            softBudget: LAUNCH_COURSE_NOTES_BUDGET,
+            signal: dialogSignal
+          });
           const form = createEl("div", { className: "ep-form" });
           form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tant\xE1rgy neve" }), nameInput));
           form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga d\xE1tuma" }), dateInput));
@@ -4203,6 +5714,15 @@ function mountPlannerView(ctx, container, mountSignal) {
               aliasesInput
             )
           );
+          form.appendChild(
+            createEl(
+              "label",
+              { className: "ep-field" },
+              createEl("span", { text: "Tant\xE1rgyi ir\xE1nyelvek (opcion\xE1lis)" }),
+              courseNotesInput,
+              courseNotesMeta
+            )
+          );
           root.appendChild(form);
           const footer = createEl("div", { className: "ep-dialog-footer" });
           const cancelSlot = createEl("span");
@@ -4239,6 +5759,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                     examDate: dateInput.value,
                     bufferDays,
                     dailyTarget,
+                    courseNotes: courseNotesInput.value,
                     linkedPathId: linkedPathVal || null,
                     subjectAliases: parsedAliases,
                     todayIso: localTodayIso()
@@ -4531,7 +6052,11 @@ function mountPlannerView(ctx, container, mountSignal) {
                   }
                   const notesInput = createEl("input", {
                     className: "ep-input ep-input-sm ep-muted",
-                    attrs: { type: "text", maxlength: "5000", placeholder: "R\xF6vid jegyzet / alpontok (opcion\xE1lis)" }
+                    attrs: {
+                      type: "text",
+                      maxlength: String(MAX_TOPIC_NOTES_LEN),
+                      placeholder: "R\xF6vid jegyzet / alpontok (opcion\xE1lis)"
+                    }
                   });
                   notesInput.value = row.notes;
                   notesInput.disabled = saving;
@@ -4766,9 +6291,18 @@ function mountPlannerView(ctx, container, mountSignal) {
           reviewedInput.value = editing?.lastReviewedAt ?? "";
           const notesInput = createEl("textarea", {
             className: "ep-textarea",
-            attrs: { rows: "4", maxlength: "5000", placeholder: "Kulcspontok, buktat\xF3k, saj\xE1t jegyzet..." }
+            attrs: {
+              rows: "4",
+              maxlength: String(MAX_TOPIC_NOTES_LEN),
+              placeholder: "Kulcspontok, buktat\xF3k, saj\xE1t jegyzet..."
+            }
           });
           notesInput.value = editing?.notes ?? "";
+          const topicNotesMeta = createNotesMetaRow(notesInput, {
+            maxLen: MAX_TOPIC_NOTES_LEN,
+            softBudget: LAUNCH_TOPIC_NOTES_BUDGET,
+            signal: dialogSignal
+          });
           const selectedSessions = new Set(editing?.linkedSessionIds ?? []);
           const sessionsBox = createEl("div", { className: "ep-picker-box" });
           const knownSessionIds = new Set(currentSnapshot.availableSessions.map((s) => s.id));
@@ -4838,7 +6372,15 @@ function mountPlannerView(ctx, container, mountSignal) {
             createEl("label", { className: "ep-field" }, createEl("span", { text: "Utolj\xE1ra \xE1tn\xE9zve" }), reviewedInput)
           );
           form.appendChild(row3);
-          form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Jegyzetek" }), notesInput));
+          form.appendChild(
+            createEl(
+              "label",
+              { className: "ep-field" },
+              createEl("span", { text: "Jegyzetek" }),
+              notesInput,
+              topicNotesMeta
+            )
+          );
           form.appendChild(
             createEl("div", { className: "ep-field" }, createEl("span", { text: "Kapcsolt LearnHarness session\xF6k" }), sessionsBox)
           );
@@ -5027,7 +6569,7 @@ function mountPlannerView(ctx, container, mountSignal) {
           root.appendChild(
             createEl("p", {
               className: "ep-muted",
-              text: "V\xE1lassz egy export\xE1lt .json f\xE1jlt vagy illeszd be a tartalm\xE1t. Max. 2 MiB, 100 tant\xE1rgy, 5000 t\xE9tel."
+              text: `V\xE1lassz egy export\xE1lt .json f\xE1jlt vagy illeszd be a tartalm\xE1t. Max. ${Math.round(MAX_BACKUP_BYTES / (1024 * 1024))} MiB, 100 tant\xE1rgy, 5000 t\xE9tel.`
             })
           );
           const inlineError = createEl("div", { className: "ep-inline-error" });
@@ -6553,6 +8095,13 @@ function mountPlannerView(ctx, container, mountSignal) {
   const unsubNotif = ctx.onNotification((event) => {
     if (event.topic === "state-changed") {
       void refreshState();
+    } else if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
+      if (snapshot) {
+        snapshot = { ...snapshot, momentum: event.data };
+        if (activeTab === "today") {
+          render();
+        }
+      }
     }
   });
   const unsubResync = ctx.onResync(() => {
@@ -6599,11 +8148,13 @@ function activate(ctx) {
     actionId: "open-planner",
     location: "sidebar"
   });
+  const momentumController = registerMomentumTopBar(ctx);
   const unregisterToolRenderers = registerExamPlannerToolRenderers(ctx);
   const unregisterSettings = registerExamPlannerSettings(ctx);
   return () => {
     unregisterSettings();
     unregisterToolRenderers();
+    momentumController.dispose();
     unregisterPlacement();
     unregisterAction();
     unregisterView();

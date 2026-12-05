@@ -1,11 +1,14 @@
 import {
 	DEFAULT_BUFFER_DAYS,
+	LAUNCH_COURSE_NOTES_BUDGET,
+	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_SESSION_TITLE_LEN,
-	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	type Course,
 	type CourseMetrics,
+	type CourseSourceRef,
 	type PaceStatus,
+	type SourceAnchor,
 	type TodayFocusItem,
 	type Topic,
 	type TopicExamFocusSummary,
@@ -350,19 +353,78 @@ const STATUS_LABEL_HU: Record<TopicStatus, string> = {
 	needs_review: "Ismétlendő",
 };
 
+function safeSlicePrefix(text: string, end: number): string {
+	let safeEnd = Math.max(0, Math.min(end, text.length));
+	if (safeEnd > 0 && safeEnd < text.length) {
+		const lastCode = text.charCodeAt(safeEnd - 1);
+		if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+			safeEnd -= 1;
+		}
+	}
+	return text.slice(0, safeEnd);
+}
+
 export function truncateCleanAtBoundary(text: string, maxLen: number, suffix = "..."): string {
 	const trimmed = text.trim();
+	if (maxLen <= 0) return "";
 	if (trimmed.length <= maxLen) return trimmed;
-	if (maxLen <= suffix.length) return trimmed.slice(0, maxLen);
+	if (maxLen <= suffix.length) return safeSlicePrefix(trimmed, maxLen);
 	const limit = maxLen - suffix.length;
-	const candidate = trimmed.slice(0, limit);
+	const candidate = safeSlicePrefix(trimmed, limit);
 	const lastBreak = Math.max(candidate.lastIndexOf("\n"), candidate.lastIndexOf(" "));
-	const cut = lastBreak >= Math.floor(limit * 0.6) ? candidate.slice(0, lastBreak).trimEnd() : candidate.trimEnd();
+	const cut =
+		lastBreak >= Math.floor(limit * 0.6)
+			? safeSlicePrefix(candidate, lastBreak).trimEnd()
+			: candidate.trimEnd();
 	return cut + suffix;
 }
 
-export function formatLaunchNotes(raw: string, maxLen = MAX_TOPIC_NOTES_LEN): string {
-	return truncateCleanAtBoundary(raw, maxLen, "\n[truncated; call exam_planner_get_context]");
+export function formatLaunchNotes(
+	raw: string,
+	maxLen = LAUNCH_TOPIC_NOTES_BUDGET,
+	topicId?: string,
+): string {
+	const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
+	const suffix = cleanTopicId
+		? `\n[truncated; call exam_planner_get_context(scope:"topic", topicId:"${cleanTopicId}")]`
+		: "\n[truncated; call exam_planner_get_context]";
+	return truncateCleanAtBoundary(raw, maxLen, suffix);
+}
+
+export function formatLaunchCourseNotes(raw: string, maxLen = LAUNCH_COURSE_NOTES_BUDGET): string {
+	return truncateCleanAtBoundary(raw, maxLen, '\n[truncated; call exam_planner_get_context(scope:"course")]');
+}
+
+export function formatCompactSourceAnchors(
+	anchors: readonly SourceAnchor[] | undefined,
+	sources: readonly CourseSourceRef[] | undefined,
+	maxLen = 800,
+): string {
+	if (!anchors || anchors.length === 0) return "";
+	const titleById = new Map<string, string>();
+	for (const src of sources ?? []) {
+		titleById.set(src.id, src.title);
+	}
+	const parts: string[] = [];
+	for (const anchor of anchors) {
+		const title = titleById.get(anchor.sourceId) ?? anchor.sourceId;
+		const meta: string[] = [];
+		if (anchor.pageStart !== undefined && anchor.pageEnd !== undefined && anchor.pageEnd !== anchor.pageStart) {
+			meta.push(`p. ${anchor.pageStart}–${anchor.pageEnd}`);
+		} else if (anchor.pageStart !== undefined) {
+			meta.push(`p. ${anchor.pageStart}`);
+		} else if (anchor.pageEnd !== undefined) {
+			meta.push(`p. ${anchor.pageEnd}`);
+		}
+		if (anchor.heading?.trim()) {
+			meta.push(`"${anchor.heading.trim()}"`);
+		}
+		if (anchor.note?.trim()) {
+			meta.push(anchor.note.trim());
+		}
+		parts.push(meta.length > 0 ? `${title} [${meta.join(", ")}]` : title);
+	}
+	return truncateCleanAtBoundary(parts.join("; "), maxLen, "…");
 }
 
 export function formatExamFocusBlock(examFocus: TopicExamFocusSummary): string {
@@ -382,8 +444,17 @@ export function buildStudyPrompt(
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
 	];
-	if (topic.notes.trim()) {
-		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
+	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+	if (courseNotes) {
+		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
+	}
+	const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+	if (sourceAnchors) {
+		lines.push(`Forráshelyek: ${sourceAnchors}`);
+	}
+	const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+	if (formattedNotes) {
+		lines.push(`Saját jegyzetek: ${formattedNotes}`);
 	}
 	if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
 	return lines.join("\n");
@@ -396,8 +467,17 @@ export function buildPracticePrompt(course: Course, topic: Topic, metrics: Cours
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/5`,
 	];
-	if (topic.notes.trim()) {
-		lines.push(`Saját jegyzetek: ${topic.notes.trim()}`);
+	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+	if (courseNotes) {
+		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
+	}
+	const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+	if (sourceAnchors) {
+		lines.push(`Forráshelyek: ${sourceAnchors}`);
+	}
+	const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+	if (formattedNotes) {
+		lines.push(`Saját jegyzetek: ${formattedNotes}`);
 	}
 	return lines.join("\n");
 }

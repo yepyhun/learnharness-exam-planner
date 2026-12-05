@@ -269,7 +269,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 		}
 	});
 
-	it("EARS-02: propose_progress nem módosít tételt; apply idempotens; >5000 noteAppend pending marad; dismissed elutasítva; GC és state-megőrzés", async () => {
+	it("EARS-02: propose_progress nem módosít tételt; apply idempotens; >32000 noteAppend pending marad; dismissed elutasítva; GC és state-megőrzés", async () => {
 		const dir = makeTempDir();
 		const h = createAgentHarness(dir);
 		const dispose = activate(h.ctx);
@@ -288,7 +288,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				todayIso: "2026-06-01",
 			});
 			const courseId = c.state.courses[0]!.id;
-			const baseNotes = "B".repeat(4900);
+			const baseNotes = "B".repeat(31900);
 			const t = await h.call("save-topic", {
 				courseId,
 				title: "Dinamikus programozás",
@@ -329,7 +329,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			assert.equal(beforeApply.state.topics[0]!.confidence, 2);
 			assert.equal(beforeApply.pendingProposals.length, 1);
 
-			// >5000 kar. jegyzet-túlcsordulás -> hiba, 0 írás, proposal marad pending!
+			// >32000 kar. jegyzet-túlcsordulás -> hiba, 0 írás, proposal marad pending!
 			await assert.rejects(
 				() =>
 					h.call<ApplyProgressProposalResult>("apply-progress-proposal", {
@@ -337,7 +337,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 						noteAppend: "Z".repeat(200),
 						todayIso: "2026-06-01",
 					}),
-				/5000|jegyzet/i,
+				/32000|jegyzet/i,
 			);
 			const stillPending = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId });
 			assert.equal(stillPending.proposal?.status, "pending");

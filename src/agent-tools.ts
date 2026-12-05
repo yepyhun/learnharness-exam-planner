@@ -6,9 +6,10 @@ import type {
 	PluginToolContext,
 	PluginTools,
 } from "learnharness-plugin-api";
-import { buildTodayFocus, calculateCourseMetrics, localTodayIso } from "./planner.ts";
+import { buildTodayFocus, calculateCourseMetrics, localTodayIso, truncateCleanAtBoundary } from "./planner.ts";
 import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
 import {
+	CONTEXT_MULTI_TOPIC_NOTE_SNIPPET,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_PROPOSAL_REASON_LEN,
 	TOPIC_STATUSES,
@@ -374,6 +375,21 @@ function summarizeCourseSources(sources: readonly CourseSourceRef[] | undefined)
 	}));
 }
 
+function formatContextTopicNotes(notes: string, noteMode: "full" | "snippet") {
+	if (noteMode === "full") {
+		return { notes };
+	}
+	const trimmed = notes.trim();
+	if (trimmed.length <= CONTEXT_MULTI_TOPIC_NOTE_SNIPPET) {
+		return { notes };
+	}
+	return {
+		notes: truncateCleanAtBoundary(notes, CONTEXT_MULTI_TOPIC_NOTE_SNIPPET, "…"),
+		notesTruncated: true as const,
+		notesTotalLen: notes.length,
+	};
+}
+
 function buildDetailedTopicView(
 	topic: Topic,
 	courseName: string,
@@ -384,6 +400,11 @@ function buildDetailedTopicView(
 	propIdsByChat: Map<string, Set<string>>,
 	includeNotes: boolean,
 	courseSources?: readonly CourseSourceRef[],
+	options?: {
+		noteMode?: "full" | "snippet";
+		includeCourseNotes?: boolean;
+		courseNotes?: string;
+	},
 ) {
 	const linkedSessions = topic.linkedSessionIds.map((id) => {
 		const s = sessionMap.get(id);
@@ -415,6 +436,12 @@ function buildDetailedTopicView(
 	});
 
 	const compactSources = summarizeCourseSources(courseSources);
+	const noteMode = options?.noteMode ?? "full";
+	const notesFields = includeNotes ? formatContextTopicNotes(topic.notes, noteMode) : {};
+	const courseNotes =
+		includeNotes && options?.includeCourseNotes && options.courseNotes?.trim()
+			? options.courseNotes
+			: undefined;
 
 	return {
 		topicId: topic.id,
@@ -427,7 +454,8 @@ function buildDetailedTopicView(
 		status: topic.status,
 		confidence: topic.confidence,
 		lastReviewedAt: topic.lastReviewedAt,
-		...(includeNotes ? { notes: topic.notes } : {}),
+		...notesFields,
+		...(courseNotes !== undefined ? { courseNotes } : {}),
 		...(topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {}),
 		...(compactSources ? { courseSources: compactSources } : {}),
 		linkedSessions,
@@ -565,7 +593,10 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 			const includeNotes = params.includeNotes !== false;
 			const sessionIdsForTopic = (t: Topic) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
-			const detailedTopic = (topic: Topic) => {
+			const detailedTopic = (
+				topic: Topic,
+				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean },
+			) => {
 				const course = coursesById.get(topic.courseId);
 				const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
 				return {
@@ -579,6 +610,11 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						propIdsByChat,
 						includeNotes,
 						course?.sources,
+						{
+							noteMode: viewOptions.noteMode,
+							includeCourseNotes: viewOptions.includeCourseNotes,
+							courseNotes: course?.courseNotes,
+						},
 					),
 					...(examFocus ? { examFocus } : {}),
 				};
@@ -636,7 +672,10 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			let summaryText: string;
 
 			if (resolvedScope === "linked") {
-				const detailed = currentLinked.map(detailedTopic);
+				const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
+				const detailed = currentLinked.map((topic) =>
+					detailedTopic(topic, { noteMode: linkedNoteMode, includeCourseNotes: true }),
+				);
 				const detailedPathNodes = currentLinkedPaths.map((m) => {
 					const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
 					const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
@@ -678,7 +717,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					title: item.topic.title,
 					status: item.topic.status,
 					confidence: item.topic.confidence,
-					...(includeNotes && item.topic.notes ? { notes: item.topic.notes } : {}),
+					...(includeNotes && item.topic.notes ? formatContextTopicNotes(item.topic.notes, "snippet") : {}),
 				}));
 				payload = {
 					scope: "today",
@@ -721,13 +760,15 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								: true,
 						)
 						.sort((a, b) => a.order - b.order)
-						.map(detailedTopic);
+						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false }));
+					const { courseNotes: targetCourseNotes, ...targetCourseRest } = targetCourse;
 					payload = {
 						scope: "course",
 						todayIso,
 						found: true,
 						course: {
-							...targetCourse,
+							...targetCourseRest,
+							...(includeNotes && targetCourseNotes ? { courseNotes: targetCourseNotes } : {}),
 							metrics: metricsByCourse[targetCourse.id],
 							questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId),
 						},
@@ -747,7 +788,10 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						.filter((t) => (params.statusFilter ? t.status === params.statusFilter : true))
 						.slice(0, 20);
 				}
-				const detailed = matched.map(detailedTopic);
+				const topicNoteMode = matched.length === 1 ? "full" : "snippet";
+				const detailed = matched.map((topic) =>
+					detailedTopic(topic, { noteMode: topicNoteMode, includeCourseNotes: true }),
+				);
 				payload = {
 					scope: "topic",
 					todayIso,

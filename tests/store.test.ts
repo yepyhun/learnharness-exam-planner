@@ -214,7 +214,7 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 		assert.equal(validated.topics.length, 1);
 
 		const huge = "x".repeat(MAX_BACKUP_BYTES + 10);
-		assert.throws(() => validateBackupPayload(huge), /2 MiB|méret|nagy/i);
+		assert.throws(() => validateBackupPayload(huge), /10 MiB|méret|nagy/i);
 
 		const protoJson = `{"format":"${BACKUP_FORMAT}","version":1,"exportedAt":"2026-05-10T10:00:00.000Z","__proto__":{"polluted":true},"courses":[],"topics":[]}`;
 		assert.throws(() => validateBackupPayload(protoJson), /tiltott|kulcs|__proto__/i);

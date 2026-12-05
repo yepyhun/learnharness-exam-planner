@@ -1,0 +1,3918 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type {
+	ChatListItem,
+	ChatRecord,
+	PluginAction,
+	PluginActionContext,
+	PluginActionPlacement,
+	PluginBackendContext,
+	PluginDialogProps,
+	PluginFrontendContext,
+	PluginNotification,
+} from "learnharness-plugin-api";
+import { activate as activateBackend } from "../src/backend.ts";
+import { activate as activateFrontend } from "../src/main.ts";
+import {
+	MOMENTUM_IDLE_GAP_MS,
+	MOMENTUM_MAX_PILL_CHARS,
+	buildDailyRollup,
+	buildFocusReport,
+	classifyMomentumTier,
+	computeCheckAccuracyFactor,
+	computeCleanStreak,
+	computeHelperFriction,
+	computeMomentumActiveMs,
+	computeMomentumSnapshot,
+	computeRolling7d,
+	countValidMicroGlances,
+	formatPillLabel,
+	getStudyDayKey,
+	normalizeAwayIntervals,
+	normalizePauseIntervals,
+	projectLiveMomentum,
+	reconcileRolloverRollup,
+	serializeFocusReport,
+	subtractIntervals,
+	upsertDailyHistory,
+	type MomentumSessionInput,
+} from "../src/momentum.ts";
+import {
+	buildProgressRingSvg,
+	buildStealthRingSvg,
+	computeLiveFocusClockSeconds,
+	createFocusTelemetryTracker,
+	formatFocusClockMMSS,
+	parseChatIdFromPathname,
+	playMomentumChime,
+	registerMomentumTopBar,
+	renderMomentumCompactBar,
+	resolveTabBootId,
+	type FocusTelemetryBatch,
+} from "../src/momentum-ui.ts";
+import { ExamPlannerStore, validateMomentumState, withStatePreserved } from "../src/store.ts";
+import { renderTodayView } from "../src/today-view.ts";
+import {
+	FOCUS_REPORT_FILENAME,
+	FOCUS_REPORT_SCHEMA_VERSION,
+	MAX_FOCUS_REPORT_BYTES,
+	MAX_MOMENTUM_AWAY_INTERVALS,
+	MAX_MOMENTUM_DAILY_HISTORY,
+	MAX_MOMENTUM_MICRO_GLANCES,
+	MAX_MOMENTUM_OPENS_PER_DAY,
+	MAX_MOMENTUM_SEEN_BOOT_IDS,
+	MOMENTUM_AWAY_MIN_MS,
+	type AdaptiveRoadmapSnapshot,
+	type ExamPlannerState,
+	type FocusReport,
+	type MomentumAwayInterval,
+	type MomentumDailyRollup,
+	type MomentumSnapshot,
+	type PlannerSnapshot,
+} from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "exam-planner-mom-"): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/** Seeded deterministic PRNG (Mulberry32) for reproducible property-based tests. */
+function makeRng(seed: number): () => number {
+	let s = seed >>> 0;
+	return () => {
+		s = (s + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(s ^ (s >>> 15), 1 | s);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function localMs(year: number, month: number, day: number, hour: number, minute = 0): number {
+	return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+}
+
+function makeRoadmap(overrides: {
+	todayIso?: string;
+	minutesPerTEU?: number;
+	effectiveActiveDayMinutes?: number;
+	reviewOverheadTodayTEU?: number;
+	exams?: Array<{
+		containerId?: string;
+		daysUntilExam: number;
+		bufferDays?: number;
+		totalWorkTEU: number;
+		remainingWorkTEU: number;
+		status?: "done" | "expired" | "on_track" | "tight" | "behind";
+	}>;
+} = {}): AdaptiveRoadmapSnapshot {
+	const exams = (overrides.exams ?? []).map((ex, idx) => ({
+		containerId: ex.containerId ?? `course-${idx + 1}`,
+		containerName: `Tantárgy ${idx + 1}`,
+		containerColor: "#3b82f6",
+		sourceKind: "manual" as const,
+		examDate: "2026-07-01",
+		daysUntilExam: ex.daysUntilExam,
+		bufferDays: ex.bufferDays ?? 2,
+		dailyTarget: 0,
+		mode: "auto" as const,
+		status: ex.status ?? ("on_track" as const),
+		totalWorkTEU: ex.totalWorkTEU,
+		remainingWorkTEU: ex.remainingWorkTEU,
+		completedPct: ex.totalWorkTEU > 0 ? Math.round(((ex.totalWorkTEU - ex.remainingWorkTEU) / ex.totalWorkTEU) * 100) : 100,
+		examYieldMultiplier: 1,
+		daysSinceLastTeachActivity: 0,
+		todayAllocTEU: 1,
+		todayNewSlots: 1,
+		etaDate: "2026-06-28",
+		marginDays: 2,
+		unmetWorkAtExam: 0,
+		extraMinutesPerDayNeeded: 0,
+		bottleneckCount: 0,
+		bottlenecks: [],
+		remainingItems: [],
+	}));
+	return {
+		todayIso: overrides.todayIso ?? "2026-06-15",
+		hasActiveExams: exams.some((e) => e.status !== "done" && e.status !== "expired"),
+		horizonDays: 180,
+		calibration: {
+			activeDaysLast14: 5,
+			completedTopicsCount: 6,
+			ewmaActiveDayMinutes: overrides.effectiveActiveDayMinutes ?? 90,
+			effectiveActiveDayMinutes: overrides.effectiveActiveDayMinutes ?? 90,
+			effectiveStudyFreq: 0.75,
+			minutesPerTEU: overrides.minutesPerTEU ?? 45,
+			effectiveDailyCapacityTEU: 1.5,
+			calibrationLevel: "calibrated",
+			calibrationLabel: "Mért tempód alapján",
+		},
+		totalDailyCapacityTEU: 1.5,
+		reviewOverheadTodayTEU: overrides.reviewOverheadTodayTEU ?? 0.9,
+		newCapacityTodayTEU: 0.6,
+		exams,
+		dailyNewSlotAllocation: {},
+		trigger: null,
+		appliedOverlay: null,
+		hydratingTelemetry: false,
+	};
+}
+
+function makeTeachingMessages(
+	baseMs: number,
+	events: Array<
+		| { kind: "probe_skip"; offsetMin: number }
+		| { kind: "probe_done"; offsetMin: number }
+		| { kind: "probe_quiz"; offsetMin: number; correct: boolean }
+		| { kind: "predict_quiz"; offsetMin: number; correct: boolean; quotedType?: boolean }
+		| { kind: "check_quiz"; offsetMin: number; correct: boolean; dismissed?: boolean }
+		| { kind: "explain"; offsetMin: number; dismissed?: boolean }
+		| { kind: "user"; offsetMin: number; text?: string }
+		| { kind: "assistant"; offsetMin: number; text?: string }
+	>,
+): unknown[] {
+	const out: unknown[] = [];
+	let seq = 0;
+	for (const ev of events) {
+		seq += 1;
+		const ts = baseMs + ev.offsetMin * 60_000;
+		if (ev.kind === "probe_skip") {
+			out.push({ id: `m-${seq}`, role: "custom", customType: "probe-skipped", content: "", display: true, details: {}, timestamp: ts });
+		} else if (ev.kind === "probe_done") {
+			const callId = `pd-${seq}`;
+			out.push({
+				id: `m-${seq}a`,
+				role: "assistant",
+				timestamp: ts - 1000,
+				content: [{ type: "toolCall", id: callId, name: "probe_done", arguments: {} }],
+			});
+			out.push({
+				id: `m-${seq}r`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "probe_done",
+				isError: false,
+				details: { ok: true },
+				timestamp: ts,
+			});
+		} else if (ev.kind === "probe_quiz") {
+			const callId = `pr-${seq}`;
+			out.push({
+				id: `m-${seq}a`,
+				role: "assistant",
+				timestamp: ts - 5000,
+				content: [{ type: "toolCall", id: callId, name: "probe", arguments: { question: "q" } }],
+			});
+			out.push({
+				id: `m-${seq}r`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "probe",
+				isError: false,
+				details: { kind: "quiz", correct: ev.correct },
+				timestamp: ts,
+			});
+		} else if (ev.kind === "predict_quiz") {
+			const callId = `pred-${seq}`;
+			const rawType = ev.quotedType ? '"predict"' : "predict";
+			out.push({
+				id: `m-${seq}a`,
+				role: "assistant",
+				timestamp: ts - 5000,
+				content: [{ type: "toolCall", id: callId, name: "quiz", arguments: { type: rawType } }],
+			});
+			out.push({
+				id: `m-${seq}r`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "quiz",
+				isError: false,
+				details: { kind: "quiz", questionType: rawType, correct: ev.correct },
+				timestamp: ts,
+			});
+		} else if (ev.kind === "check_quiz") {
+			const callId = `chk-${seq}`;
+			out.push({
+				id: `m-${seq}a`,
+				role: "assistant",
+				timestamp: ts - 5000,
+				content: [{ type: "toolCall", id: callId, name: "quiz", arguments: { type: "check" } }],
+			});
+			out.push({
+				id: `m-${seq}r`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "quiz",
+				isError: false,
+				details: {
+					kind: "quiz",
+					questionType: "check",
+					correct: ev.correct,
+					...(ev.dismissed ? { dismissed: true } : {}),
+				},
+				timestamp: ts,
+			});
+		} else if (ev.kind === "explain") {
+			const callId = `exp-${seq}`;
+			out.push({
+				id: `m-${seq}a`,
+				role: "assistant",
+				timestamp: ts - 5000,
+				content: [{ type: "toolCall", id: callId, name: "explain", arguments: { type: "check" } }],
+			});
+			out.push({
+				id: `m-${seq}r`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "explain",
+				isError: false,
+				details: { kind: "explain", ...(ev.dismissed ? { dismissed: true } : {}) },
+				timestamp: ts,
+			});
+		} else if (ev.kind === "user") {
+			out.push({ id: `m-${seq}`, role: "user", content: ev.text ?? "Értem, folytassuk.", timestamp: ts });
+		} else {
+			out.push({ id: `m-${seq}`, role: "assistant", content: [{ type: "text", text: ev.text ?? "Magyarázat." }], timestamp: ts });
+		}
+	}
+	return out;
+}
+
+function makePracticeMessages(
+	baseMs: number,
+	outcomes: Array<{ offsetMin: number; outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered" }>,
+): unknown[] {
+	const out: unknown[] = [];
+	outcomes.forEach((item, idx) => {
+		const ts = baseMs + item.offsetMin * 60_000;
+		const callId = `conc-${idx + 1}`;
+		out.push({
+			id: `pm-${idx}a`,
+			role: "assistant",
+			timestamp: ts - 15_000,
+			content: [
+				{ type: "toolCall", id: `pose-${idx + 1}`, name: "problem", arguments: { mode: "recall" } },
+				{ type: "toolCall", id: callId, name: "conclude", arguments: { outcome: item.outcome } },
+			],
+		});
+		out.push({
+			id: `pm-${idx}r1`,
+			role: "toolResult",
+			toolCallId: `pose-${idx + 1}`,
+			toolName: "problem",
+			isError: false,
+			timestamp: ts - 10_000,
+		});
+		out.push({
+			id: `pm-${idx}r2`,
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "conclude",
+			isError: false,
+			timestamp: ts,
+		});
+	});
+	return out;
+}
+
+// ─── Lightweight DOM Stub for Pure-DOM E2E Smoke ───────────────────────────
+
+class StubNode {
+	nodeName: string;
+	children: StubNode[] = [];
+	parentNode: StubNode | null = null;
+	private _text = "";
+	constructor(nodeName: string) {
+		this.nodeName = nodeName;
+	}
+	get textContent(): string {
+		if (this.children.length === 0) return this._text;
+		return this.children.map((c) => c.textContent).join("");
+	}
+	set textContent(v: string) {
+		this.children = [];
+		this._text = String(v ?? "");
+	}
+	appendChild(child: StubNode): StubNode {
+		child.parentNode = this;
+		this.children.push(child);
+		return child;
+	}
+	append(...items: Array<StubNode | string>): void {
+		for (const item of items) {
+			if (typeof item === "string") {
+				this.appendChild(new StubTextNode(item));
+			} else {
+				this.appendChild(item);
+			}
+		}
+	}
+	replaceChildren(...items: Array<StubNode | string>): void {
+		this.children = [];
+		this._text = "";
+		this.append(...items);
+	}
+}
+
+class StubTextNode extends StubNode {
+	constructor(text: string) {
+		super("#text");
+		this.textContent = text;
+	}
+}
+
+class StubElement extends StubNode {
+	tagName: string;
+	className = "";
+	title = "";
+	style: Record<string, string> = {};
+	attrs = new Map<string, string>();
+	listeners = new Map<string, Array<() => void>>();
+
+	constructor(tag: string) {
+		super(tag.toUpperCase());
+		this.tagName = tag.toUpperCase();
+	}
+	setAttribute(name: string, value: string): void {
+		this.attrs.set(name, value);
+	}
+	getAttribute(name: string): string | null {
+		return this.attrs.get(name) ?? null;
+	}
+	addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }): void {
+		if (opts?.signal?.aborted) return;
+		const list = this.listeners.get(type) ?? [];
+		list.push(fn);
+		this.listeners.set(type, list);
+		opts?.signal?.addEventListener("abort", () => {
+			const cur = this.listeners.get(type);
+			if (cur) {
+				const idx = cur.indexOf(fn);
+				if (idx !== -1) cur.splice(idx, 1);
+			}
+		}, { once: true });
+	}
+	click(): void {
+		for (const fn of [...(this.listeners.get("click") ?? [])]) {
+			fn();
+		}
+	}
+	findAll(predicate: (el: StubElement) => boolean): StubElement[] {
+		const out: StubElement[] = [];
+		const walk = (node: StubNode) => {
+			if (node instanceof StubElement && predicate(node)) out.push(node);
+			for (const c of node.children) walk(c);
+		};
+		walk(this);
+		return out;
+	}
+	findOne(predicate: (el: StubElement) => boolean): StubElement | null {
+		return this.findAll(predicate)[0] ?? null;
+	}
+}
+
+function withStubDocument<T>(fn: () => Promise<T> | T): Promise<T> | T {
+	const prevDoc = (globalThis as { document?: unknown }).document;
+	(globalThis as { document?: unknown }).document = {
+		createElement: (tag: string) => new StubElement(tag),
+		createTextNode: (text: string) => new StubTextNode(text),
+	};
+	const restore = () => {
+		if (prevDoc === undefined) {
+			delete (globalThis as { document?: unknown }).document;
+		} else {
+			(globalThis as { document?: unknown }).document = prevDoc;
+		}
+	};
+	try {
+		const res = fn();
+		if (res && typeof (res as Promise<T>).then === "function") {
+			return (res as Promise<T>).finally(restore);
+		}
+		restore();
+		return res;
+	} catch (err) {
+		restore();
+		throw err;
+	}
+}
+
+const EMOJI_RE = /\p{Extended_Pictographic}/u;
+
+describe("S1: 6-Tier Scale, Pill Budget (<=22ch), Overcharge & Zero Emojis", () => {
+	it("classifies exact boundary values {0,59,60,84,85,100,101,119,120,139,140,250} with exact Hungarian labels & <=22ch pill", () => {
+		const expected: Array<{ pacePct: number; mult: number; fullLabel: string; id: string }> = [
+			{ pacePct: 0, mult: 0.0, fullLabel: "Nagyon húzz bele!", id: "very_behind" },
+			{ pacePct: 59, mult: 0.59, fullLabel: "Nagyon húzz bele!", id: "very_behind" },
+			{ pacePct: 60, mult: 0.6, fullLabel: "Húzz bele!", id: "behind" },
+			{ pacePct: 84, mult: 0.84, fullLabel: "Húzz bele!", id: "behind" },
+			{ pacePct: 85, mult: 0.85, fullLabel: "Normál", id: "normal" },
+			{ pacePct: 100, mult: 1.0, fullLabel: "Normál", id: "normal" },
+			{ pacePct: 101, mult: 1.01, fullLabel: "Gyorsított ↑", id: "accelerated" },
+			{ pacePct: 119, mult: 1.19, fullLabel: "Gyorsított ↑", id: "accelerated" },
+			{ pacePct: 120, mult: 1.2, fullLabel: "Ultra Speed ↑", id: "ultra" },
+			{ pacePct: 139, mult: 1.39, fullLabel: "Ultra Speed ↑", id: "ultra" },
+			{ pacePct: 140, mult: 1.4, fullLabel: "GODLIKE tempó ↑", id: "godlike" },
+			{ pacePct: 250, mult: 2.5, fullLabel: "GODLIKE tempó ↑", id: "godlike" },
+		];
+
+		for (const tc of expected) {
+			const tier = classifyMomentumTier(tc.pacePct);
+			assert.equal(tier.id, tc.id, `pacePct=${tc.pacePct}`);
+			assert.equal(tier.fullLabel, tc.fullLabel, `pacePct=${tc.pacePct}`);
+			assert.equal(EMOJI_RE.test(tier.fullLabel), false, "zero emojis in fullLabel");
+
+			for (const todayPct of [0, 42, 100, 112, 300]) {
+				const pill = formatPillLabel(todayPct, tc.mult, tc.pacePct, false);
+				assert.ok(pill.length <= MOMENTUM_MAX_PILL_CHARS, `pill "${pill}" exceeded 22ch (${pill.length})`);
+				assert.equal(EMOJI_RE.test(pill), false, `zero emojis in pill "${pill}"`);
+				assert.equal((pill.match(/%/g) ?? []).length, 1, `exactly one % in pill "${pill}"`);
+				assert.equal((pill.match(/\d+\.\d{2}x/g) ?? []).length, 1, `exactly one multiplier x in pill "${pill}"`);
+			}
+		}
+
+		const pausedPill = formatPillLabel(300, 1.85, 185, true);
+		assert.equal(pausedPill, "300% · Szünet");
+		assert.ok(pausedPill.length <= MOMENTUM_MAX_PILL_CHARS);
+		assert.equal((pausedPill.match(/%/g) ?? []).length, 1);
+	});
+});
+
+describe("S2: Exam-Required Baseline (100% = 1.00x) & Zero Historical Leak", () => {
+	it("keeps pacePct < 85 when activeVelocity < 0.85*R even with 3.65h/topic slow history (minutesPerTEU=180) + due practice", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		// Active exam: 10 remaining TEU, 5 days until exam, 1 buffer day -> studyDays = 4 -> 2.5 TEU/day
+		// Due practice: 3 due, cap 3 -> examReviewOverheadTEU = 3 * 0.30 = 0.90 TEU
+		// requiredDailyTEU = 3.40 TEU; budget = 90 min (1.5h) -> requiredExamVelocity R = 3.40 / 1.5 = 2.2667 TEU/h
+		// Learner activity: 40 min active, 2 checks passed (0.24 TEU) + 3 user turns (0.12 TEU) = 0.36 TEU
+		// activeVelocity = 0.36 / (40/60) = 0.54 TEU/h < 0.85 * 2.2667 (1.9267)
+		// Meanwhile historicalVelocity = 60 / 180 = 0.333 TEU/h -> learner IS faster than slow personal avg (+62%)!
+		const session: MomentumSessionInput = {
+			chatId: "chat-econ-1",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "assistant", offsetMin: 10 },
+				{ kind: "check_quiz", offsetMin: 18, correct: true },
+				{ kind: "user", offsetMin: 26 },
+				{ kind: "assistant", offsetMin: 34 },
+				{ kind: "check_quiz", offsetMin: 40, correct: true },
+				{ kind: "user", offsetMin: 42 },
+			]),
+		};
+
+		const slowHistorySnap = computeMomentumSnapshot({
+			nowMs: base + 45 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "chat-econ-1",
+			sessions: [session],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				minutesPerTEU: 180,
+				reviewOverheadTodayTEU: 0.05, // deliberately poisoned historical review overhead; must be ignored!
+				exams: [{ daysUntilExam: 5, bufferDays: 1, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 3,
+		});
+
+		const fastHistorySnap = computeMomentumSnapshot({
+			nowMs: base + 45 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "chat-econ-1",
+			sessions: [session],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				minutesPerTEU: 25,
+				reviewOverheadTodayTEU: 2.5,
+				exams: [{ daysUntilExam: 5, bufferDays: 1, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 3,
+		});
+
+		assert.equal(slowHistorySnap.hasActiveExams, true);
+		assert.ok(slowHistorySnap.pacePct < 85, `expected pacePct < 85, got ${slowHistorySnap.pacePct}`);
+		assert.equal(slowHistorySnap.pacePct, fastHistorySnap.pacePct, "minutesPerTEU must NEVER leak into exam-bound pacePct");
+		assert.equal(slowHistorySnap.requiredExamVelocity, fastHistorySnap.requiredExamVelocity);
+		assert.equal(slowHistorySnap.todayTargetTEU, 3.4);
+		assert.ok(
+			slowHistorySnap.vsPersonalPct !== null && slowHistorySnap.vsPersonalPct > 0,
+			`expected positive vsPersonalPct vs slow history, got ${String(slowHistorySnap.vsPersonalPct)}`,
+		);
+		assert.equal(slowHistorySnap.examReadinessPct, 50);
+		assert.ok(slowHistorySnap.todayDeltaPct !== null && slowHistorySnap.todayDeltaPct > 0);
+	});
+});
+
+describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", () => {
+	const CASES = 220;
+
+	it("Prop 1 (220 cases): monotonicity wrt progress/accuracy & exact 6-tier boundaries", () => {
+		const rng = makeRng(1001);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 2, totalWorkTEU: 16, remainingWorkTEU: 8 }],
+		});
+
+		for (let i = 0; i < CASES; i += 1) {
+			const lowPassed = Math.floor(rng() * 3);
+			const highPassed = lowPassed + 1 + Math.floor(rng() * 5);
+			const build = (passedCount: number) => {
+				const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+				for (let k = 0; k < passedCount; k += 1) {
+					evs.push({ kind: "check_quiz", offsetMin: 2 + k * 2, correct: true });
+				}
+				evs.push({ kind: "user", offsetMin: 2 + highPassed * 2 + 2 });
+				return computeMomentumSnapshot({
+					nowMs: base + 60 * 60_000,
+					todayKey,
+					sessions: [{ chatId: "c1", kind: "teach", messages: makeTeachingMessages(base, evs) }],
+					roadmap,
+					dailyPracticeCap: 3,
+					totalDueTodayCount: 1,
+				});
+			};
+
+			const sLow = build(lowPassed);
+			const sHigh = build(highPassed);
+			if (!sLow.isWarmup) {
+				assert.ok(
+					sHigh.pacePct >= sLow.pacePct,
+					`case ${i}: higher progress should not lower pacePct (${sHigh.pacePct} < ${sLow.pacePct})`,
+				);
+			}
+
+			const randPct = Math.floor(rng() * 301);
+			const tier = classifyMomentumTier(randPct);
+			if (randPct < 60) assert.equal(tier.id, "very_behind");
+			else if (randPct <= 84) assert.equal(tier.id, "behind");
+			else if (randPct <= 100) assert.equal(tier.id, "normal");
+			else if (randPct <= 119) assert.equal(tier.id, "accelerated");
+			else if (randPct <= 139) assert.equal(tier.id, "ultra");
+			else assert.equal(tier.id, "godlike");
+
+			const accLow = computeCheckAccuracyFactor(0, 5);
+			const accMid = computeCheckAccuracyFactor(2, 5);
+			const accHigh = computeCheckAccuracyFactor(5, 5);
+			assert.ok(accLow <= accMid && accMid <= accHigh);
+		}
+	});
+
+	it("Prop 2 (220 cases): zero NaN/Infinity/negative across arbitrary timestamps, empty sessions, zero targets, messy pauses", () => {
+		const rng = makeRng(2002);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 8, 0);
+
+		for (let i = 0; i < CASES; i += 1) {
+			const badHours = [-5, 0, 4, 23, 24, 99, Number.NaN, 3.5];
+			const dayStartHour = badHours[Math.floor(rng() * badHours.length)]!;
+			const pauses = Array.from({ length: Math.floor(rng() * 8) }, () => {
+				const s = rng() < 0.15 ? Number.NaN : base + Math.floor((rng() - 0.3) * 180) * 60_000;
+				const endKind = rng();
+				const e =
+					endKind < 0.25
+						? null
+						: endKind < 0.4
+							? s - 60_000 // reversed!
+							: endKind < 0.5
+								? Number.POSITIVE_INFINITY
+								: s + Math.floor(rng() * 45) * 60_000;
+				return { startMs: s, endMs: e };
+			});
+
+			const sessions: MomentumSessionInput[] =
+				rng() < 0.25
+					? []
+					: [
+							{
+								chatId: `c-${i}`,
+								kind: rng() < 0.5 ? "teach" : "practice",
+								messages: Array.from({ length: Math.floor(rng() * 12) }, (_, idx) => ({
+									id: `m-${idx}`,
+									role: idx % 2 === 0 ? "user" : "assistant",
+									content: "x",
+									timestamp: rng() < 0.2 ? Number.NaN : base + Math.floor(rng() * 300) * 60_000,
+								})),
+							},
+						];
+
+			const snap = computeMomentumSnapshot({
+				nowMs: rng() < 0.1 ? Number.NaN : base + Math.floor(rng() * 240) * 60_000,
+				todayKey,
+				dayStartHour,
+				sessions,
+				roadmap: makeRoadmap({
+					todayIso: todayKey,
+					minutesPerTEU: rng() < 0.2 ? 0 : rng() * 250,
+					exams:
+						rng() < 0.4
+							? []
+							: [
+									{
+										daysUntilExam: Math.floor(rng() * 20) - 2,
+										bufferDays: Math.floor(rng() * 10),
+										totalWorkTEU: rng() < 0.2 ? 0 : rng() * 20,
+										remainingWorkTEU: rng() * 10,
+									},
+								],
+				}),
+				dailyPracticeCap: Math.floor(rng() * 5),
+				totalDueTodayCount: Math.floor(rng() * 10),
+				persisted: {
+					studyDay: todayKey,
+					pauses,
+					dailyMinutesBudget: rng() < 0.2 ? Number.NaN : Math.floor(rng() * 500),
+				},
+			});
+
+			for (const num of [
+				snap.activeMinutes,
+				snap.todayTargetMinutes,
+				snap.todayProgressTEU,
+				snap.todayTargetTEU,
+				snap.todayProgressPct,
+				snap.todayRingPct,
+				snap.activeVelocity,
+				snap.baselineVelocity,
+				snap.historicalVelocity,
+				snap.checkAccuracyFactor,
+				snap.passedChecks,
+				snap.totalChecks,
+				snap.cleanStreak,
+				snap.paceMultiplier,
+				snap.pacePct,
+				snap.helperFriction.minutes,
+			]) {
+				assert.equal(Number.isFinite(num), true, `case ${i}: non-finite metric ${String(num)}`);
+				assert.ok(num >= 0, `case ${i}: negative metric ${num}`);
+			}
+			assert.ok(snap.pillLabel.length <= MOMENTUM_MAX_PILL_CHARS);
+		}
+	});
+
+	it("Prop 3 (220 cases): injecting arbitrary wrong probe/recall/predict turns NEVER lowers pacePct", () => {
+		const rng = makeRng(3003);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 7, bufferDays: 1, totalWorkTEU: 12, remainingWorkTEU: 6 }],
+		});
+
+		for (let i = 0; i < CASES; i += 1) {
+			const cleanEvents: Parameters<typeof makeTeachingMessages>[1] = [
+				{ kind: "probe_done", offsetMin: 5 },
+				{ kind: "user", offsetMin: 7 },
+				{ kind: "assistant", offsetMin: 9 },
+				{ kind: "check_quiz", offsetMin: 12, correct: true },
+				{ kind: "user", offsetMin: 15 },
+				{ kind: "check_quiz", offsetMin: 18, correct: rng() > 0.3 },
+			];
+
+			const injectedEvents: Parameters<typeof makeTeachingMessages>[1] = [];
+			// Pre-probe wrong turns
+			const preCount = 1 + Math.floor(rng() * 4);
+			for (let p = 0; p < preCount; p += 1) {
+				injectedEvents.push({ kind: "probe_quiz", offsetMin: p, correct: false });
+			}
+			injectedEvents.push(...cleanEvents);
+			// Post-probe wrong predict / probe turns at arbitrary timestamps
+			const postCount = 1 + Math.floor(rng() * 5);
+			for (let q = 0; q < postCount; q += 1) {
+				const offsetMin = 6 + Math.floor(rng() * 25);
+				if (rng() < 0.5) {
+					injectedEvents.push({ kind: "predict_quiz", offsetMin, correct: false, quotedType: rng() < 0.5 });
+				} else {
+					injectedEvents.push({ kind: "probe_quiz", offsetMin, correct: false });
+				}
+			}
+
+			const baseSnap = computeMomentumSnapshot({
+				nowMs: base + 40 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "t1", kind: "teach", messages: makeTeachingMessages(base, cleanEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			const injectedSnap = computeMomentumSnapshot({
+				nowMs: base + 40 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "t1", kind: "teach", messages: makeTeachingMessages(base, injectedEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+
+			assert.ok(
+				injectedSnap.pacePct >= baseSnap.pacePct,
+				`case ${i}: wrong probe/predict lowered pacePct (${injectedSnap.pacePct} < ${baseSnap.pacePct})`,
+			);
+			assert.equal(injectedSnap.activeMinutes, baseSnap.activeMinutes, `case ${i}: wrong probe/predict altered activeMinutes`);
+			assert.equal(injectedSnap.totalChecks, baseSnap.totalChecks, `case ${i}: wrong probe/predict altered totalChecks`);
+			assert.equal(injectedSnap.cleanStreak, baseSnap.cleanStreak, `case ${i}: wrong probe/predict altered cleanStreak`);
+		}
+	});
+
+	it("Prop 4 (220 cases): dayStartHour=4 rollover (00:00..03:59 -> prev day, 04:00..23:59 -> curr day)", () => {
+		const rng = makeRng(4004);
+		for (let i = 0; i < CASES; i += 1) {
+			const day = 2 + Math.floor(rng() * 26); // 02..27 in June 2026
+			const hour = Math.floor(rng() * 24);
+			const minute = Math.floor(rng() * 60);
+			const ts = localMs(2026, 6, day, hour, minute);
+			const got = getStudyDayKey(ts, 4);
+			const expectedDay = hour < 4 ? day - 1 : day;
+			const expected = `2026-06-${String(expectedDay).padStart(2, "0")}`;
+			assert.equal(got, expected, `case ${i}: day=${day} ${hour}:${minute} -> ${got} != ${expected}`);
+		}
+	});
+
+	it("Prop 5 (220 cases): inserting >10m idle gaps NEVER drops pacePct", () => {
+		const rng = makeRng(5005);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 10, remainingWorkTEU: 6 }],
+		});
+
+		for (let i = 0; i < CASES; i += 1) {
+			const nTurns = 3 + Math.floor(rng() * 5);
+			const offsets: number[] = [0];
+			for (let k = 1; k < nTurns; k += 1) {
+				offsets.push(offsets[k - 1]! + 1 + Math.floor(rng() * 5));
+			}
+			const splitAt = 1 + Math.floor(rng() * (nTurns - 1));
+			const idleGapMin = 11 + Math.floor(rng() * 90); // strictly > 10m
+
+			const mkMsgs = (shifted: boolean) => {
+				const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+				offsets.forEach((off, idx) => {
+					const actual = shifted && idx >= splitAt ? off + idleGapMin : off;
+					if (idx % 2 === 0) evs.push({ kind: "user", offsetMin: actual + 1 });
+					else evs.push({ kind: "check_quiz", offsetMin: actual + 1, correct: true });
+				});
+				return makeTeachingMessages(base, evs);
+			};
+
+			const before = computeMomentumSnapshot({
+				nowMs: base + 180 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "g1", kind: "teach", messages: mkMsgs(false) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			const after = computeMomentumSnapshot({
+				nowMs: base + 180 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "g1", kind: "teach", messages: mkMsgs(true) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+
+			assert.ok(
+				after.pacePct >= before.pacePct,
+				`case ${i}: inserting ${idleGapMin}m idle gap dropped pacePct (${after.pacePct} < ${before.pacePct})`,
+			);
+		}
+	});
+
+	it("Prop 6 (220 cases): increasing historical minutesPerTEU NEVER inflates exam-bound pacePct", () => {
+		const rng = makeRng(6006);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 13, 0);
+
+		for (let i = 0; i < CASES; i += 1) {
+			const fastMinPerTeu = 15 + Math.floor(rng() * 45);
+			const slowMinPerTeu = fastMinPerTeu + 10 + Math.floor(rng() * 120);
+			const rem = 1 + rng() * 15;
+			const days = 1 + Math.floor(rng() * 20);
+			const due = Math.floor(rng() * 5);
+
+			const session: MomentumSessionInput = {
+				chatId: "m1",
+				kind: "teach",
+				messages: makeTeachingMessages(base, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 2 },
+					{ kind: "check_quiz", offsetMin: 6, correct: true },
+					{ kind: "user", offsetMin: 10 },
+				]),
+			};
+
+			const sFast = computeMomentumSnapshot({
+				nowMs: base + 20 * 60_000,
+				todayKey,
+				sessions: [session],
+				roadmap: makeRoadmap({
+					todayIso: todayKey,
+					minutesPerTEU: fastMinPerTeu,
+					exams: [{ daysUntilExam: days, bufferDays: 1, totalWorkTEU: rem + 5, remainingWorkTEU: rem }],
+				}),
+				dailyPracticeCap: 3,
+				totalDueTodayCount: due,
+			});
+			const sSlow = computeMomentumSnapshot({
+				nowMs: base + 20 * 60_000,
+				todayKey,
+				sessions: [session],
+				roadmap: makeRoadmap({
+					todayIso: todayKey,
+					minutesPerTEU: slowMinPerTeu,
+					exams: [{ daysUntilExam: days, bufferDays: 1, totalWorkTEU: rem + 5, remainingWorkTEU: rem }],
+				}),
+				dailyPracticeCap: 3,
+				totalDueTodayCount: due,
+			});
+
+			assert.ok(
+				sSlow.pacePct <= sFast.pacePct,
+				`case ${i}: slower history inflated pacePct (${sSlow.pacePct} > ${sFast.pacePct})`,
+			);
+			assert.equal(sSlow.pacePct, sFast.pacePct);
+		}
+	});
+
+	it("Prop 7 (220 cases): probe/recall/predict (right or wrong) & post-probe explain NEVER break cleanStreak (and probe/predict never increment it)", () => {
+		const rng = makeRng(7007);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 14, 0);
+		const roadmap = makeRoadmap({ todayIso: todayKey });
+
+		for (let i = 0; i < CASES; i += 1) {
+			const trailingClean = 1 + Math.floor(rng() * 8);
+			const baseEvents: Parameters<typeof makeTeachingMessages>[1] = [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "check_quiz", offsetMin: 2, correct: false },
+			];
+			for (let k = 0; k < trailingClean; k += 1) {
+				baseEvents.push({ kind: "check_quiz", offsetMin: 5 + k * 2, correct: true });
+			}
+
+			const noiseEvents: Parameters<typeof makeTeachingMessages>[1] = [...baseEvents];
+			const extraNoise = 1 + Math.floor(rng() * 6);
+			for (let n = 0; n < extraNoise; n += 1) {
+				const off = 5 + trailingClean * 2 + 1 + n;
+				const roll = rng();
+				if (roll < 0.34) {
+					noiseEvents.push({ kind: "explain", offsetMin: off });
+				} else if (roll < 0.67) {
+					noiseEvents.push({ kind: "predict_quiz", offsetMin: off, correct: rng() < 0.5, quotedType: rng() < 0.5 });
+				} else {
+					noiseEvents.push({ kind: "probe_quiz", offsetMin: off, correct: rng() < 0.5 });
+				}
+			}
+
+			const snapBase = computeMomentumSnapshot({
+				nowMs: base + 60 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "st1", kind: "teach", messages: makeTeachingMessages(base, baseEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+			});
+			const snapNoise = computeMomentumSnapshot({
+				nowMs: base + 60 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "st1", kind: "teach", messages: makeTeachingMessages(base, noiseEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+			});
+
+			assert.equal(snapBase.cleanStreak, trailingClean, `case ${i}: baseline streak`);
+			assert.equal(snapNoise.cleanStreak, trailingClean, `case ${i}: explain/probe/predict changed cleanStreak`);
+		}
+		assert.equal(computeCleanStreak([]), 0);
+	});
+});
+
+describe("S4: Helper Friction (>=12m active side-chat) & Bare SVG Ring", () => {
+	it("activates at >=12m side-chat, stays false <12m or after >10m idle or check reset, and renders bare SVG dot without xmlns", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 15, 0);
+		const isoAt = (min: number) => new Date(base + min * 60_000).toISOString();
+
+		const shortSession: MomentumSessionInput = {
+			chatId: "s-short",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [{ kind: "probe_skip", offsetMin: 0 }]),
+			sideChats: [{ messages: [{ at: isoAt(1) }, { at: isoAt(6) }, { at: isoAt(12) }] }], // 11 min
+		};
+		assert.equal(computeHelperFriction(shortSession, todayKey).active, false);
+
+		const longSession: MomentumSessionInput = {
+			chatId: "s-long",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [{ kind: "probe_skip", offsetMin: 0 }]),
+			sideChats: [{ messages: [{ at: isoAt(0) }, { at: isoAt(4) }, { at: isoAt(8) }, { at: isoAt(13) }] }], // 13 min
+		};
+		const longFriction = computeHelperFriction(longSession, todayKey);
+		assert.equal(longFriction.active, true);
+		assert.equal(longFriction.minutes, 13);
+		assert.equal(longFriction.message, "Mellékszál: 13 p — vizsgamagos részlet, vagy továbblépsz?");
+
+		// Fallback custom side-question markers when sideChats absent
+		const fallbackSession: MomentumSessionInput = {
+			chatId: "s-fb",
+			kind: "teach",
+			messages: [
+				{ id: "m0", role: "custom", customType: "side-question", timestamp: base },
+				{ id: "m1", role: "custom", customType: "side-question-told", timestamp: base + 6 * 60_000 },
+				{ id: "m2", role: "custom", customType: "side-question", timestamp: base + 12 * 60_000 },
+			],
+		};
+		const fbFriction = computeHelperFriction(fallbackSession, todayKey);
+		assert.equal(fbFriction.active, true);
+		assert.equal(fbFriction.minutes, 12);
+
+		// Reset after graded check
+		const resetSession: MomentumSessionInput = {
+			chatId: "s-reset",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "check_quiz", offsetMin: 14, correct: true },
+			]),
+			sideChats: [{ messages: [{ at: isoAt(0) }, { at: isoAt(6) }, { at: isoAt(13) }] }],
+		};
+		assert.equal(computeHelperFriction(resetSession, todayKey).active, false);
+
+		// Bare SVG ring check: no xmlns/http, amber dot present iff hasFriction=true
+		const svgWithDot = buildProgressRingSvg(72, "#0d9488", { hasFriction: true });
+		const svgNoDot = buildProgressRingSvg(72, "#0d9488", { hasFriction: false });
+		assert.ok(svgWithDot.startsWith("<svg "));
+		assert.equal(svgWithDot.includes("xmlns"), false);
+		assert.equal(svgWithDot.includes('cx="13.5" cy="2.5"'), true);
+		assert.equal(svgNoDot.includes('cx="13.5" cy="2.5"'), false);
+	});
+});
+
+describe("S5: Backward Compat, Zero-Write Reads & 04:00 Rollover", () => {
+	it("loads legacy exam-planner.json without momentum, omits momentum in withStatePreserved, and clamps overnight pauses in memory", () => {
+		const dir = makeTempDir();
+		const legacyState: ExamPlannerState = {
+			version: 1,
+			revision: 3,
+			courses: [],
+			topics: [],
+		};
+		fs.writeFileSync(path.join(dir, "exam-planner.json"), JSON.stringify(legacyState, null, "\t") + "\n", "utf8");
+
+		const store = new ExamPlannerStore(dir);
+		const loaded = store.load();
+		assert.equal(loaded.recoveryWarning, null);
+		assert.equal("momentum" in loaded.state, false);
+
+		const preserved = withStatePreserved(loaded.state, { revision: 4 });
+		assert.equal("momentum" in preserved, false);
+
+		// Overnight open pause from 2026-06-14 23:30 should clamp/prune purely in memory on 2026-06-15 09:00
+		const overnightStart = localMs(2026, 6, 14, 23, 30);
+		const nextMorning = localMs(2026, 6, 15, 9, 0);
+		const norm = normalizePauseIntervals([{ startMs: overnightStart, endMs: null }], {
+			nowMs: nextMorning,
+			todayKey: "2026-06-15",
+			dayStartHour: 4,
+			persistedStudyDay: "2026-06-14",
+		});
+		assert.equal(norm.isPausedNow, false);
+		assert.deepEqual(norm.intervals, []);
+
+		// Probe-only teaching chat stays neutral warmup (1.00x / 100%)
+		const probeOnlyBase = localMs(2026, 6, 15, 9, 0);
+		const probeOnly = computeMomentumSnapshot({
+			nowMs: probeOnlyBase + 10 * 60_000,
+			todayKey: "2026-06-15",
+			sessions: [
+				{
+					chatId: "p-only",
+					kind: "teach",
+					messages: makeTeachingMessages(probeOnlyBase, [
+						{ kind: "probe_quiz", offsetMin: 1, correct: false },
+						{ kind: "probe_quiz", offsetMin: 4, correct: false },
+					]),
+				},
+			],
+			roadmap: makeRoadmap({ todayIso: "2026-06-15" }),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(probeOnly.isWarmup, true);
+		assert.equal(probeOnly.paceMultiplier, 1.0);
+		assert.equal(probeOnly.pacePct, 100);
+		assert.equal(probeOnly.activeMinutes, 0);
+		assert.equal(computeMomentumActiveMs({ kind: "teach", messages: [] }, "2026-06-15"), 0);
+	});
+});
+
+describe("S6: Real C-03 E2E Integration Smoke (Backend -> Debounced Event -> Main Pill -> Popover -> RPC Round-Trip -> Today View)", () => {
+	it("flows real backend events to live top-bar pill mutation, pure-DOM popover, Pause & Sound persistence, and renderTodayView bar", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("exam-planner-e2e-");
+			const nowMs = Date.now();
+			const todayKey = getStudyDayKey(nowMs, 4);
+			const sessionBaseMs = nowMs - 20 * 60_000;
+			const chatId = "chat-e2e-1";
+
+			// Build an active teaching session with 2 clean checks + explain + 13m side-chat friction
+			const makeChatRecord = (extraChecks: number): ChatRecord => {
+				const evs: Parameters<typeof makeTeachingMessages>[1] = [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 1 },
+					{ kind: "check_quiz", offsetMin: 3, correct: true },
+					{ kind: "explain", offsetMin: 4 },
+					{ kind: "check_quiz", offsetMin: 5, correct: true },
+				];
+				for (let k = 0; k < extraChecks; k += 1) {
+					evs.push({ kind: "check_quiz", offsetMin: 6 + k, correct: true });
+				}
+				const sideStart = sessionBaseMs + (7 + extraChecks) * 60_000;
+				return {
+					id: chatId,
+					title: "Közgazdaságtan gyakorló",
+					createdAt: new Date(sessionBaseMs).toISOString(),
+					updatedAt: new Date(nowMs).toISOString(),
+					kind: "teach",
+					messages: makeTeachingMessages(sessionBaseMs, evs),
+					sideChats: [
+						{
+							id: "sc-1",
+							anchor: { messageId: "m1", partId: "m1-t0", blockIndex: 0, blockText: "x" },
+							open: true,
+							createdAt: new Date(sideStart).toISOString(),
+							messages: [
+								{ id: "sm1", role: "user", text: "q1", at: new Date(sideStart).toISOString() },
+								{ id: "sm2", role: "assistant", text: "a1", at: new Date(sideStart + 4 * 60_000).toISOString() },
+								{ id: "sm3", role: "user", text: "q2", at: new Date(sideStart + 8 * 60_000).toISOString() },
+								{ id: "sm4", role: "assistant", text: "a2", at: new Date(sideStart + 13 * 60_000).toISOString() },
+							],
+						},
+					],
+				} as unknown as ChatRecord;
+			};
+
+			let currentRecord = makeChatRecord(0);
+			const practiceRecord: ChatRecord = {
+				id: "chat-prac-1",
+				title: "Gyakorlás 1",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "practice",
+				messages: makePracticeMessages(sessionBaseMs, [
+					{ offsetMin: 2, outcome: "solved" },
+					{ offsetMin: 5, outcome: "solved" },
+				]),
+			} as unknown as ChatRecord;
+
+			type BackendServerEvent = Parameters<Parameters<PluginBackendContext["events"]["on"]>[0]>[0];
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const serverEventListeners: Array<(event: BackendServerEvent) => void> = [];
+			const frontendNotifListeners: Array<(event: PluginNotification) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: {
+					apiVersion: 1,
+					id: "exam-planner",
+					name: "Vizsgatervező",
+					version: "4.3.0",
+					minAppVersion: "0.7.0",
+				},
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: currentRecord.title,
+							kind: "teach",
+							createdAt: currentRecord.createdAt,
+							updatedAt: currentRecord.updatedAt,
+							messageCount: currentRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+						{
+							id: practiceRecord.id,
+							title: practiceRecord.title,
+							kind: "practice",
+							createdAt: practiceRecord.createdAt,
+							updatedAt: practiceRecord.updatedAt,
+							messageCount: practiceRecord.messages.length,
+							phase: "practice",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => {
+						if (id === chatId) return currentRecord;
+						if (id === practiceRecord.id) return practiceRecord;
+						return null;
+					},
+					graph: () => ({
+						nodes: [],
+						propositions: [],
+						edges: [],
+						logicalEdges: [],
+						impLinks: [],
+						chains: [],
+						sessions: {},
+						fileSources: {},
+						nodeSessions: {},
+						clusters: [],
+					}),
+				},
+				inference: {
+					catalog: async () => ({
+						models: [],
+						defaults: null,
+						rolePins: {},
+						slots: { strong: null, cheap: null, vision: null },
+						providers: [],
+					}),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: (listener: (event: BackendServerEvent) => void) => {
+						serverEventListeners.push(listener);
+						return () => {
+							const idx = serverEventListeners.indexOf(listener);
+							if (idx !== -1) serverEventListeners.splice(idx, 1);
+						};
+					},
+					emit: (topic: string, data?: unknown) => {
+						const notif: PluginNotification = { pluginId: "exam-planner", topic, data };
+						for (const l of [...frontendNotifListeners]) l(notif);
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			// Seed a real course & topics via backend RPC (so exam readiness & active exams exist)
+			const futureExamDate = new Date(nowMs + 10 * 86_400_000).toISOString().slice(0, 10);
+			const createdCourse = (await rpcHandlers.get("save-course")!({
+				name: "Közgazdaságtan",
+				color: "#2563eb",
+				examDate: futureExamDate,
+				bufferDays: 1,
+				todayIso: todayKey,
+			})) as PlannerSnapshot;
+			const courseId = createdCourse.state.courses[0]!.id;
+			await rpcHandlers.get("bulk-add-topics")!({
+				courseId,
+				text: "1. Mikroökonómia\n2. Makroökonómia\n3. Pénzügytan",
+				todayIso: todayKey,
+			});
+
+			// Verify get-momentum read performs 0 disk writes
+			const stateFilePath = path.join(dataDir, "exam-planner.json");
+			const rawBeforeRead = fs.readFileSync(stateFilePath, "utf8");
+			const readSnap = (await rpcHandlers.get("get-momentum")!({ activeChatId: chatId })) as MomentumSnapshot;
+			assert.equal(fs.readFileSync(stateFilePath, "utf8"), rawBeforeRead, "get-momentum must NOT write to disk");
+			assert.equal(readSnap.cleanStreak, 4);
+			assert.equal(readSnap.helperFriction.active, true);
+
+			// Wire real frontend activation
+			const actions = new Map<string, PluginAction>();
+			const placements: PluginActionPlacement[] = [];
+			let refreshCount = 0;
+			let openedViewId: string | null = null;
+			let activeDialogContainer: StubElement | null = null;
+			const getDialogContainer = (): StubElement | null => activeDialogContainer;
+			let activeDialogAbort: AbortController | null = null;
+			const mountedButtons: Array<{ label: string; onClick: () => void; host: StubElement }> = [];
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (action: PluginAction) => {
+					actions.set(action.id, action);
+					return () => actions.delete(action.id);
+				},
+				placeAction: (placement: PluginActionPlacement) => {
+					placements.push(placement);
+					return () => {
+						const idx = placements.indexOf(placement);
+						if (idx !== -1) placements.splice(idx, 1);
+					};
+				},
+				refreshActions: () => {
+					refreshCount += 1;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					const handler = rpcHandlers.get(op);
+					assert.ok(handler, `missing RPC handler: ${op}`);
+					return (await handler(input)) as T;
+				},
+				onNotification: (listener: (event: PluginNotification) => void) => {
+					frontendNotifListeners.push(listener);
+					return () => {
+						const idx = frontendNotifListeners.indexOf(listener);
+						if (idx !== -1) frontendNotifListeners.splice(idx, 1);
+					};
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${chatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: (id: string) => {
+						openedViewId = id;
+					},
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: (
+						host: HTMLElement,
+						props: { label: string; onClick: () => void },
+						opts: { signal: AbortSignal },
+					) => {
+						const stubHost = host as unknown as StubElement;
+						const btn = new StubElement("button");
+						btn.textContent = props.label;
+						btn.addEventListener("click", props.onClick, opts);
+						stubHost.replaceChildren(btn);
+						const entry = { label: props.label, onClick: props.onClick, host: stubHost };
+						mountedButtons.push(entry);
+						return {
+							update: () => undefined,
+							dispose: () => stubHost.replaceChildren(),
+						};
+					},
+					mountBadge: (host: HTMLElement, props: { text: string }) => {
+						(host as unknown as StubElement).textContent = props.text;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					openDialog: (props: PluginDialogProps) => {
+						activeDialogAbort?.abort();
+						activeDialogAbort = new AbortController();
+						activeDialogContainer = new StubElement("div");
+						if (typeof props.content === "function") {
+							props.content(activeDialogContainer as unknown as HTMLElement, activeDialogAbort.signal);
+						}
+						return {
+							update: () => undefined,
+							dispose: () => {
+								activeDialogAbort?.abort();
+								activeDialogContainer = null;
+							},
+						};
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const disposeFrontend = activateFrontend(frontendCtx);
+
+			try {
+				// Wait for initial async hydrate
+				await new Promise((r) => setTimeout(r, 30));
+
+				const topBarPlacement = placements.find((p) => p.location === "top-bar");
+				assert.ok(topBarPlacement, "top-bar placement registered");
+				assert.deepEqual(
+					topBarPlacement.location === "top-bar" ? topBarPlacement.sessions : [],
+					["teaching", "practice"],
+				);
+
+				const pillAction = actions.get("exam-planner-momentum");
+				assert.ok(pillAction, "momentum action registered");
+				assert.ok(pillAction.name.length <= MOMENTUM_MAX_PILL_CHARS);
+				assert.ok(pillAction.icon?.startsWith("<svg "));
+				assert.equal(pillAction.icon?.includes("xmlns"), false);
+				assert.equal(pillAction.icon?.includes('cx="13.5" cy="2.5"'), true, "friction dot present on SVG");
+
+				// Trigger real backend events (turn-settled + record-changed + side-chats-changed) -> 200ms debounced emit
+				const refreshesBefore = refreshCount;
+				currentRecord = makeChatRecord(8); // push into high-speed / overcharge!
+				for (const l of serverEventListeners) {
+					l({ type: "turn-settled", chatId });
+					l({ type: "record-changed", chatId });
+					l({ type: "side-chats-changed", chatId });
+				}
+				await new Promise((r) => setTimeout(r, 280));
+				assert.ok(refreshCount > refreshesBefore, "debounced momentum-updated triggered refreshActions()");
+				assert.ok(pillAction.name.length <= MOMENTUM_MAX_PILL_CHARS);
+
+				// Open popover via action.run
+				pillAction.run({
+					placement: "top-bar",
+					surface: "session",
+					sessionId: chatId,
+					kind: "teaching",
+				} as unknown as PluginActionContext);
+
+				await new Promise((r) => setTimeout(r, 30));
+				const dialogEl = getDialogContainer();
+				assert.ok(dialogEl, "popover dialog mounted");
+				const dialogText = dialogEl.textContent;
+				assert.ok(dialogText.includes("Vizsgakészültség:"), `expected exam readiness in popover, got: ${dialogText}`);
+				assert.ok(dialogText.includes("Mellékszál: 13 p"), `expected helper friction in popover, got: ${dialogText}`);
+				assert.ok(dialogText.includes("tiszta sorozat"), `expected clean streak badge in popover, got: ${dialogText}`);
+
+				// Round-trip Pause toggle via popover button
+				const pauseBtn = dialogEl.findOne(
+					(el) => el.tagName === "BUTTON" && el.textContent.includes("Pihenő"),
+				);
+				assert.ok(pauseBtn, "Pause button present in popover");
+				pauseBtn.click();
+				await new Promise((r) => setTimeout(r, 40));
+				assert.ok(pillAction.name.endsWith("· Szünet"), `pill should show paused state, got "${pillAction.name}"`);
+				const persistedAfterPause = JSON.parse(fs.readFileSync(stateFilePath, "utf8")) as ExamPlannerState;
+				assert.equal(persistedAfterPause.momentum?.pauses.length, 1);
+				assert.equal(persistedAfterPause.momentum?.pauses[0]?.endMs, null);
+
+				// Round-trip Sound toggle via popover button
+				const soundBtn = dialogEl.findOne(
+					(el) => el.tagName === "BUTTON" && el.textContent === "Hang: Ki",
+				);
+				assert.ok(soundBtn, "Sound button starts OFF (Hang: Ki)");
+				soundBtn.click();
+				await new Promise((r) => setTimeout(r, 40));
+				const soundBtnOn = dialogEl.findOne(
+					(el) => el.tagName === "BUTTON" && el.textContent === "Hang: Be",
+				);
+				assert.ok(soundBtnOn, "Sound button toggled to Hang: Be");
+				const persistedAfterSound = JSON.parse(fs.readFileSync(stateFilePath, "utf8")) as ExamPlannerState;
+				assert.equal(persistedAfterSound.momentum?.soundEnabled, true);
+
+				// Fail-silent WebAudio chime when AudioContext missing
+				assert.equal(playMomentumChime("godlike"), false);
+
+				// Click Vizsgatervező action in popover
+				const openPlannerBtn = dialogEl.findOne(
+					(el) => el.tagName === "BUTTON" && el.textContent === "Vizsgatervező",
+				);
+				assert.ok(openPlannerBtn);
+				openPlannerBtn.click();
+				assert.equal(openedViewId, "planner");
+
+				// Verify renderTodayView mounts compact momentum bar with real PlannerSnapshot
+				const fullSnap = (await rpcHandlers.get("get-state")!({ todayIso: todayKey })) as PlannerSnapshot;
+				assert.ok(fullSnap.momentum, "PlannerSnapshot includes momentum");
+				const todayEl = renderTodayView(frontendCtx, fullSnap, frontendAbort.signal, {
+					launchingKeys: new Set(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+				}) as unknown as StubElement;
+				const momBar = todayEl.findOne((el) => el.getAttribute("data-ep-momentum-bar") === "true");
+				assert.ok(momBar, "renderTodayView mounts compact momentum bar");
+				assert.ok(momBar.textContent.includes("MAI TEMPÓ"));
+				assert.ok(momBar.textContent.includes("Vizsgakészültség:"));
+
+				// Also verify compact bar overcharge / Bónusz rendering directly
+				const bonusBar = renderMomentumCompactBar({
+					...fullSnap.momentum,
+					paused: false,
+					todayProgressPct: 112,
+					todayRingPct: 100,
+					isOvercharged: true,
+					cleanStreak: 5,
+				}) as unknown as StubElement;
+				assert.ok(bonusBar.textContent.includes("112% · Bónusz"));
+				assert.ok(bonusBar.textContent.includes("5× tiszta sorozat"));
+			} finally {
+				disposeFrontend();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
+	});
+});
+
+// ─── lh-7u1: Focus Blocks, Window-Switch Telemetry, Live Tick, 1s Clock & Stealth Toggle ───
+
+class StubEventTarget {
+	private map = new Map<string, Array<() => void>>();
+	addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }): void {
+		if (opts?.signal?.aborted) return;
+		const list = this.map.get(type) ?? [];
+		list.push(fn);
+		this.map.set(type, list);
+		opts?.signal?.addEventListener(
+			"abort",
+			() => {
+				const cur = this.map.get(type);
+				if (cur) {
+					const idx = cur.indexOf(fn);
+					if (idx !== -1) cur.splice(idx, 1);
+				}
+			},
+			{ once: true },
+		);
+	}
+	dispatch(type: string): void {
+		for (const fn of [...(this.map.get(type) ?? [])]) {
+			fn();
+		}
+	}
+	listenerCount(type?: string): number {
+		if (type) return (this.map.get(type) ?? []).length;
+		let total = 0;
+		for (const list of this.map.values()) total += list.length;
+		return total;
+	}
+}
+
+describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", () => {
+	it("parses /chat/<id> and excludes /chat/new, home, and plugin views", () => {
+		assert.equal(parseChatIdFromPathname("/chat/lesson-42"), "lesson-42");
+		assert.equal(parseChatIdFromPathname("/chat/lesson%2099?tab=1#top"), "lesson 99");
+		assert.equal(parseChatIdFromPathname("/chat/new"), null);
+		assert.equal(parseChatIdFromPathname("/chat/NEW?x=1"), null);
+		assert.equal(parseChatIdFromPathname("/"), null);
+		assert.equal(parseChatIdFromPathname("/plugins/exam-planner/planner"), null);
+	});
+
+	it("tracks blur/focus/visibility/route transitions with <15s ignore, /plugins/* active continuity, /chat/new exclusion & re-queue on failure", async () => {
+		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+		const nav = new StubEventTarget();
+		win.navigation = nav;
+		const doc = new StubEventTarget() as StubEventTarget & {
+			visibilityState: string;
+			hasFocus: () => boolean;
+		};
+		doc.visibilityState = "visible";
+		let focused = true;
+		doc.hasFocus = () => focused;
+
+		let currentPath = "/";
+		let clock = 1_700_000_000_000;
+		const flushed: MomentumAwayInterval[][] = [];
+		let failNextFlush = false;
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			now: () => clock,
+			windowTarget: win,
+			documentTarget: doc,
+			debounceMs: 25,
+			safetyFlushMs: 0,
+			routePollMs: 0,
+			onFlush: async (batch) => {
+				if (failNextFlush) {
+					failNextFlush = false;
+					return false;
+				}
+				flushed.push(batch);
+				return true;
+			},
+		});
+
+		try {
+			// Starting on "/" or "/chat/new" never engages lesson tracking
+			assert.equal(tracker.getEngaged(), false);
+			assert.equal(tracker.getIsActive(), false);
+			win.dispatch("blur");
+			clock += 60_000;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(flushed.length, 0);
+
+			currentPath = "/chat/new";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getEngaged(), false);
+
+			// Enter real lesson -> engaged!
+			currentPath = "/chat/chat-1";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getEngaged(), true);
+			assert.equal(tracker.getIsActive(), true);
+
+			// Micro-glance (14.999s) -> 0 RPCs
+			focused = false;
+			win.dispatch("blur");
+			clock += 14_999;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(flushed.length, 0);
+
+			// /chat/chat-1 -> /plugins/exam-planner/planner -> /chat/chat-2 while focused -> 0 false interruptions
+			currentPath = "/plugins/exam-planner/planner";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+			clock += 45_000;
+			currentPath = "/chat/chat-2";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(flushed.length, 0);
+
+			// Blur while on /plugins/* for >= 15s DOES record away
+			currentPath = "/plugins/exam-planner/planner";
+			nav.dispatch("navigatesuccess");
+			const away1Start = clock;
+			focused = false;
+			win.dispatch("blur");
+			clock += 20_000;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 45));
+			assert.equal(flushed.length, 1);
+			assert.deepEqual(flushed[0], [{ startMs: away1Start, endMs: away1Start + 20_000 }]);
+
+			// Leaving to "/" for 30s and returning to /chat/chat-2 records away; failed flush re-queues!
+			failNextFlush = true;
+			const away2Start = clock;
+			currentPath = "/";
+			win.dispatch("popstate");
+			assert.equal(tracker.getIsActive(), false);
+			clock += 30_000;
+			currentPath = "/chat/chat-2";
+			win.dispatch("popstate");
+			assert.equal(tracker.getIsActive(), true);
+			await new Promise((r) => setTimeout(r, 45));
+			assert.equal(flushed.length, 1, "failed flush did not push to flushed");
+			assert.equal(tracker.getPendingCount(), 1, "failed flush re-queued interval");
+
+			// Immediate flush succeeds
+			const ok = await tracker.flushNow();
+			assert.equal(ok, true);
+			assert.equal(flushed.length, 2);
+			assert.deepEqual(flushed[1], [{ startMs: away2Start, endMs: away2Start + 30_000 }]);
+			assert.equal(tracker.getPendingCount(), 0);
+
+			// Leaving to /settings and /chat/new also records away; pagehide flushes immediately
+			const away3Start = clock;
+			currentPath = "/settings";
+			nav.dispatch("navigatesuccess");
+			clock += 25_000;
+			win.dispatch("pagehide");
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(flushed.length, 3);
+			assert.deepEqual(flushed[2], [{ startMs: away3Start, endMs: away3Start + 25_000 }]);
+		} finally {
+			tracker.dispose();
+		}
+
+		// All native listeners cleaned on dispose
+		assert.equal(win.listenerCount(), 0);
+		assert.equal(nav.listenerCount(), 0);
+		assert.equal(doc.listenerCount(), 0);
+	});
+});
+
+describe("lh-7u1 S2: Pause-Aware Away Subtraction & Focus Block Splitting", () => {
+	it("subtracts pause overlap once, ignores away fully inside pause or <15s unpaused, and splits blocks cleanly", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({ todayIso: todayKey });
+		const session: MomentumSessionInput = {
+			chatId: "c-focus",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "check_quiz", offsetMin: 10, correct: true },
+				{ kind: "user", offsetMin: 18 },
+				{ kind: "check_quiz", offsetMin: 26, correct: true },
+			]),
+		};
+
+		// 1. Away completely inside pause (min 11..15 pause, min 12..14 away) -> 0 interruptions, no split
+		const pausedSnap = computeMomentumSnapshot({
+			nowMs: base + 28 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [{ startMs: base + 11 * 60_000, endMs: base + 15 * 60_000 }],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 14 * 60_000 }],
+			},
+		});
+		const pauseOnlySnap = computeMomentumSnapshot({
+			nowMs: base + 28 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [{ startMs: base + 11 * 60_000, endMs: base + 15 * 60_000 }],
+			},
+		});
+		assert.equal(pausedSnap.focus.interruptionCount, 0);
+		assert.equal(pausedSnap.activeMinutes, pauseOnlySnap.activeMinutes, "overlap must NOT be double-subtracted");
+		assert.equal(pausedSnap.focus.longestFocusBlockMinutes, pausedSnap.activeMinutes);
+		assert.equal(pausedSnap.focus.currentFocusBlockMinutes, pausedSnap.activeMinutes);
+
+		// 2. Partial pause overlap leaving only 10s (<15s) unpaused -> 0 interruptions
+		const partialShort = computeMomentumSnapshot({
+			nowMs: base + 28 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [{ startMs: base + 11 * 60_000, endMs: base + 15 * 60_000 }],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 15 * 60_000 + 10_000 }],
+			},
+		});
+		assert.equal(partialShort.focus.interruptionCount, 0);
+		assert.equal(partialShort.activeMinutes, pauseOnlySnap.activeMinutes);
+
+		// 3. Unpaused away (min 12..14, 2 min) splits 24-min session into 10m before + 12m after (active = 22m)
+		const splitSnap = computeMomentumSnapshot({
+			nowMs: base + 28 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 14 * 60_000 }],
+			},
+		});
+		assert.equal(splitSnap.focus.interruptionCount, 1);
+		assert.equal(splitSnap.focus.awayMinutes, 2);
+		assert.equal(splitSnap.activeMinutes, 22);
+		assert.equal(splitSnap.focus.longestFocusBlockMinutes, 12);
+		assert.equal(splitSnap.focus.currentFocusBlockMinutes, 12);
+
+		// 4. Trailing away after last message resets currentFocusBlockMinutes to 0 while preserving longest
+		const trailingAwaySnap = computeMomentumSnapshot({
+			nowMs: base + 30 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				awayIntervals: [
+					{ startMs: base + 12 * 60_000, endMs: base + 14 * 60_000 },
+					{ startMs: base + 27 * 60_000, endMs: base + 28 * 60_000 },
+				],
+			},
+		});
+		assert.equal(trailingAwaySnap.focus.interruptionCount, 2);
+		assert.equal(trailingAwaySnap.focus.longestFocusBlockMinutes, 12);
+		assert.equal(trailingAwaySnap.focus.currentFocusBlockMinutes, 0);
+	});
+});
+
+describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () => {
+	const CASES = 220;
+
+	it("Prop A (220 cases): 0 double-subtraction across overlapping pauses + away + >10m idle gaps", () => {
+		const rng = makeRng(8101);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+
+		for (let i = 0; i < CASES; i += 1) {
+			const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			let cursorMin = 1;
+			const count = 4 + Math.floor(rng() * 8);
+			for (let k = 0; k < count; k += 1) {
+				cursorMin += rng() < 0.2 ? 12 + Math.floor(rng() * 15) : 2 + Math.floor(rng() * 6);
+				evs.push(k % 2 === 0 ? { kind: "user", offsetMin: cursorMin } : { kind: "check_quiz", offsetMin: cursorMin, correct: true });
+			}
+			const session: MomentumSessionInput = {
+				chatId: "p-nodouble",
+				kind: "teach",
+				messages: makeTeachingMessages(base, evs),
+			};
+			const endMs = base + (cursorMin + 5) * 60_000;
+
+			const rawPauses = Array.from({ length: 1 + Math.floor(rng() * 4) }, () => {
+				const s = base + Math.floor(rng() * cursorMin * 60_000);
+				return { startMs: s, endMs: s + (30 + Math.floor(rng() * 300)) * 1000 };
+			});
+			const rawAway = Array.from({ length: 1 + Math.floor(rng() * 5) }, () => {
+				const s = base + Math.floor(rng() * cursorMin * 60_000);
+				return { startMs: s, endMs: s + (20 + Math.floor(rng() * 240)) * 1000 };
+			});
+
+			const { intervals: mergedPauses } = normalizePauseIntervals(rawPauses, {
+				nowMs: endMs,
+				todayKey,
+				dayStartHour: 4,
+				persistedStudyDay: todayKey,
+			});
+			const effectiveAway = normalizeAwayIntervals(rawAway, {
+				nowMs: endMs,
+				todayKey,
+				dayStartHour: 4,
+				persistedStudyDay: todayKey,
+				mergedPauses,
+			});
+
+			// effectiveAway must be strictly disjoint from mergedPauses and every segment >= 15s
+			for (const a of effectiveAway) {
+				assert.ok(a.endMs - a.startMs >= MOMENTUM_AWAY_MIN_MS);
+				for (const p of mergedPauses) {
+					const overlap = Math.min(a.endMs, p.endMs) - Math.max(a.startMs, p.startMs);
+					assert.ok(overlap <= 0, `case ${i}: effectiveAway overlaps mergedPause by ${overlap}ms`);
+				}
+			}
+
+			const unpausedMs = computeMomentumActiveMs(session, todayKey, { dayStartHour: 4, mergedPauses });
+			const onScreenMs = computeMomentumActiveMs(session, todayKey, {
+				dayStartHour: 4,
+				mergedPauses,
+				mergedAway: effectiveAway,
+			});
+			const rawActiveMs = computeMomentumActiveMs(session, todayKey, { dayStartHour: 4 });
+			assert.ok(onScreenMs >= 0 && onScreenMs <= unpausedMs, `case ${i}: onScreen=${onScreenMs} > unpaused=${unpausedMs}`);
+			assert.ok(unpausedMs <= rawActiveMs + MOMENTUM_IDLE_GAP_MS * count);
+
+			// Passing rawAway directly vs effectiveAway must never double-subtract pause overlap
+			const dupOverlapMs = computeMomentumActiveMs(session, todayKey, {
+				dayStartHour: 4,
+				mergedPauses,
+				mergedAway: [...effectiveAway, ...mergedPauses],
+			});
+			assert.equal(dupOverlapMs, onScreenMs, `case ${i}: duplicate pause in mergedAway changed activeMs`);
+		}
+	});
+
+	it("Prop B (220 cases): <15s away intervals are strictly neutral on all metrics", () => {
+		const rng = makeRng(8202);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({ todayIso: todayKey });
+
+		for (let i = 0; i < CASES; i += 1) {
+			const session: MomentumSessionInput = {
+				chatId: "p-micro",
+				kind: "teach",
+				messages: makeTeachingMessages(base, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 2 },
+					{ kind: "check_quiz", offsetMin: 8, correct: true },
+					{ kind: "user", offsetMin: 14 },
+					{ kind: "check_quiz", offsetMin: 20, correct: true },
+				]),
+			};
+			// Non-overlapping < 15s glitches spaced >= 60s apart so they don't merge into >= 15s
+			const microCount = 1 + Math.floor(rng() * 6);
+			const microAway: MomentumAwayInterval[] = [];
+			for (let k = 0; k < microCount; k += 1) {
+				const s = base + (2 + k * 3) * 60_000 + Math.floor(rng() * 10_000);
+				const dur = 1 + Math.floor(rng() * 14_999);
+				microAway.push({ startMs: s, endMs: s + dur });
+			}
+
+			const cleanSnap = computeMomentumSnapshot({
+				nowMs: base + 22 * 60_000,
+				todayKey,
+				sessions: [session],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+			});
+			const microSnap = computeMomentumSnapshot({
+				nowMs: base + 22 * 60_000,
+				todayKey,
+				sessions: [session],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted: { studyDay: todayKey, pauses: [], awayIntervals: microAway },
+			});
+
+			assert.equal(microSnap.activeMinutes, cleanSnap.activeMinutes, `case ${i}`);
+			assert.equal(microSnap.pacePct, cleanSnap.pacePct, `case ${i}`);
+			assert.deepEqual(microSnap.focus, cleanSnap.focus, `case ${i}`);
+		}
+	});
+
+	it("Prop C (220 cases): algebraic invariant 0 <= cur <= best <= activeMinutes across multi-session & 480m cap", () => {
+		const rng = makeRng(8303);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 5, 0);
+		const roadmap = makeRoadmap({ todayIso: todayKey });
+
+		for (let i = 0; i < CASES; i += 1) {
+			const sessionCount = 1 + Math.floor(rng() * 4);
+			const sessions: MomentumSessionInput[] = [];
+			for (let sIdx = 0; sIdx < sessionCount; sIdx += 1) {
+				const offsetBase = Math.floor(rng() * 600);
+				const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: offsetBase }];
+				let c = offsetBase + 1;
+				const turns = 3 + Math.floor(rng() * 20);
+				for (let t = 0; t < turns; t += 1) {
+					c += 1 + Math.floor(rng() * 12);
+					evs.push(t % 2 === 0 ? { kind: "user", offsetMin: c } : { kind: "check_quiz", offsetMin: c, correct: rng() > 0.3 });
+				}
+				sessions.push({
+					chatId: `ms-${sIdx}`,
+					kind: rng() < 0.7 ? "teach" : "practice",
+					messages: makeTeachingMessages(base, evs),
+				});
+			}
+
+			const pauses = Array.from({ length: Math.floor(rng() * 6) }, () => {
+				const s = base + Math.floor(rng() * 600) * 60_000;
+				return { startMs: s, endMs: rng() < 0.2 ? null : s + (1 + Math.floor(rng() * 20)) * 60_000 };
+			});
+			const awayIntervals = Array.from({ length: Math.floor(rng() * 10) }, () => {
+				const s = base + Math.floor(rng() * 600) * 60_000;
+				return { startMs: s, endMs: s + (5 + Math.floor(rng() * 300)) * 1000 };
+			});
+
+			const snap = computeMomentumSnapshot({
+				nowMs: base + Math.floor(rng() * 800) * 60_000,
+				todayKey,
+				sessions,
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+				persisted: { studyDay: todayKey, pauses, awayIntervals },
+			});
+
+			const { currentFocusBlockMinutes: cur, longestFocusBlockMinutes: best, interruptionCount, awayMinutes } =
+				snap.focus;
+			for (const v of [cur, best, interruptionCount, awayMinutes, snap.activeMinutes]) {
+				assert.equal(Number.isFinite(v), true, `case ${i}: non-finite ${String(v)}`);
+				assert.ok(v >= 0, `case ${i}: negative ${v}`);
+			}
+			assert.ok(
+				cur <= best && best <= snap.activeMinutes,
+				`case ${i}: invariant broken: cur=${cur}, best=${best}, active=${snap.activeMinutes}`,
+			);
+		}
+	});
+
+	it("Prop D (220 cases): 04:00 rollover prunes prior-day/overnight away in memory & preserves pillHidden", () => {
+		const rng = makeRng(8404);
+		for (let i = 0; i < CASES; i += 1) {
+			const day = 3 + Math.floor(rng() * 25);
+			const todayKey = `2026-06-${String(day).padStart(2, "0")}`;
+			const prevKey = `2026-06-${String(day - 1).padStart(2, "0")}`;
+			const dayStartMs = localMs(2026, 6, day, 4, 0);
+			const nowMs = dayStartMs + (60 + Math.floor(rng() * 600)) * 60_000;
+
+			// Prior studyDay away intervals -> strictly pruned to []
+			const priorDayRes = normalizeAwayIntervals(
+				[{ startMs: dayStartMs - 120 * 60_000, endMs: dayStartMs - 110 * 60_000 }],
+				{ nowMs, todayKey, dayStartHour: 4, persistedStudyDay: prevKey },
+			);
+			assert.deepEqual(priorDayRes, [], `case ${i}: prior studyDay not pruned`);
+
+			// Overnight startMs < 04:00 even with same studyDay label -> strictly pruned
+			const preRolloverStart = dayStartMs - (1 + Math.floor(rng() * 180)) * 60_000;
+			const overnightRes = normalizeAwayIntervals(
+				[{ startMs: preRolloverStart, endMs: dayStartMs + 30 * 60_000 }],
+				{ nowMs, todayKey, dayStartHour: 4, persistedStudyDay: todayKey },
+			);
+			assert.deepEqual(overnightRes, [], `case ${i}: pre-04:00 overnight not pruned`);
+
+			// pillHidden survives rollover in computeMomentumSnapshot
+			const rolledSnap = computeMomentumSnapshot({
+				nowMs,
+				todayKey,
+				dayStartHour: 4,
+				sessions: [],
+				roadmap: makeRoadmap({ todayIso: todayKey }),
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted: {
+					studyDay: prevKey,
+					pauses: [{ startMs: dayStartMs - 30 * 60_000, endMs: null }],
+					awayIntervals: [{ startMs: dayStartMs - 60 * 60_000, endMs: dayStartMs - 50 * 60_000 }],
+					pillHidden: true,
+					soundEnabled: true,
+				},
+			});
+			assert.equal(rolledSnap.pillHidden, true, `case ${i}: pillHidden lost on rollover`);
+			assert.equal(rolledSnap.soundEnabled, true);
+			assert.equal(rolledSnap.paused, false);
+			assert.equal(rolledSnap.focus.interruptionCount, 0);
+		}
+	});
+
+	it("Prop E (220 cases): subtractIntervals + record-away merge/dedupe & 200/day FIFO cap", async () => {
+		const rng = makeRng(8505);
+		const dataDir = makeTempDir("ep-cap-");
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const ctx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dataDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(ctx);
+		try {
+			const todayKey = "2026-06-15";
+			const dayStart = localMs(2026, 6, 15, 5, 0);
+			const handler = rpcHandlers.get("update-momentum-state")!;
+
+			// Send 240 disjoint >=20s away intervals in batches of 40 -> FIFO cap must hold at 200
+			for (let b = 0; b < 6; b += 1) {
+				const batch: MomentumAwayInterval[] = [];
+				for (let k = 0; k < 40; k += 1) {
+					const idx = b * 40 + k;
+					const s = dayStart + idx * 60_000;
+					batch.push({ startMs: s, endMs: s + 25_000 });
+				}
+				await handler({ action: "record-away", awayIntervals: batch, todayIso: todayKey });
+			}
+
+			const disk1 = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(disk1.momentum?.awayIntervals?.length, MAX_MOMENTUM_AWAY_INTERVALS);
+			// Oldest 40 evicted -> first kept starts at idx 40
+			assert.equal(disk1.momentum?.awayIntervals?.[0]?.startMs, dayStart + 40 * 60_000);
+
+			// Re-sending duplicate batch performs 0 disk writes (no-op short-circuit)
+			const revBefore = disk1.revision;
+			const rawBefore = fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8");
+			await handler({
+				action: "record-away",
+				awayIntervals: [disk1.momentum!.awayIntervals![0]!],
+				todayIso: todayKey,
+			});
+			assert.equal(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"), rawBefore);
+			assert.equal(
+				(JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState).revision,
+				revBefore,
+			);
+
+			// 220 seeded subtractIntervals disjointness & length-bounds checks
+			for (let i = 0; i < CASES; i += 1) {
+				const baseIv = Array.from({ length: 1 + Math.floor(rng() * 5) }, () => {
+					const s = dayStart + Math.floor(rng() * 500_000);
+					return { startMs: s, endMs: s + 1000 + Math.floor(rng() * 100_000) };
+				});
+				const subIv = Array.from({ length: 1 + Math.floor(rng() * 5) }, () => {
+					const s = dayStart + Math.floor(rng() * 500_000);
+					return { startMs: s, endMs: s + 1000 + Math.floor(rng() * 100_000) };
+				});
+				const rem = subtractIntervals(baseIv, subIv);
+				for (let j = 0; j < rem.length; j += 1) {
+					assert.ok(rem[j]!.endMs > rem[j]!.startMs);
+					if (j > 0) assert.ok(rem[j]!.startMs > rem[j - 1]!.endMs);
+					for (const s of subIv) {
+						assert.ok(Math.min(rem[j]!.endMs, s.endMs) - Math.max(rem[j]!.startMs, s.startMs) <= 0);
+					}
+				}
+			}
+		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+
+	it("Prop F (220 cases): projectLiveMomentum respects 10m cap, paused/AI/away freeze, anchored todayPct & 0<=cur<=best<=active", () => {
+		const rng = makeRng(8606);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		for (let i = 0; i < CASES; i += 1) {
+			const snap = computeMomentumSnapshot({
+				nowMs: base + 20 * 60_000,
+				todayKey,
+				sessions: [
+					{
+						chatId: "pl-1",
+						kind: "teach",
+						messages: makeTeachingMessages(base, [
+							{ kind: "probe_skip", offsetMin: 0 },
+							{ kind: "user", offsetMin: 2 },
+							{ kind: "check_quiz", offsetMin: 8, correct: true },
+							{ kind: "user", offsetMin: 15 },
+						]),
+					},
+				],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+
+			const elapsedMs = Math.floor(rng() * 40 * 60_000); // 0..40m
+			const targetNow = snap.computedAtMs + elapsedMs;
+
+			// Frozen cases return exact same reference
+			assert.equal(projectLiveMomentum({ ...snap, paused: true }, targetNow).activeMinutes, snap.activeMinutes);
+			assert.equal(projectLiveMomentum({ ...snap, isWarmup: true }, targetNow).activeMinutes, snap.activeMinutes);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isAiThinking: true }), snap);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: false }), snap);
+
+			// Live projection checks
+			const live = projectLiveMomentum(snap, targetNow, { isAiThinking: false, isActive: true });
+			assert.equal(live.todayProgressPct, snap.todayProgressPct, "passive lingering never inflates todayProgressPct");
+			assert.equal(live.todayRingPct, snap.todayRingPct);
+			assert.equal(live.isOvercharged, snap.isOvercharged);
+			assert.ok(
+				live.activeMinutes <= snap.activeMinutes + 10.01,
+				`case ${i}: exceeded 10m live cap (${live.activeMinutes} vs ${snap.activeMinutes})`,
+			);
+			assert.ok(
+				live.focus.currentFocusBlockMinutes >= 0 &&
+					live.focus.currentFocusBlockMinutes <= live.focus.longestFocusBlockMinutes &&
+					live.focus.longestFocusBlockMinutes <= live.activeMinutes,
+				`case ${i}: live focus invariant failed`,
+			);
+			assert.ok(live.pillLabel.length <= MOMENTUM_MAX_PILL_CHARS);
+		}
+	});
+});
+
+describe("lh-7u1 S4: Backward Compat, Validation, Day Rollover & Non-Blocking record-away", () => {
+	it("omits empty awayIntervals & false pillHidden, rejects invalid records, and preserves pillHidden across 04:00 rollover", async () => {
+		const dir = makeTempDir("ep-compat-");
+		const store = new ExamPlannerStore(dir);
+		const legacy: ExamPlannerState = {
+			version: 1,
+			revision: 1,
+			courses: [],
+			topics: [],
+			momentum: { studyDay: "2026-06-14", pauses: [] },
+		};
+		fs.writeFileSync(path.join(dir, "exam-planner.json"), JSON.stringify(legacy, null, "\t") + "\n", "utf8");
+		const loaded = store.load();
+		assert.equal(loaded.recoveryWarning, null);
+		assert.equal("awayIntervals" in (loaded.state.momentum ?? {}), false);
+		assert.equal("pillHidden" in (loaded.state.momentum ?? {}), false);
+
+		// withStatePreserved strips false pillHidden and empty awayIntervals
+		const preserved = withStatePreserved(loaded.state, {
+			momentum: { studyDay: "2026-06-15", pauses: [], awayIntervals: [], pillHidden: false },
+		});
+		assert.equal("awayIntervals" in (preserved.momentum ?? {}), false);
+		assert.equal("pillHidden" in (preserved.momentum ?? {}), false);
+
+		// validateMomentumState rejects bad shapes
+		assert.throws(() =>
+			validateMomentumState({ studyDay: "2026-06-15", pauses: [], pillHidden: "yes" }),
+		);
+		assert.throws(() =>
+			validateMomentumState({ studyDay: "2026-06-15", pauses: [], awayIntervals: [{ startMs: 1000, endMs: 500 }] }),
+		);
+		assert.throws(() =>
+			validateMomentumState({
+				studyDay: "2026-06-15",
+				pauses: [],
+				awayIntervals: Array.from({ length: 201 }, (_, idx) => ({ startMs: idx * 1000 + 1, endMs: idx * 1000 + 500 })),
+			}),
+		);
+
+		// Backend cross-action & rollover preservation
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dir,
+			dataDirectory: dir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: { on: () => () => undefined, emit: () => undefined },
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(backendCtx);
+		try {
+			const update = rpcHandlers.get("update-momentum-state")!;
+			const day1Start = localMs(2026, 6, 15, 10, 0);
+			await update({
+				action: "record-away",
+				awayIntervals: [{ startMs: day1Start, endMs: day1Start + 30_000 }],
+				todayIso: "2026-06-15",
+			});
+			await update({ action: "toggle-hidden", pillHidden: true, todayIso: "2026-06-15" });
+			// Pause and sound preserve same-day awayIntervals & pillHidden
+			await update({ action: "set-sound", soundEnabled: true, todayIso: "2026-06-15" });
+			const diskDay1 = JSON.parse(fs.readFileSync(path.join(dir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskDay1.momentum?.awayIntervals?.length, 1);
+			assert.equal(diskDay1.momentum?.pillHidden, true);
+			assert.equal(diskDay1.momentum?.soundEnabled, true);
+
+			// Next day (after 04:00 rollover): pillHidden & soundEnabled survive, awayIntervals reset
+			await update({ action: "set-pause", paused: false, todayIso: "2026-06-16" });
+			const diskDay2 = JSON.parse(fs.readFileSync(path.join(dir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskDay2.momentum?.studyDay, "2026-06-16");
+			assert.equal(diskDay2.momentum?.pillHidden, true, "pillHidden must persist across 04:00 rollover");
+			assert.equal(diskDay2.momentum?.soundEnabled, true);
+			assert.equal("awayIntervals" in (diskDay2.momentum ?? {}), false);
+		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, Stealth Toggle & lh-5ad Polishes", () => {
+	it("drives real backend+frontend E2E: telemetry -> record-away -> popover MM:SS clock -> 30s live tick -> AI freeze -> 1-click Elrejtés/restore -> lh-5ad polishes", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lh7u1-e2e-");
+			let fakeNow = Date.now();
+			const todayKey = getStudyDayKey(fakeNow, 4);
+			const sessionBaseMs = fakeNow - 22 * 60_000;
+			const chatId = "chat-live-1";
+
+			const chatRecord: ChatRecord = {
+				id: chatId,
+				title: "Statisztika gyakorló",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(fakeNow).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 2 },
+					{ kind: "check_quiz", offsetMin: 8, correct: true },
+					{ kind: "user", offsetMin: 14 },
+					{ kind: "check_quiz", offsetMin: 20, correct: true },
+				]),
+			} as unknown as ChatRecord;
+
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const frontendNotifListeners: Array<(event: PluginNotification) => void> = [];
+			const appEventListeners: Array<(event: { type: string; chatId?: string }) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: chatRecord.title,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === chatId ? chatRecord : null),
+					graph: () => ({
+						nodes: [],
+						propositions: [],
+						edges: [],
+						logicalEdges: [],
+						impLinks: [],
+						chains: [],
+						sessions: {},
+						fileSources: {},
+						nodeSessions: {},
+						clusters: [],
+					}),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic: string, data?: unknown) => {
+						const notif: PluginNotification = { pluginId: "exam-planner", topic, data };
+						for (const l of [...frontendNotifListeners]) l(notif);
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			// Seed active exam so velocity/pace moves smoothly on live tick
+			const futureExamDate = new Date(fakeNow + 10 * 86_400_000).toISOString().slice(0, 10);
+			const createdCourse = (await rpcHandlers.get("save-course")!({
+				name: "Statisztika",
+				color: "#2563eb",
+				examDate: futureExamDate,
+				bufferDays: 1,
+				todayIso: todayKey,
+			})) as PlannerSnapshot;
+			await rpcHandlers.get("bulk-add-topics")!({
+				courseId: createdCourse.state.courses[0]!.id,
+				text: "1. Valószínűségszámítás\n2. Eloszlások\n3. Hipotézisvizsgálat",
+				todayIso: todayKey,
+			});
+
+			const actions = new Map<string, PluginAction>();
+			let refreshCount = 0;
+			let activeDialogContainer: StubElement | null = null;
+			const getDialogContainer = (): StubElement | null => activeDialogContainer;
+			let activeDialogAbort: AbortController | null = null;
+			let dialogOpenCount = 0;
+			let currentPathname = `/chat/${chatId}`;
+			const rpcCallLog: Array<{ op: string; input: unknown }> = [];
+			let holdNextRecordAway = false;
+			let releaseHeldRecordAway: (() => void) | null = null;
+
+			const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+			const nav = new StubEventTarget();
+			win.navigation = nav;
+			const doc = new StubEventTarget() as StubEventTarget & {
+				visibilityState: string;
+				hasFocus: () => boolean;
+			};
+			doc.visibilityState = "visible";
+			let winFocused = true;
+			doc.hasFocus = () => winFocused;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (action: PluginAction) => {
+					actions.set(action.id, action);
+					return () => actions.delete(action.id);
+				},
+				placeAction: () => () => undefined,
+				refreshActions: () => {
+					refreshCount += 1;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					rpcCallLog.push({ op, input });
+					if (
+						holdNextRecordAway &&
+						op === "update-momentum-state" &&
+						input &&
+						typeof input === "object" &&
+						(input as Record<string, unknown>).action === "record-away"
+					) {
+						holdNextRecordAway = false;
+						await new Promise<void>((resolve) => {
+							releaseHeldRecordAway = resolve;
+						});
+					}
+					const handler = rpcHandlers.get(op);
+					assert.ok(handler, `missing RPC handler: ${op}`);
+					return (await handler(input)) as T;
+				},
+				onNotification: (listener: (event: PluginNotification) => void) => {
+					frontendNotifListeners.push(listener);
+					return () => {
+						const idx = frontendNotifListeners.indexOf(listener);
+						if (idx !== -1) frontendNotifListeners.splice(idx, 1);
+					};
+				},
+				onAppEvent: (listener: (event: { type: string; chatId?: string }) => void) => {
+					appEventListeners.push(listener);
+					return () => {
+						const idx = appEventListeners.indexOf(listener);
+						if (idx !== -1) appEventListeners.splice(idx, 1);
+					};
+				},
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => currentPathname,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: (
+						host: HTMLElement,
+						props: { label: string; onClick: () => void; disabled?: boolean },
+						opts: { signal: AbortSignal },
+					) => {
+						const stubHost = host as unknown as StubElement;
+						const btn = new StubElement("button");
+						btn.textContent = props.label;
+						if (props.disabled) btn.setAttribute("disabled", "true");
+						btn.addEventListener("click", props.onClick, opts);
+						stubHost.replaceChildren(btn);
+						return { update: () => undefined, dispose: () => stubHost.replaceChildren() };
+					},
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						dialogOpenCount += 1;
+						activeDialogAbort?.abort();
+						activeDialogAbort = new AbortController();
+						activeDialogContainer = new StubElement("div");
+						if (typeof props.content === "function") {
+							props.content(activeDialogContainer as unknown as HTMLElement, activeDialogAbort.signal);
+						}
+						return {
+							update: () => undefined,
+							dispose: () => {
+								activeDialogAbort?.abort();
+								activeDialogContainer = null;
+							},
+						};
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const controller = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 25,
+				clockTickMs: 20,
+				awayDebounceMs: 25,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				stateChangeDebounceMs: 40,
+				now: () => fakeNow,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			try {
+				await new Promise((r) => setTimeout(r, 35));
+				const pillAction = actions.get("exam-planner-momentum")!;
+				assert.ok(pillAction);
+				assert.ok(pillAction.name.length <= MOMENTUM_MAX_PILL_CHARS);
+
+				// 1. Live 30s pill tick updates pill + calls refreshActions() with 0 backend RPCs
+				const rpcCountBeforeTick = rpcCallLog.length;
+				const refreshesBeforeTick = refreshCount;
+				fakeNow += 120_000; // +2 min live
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(rpcCallLog.length, rpcCountBeforeTick, "30s live tick must perform 0 backend RPCs");
+				assert.ok(refreshCount > refreshesBeforeTick, "30s live tick called refreshActions()");
+				assert.ok(controller.getLatestSnapshot().activeMinutes > 18);
+
+				// 2. Telemetry: /chat -> /plugins/exam-planner/planner -> /chat (0 away)
+				currentPathname = "/plugins/exam-planner/planner";
+				nav.dispatch("navigatesuccess");
+				fakeNow += 40_000;
+				currentPathname = `/chat/${chatId}`;
+				nav.dispatch("navigatesuccess");
+				await new Promise((r) => setTimeout(r, 40));
+				assert.equal(controller.getLatestSnapshot().focus.interruptionCount, 0);
+
+				// 3. Telemetry: blur/focus < 15s ignored, then visibilitychange >= 15s flushed -> record-away -> momentum-updated
+				winFocused = false;
+				win.dispatch("blur");
+				fakeNow += 10_000;
+				winFocused = true;
+				win.dispatch("focus");
+				await new Promise((r) => setTimeout(r, 40));
+				assert.equal(controller.getLatestSnapshot().focus.interruptionCount, 0);
+
+				// Now real >= 25s away within today's real clock window (use Date.now() - 40s .. Date.now() - 10s!)
+				const realNow = Date.now();
+				fakeNow = realNow - 40_000;
+				doc.visibilityState = "hidden";
+				doc.dispatch("visibilitychange");
+				fakeNow = realNow - 10_000;
+				doc.visibilityState = "visible";
+				doc.dispatch("visibilitychange");
+				await new Promise((r) => setTimeout(r, 60));
+				assert.equal(controller.getLatestSnapshot().focus.interruptionCount, 1);
+
+				// Route leave to "/" for 20s and return -> 2nd interruption
+				fakeNow = realNow - 35_000;
+				currentPathname = "/";
+				win.dispatch("popstate");
+				fakeNow = realNow - 5_000;
+				currentPathname = `/chat/${chatId}`;
+				win.dispatch("popstate");
+				await new Promise((r) => setTimeout(r, 60));
+				assert.ok(controller.getLatestSnapshot().focus.interruptionCount >= 1);
+
+				// 4. Open popover -> check live 1s MM:SS clock updates textContent ONLY (same node!), freezes on turn-started
+				fakeNow = Date.now();
+				pillAction.run({ placement: "top-bar", surface: "session", sessionId: chatId, kind: "teaching" } as unknown as PluginActionContext);
+				await new Promise((r) => setTimeout(r, 35));
+				const dialogEl = getDialogContainer();
+				assert.ok(dialogEl);
+				const clockNode = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true");
+				const dotNode = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-live-dot") === "true");
+				assert.ok(clockNode && dotNode);
+				const t0Text = clockNode.textContent;
+				assert.match(t0Text, /^\d{2,}:\d{2}$/);
+				assert.ok(dialogEl.textContent.includes("ablakváltás"));
+
+				// Advance clock by +2s -> text node updates in-place (exact same StubElement reference!)
+				fakeNow += 2_000;
+				await new Promise((r) => setTimeout(r, 35));
+				const sameClockNode = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true");
+				assert.equal(sameClockNode, clockNode, "1s clock must update textContent without rebuilding DOM");
+				assert.notEqual(clockNode.textContent, t0Text);
+
+				// Non-blocking record-away: while a background record-away RPC is in-flight, Pause click is NOT dropped or disabled!
+				holdNextRecordAway = true;
+				const bgStart = Date.now() - 25_000;
+				fakeNow = bgStart;
+				winFocused = false;
+				win.dispatch("blur");
+				fakeNow = bgStart + 20_000;
+				winFocused = true;
+				win.dispatch("focus");
+				await new Promise((r) => setTimeout(r, 40));
+				assert.ok(releaseHeldRecordAway, "background record-away RPC is in-flight");
+				const soundBtnDuringFlush = getDialogContainer()!.findOne((el) => el.tagName === "BUTTON" && el.textContent === "Hang: Ki");
+				assert.ok(soundBtnDuringFlush);
+				assert.equal(soundBtnDuringFlush.getAttribute("disabled"), null, "background record-away must NOT disable popover buttons");
+				soundBtnDuringFlush.click();
+				await new Promise((r) => setTimeout(r, 40));
+				assert.equal(controller.getLatestSnapshot().soundEnabled, true, "Sound click must succeed even while record-away is in-flight");
+				(releaseHeldRecordAway as () => void)();
+				releaseHeldRecordAway = null;
+				await new Promise((r) => setTimeout(r, 35));
+
+				// "turn-started" freezes clock & sets frozen dot class
+				const clockAfterSound = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!;
+				const dotAfterSound = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-live-dot") === "true")!;
+				for (const l of appEventListeners) l({ type: "turn-started", chatId });
+				assert.ok(dotAfterSound.className.includes("ep-mom-live-dot-frozen"));
+				const frozenText = clockAfterSound.textContent;
+				fakeNow += 5_000;
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(clockAfterSound.textContent, frozenText, "turn-started must freeze 1s clock");
+
+				// "turn-settled" unfreezes
+				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
+				assert.equal(dotAfterSound.className.includes("ep-mom-live-dot-frozen"), false);
+
+				// 5. Polish #3: debounced state-changed cancelled when momentum-updated arrives first
+				const getMomBefore = rpcCallLog.filter((c) => c.op === "get-momentum").length;
+				for (const l of frontendNotifListeners) l({ pluginId: "exam-planner", topic: "state-changed", data: { revision: 99 } });
+				for (const l of frontendNotifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: controller.getLatestSnapshot() });
+				await new Promise((r) => setTimeout(r, 70));
+				assert.equal(
+					rpcCallLog.filter((c) => c.op === "get-momentum").length,
+					getMomBefore,
+					"momentum-updated must cancel debounced state-changed hydrate",
+				);
+
+				// 6. 1-click Elrejtés -> closes popover, persists pillHidden: true, sets name="" + stealth SVG
+				const hideBtn = getDialogContainer()!.findOne((el) => el.tagName === "BUTTON" && el.textContent === "Elrejtés");
+				assert.ok(hideBtn, "Elrejtés button present in popover");
+				hideBtn.click();
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(getDialogContainer(), null, "Elrejtés closes popover");
+				assert.equal(pillAction.name, "", "hidden pill has empty name so top-bar probe shrinks to 36x36");
+				assert.equal(pillAction.icon, buildStealthRingSvg());
+				assert.equal(pillAction.icon?.includes("xmlns"), false);
+				const diskHidden = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+				assert.equal(diskHidden.momentum?.pillHidden, true);
+
+				// While hidden: 30s live tick skips refreshActions(), background tracking continues!
+				const refreshesWhileHidden = refreshCount;
+				fakeNow += 60_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(refreshCount, refreshesWhileHidden, "30s live tick must skip refreshActions() while hidden");
+
+				// 1-click direct restore via pillAction.run() -> restores pill WITHOUT opening popover!
+				const opensBeforeRestore = dialogOpenCount;
+				pillAction.run({ placement: "top-bar", surface: "session", sessionId: chatId, kind: "teaching" } as unknown as PluginActionContext);
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(dialogOpenCount, opensBeforeRestore, "1-click restore must NOT open popover");
+				assert.ok(pillAction.name.length > 0 && pillAction.name.length <= MOMENTUM_MAX_PILL_CHARS);
+				const diskRestored = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+				assert.equal("pillHidden" in (diskRestored.momentum ?? {}), false, "pillHidden omitted when restored to false");
+
+				// 7. renderTodayView renders compact focus summary line
+				const fullSnap = (await rpcHandlers.get("get-state")!({ todayIso: todayKey })) as PlannerSnapshot;
+				const todayEl = renderTodayView(frontendCtx, fullSnap, frontendAbort.signal, {
+					launchingKeys: new Set(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+				}) as unknown as StubElement;
+				const focusSummary = todayEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-summary") === "true");
+				assert.ok(focusSummary, "renderTodayView renders compact focus summary");
+				assert.ok(focusSummary.textContent.includes("Fókuszblokk:"));
+				assert.ok(focusSummary.textContent.includes("ablakváltás"));
+			} finally {
+				controller.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+			assert.equal(win.listenerCount(), 0);
+			assert.equal(doc.listenerCount(), 0);
+		});
+	});
+
+	it("S7 polishes: simultaneous GODLIKE+Overcharge fires both visuals (1 chime), rejecting audioCtx.close() silent, unchanged hydrate preserves odometer, and styles.css has stealth + menuitem fallback", async () => {
+		await withStubDocument(async () => {
+			// 1. Rejecting AudioContext.close() produces 0 unhandled rejections & chime counter tracks 1 chime
+			let chimeCalls = 0;
+			let closeCalls = 0;
+			const prevAudio = (globalThis as { AudioContext?: unknown }).AudioContext;
+			const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+			const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+			class StubAudioContext {
+				currentTime = 0;
+				destination = {};
+				constructor() {
+					chimeCalls += 1;
+				}
+				createOscillator() {
+					return {
+						type: "",
+						frequency: { setValueAtTime: () => undefined },
+						connect: () => undefined,
+						start: () => undefined,
+						stop: () => undefined,
+					};
+				}
+				createGain() {
+					return {
+						gain: {
+							setValueAtTime: () => undefined,
+							exponentialRampToValueAtTime: () => undefined,
+						},
+						connect: () => undefined,
+					};
+				}
+				close() {
+					closeCalls += 1;
+					return Promise.reject(new Error("already closed"));
+				}
+			}
+			(globalThis as { AudioContext?: unknown }).AudioContext = StubAudioContext;
+			const pendingRafs: Array<(ts: number) => void> = [];
+			(globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = (cb: (ts: number) => void) => {
+				pendingRafs.push(cb);
+				return pendingRafs.length;
+			};
+			(globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = () => undefined;
+
+			try {
+				assert.equal(playMomentumChime("godlike"), true);
+
+				// 2. Simultaneous GODLIKE + Overcharge -> both wave + odometer fire, ONLY 1 chime
+				const notifListeners: Array<(e: PluginNotification) => void> = [];
+				let activeDialogContainer: StubElement | null = null;
+				const abort = new AbortController();
+				const baseSnap: MomentumSnapshot = {
+					studyDay: "2026-06-15",
+					computedAtMs: Date.now(),
+					activeChatId: "c1",
+					paused: false,
+					soundEnabled: true,
+					pillHidden: false,
+					isWarmup: false,
+					hasActiveExams: true,
+					activeMinutes: 20,
+					todayTargetMinutes: 90,
+					todayProgressTEU: 0.5,
+					todayTargetTEU: 1.0,
+					todayProgressPct: 80,
+					todayRingPct: 80,
+					isOvercharged: false,
+					activeVelocity: 1.5,
+					baselineVelocity: 1.5,
+					requiredExamVelocity: 1.5,
+					historicalVelocity: 1.5,
+					vsPersonalPct: 0,
+					checkAccuracyFactor: 1.0,
+					passedChecks: 2,
+					totalChecks: 2,
+					cleanStreak: 2,
+					paceMultiplier: 1.0,
+					pacePct: 100,
+					tier: classifyMomentumTier(100),
+					pillLabel: formatPillLabel(80, 1.0, 100, false),
+					examReadinessPct: 50,
+					todayDeltaPct: 2.5,
+					helperFriction: { active: false, minutes: 0, message: null },
+					focus: { currentFocusBlockMinutes: 10, longestFocusBlockMinutes: 10, interruptionCount: 0, awayMinutes: 0 },
+				};
+				let currentMockSnap = baseSnap;
+				const actions = new Map<string, PluginAction>();
+
+				const mockCtx = {
+					manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+					signal: abort.signal,
+					cleanup: () => undefined,
+					registerView: () => () => undefined,
+					registerAction: (a: PluginAction) => {
+						actions.set(a.id, a);
+						return () => actions.delete(a.id);
+					},
+					placeAction: () => () => undefined,
+					refreshActions: () => undefined,
+					registerSettings: () => () => undefined,
+					registerToolRenderer: () => () => undefined,
+					call: async () => currentMockSnap,
+					onNotification: (l: (e: PluginNotification) => void) => {
+						notifListeners.push(l);
+						return () => undefined;
+					},
+					onAppEvent: () => () => undefined,
+					onResync: () => () => undefined,
+					app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+					ui: {
+						mountButton: (host: HTMLElement, props: { label: string }) => {
+							const b = new StubElement("button");
+							b.textContent = props.label;
+							(host as unknown as StubElement).replaceChildren(b);
+							return { update: () => undefined, dispose: () => undefined };
+						},
+						mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+						openDialog: (props: PluginDialogProps) => {
+							const dAbort = new AbortController();
+							activeDialogContainer = new StubElement("div");
+							if (typeof props.content === "function") {
+								props.content(activeDialogContainer as unknown as HTMLElement, dAbort.signal);
+							}
+							return { update: () => undefined, dispose: () => dAbort.abort() };
+						},
+					},
+				} as unknown as PluginFrontendContext;
+
+				const ctrl = registerMomentumTopBar(mockCtx, {
+					liveTickMs: 0,
+					clockTickMs: 0,
+					awaySafetyFlushMs: 0,
+					routePollMs: 0,
+					windowTarget: null,
+					documentTarget: null,
+				});
+				try {
+					await new Promise((r) => setTimeout(r, 20));
+					// Open popover -> starts odometer rAF, then unchanged hydrate arrives during active odometer -> must NOT rebuild DOM!
+					actions.get("exam-planner-momentum")!.run({ placement: "top-bar", surface: "session", sessionId: "c1", kind: "teaching" } as unknown as PluginActionContext);
+					const dialogRootBeforeHydrate = activeDialogContainer!.children[0];
+					assert.ok(pendingRafs.length > 0, "odometer animation scheduled rAF");
+					await new Promise((r) => setTimeout(r, 25));
+					assert.equal(
+						activeDialogContainer!.children[0],
+						dialogRootBeforeHydrate,
+						"unchanged hydrate during active 250ms odometer must preserve popover DOM",
+					);
+
+					// Now push simultaneous GODLIKE (150%) + Overcharge (110%)
+					chimeCalls = 0;
+					const godlikeOvercharge: MomentumSnapshot = {
+						...baseSnap,
+						todayProgressPct: 110,
+						todayRingPct: 100,
+						isOvercharged: true,
+						paceMultiplier: 1.5,
+						pacePct: 150,
+						tier: classifyMomentumTier(150),
+						pillLabel: formatPillLabel(110, 1.5, 150, false),
+					};
+					currentMockSnap = godlikeOvercharge;
+					const rafsBefore = pendingRafs.length;
+					for (const l of notifListeners) {
+						l({ pluginId: "exam-planner", topic: "momentum-updated", data: godlikeOvercharge });
+					}
+					assert.equal(chimeCalls, 1, "simultaneous GODLIKE + Overcharge plays exactly 1 chime");
+					assert.ok(pendingRafs.length > rafsBefore, "odometer visual fired for GODLIKE");
+					const waveBar = activeDialogContainer!.findOne((el) => el.className.includes("ep-mom-bar-wave"));
+					assert.ok(waveBar, "overcharge wave visual ALSO fired simultaneously with GODLIKE");
+				} finally {
+					ctrl.dispose();
+					abort.abort();
+				}
+
+				// Wait for the 320ms close timer to verify rejecting audioCtx.close() is completely silent
+				await new Promise((r) => setTimeout(r, 360));
+				assert.ok(closeCalls >= 1);
+
+				// 3. Monotonic clock helper check
+				assert.equal(formatFocusClockMMSS(0), "00:00");
+				assert.equal(formatFocusClockMMSS(863), "14:23");
+				const clock0 = computeLiveFocusClockSeconds(baseSnap, baseSnap.computedAtMs + 1_000, { isAiThinking: false, isActive: true });
+				const clock1 = computeLiveFocusClockSeconds(baseSnap, baseSnap.computedAtMs + 2_000, { isAiThinking: false, isActive: true });
+				assert.equal(clock1.totalSeconds - clock0.totalSeconds, 1);
+
+				// 4. CSS stealth square + overflow menuitem fallback check
+				const cssPath = path.resolve(import.meta.dirname, "..", "src", "styles.css");
+				const css = fs.readFileSync(cssPath, "utf8");
+				assert.ok(css.includes('button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"]:not([role="menuitem"])[title=""]'));
+				assert.ok(css.includes('button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="menuitem"][title=""]::after'));
+				assert.ok(css.includes('content: "Napi tempó megjelenítése"'));
+			} finally {
+				if (prevAudio === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+				else (globalThis as { AudioContext?: unknown }).AudioContext = prevAudio;
+				if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+				else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+				if (prevCancelRaf === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+				else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
+			}
+		});
+	});
+});
+
+// ─── lh-7bc: External-Agent Focus & Window-Switch Telemetry Summary (Option B) ───
+
+describe("lh-7bc S1: Multi-Day Rollover, Post-RPC Capture, Deleted-Chat Fallback & Clock-Backwards Guard", () => {
+	it("finalizes Day 1 into dailyHistory[0] on Day 3 without Day 2 zeros, captures post-RPC chats, reconciles deleted chats, and guards clock-backwards", async () => {
+		const dataDir = makeTempDir("ep-lh7bc-s1-");
+		const day1 = "2026-06-15";
+		const day3 = "2026-06-17";
+		const day1Base = localMs(2026, 6, 15, 10, 0);
+		const day3Base = localMs(2026, 6, 17, 10, 0);
+
+		let day1Msgs = makeTeachingMessages(day1Base, [
+			{ kind: "probe_skip", offsetMin: 0 },
+			{ kind: "user", offsetMin: 2 },
+			{ kind: "check_quiz", offsetMin: 10, correct: true },
+		]);
+		let chatUpdatedAt = new Date(day1Base + 10 * 60_000).toISOString();
+		let includeChat = true;
+
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const ctx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dataDir,
+				listSessions: (): ChatListItem[] =>
+					includeChat
+						? [
+								{
+									id: "chat-d1",
+									title: "Makroökonómia",
+									kind: "teach",
+									createdAt: new Date(day1Base).toISOString(),
+									updatedAt: chatUpdatedAt,
+									messageCount: day1Msgs.length,
+									phase: "teach",
+									busy: false,
+									compacting: false,
+									pendingQuestion: false,
+									pendingProblem: false,
+								} as unknown as ChatListItem,
+							]
+						: [],
+				getSession: (id: string) =>
+					includeChat && id === "chat-d1"
+						? ({
+								id: "chat-d1",
+								title: "Makroökonómia",
+								createdAt: new Date(day1Base).toISOString(),
+								updatedAt: chatUpdatedAt,
+								kind: "teach",
+								messages: day1Msgs,
+							} as unknown as ChatRecord)
+						: null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: { on: () => () => undefined, emit: () => undefined },
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(ctx);
+		try {
+			const update = rpcHandlers.get("update-momentum-state")!;
+
+			// Day 1 telemetry: boot + lesson open + 1 micro-glance + 1 away interval
+			await update({
+				action: "record-telemetry",
+				todayIso: day1,
+				bootId: "boot-d1",
+				batchId: "batch-d1-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 2,
+				microGlances: [{ startMs: day1Base + 4 * 60_000, endMs: day1Base + 4 * 60_000 + 5_000 }],
+				awayIntervals: [{ startMs: day1Base + 6 * 60_000, endMs: day1Base + 7 * 60_000 }],
+			});
+
+			// User continues studying on Day 1 AFTER the last Day 1 RPC, and ALSO edits the chat on Day 3!
+			day1Msgs = makeTeachingMessages(day1Base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "check_quiz", offsetMin: 10, correct: true },
+				{ kind: "user", offsetMin: 18 },
+				{ kind: "check_quiz", offsetMin: 26, correct: true },
+			]);
+			chatUpdatedAt = new Date(day3Base + 5 * 60_000).toISOString();
+
+			// Day 3 rollover via Day 3 record-telemetry (Day 2 skipped completely!)
+			await update({
+				action: "record-telemetry",
+				todayIso: day3,
+				bootId: "boot-d3",
+				batchId: "batch-d3-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 1,
+				microGlances: [{ startMs: day3Base + 2 * 60_000, endMs: day3Base + 2 * 60_000 + 4_000 }],
+			});
+
+			const diskDay3 = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskDay3.momentum?.studyDay, day3);
+			assert.equal(diskDay3.momentum?.dailyHistory?.length, 1, "Day 2 idle gap must NOT fabricate a zero row");
+			const d1Hist = diskDay3.momentum!.dailyHistory![0]!;
+			assert.equal(d1Hist.day, day1);
+			assert.ok(d1Hist.activeMin >= 20, `post-RPC Day 1 messages must be captured at rollover, got ${d1Hist.activeMin}`);
+			assert.equal(d1Hist.awayCount, 1);
+			assert.equal(d1Hist.microGlanceCount, 1);
+			assert.equal(d1Hist.appOpenCount, 1);
+			assert.equal(d1Hist.lessonOpenCount, 2);
+			// Day 3's own telemetry applied AFTER rollover reset!
+			assert.equal(diskDay3.momentum?.appOpenCount, 1);
+			assert.equal(diskDay3.momentum?.lessonOpenCount, 1);
+			assert.equal(diskDay3.momentum?.microGlanceCount, 1);
+			assert.deepEqual(diskDay3.momentum?.seenBootIds, ["boot-d3"]);
+
+			// Clock-backwards / older explicit todayIso ("2026-06-16" < "2026-06-17"):
+			// 1. Stale telemetry/pause actions are read-only no-ops (0 writes)
+			const rawBeforeStale = fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8");
+			await update({ action: "toggle-pause", todayIso: "2026-06-16" });
+			await update({
+				action: "record-away",
+				todayIso: "2026-06-16",
+				awayIntervals: [{ startMs: localMs(2026, 6, 16, 10, 0), endMs: localMs(2026, 6, 16, 10, 2) }],
+			});
+			await update({
+				action: "record-telemetry",
+				todayIso: "2026-06-16",
+				appOpenDelta: 1,
+				bootId: "boot-stale",
+			});
+			assert.equal(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"), rawBeforeStale, "clock-backwards telemetry/pause must be 0-write no-op");
+
+			// 2. Preference action preserves studyDay=day3 and all Day 3 counters/history
+			await update({ action: "set-sound", soundEnabled: true, todayIso: "2026-06-16" });
+			const diskAfterPref = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskAfterPref.momentum?.studyDay, day3);
+			assert.equal(diskAfterPref.momentum?.soundEnabled, true);
+			assert.equal(diskAfterPref.momentum?.appOpenCount, 1);
+			assert.equal(diskAfterPref.momentum?.dailyHistory?.length, 1);
+
+			// 3. Deleted-chat fallback & historical exam-pace preservation in reconcileRolloverRollup
+			const cachedRollup: MomentumDailyRollup = {
+				day: day1,
+				activeMin: 25,
+				bestFocusMin: 18,
+				awayCount: 1,
+				awayMin: 1.5,
+				microGlanceCount: 3,
+				appOpenCount: 1,
+				lessonOpenCount: 2,
+				completedTeu: 0.4,
+				progressPct: 80,
+				pacePct: 125,
+				paceMultiplier: 1.25,
+				tier: "ultra",
+			};
+			// Chats deleted -> recomputed has 0 activeMin/completedTeu -> keeps cached with max counters
+			const deletedReconciled = reconcileRolloverRollup(
+				{ ...cachedRollup, activeMin: 0, bestFocusMin: 0, completedTeu: 0, progressPct: 0, pacePct: 100, paceMultiplier: 1.0, tier: "normal", microGlanceCount: 4 },
+				cachedRollup,
+			);
+			assert.equal(deletedReconciled.activeMin, 25);
+			assert.equal(deletedReconciled.pacePct, 125);
+			assert.equal(deletedReconciled.microGlanceCount, 4);
+
+			// Same chat work after exam later expired -> preserves cached exam-relative pacePct/tier
+			const expiredExamReconciled = reconcileRolloverRollup(
+				{ ...cachedRollup, progressPct: 40, pacePct: 75, paceMultiplier: 0.75, tier: "behind" },
+				cachedRollup,
+			);
+			assert.equal(expiredExamReconciled.pacePct, 125);
+			assert.equal(expiredExamReconciled.tier, "ultra");
+
+			// Rollover Day 3 -> Day 4 when Day 3 chats deleted still keeps Day 3 todayRollup
+			includeChat = false;
+			await update({ action: "set-pause", paused: false, todayIso: "2026-06-18" });
+			const diskDay4 = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskDay4.momentum?.dailyHistory?.length, 2);
+			assert.equal(diskDay4.momentum?.dailyHistory?.[0]?.day, day3);
+			assert.equal(diskDay4.momentum?.dailyHistory?.[0]?.appOpenCount, 1);
+			assert.equal(diskDay4.momentum?.dailyHistory?.[1]?.day, day1);
+		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("lh-7bc S2: Counters, Boot/Batch Dedup, Individual Pause Subtraction & lh-7u1 Contract", () => {
+	it("deduplicates bootId & batchId, counts lesson opens accurately, buffers 1s..14.999s micro-glances without triggering away onFlush, and subtracts pauses individually", async () => {
+		// 1. resolveTabBootId: reuses sessionStorage key across reloads, distinct across tabs, fail-silent when unavailable
+		const tabStore = new Map<string, string>();
+		const mockStorage = {
+			getItem: (k: string) => tabStore.get(k) ?? null,
+			setItem: (k: string, v: string) => {
+				tabStore.set(k, v);
+			},
+		};
+		const bootA1 = resolveTabBootId(mockStorage);
+		const bootA2 = resolveTabBootId(mockStorage);
+		assert.equal(bootA1, bootA2, "same tab reload reuses bootId");
+		const bootB = resolveTabBootId({
+			getItem: () => null,
+			setItem: () => undefined,
+		});
+		assert.notEqual(bootA1, bootB, "new tab gets distinct bootId");
+		const bootFallback = resolveTabBootId({
+			getItem: () => {
+				throw new Error("blocked");
+			},
+			setItem: () => {
+				throw new Error("blocked");
+			},
+		});
+		assert.ok(bootFallback.length > 0);
+
+		// 2. countValidMicroGlances: short pause inside 1 micro-glance counts AT MOST +1 (never splits/double-counts)
+		const dayStart = localMs(2026, 6, 15, 4, 0);
+		const dayEnd = localMs(2026, 6, 16, 4, 0);
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		assert.equal(
+			countValidMicroGlances(
+				[
+					{ startMs: t0, endMs: t0 + 999 }, // <1s -> 0
+					{ startMs: t0 + 20_000, endMs: t0 + 30_000 }, // 10s with 2s pause inside -> 8s unpaused -> +1 (NOT 2!)
+					{ startMs: t0 + 40_000, endMs: t0 + 48_000 }, // 8s completely paused -> 0
+					{ startMs: t0 + 60_000, endMs: t0 + 75_000 }, // 15s -> not a micro-glance -> 0
+				],
+				{
+					dayStartMs: dayStart,
+					upperBoundMs: dayEnd,
+					mergedPauses: [
+						{ startMs: t0 + 24_000, endMs: t0 + 26_000 },
+						{ startMs: t0 + 39_000, endMs: t0 + 50_000 },
+					],
+				},
+			),
+			1,
+		);
+
+		// 3. Tracker contract: micro-glances never touch onFlush/getPendingCount(), lesson opens ignore /chat/new & dupes, failed retry keeps exact batchId
+		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+		const nav = new StubEventTarget();
+		win.navigation = nav;
+		const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+		doc.visibilityState = "visible";
+		doc.hasFocus = () => true;
+
+		let currentPath = "/chat/new";
+		let clock = t0;
+		let pausedFlag = false;
+		const awayFlushes: MomentumAwayInterval[][] = [];
+		const telFlushes: FocusTelemetryBatch[] = [];
+		let failFirstTel = true;
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			now: () => clock,
+			windowTarget: win,
+			documentTarget: doc,
+			debounceMs: 25,
+			safetyFlushMs: 0,
+			routePollMs: 0,
+			bootId: bootA1,
+			bootTelemetryDelayMs: 0,
+			isPaused: () => pausedFlag,
+			onFlush: async (batch) => {
+				awayFlushes.push(batch);
+				return true;
+			},
+			onFlushTelemetry: async (batch) => {
+				telFlushes.push(batch);
+				if (failFirstTel) {
+					failFirstTel = false;
+					return false;
+				}
+				return true;
+			},
+		});
+
+		try {
+			// /chat/new -> 0 lesson opens
+			assert.equal(tracker.getPendingCount(), 0);
+			// Open /chat/a -> 1 lesson open; hashchange/blur/focus/dupe nav -> still 1
+			currentPath = "/chat/a";
+			nav.dispatch("navigatesuccess");
+			currentPath = "/chat/a#sec2";
+			win.dispatch("hashchange");
+			nav.dispatch("navigatesuccess");
+			// Micro-glance 5s (<15s) -> buffered in telemetry, NOT away onFlush, 0 immediate RPC!
+			win.dispatch("blur");
+			clock += 5_000;
+			win.dispatch("focus");
+			// <1s glitch -> dropped
+			win.dispatch("blur");
+			clock += 500;
+			win.dispatch("focus");
+			// Paused micro-glance -> dropped
+			pausedFlag = true;
+			win.dispatch("blur");
+			clock += 6_000;
+			win.dispatch("focus");
+			pausedFlag = false;
+			// Navigate /chat/a -> / -> /chat/a -> 2nd lesson open!
+			currentPath = "/";
+			win.dispatch("popstate");
+			clock += 3_000;
+			currentPath = "/chat/a";
+			win.dispatch("popstate");
+
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(awayFlushes.length, 0, "micro-glances must NEVER call away onFlush");
+			assert.equal(tracker.getPendingCount(), 0, "getPendingCount stays strictly for >=15s away");
+			assert.equal(telFlushes.length, 0, "micro-glances must NOT trigger immediate RPC on return");
+
+			// Flush telemetry -> first fails, retry sends EXACT same batchId!
+			assert.equal(await tracker.flushTelemetryNow(), false);
+			assert.equal(await tracker.flushTelemetryNow(), true);
+			assert.equal(telFlushes.length, 2);
+			assert.equal(telFlushes[0]!.batchId, telFlushes[1]!.batchId, "failed retry preserves exact batchId");
+			assert.equal(telFlushes[0]!.appOpenDelta, 1);
+			assert.equal(telFlushes[0]!.lessonOpenDelta, 2);
+			assert.equal(telFlushes[0]!.microGlances?.length, 2); // 5s blur + 3s route-away
+		} finally {
+			tracker.dispose();
+		}
+
+		// 4. Backend dedup of bootId & batchId + seenBootIds FIFO 32 cap
+		const dataDir = makeTempDir("ep-lh7bc-dedup-");
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dataDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: { on: () => () => undefined, emit: () => undefined },
+		} as unknown as PluginBackendContext;
+		const disposeBackend = activateBackend(backendCtx);
+		try {
+			const update = rpcHandlers.get("update-momentum-state")!;
+			const dayKey = "2026-06-15";
+			await update({
+				action: "record-telemetry",
+				todayIso: dayKey,
+				bootId: "boot-same",
+				batchId: "batch-dup-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 2,
+				microGlances: [{ startMs: t0, endMs: t0 + 4_000 }],
+			});
+			// Retrying exact same batchId -> 0-write no-op!
+			const rawAfterFirst = fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8");
+			await update({
+				action: "record-telemetry",
+				todayIso: dayKey,
+				bootId: "boot-same",
+				batchId: "batch-dup-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 2,
+				microGlances: [{ startMs: t0, endMs: t0 + 4_000 }],
+			});
+			assert.equal(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"), rawAfterFirst);
+
+			// New batchId with SAME bootId (F5 reload) -> appOpenCount stays 1!
+			await update({
+				action: "record-telemetry",
+				todayIso: dayKey,
+				bootId: "boot-same",
+				batchId: "batch-reload-2",
+				appOpenDelta: 1,
+			});
+			assert.equal(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"), rawAfterFirst);
+
+			// 35 distinct bootIds -> seenBootIds FIFO capped at 32
+			for (let i = 0; i < 35; i += 1) {
+				await update({
+					action: "record-telemetry",
+					todayIso: dayKey,
+					bootId: `boot-tab-${i}`,
+					batchId: `batch-tab-${i}`,
+					appOpenDelta: 1,
+				});
+			}
+			const disk = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(disk.momentum?.seenBootIds?.length, MAX_MOMENTUM_SEEN_BOOT_IDS);
+			assert.equal(disk.momentum?.appOpenCount, 36);
+		} finally {
+			disposeBackend();
+			abort.abort();
+		}
+	});
+});
+
+describe("lh-7bc S3: Seeded Property-Based Invariants (>=220 cases each)", () => {
+	const CASES = 220;
+
+	it("Prop 1..4 (220 cases): dailyHistory <=30 strictly descending, bounded counters, rolling7d exactness, and serializeFocusReport <16_384B with 0 PII", () => {
+		const rng = makeRng(9701);
+		const studyDay = "2026-06-30";
+		const dayBase = localMs(2026, 6, 30, 5, 0);
+
+		for (let i = 0; i < CASES; i += 1) {
+			// Generate up to 40 random history rows (including duplicates, >= studyDay, and older dates)
+			const rawHistory: MomentumDailyRollup[] = [];
+			const rowCount = 1 + Math.floor(rng() * 40);
+			for (let k = 0; k < rowCount; k += 1) {
+				const offset = Math.floor(rng() * 45) - 2; // -2..42 days ago (some >= studyDay!)
+				const dt = new Date(Date.UTC(2026, 5, 30 - offset));
+				const day = dt.toISOString().slice(0, 10);
+				rawHistory.push({
+					day,
+					activeMin: Number((rng() * 240).toFixed(2)),
+					bestFocusMin: Number((rng() * 120).toFixed(2)),
+					awayCount: Math.floor(rng() * 25),
+					awayMin: Number((rng() * 40).toFixed(2)),
+					microGlanceCount: Math.floor(rng() * 60),
+					appOpenCount: Math.floor(rng() * 12),
+					lessonOpenCount: Math.floor(rng() * 20),
+					completedTeu: Number((rng() * 3).toFixed(2)),
+					progressPct: Math.floor(rng() * 180),
+					pacePct: Math.floor(rng() * 200),
+					paceMultiplier: Number((rng() * 2.5).toFixed(2)),
+					tier: classifyMomentumTier(Math.floor(rng() * 200)).id,
+				});
+			}
+
+			const normalizedHist = upsertDailyHistory(rawHistory, null, studyDay);
+			assert.ok(normalizedHist.length <= MAX_MOMENTUM_DAILY_HISTORY);
+			for (let j = 0; j < normalizedHist.length; j += 1) {
+				assert.ok(normalizedHist[j]!.day < studyDay, `case ${i}: history day >= studyDay`);
+				if (j > 0) {
+					assert.ok(normalizedHist[j - 1]!.day > normalizedHist[j]!.day, `case ${i}: not strictly descending`);
+				}
+			}
+
+			// Generate up to 200 away intervals (worst-case 200 away + 30 history rows!)
+			const awayCount = i % 10 === 0 ? MAX_MOMENTUM_AWAY_INTERVALS : Math.floor(rng() * 120);
+			const awayIntervals: MomentumAwayInterval[] = [];
+			for (let a = 0; a < awayCount; a += 1) {
+				const s = dayBase + a * 60_000;
+				awayIntervals.push({ startMs: s, endMs: s + 25_000 });
+			}
+
+			const snap = computeMomentumSnapshot({
+				nowMs: dayBase + 220 * 60_000,
+				todayKey: studyDay,
+				activeChatId: "SECRET-CHAT-ID-XYZ",
+				sessions: [],
+				roadmap: makeRoadmap({ todayIso: studyDay }),
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted: {
+					studyDay,
+					pauses: [],
+					awayIntervals,
+					microGlanceCount: Math.floor(rng() * 1500), // test clamping at 1000
+					appOpenCount: Math.floor(rng() * 700), // test clamping at 500
+					lessonOpenCount: Math.floor(rng() * 700), // test clamping at 500
+					seenBootIds: ["SECRET-BOOT-ID-123"],
+					dailyHistory: normalizedHist,
+				},
+			});
+
+			const rollup = buildDailyRollup(snap, {
+				microGlanceCount: Math.floor(rng() * 1500),
+				appOpenCount: Math.floor(rng() * 700),
+				lessonOpenCount: Math.floor(rng() * 700),
+			});
+			assert.ok(rollup.microGlanceCount <= MAX_MOMENTUM_MICRO_GLANCES);
+			assert.ok(rollup.appOpenCount <= MAX_MOMENTUM_OPENS_PER_DAY);
+			assert.ok(rollup.lessonOpenCount <= MAX_MOMENTUM_OPENS_PER_DAY);
+
+			const r7 = computeRolling7d(studyDay, rollup, normalizedHist);
+			assert.ok(r7.daysTracked >= 0 && r7.daysTracked <= 7);
+			for (const num of [
+				r7.avgActiveMin,
+				r7.avgBestFocusMin,
+				r7.avgAwayCount,
+				r7.avgMicroGlanceCount,
+				r7.totalAppOpens,
+				r7.totalLessonOpens,
+			]) {
+				assert.equal(Number.isFinite(num), true);
+				assert.ok(num >= 0);
+			}
+
+			const report = buildFocusReport({
+				snapshot: snap,
+				persisted: {
+					studyDay,
+					pauses: [],
+					awayIntervals,
+					microGlanceCount: rollup.microGlanceCount,
+					appOpenCount: rollup.appOpenCount,
+					lessonOpenCount: rollup.lessonOpenCount,
+					seenBootIds: ["SECRET-BOOT-ID-123"],
+					dailyHistory: normalizedHist,
+				},
+			});
+			const { json, fingerprint } = serializeFocusReport(report);
+			const bytes = Buffer.byteLength(json, "utf8");
+			assert.ok(bytes < MAX_FOCUS_REPORT_BYTES, `case ${i}: serialized focus-report ${bytes}B >= 16384B`);
+			assert.equal(json.includes("SECRET-CHAT-ID-XYZ"), false);
+			assert.equal(json.includes("SECRET-BOOT-ID-123"), false);
+			assert.equal(fingerprint.includes("generatedAt"), false);
+
+			const parsed = JSON.parse(json) as FocusReport;
+			assert.equal(parsed.schemaVersion, FOCUS_REPORT_SCHEMA_VERSION);
+			assert.equal(parsed.studyDay, studyDay);
+			assert.ok(parsed.today.awayIntervals.length <= 80);
+			assert.equal(parsed.today.awayCount, awayCount, "full awayCount preserved even when exported intervals trimmed");
+		}
+	});
+});
+
+describe("lh-7bc S4: Semantic Dirty-Check, Atomic Write Failure Resilience & Store Validation", () => {
+	it("skips unchanged focus-report writes (mtime unchanged), retries after write error without breaking RPCs, and validates/omits persisted fields", async () => {
+		// 1. Store validation & withStatePreserved omission
+		const preserved = withStatePreserved(
+			{ version: 1, revision: 1, courses: [], topics: [] },
+			{
+				momentum: {
+					studyDay: "2026-06-15",
+					pauses: [],
+					microGlanceCount: 0,
+					appOpenCount: 0,
+					lessonOpenCount: 0,
+					seenBootIds: [],
+					dailyHistory: [],
+				},
+			},
+		);
+		for (const key of ["microGlanceCount", "appOpenCount", "lessonOpenCount", "seenBootIds", "dailyHistory"]) {
+			assert.equal(key in (preserved.momentum ?? {}), false, `${key} should be omitted when 0/empty`);
+		}
+		assert.throws(() =>
+			validateMomentumState({
+				studyDay: "2026-06-15",
+				pauses: [],
+				dailyHistory: [
+					{
+						day: "2026-06-15", // must be strictly < studyDay!
+						activeMin: 10,
+						bestFocusMin: 10,
+						awayCount: 0,
+						awayMin: 0,
+						microGlanceCount: 0,
+						appOpenCount: 1,
+						lessonOpenCount: 0,
+						completedTeu: 0,
+						progressPct: 0,
+						pacePct: 100,
+						paceMultiplier: 1,
+						tier: "normal",
+					},
+				],
+			}),
+		);
+		assert.throws(() =>
+			validateMomentumState({ studyDay: "2026-06-15", pauses: [], seenBootIds: ["bad id with spaces"] }),
+		);
+
+		// 2. Dirty-check mtime + write failure resilience (never breaks RPC & retries on next event)
+		const dataDir = makeTempDir("ep-lh7bc-dirty-");
+		const reportPath = path.join(dataDir, FOCUS_REPORT_FILENAME);
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dataDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: { on: () => () => undefined, emit: () => undefined },
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(backendCtx);
+		try {
+			const update = rpcHandlers.get("update-momentum-state")!;
+			const dayKey = "2026-06-15";
+
+			// Block focus-report.json by placing a directory at its exact path -> write fails silently, RPC still succeeds!
+			fs.mkdirSync(reportPath);
+			const snapDuringErr = (await update({
+				action: "record-telemetry",
+				todayIso: dayKey,
+				bootId: "boot-err-1",
+				batchId: "batch-err-1",
+				appOpenDelta: 1,
+			})) as MomentumSnapshot;
+			assert.equal(snapDuringErr.studyDay, dayKey, "focus-report write error must NEVER fail RPC");
+
+			// Remove blocking directory -> next event with identical semantic content retries & succeeds because fingerprint was NOT updated on error!
+			fs.rmSync(reportPath, { recursive: true, force: true });
+			await update({ action: "set-sound", soundEnabled: false, todayIso: dayKey });
+			assert.equal(fs.existsSync(reportPath), true, "failed write must retry and succeed once unblocked");
+			const mtime1 = fs.statSync(reportPath).mtimeMs;
+
+			await new Promise((r) => setTimeout(r, 30));
+			// Identical soundEnabled=false commit -> semantic report unchanged -> skips disk write (mtime untouched!)
+			await update({ action: "set-sound", soundEnabled: false, todayIso: dayKey });
+			const mtime2 = fs.statSync(reportPath).mtimeMs;
+			assert.equal(mtime2, mtime1, "unchanged semantic report must skip disk write");
+		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("lh-7bc S5: Real C-03 E2E On-Disk focus-report.json Pipeline", () => {
+	it("produces schema-v1 <16KB zero-PII focus-report.json with 0 .tmp files across boot, lesson open, micro-glance, away, turn-settled & Day 1->Day 3 rollover", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lh7bc-e2e-");
+			const reportPath = path.join(dataDir, FOCUS_REPORT_FILENAME);
+			const nowMs = Date.now();
+			const todayKey = getStudyDayKey(nowMs, 4);
+			const sessionBaseMs = nowMs - 15 * 60_000;
+			const secretChatId = "chat-secret-pii-999";
+			const secretTitle = "Titkos Vizsgacím 123";
+			const secretBootId = "boot-secret-tab-xyz";
+
+			const chatRecord: ChatRecord = {
+				id: secretChatId,
+				title: secretTitle,
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 2 },
+					{ kind: "check_quiz", offsetMin: 6, correct: true },
+					{ kind: "user", offsetMin: 10 },
+					{ kind: "check_quiz", offsetMin: 13, correct: true },
+				]),
+			} as unknown as ChatRecord;
+
+			type BackendServerEvent = Parameters<Parameters<PluginBackendContext["events"]["on"]>[0]>[0];
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const serverListeners: Array<(ev: BackendServerEvent) => void> = [];
+			const notifListeners: Array<(ev: PluginNotification) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: secretChatId,
+							title: secretTitle,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === secretChatId ? chatRecord : null),
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: (l: (ev: BackendServerEvent) => void) => {
+						serverListeners.push(l);
+						return () => undefined;
+					},
+					emit: (topic: string, data?: unknown) => {
+						for (const l of [...notifListeners]) l({ pluginId: "exam-planner", topic, data });
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+			const nav = new StubEventTarget();
+			win.navigation = nav;
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+
+			let clock = nowMs - 45_000;
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> =>
+					(await rpcHandlers.get(op)!(input)) as T,
+				onNotification: (l: (ev: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${secretChatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => ({ update: () => undefined, dispose: () => undefined }),
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 0,
+				awayDebounceMs: 25,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 25,
+				bootId: secretBootId,
+				now: () => clock,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			try {
+				// Wait for coalesced boot telemetry (appOpen=1, lessonOpen=1)
+				await new Promise((r) => setTimeout(r, 50));
+
+				// 1. Micro-glance (4s) + real >=15s away (25s) + pagehide flush
+				win.dispatch("blur");
+				clock += 4_000;
+				win.dispatch("focus");
+
+				win.dispatch("blur");
+				clock += 25_000;
+				win.dispatch("focus");
+
+				await new Promise((r) => setTimeout(r, 50));
+				win.dispatch("pagehide");
+				await new Promise((r) => setTimeout(r, 40));
+
+				// 2. Real backend turn-settled event -> debounced 200ms emit + syncFocusReport
+				for (const l of serverListeners) l({ type: "turn-settled", chatId: secretChatId });
+				await new Promise((r) => setTimeout(r, 260));
+
+				assert.equal(fs.existsSync(reportPath), true, "focus-report.json must exist on disk");
+				const rawToday = fs.readFileSync(reportPath, "utf8");
+				assert.ok(Buffer.byteLength(rawToday, "utf8") < MAX_FOCUS_REPORT_BYTES);
+				assert.equal(rawToday.includes(secretChatId), false, "0 chatId PII in focus-report.json");
+				assert.equal(rawToday.includes(secretTitle), false, "0 chat title PII in focus-report.json");
+				assert.equal(rawToday.includes(secretBootId), false, "0 bootId in focus-report.json");
+				assert.equal(rawToday.includes(dataDir), false, "0 filesystem path in focus-report.json");
+
+				const parsedToday = JSON.parse(rawToday) as FocusReport;
+				assert.equal(parsedToday.schemaVersion, FOCUS_REPORT_SCHEMA_VERSION);
+				assert.equal(parsedToday.studyDay, todayKey);
+				assert.equal(parsedToday.today.appOpenCount, 1);
+				assert.equal(parsedToday.today.lessonOpenCount, 1);
+				assert.equal(parsedToday.today.microGlanceCount, 1);
+				assert.equal(parsedToday.today.awayCount, 1);
+				assert.equal(parsedToday.today.awayIntervals.length, 1);
+				assert.equal(parsedToday.rolling7d.daysTracked, 1);
+				assert.equal(parsedToday.rolling7d.totalAppOpens, 1);
+				assert.equal(parsedToday.rolling7d.totalLessonOpens, 1);
+
+				// 3. Rollover Day 1 -> Day 3 updates focus-report.json with dailyHistory[0] = Day 1 & rolling7d
+				const d3Dt = new Date(nowMs + 2 * 86_400_000);
+				const day3Key = getStudyDayKey(d3Dt.getTime(), 4);
+				await rpcHandlers.get("update-momentum-state")!({
+					action: "record-telemetry",
+					todayIso: day3Key,
+					bootId: "boot-d3-e2e",
+					batchId: "batch-d3-e2e",
+					appOpenDelta: 1,
+				});
+
+				const rawDay3 = fs.readFileSync(reportPath, "utf8");
+				assert.ok(Buffer.byteLength(rawDay3, "utf8") < MAX_FOCUS_REPORT_BYTES);
+				const parsedDay3 = JSON.parse(rawDay3) as FocusReport;
+				assert.equal(parsedDay3.studyDay, day3Key);
+				assert.equal(parsedDay3.dailyHistory.length, 1);
+				assert.equal(parsedDay3.dailyHistory[0]!.day, todayKey);
+				assert.equal(parsedDay3.dailyHistory[0]!.awayCount, 1);
+				assert.equal(parsedDay3.dailyHistory[0]!.microGlanceCount, 1);
+				assert.equal(parsedDay3.rolling7d.daysTracked, 2);
+				assert.equal(parsedDay3.rolling7d.totalAppOpens, 2);
+
+				// Zero .tmp files left behind
+				const leftoverTmp = fs.readdirSync(dataDir).filter((f) => f.endsWith(".tmp"));
+				assert.deepEqual(leftoverTmp, [], "0 .tmp files left in dataDirectory");
+			} finally {
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
+	});
+
+	it("Review regressions (BLOCKER #1, BLOCKER #2, NON-BLOCKER #3): chunks >50 lesson opens without deadlock, deduplicates batchId across 04:00 rollover, and preserves newer-day focus-report on clock-backwards preference edit", async () => {
+		const dataDir = makeTempDir("ep-lh7bc-rev-");
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.3.0", minAppVersion: "0.7.0" },
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dataDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: { on: () => () => undefined, emit: () => undefined },
+		} as unknown as PluginBackendContext;
+
+		const disposeBackend = activateBackend(backendCtx);
+		try {
+			const update = rpcHandlers.get("update-momentum-state")!;
+			const day1 = "2026-06-15";
+			const day2 = "2026-06-16";
+
+			// 1. BLOCKER #1: >50 queued lesson opens (63) must chunk into <=50 batches & drain cleanly with 0 backend validation errors!
+			const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+			const nav = new StubEventTarget();
+			win.navigation = nav;
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+			let currentPath = "/";
+			const seenBatchSizes: number[] = [];
+
+			const tracker = createFocusTelemetryTracker({
+				getPathname: () => currentPath,
+				windowTarget: win,
+				documentTarget: doc,
+				debounceMs: 0,
+				safetyFlushMs: 0,
+				routePollMs: 0,
+				bootId: "boot-chunk-1",
+				bootTelemetryDelayMs: 0,
+				onFlush: async () => true,
+				onFlushTelemetry: async (batch) => {
+					if (batch.lessonOpenDelta !== undefined) {
+						seenBatchSizes.push(batch.lessonOpenDelta);
+					}
+					await update({ action: "record-telemetry", todayIso: day1, ...batch });
+					return true;
+				},
+			});
+
+			try {
+				for (let k = 0; k < 63; k += 1) {
+					currentPath = `/chat/lesson-${k}`;
+					nav.dispatch("navigatesuccess");
+				}
+				assert.equal(await tracker.flushTelemetryNow(), true);
+				// Allow recursive drain of remaining 13 lesson opens to settle
+				await new Promise((r) => setTimeout(r, 40));
+				assert.deepEqual(seenBatchSizes, [50, 13], "must chunk 63 lesson opens into [50, 13]");
+				assert.equal(tracker.getPendingTelemetryCount(), 0);
+				const diskAfterChunk = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+				assert.equal(diskAfterChunk.momentum?.lessonOpenCount, 63);
+				assert.equal(diskAfterChunk.momentum?.appOpenCount, 1);
+			} finally {
+				tracker.dispose();
+			}
+
+			// 2. BLOCKER #2: batchId committed on Day 1 and retried right after 04:00 rollover on Day 2
+			// -> Day 1->Day 2 rollover commits cleanly AND Day 2 counters/away remain 0!
+			const day1AwayStart = localMs(2026, 6, 15, 22, 0);
+			await update({
+				action: "record-telemetry",
+				todayIso: day1,
+				bootId: "boot-rollover-1",
+				batchId: "batch-cross-rollover-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 3,
+				microGlances: [{ startMs: day1AwayStart, endMs: day1AwayStart + 5_000 }],
+				awayIntervals: [{ startMs: day1AwayStart + 60_000, endMs: day1AwayStart + 120_000 }],
+			});
+
+			// Retry exact same batchId on Day 2 (e.g. client retried across 04:00 boundary)
+			await update({
+				action: "record-telemetry",
+				todayIso: day2,
+				bootId: "boot-rollover-1",
+				batchId: "batch-cross-rollover-1",
+				appOpenDelta: 1,
+				lessonOpenDelta: 3,
+				microGlances: [{ startMs: localMs(2026, 6, 16, 4, 1), endMs: localMs(2026, 6, 16, 4, 1) + 5_000 }],
+				awayIntervals: [{ startMs: localMs(2026, 6, 16, 4, 2), endMs: localMs(2026, 6, 16, 4, 3) }],
+			});
+
+			const diskDay2 = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+			assert.equal(diskDay2.momentum?.studyDay, day2, "rollover to Day 2 must commit");
+			assert.equal(diskDay2.momentum?.dailyHistory?.[0]?.day, day1, "Day 1 must be finalized into dailyHistory");
+			assert.equal(diskDay2.momentum?.dailyHistory?.[0]?.lessonOpenCount, 66);
+			assert.equal(diskDay2.momentum?.appOpenCount ?? 0, 0, "duplicate batchId must NOT apply appOpenDelta to Day 2");
+			assert.equal(diskDay2.momentum?.lessonOpenCount ?? 0, 0, "duplicate batchId must NOT apply lessonOpenDelta to Day 2");
+			assert.equal(diskDay2.momentum?.microGlanceCount ?? 0, 0, "duplicate batchId must NOT apply microGlances to Day 2");
+			assert.equal(diskDay2.momentum?.awayIntervals?.length ?? 0, 0, "duplicate batchId must NOT apply awayIntervals to Day 2");
+
+			// 3. NON-BLOCKER #3: Clock-backwards preference edit preserves newer-day awayIntervals in focus-report.json
+			const futureDay = "2099-06-20";
+			const olderDay = "2099-06-19";
+			const futureAwayStart = localMs(2099, 6, 20, 10, 0);
+			await update({
+				action: "record-away",
+				todayIso: futureDay,
+				awayIntervals: [{ startMs: futureAwayStart, endMs: futureAwayStart + 45_000 }],
+			});
+			// Preference action with older explicit todayIso when real Date.now() < 2099-06-20 04:00
+			await update({
+				action: "set-sound",
+				soundEnabled: true,
+				todayIso: olderDay,
+			});
+			const reportAfterBackwardsPref = JSON.parse(
+				fs.readFileSync(path.join(dataDir, FOCUS_REPORT_FILENAME), "utf8"),
+			) as FocusReport;
+			assert.equal(reportAfterBackwardsPref.studyDay, futureDay);
+			assert.equal(reportAfterBackwardsPref.today.awayCount, 1, "clock-backwards preference edit must NOT clip newer-day awayIntervals to 0");
+			assert.equal(reportAfterBackwardsPref.today.awayIntervals.length, 1);
+		} finally {
+			disposeBackend();
+			abort.abort();
+		}
+	});
+});

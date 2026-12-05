@@ -29,6 +29,7 @@ import {
 	validateBufferDays,
 	validateConfidence,
 	validateCourseName,
+	validateCourseNotes,
 	validateDailyTarget,
 	validateHexColor,
 	validateSafePathSegment,
@@ -340,6 +341,13 @@ export class ExamBundleService {
 				: existingCourse
 					? existingCourse.dailyTarget
 					: DEFAULT_DAILY_TARGET;
+		const hasManifestCourseNotes = "courseNotes" in rawCourse && rawCourse.courseNotes !== undefined;
+		const manifestCourseNotes = hasManifestCourseNotes ? validateCourseNotes(rawCourse.courseNotes) : undefined;
+		const nextCourseNotes = hasManifestCourseNotes
+			? manifestCourseNotes
+			: mode === "merge"
+				? existingCourse?.courseNotes
+				: undefined;
 		const sourceHints = parseManifestSourceHints(rawCourse.sources);
 
 		const manifestStyleProfile =
@@ -685,6 +693,7 @@ export class ExamBundleService {
 			examDate,
 			bufferDays,
 			dailyTarget,
+			...(nextCourseNotes !== undefined ? { courseNotes: nextCourseNotes } : {}),
 			...(nextCourseSources.length > 0 ? { sources: nextCourseSources } : {}),
 			...(existingCourse?.linkedPathId !== undefined ? { linkedPathId: existingCourse.linkedPathId } : {}),
 			...(existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0
@@ -878,6 +887,7 @@ export class ExamBundleService {
 				examDate: course.examDate,
 				bufferDays: course.bufferDays,
 				dailyTarget: course.dailyTarget,
+				...(course.courseNotes ? { courseNotes: course.courseNotes } : {}),
 				...(styleProfile ? { styleProfile } : {}),
 				...(manifestSources.length > 0 ? { sources: manifestSources } : {}),
 			},

@@ -13,10 +13,14 @@ export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5] as 
 
 export const MAX_COURSES = 100;
 export const MAX_TOPICS = 5000;
-export const MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+export const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 export const MAX_COURSE_NAME_LEN = 120;
 export const MAX_TOPIC_TITLE_LEN = 300;
-export const MAX_TOPIC_NOTES_LEN = 5000;
+export const MAX_TOPIC_NOTES_LEN = 32_000;
+export const MAX_COURSE_NOTES_LEN = 12_000;
+export const LAUNCH_TOPIC_NOTES_BUDGET = 8_000;
+export const LAUNCH_COURSE_NOTES_BUDGET = 4_000;
+export const CONTEXT_MULTI_TOPIC_NOTE_SNIPPET = 600;
 export const MAX_BUFFER_DAYS = 365;
 export const MAX_DAILY_TARGET = 100;
 export const DEFAULT_BUFFER_DAYS = 3;
@@ -49,7 +53,7 @@ export const MAX_SUBJECT_ALIASES = 10;
 export const MAX_SUBJECT_ALIAS_LEN = 80;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
-export const MAX_PROPOSAL_NOTE_APPEND_LEN = 2000;
+export const MAX_PROPOSAL_NOTE_APPEND_LEN = 4_000;
 export const MAX_PENDING_PROPOSALS = 50;
 export const MAX_CLOSED_PROPOSALS = 100;
 export const MAX_SYLLABUS_RAW_CHARS = 300_000;
@@ -67,6 +71,201 @@ export const DEFAULT_TARGET_RETENTION = 0.9;
 export const MIN_TARGET_RETENTION = 0.8;
 export const MAX_TARGET_RETENTION = 0.97;
 export const DEFAULT_DAY_START_HOUR = 4;
+export const DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES = 90;
+export const MIN_DAILY_MOMENTUM_BUDGET_MINUTES = 30;
+export const MAX_DAILY_MOMENTUM_BUDGET_MINUTES = 360;
+export const MAX_MOMENTUM_PAUSES = 200;
+export const MOMENTUM_AWAY_MIN_MS = 15_000;
+export const MAX_MOMENTUM_AWAY_INTERVALS = 200;
+export const MAX_MOMENTUM_AWAY_BATCH = 50;
+export const MOMENTUM_MICRO_GLANCE_MIN_MS = 1_000;
+export const MAX_MOMENTUM_MICRO_GLANCES = 1_000;
+export const MAX_MOMENTUM_OPENS_PER_DAY = 500;
+export const MAX_MOMENTUM_SEEN_BOOT_IDS = 32;
+export const MAX_MOMENTUM_SEEN_BATCH_IDS = 128;
+export const MAX_MOMENTUM_DAILY_HISTORY = 30;
+export const FOCUS_REPORT_SCHEMA_VERSION = 1 as const;
+export const FOCUS_REPORT_FILENAME = "focus-report.json" as const;
+export const MAX_FOCUS_REPORT_BYTES = 16_384;
+export const MAX_REPORT_AWAY_INTERVALS = 80;
+
+export interface MomentumPauseInterval {
+	startMs: number;
+	endMs: number | null;
+}
+
+export interface MomentumAwayInterval {
+	startMs: number;
+	endMs: number;
+}
+
+export interface MomentumFocusMetrics {
+	currentFocusBlockMinutes: number;
+	longestFocusBlockMinutes: number;
+	interruptionCount: number;
+	awayMinutes: number;
+}
+
+export interface MomentumDailyRollup {
+	day: string;
+	activeMin: number;
+	bestFocusMin: number;
+	awayCount: number;
+	awayMin: number;
+	microGlanceCount: number;
+	appOpenCount: number;
+	lessonOpenCount: number;
+	completedTeu: number;
+	progressPct: number;
+	pacePct: number;
+	paceMultiplier: number;
+	tier: MomentumTierId;
+}
+
+export interface FocusReportAwayItem {
+	startIso: string;
+	endIso: string;
+	durSec: number;
+}
+
+export interface FocusReportToday {
+	activeMin: number;
+	currentFocusMin: number;
+	bestFocusMin: number;
+	awayCount: number;
+	awayMin: number;
+	microGlanceCount: number;
+	appOpenCount: number;
+	lessonOpenCount: number;
+	completedTeu: number;
+	targetTeu: number;
+	progressPct: number;
+	pacePct: number;
+	paceMultiplier: number;
+	tier: MomentumTierId;
+	paused: boolean;
+	pillHidden: boolean;
+	awayIntervals: FocusReportAwayItem[];
+}
+
+export interface FocusReportRolling7d {
+	daysTracked: number;
+	avgActiveMin: number;
+	avgBestFocusMin: number;
+	avgAwayCount: number;
+	avgMicroGlanceCount: number;
+	totalAppOpens: number;
+	totalLessonOpens: number;
+}
+
+export interface FocusReport {
+	schemaVersion: typeof FOCUS_REPORT_SCHEMA_VERSION;
+	generatedAt: string;
+	studyDay: string;
+	today: FocusReportToday;
+	rolling7d: FocusReportRolling7d;
+	dailyHistory: MomentumDailyRollup[];
+}
+
+export interface MomentumPersistedState {
+	studyDay: string;
+	pauses: MomentumPauseInterval[];
+	awayIntervals?: MomentumAwayInterval[];
+	microGlanceCount?: number;
+	appOpenCount?: number;
+	lessonOpenCount?: number;
+	seenBootIds?: string[];
+	todayRollup?: MomentumDailyRollup;
+	dailyHistory?: MomentumDailyRollup[];
+	soundEnabled?: boolean;
+	pillHidden?: boolean;
+	dailyMinutesBudget?: number;
+}
+
+export type MomentumTierId =
+	| "very_behind"
+	| "behind"
+	| "normal"
+	| "accelerated"
+	| "ultra"
+	| "godlike";
+
+export interface MomentumTierDescriptor {
+	id: MomentumTierId;
+	fullLabel: string;
+	pillSuffix: string;
+	accent: string;
+	isHighTier: boolean;
+}
+
+export interface MomentumHelperFriction {
+	active: boolean;
+	minutes: number;
+	message: string | null;
+}
+
+export interface MomentumSnapshot {
+	studyDay: string;
+	computedAtMs: number;
+	activeChatId: string | null;
+	paused: boolean;
+	soundEnabled: boolean;
+	pillHidden: boolean;
+	isWarmup: boolean;
+	hasActiveExams: boolean;
+	activeMinutes: number;
+	todayTargetMinutes: number;
+	todayProgressTEU: number;
+	todayTargetTEU: number;
+	todayProgressPct: number;
+	todayRingPct: number;
+	isOvercharged: boolean;
+	activeVelocity: number;
+	baselineVelocity: number;
+	requiredExamVelocity: number | null;
+	historicalVelocity: number;
+	vsPersonalPct: number | null;
+	checkAccuracyFactor: number;
+	passedChecks: number;
+	totalChecks: number;
+	cleanStreak: number;
+	paceMultiplier: number;
+	pacePct: number;
+	tier: MomentumTierDescriptor;
+	pillLabel: string;
+	examReadinessPct: number | null;
+	todayDeltaPct: number | null;
+	helperFriction: MomentumHelperFriction;
+	focus: MomentumFocusMetrics;
+}
+
+export interface GetMomentumInput {
+	activeChatId?: string | null;
+	todayIso?: string;
+}
+
+export interface UpdateMomentumStateInput {
+	action:
+		| "toggle-pause"
+		| "set-pause"
+		| "set-sound"
+		| "set-budget"
+		| "toggle-hidden"
+		| "record-away"
+		| "record-telemetry";
+	paused?: boolean;
+	soundEnabled?: boolean;
+	pillHidden?: boolean;
+	dailyMinutesBudget?: number;
+	awayIntervals?: MomentumAwayInterval[];
+	microGlances?: MomentumAwayInterval[];
+	appOpenDelta?: number;
+	lessonOpenDelta?: number;
+	bootId?: string;
+	batchId?: string;
+	activeChatId?: string | null;
+	todayIso?: string;
+}
 
 export interface PathOverlayConfig {
 	examDate: string | null;
@@ -200,6 +399,7 @@ export interface Course {
 	examDate: string;
 	bufferDays: number;
 	dailyTarget: number;
+	courseNotes?: string;
 	sources?: CourseSourceRef[];
 	linkedPathId?: string;
 	subjectAliases?: string[];
@@ -242,6 +442,7 @@ export interface ExamPlannerState {
 	externalSessionLinks?: Record<string, string[]>;
 	practiceSettings?: PracticeFsrsSettings;
 	roadmapOverlay?: RoadmapOverlayState;
+	momentum?: MomentumPersistedState;
 }
 
 export interface CourseMetrics {
@@ -361,6 +562,7 @@ export interface PlannerSnapshot {
 	smartDashboard: SmartDashboardSnapshot;
 	adaptiveRoadmap: AdaptiveRoadmapSnapshot;
 	questionBankSummary: QuestionBankSummary;
+	momentum?: MomentumSnapshot;
 }
 
 export interface ExamPlannerBackupPayload {
@@ -385,6 +587,7 @@ export interface SaveCourseInput {
 	examDate: string;
 	bufferDays?: number;
 	dailyTarget?: number;
+	courseNotes?: string | null;
 	linkedPathId?: string | null;
 	subjectAliases?: string[];
 	todayIso?: string;

@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { isMomentumSnapshot } from "./momentum-ui.ts";
 import {
 	bindAdaptiveBufferDaysInputs,
 	buildPracticePrompt,
@@ -16,7 +17,12 @@ import {
 	COURSE_COLOR_PALETTE,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	LAUNCH_COURSE_NOTES_BUDGET,
+	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_ASSET_BATCH_ITEMS,
+	MAX_BACKUP_BYTES,
+	MAX_COURSE_NOTES_LEN,
+	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
 	type BundleExportBeginResult,
@@ -62,6 +68,32 @@ type CourseSubTab = "topics" | "questions";
 type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
 
 const MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB nyers PDF (<26 MiB Proxy limit)
+
+function formatCharCount(value: number): string {
+	return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+function createNotesMetaRow(
+	textarea: HTMLTextAreaElement,
+	opts: { maxLen: number; softBudget: number; signal: AbortSignal },
+): HTMLDivElement {
+	const metaRow = createEl("div", { className: "ep-notes-meta" });
+	const counterEl = createEl("span", { className: "ep-muted ep-small ep-tabular" });
+	const budgetEl = createEl("span", {
+		className: "ep-notes-budget-hint ep-small",
+		text: `Prompt-keret: ${formatCharCount(opts.softBudget)} kar. (a teljes jegyzet megmarad, a többit az AI lekéri)`,
+	});
+	const syncMeta = (): void => {
+		const len = textarea.value.length;
+		counterEl.textContent = `${formatCharCount(len)} / ${formatCharCount(opts.maxLen)} karakter`;
+		counterEl.classList.toggle("ep-notes-over", len > opts.maxLen);
+		budgetEl.hidden = len <= opts.softBudget;
+	};
+	syncMeta();
+	textarea.addEventListener("input", syncMeta, { signal: opts.signal });
+	metaRow.append(counterEl, budgetEl);
+	return metaRow;
+}
 
 export interface TopicEvidenceBadgeDescriptor {
 	label: string;
@@ -1477,6 +1509,21 @@ export function mountPlannerView(
 					});
 					aliasesInput.value = (editing?.subjectAliases ?? []).join(", ");
 
+					const courseNotesInput = createEl("textarea", {
+						className: "ep-textarea",
+						attrs: {
+							rows: "3",
+							maxlength: String(MAX_COURSE_NOTES_LEN),
+							placeholder: "Tantárgyi irányelvek, vizsgastílus, tanítási preferenciák (opcionális)...",
+						},
+					});
+					courseNotesInput.value = editing?.courseNotes ?? "";
+					const courseNotesMeta = createNotesMetaRow(courseNotesInput, {
+						maxLen: MAX_COURSE_NOTES_LEN,
+						softBudget: LAUNCH_COURSE_NOTES_BUDGET,
+						signal: dialogSignal,
+					});
+
 					const form = createEl("div", { className: "ep-form" });
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tantárgy neve" }), nameInput));
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga dátuma" }), dateInput));
@@ -1517,6 +1564,15 @@ export function mountPlannerView(
 							{ className: "ep-field" },
 							createEl("span", { text: "Mistracker tárgynév-aliasok (opcionális)" }),
 							aliasesInput,
+						),
+					);
+					form.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Tantárgyi irányelvek (opcionális)" }),
+							courseNotesInput,
+							courseNotesMeta,
 						),
 					);
 					root.appendChild(form);
@@ -1561,6 +1617,7 @@ export function mountPlannerView(
 										examDate: dateInput.value,
 										bufferDays,
 										dailyTarget,
+										courseNotes: courseNotesInput.value,
 										linkedPathId: linkedPathVal || null,
 										subjectAliases: parsedAliases,
 										todayIso: localTodayIso(),
@@ -1879,7 +1936,11 @@ export function mountPlannerView(
 
 									const notesInput = createEl("input", {
 										className: "ep-input ep-input-sm ep-muted",
-										attrs: { type: "text", maxlength: "5000", placeholder: "Rövid jegyzet / alpontok (opcionális)" },
+										attrs: {
+											type: "text",
+											maxlength: String(MAX_TOPIC_NOTES_LEN),
+											placeholder: "Rövid jegyzet / alpontok (opcionális)",
+										},
 									});
 									notesInput.value = row.notes;
 									notesInput.disabled = saving;
@@ -2133,9 +2194,18 @@ export function mountPlannerView(
 
 					const notesInput = createEl("textarea", {
 						className: "ep-textarea",
-						attrs: { rows: "4", maxlength: "5000", placeholder: "Kulcspontok, buktatók, saját jegyzet..." },
+						attrs: {
+							rows: "4",
+							maxlength: String(MAX_TOPIC_NOTES_LEN),
+							placeholder: "Kulcspontok, buktatók, saját jegyzet...",
+						},
 					});
 					notesInput.value = editing?.notes ?? "";
+					const topicNotesMeta = createNotesMetaRow(notesInput, {
+						maxLen: MAX_TOPIC_NOTES_LEN,
+						softBudget: LAUNCH_TOPIC_NOTES_BUDGET,
+						signal: dialogSignal,
+					});
 
 					// Kapcsolt LearnHarness sessionök (checkbox lista + megőrzi a törölt ID-kat is, ha a felhasználó nem veszi ki)
 					const selectedSessions = new Set<string>(editing?.linkedSessionIds ?? []);
@@ -2210,7 +2280,15 @@ export function mountPlannerView(
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Utoljára átnézve" }), reviewedInput),
 					);
 					form.appendChild(row3);
-					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Jegyzetek" }), notesInput));
+					form.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Jegyzetek" }),
+							notesInput,
+							topicNotesMeta,
+						),
+					);
 					form.appendChild(
 						createEl("div", { className: "ep-field" }, createEl("span", { text: "Kapcsolt LearnHarness sessionök" }), sessionsBox),
 					);
@@ -2414,7 +2492,7 @@ export function mountPlannerView(
 					root.appendChild(
 						createEl("p", {
 							className: "ep-muted",
-							text: "Válassz egy exportált .json fájlt vagy illeszd be a tartalmát. Max. 2 MiB, 100 tantárgy, 5000 tétel.",
+							text: `Válassz egy exportált .json fájlt vagy illeszd be a tartalmát. Max. ${Math.round(MAX_BACKUP_BYTES / (1024 * 1024))} MiB, 100 tantárgy, 5000 tétel.`,
 						}),
 					);
 
@@ -4123,6 +4201,13 @@ export function mountPlannerView(
 	const unsubNotif = ctx.onNotification((event) => {
 		if (event.topic === "state-changed") {
 			void refreshState();
+		} else if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
+			if (snapshot) {
+				snapshot = { ...snapshot, momentum: event.data };
+				if (activeTab === "today") {
+					render();
+				}
+			}
 		}
 	});
 	const unsubResync = ctx.onResync(() => {

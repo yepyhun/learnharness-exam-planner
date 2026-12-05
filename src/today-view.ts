@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { renderMomentumCompactBar } from "./momentum-ui.ts";
 import type {
 	NewMaterialRow,
 	PlannerSnapshot,
@@ -190,6 +191,11 @@ export function renderTodayView(
 		empty.appendChild(btnSlot);
 		section.appendChild(empty);
 		return section;
+	}
+
+	// Kompakt napi momentum & haladás sáv (100% = vizsgakövetelt tempó)
+	if (snap.momentum) {
+		section.appendChild(renderMomentumCompactBar(snap.momentum));
 	}
 
 	// Opcionális, max 1-soros elrejthető AI Stratéga trigger-sáv (ha csúszás / góc aktív)
