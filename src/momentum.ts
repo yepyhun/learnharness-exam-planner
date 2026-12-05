@@ -16,6 +16,8 @@ import {
 	MOMENTUM_AWAY_MIN_MS,
 	MOMENTUM_MICRO_GLANCE_MIN_MS,
 	type AdaptiveRoadmapSnapshot,
+	type ExternalCardLoadSummary,
+	type ExternalCardsTodaySummary,
 	type FocusReport,
 	type FocusReportAwayItem,
 	type FocusReportRolling7d,
@@ -136,6 +138,7 @@ export interface ComputeMomentumInput {
 	totalDueTodayCount: number;
 	topics?: readonly Pick<Topic, "id" | "status" | "lastReviewedAt" | "linkedSessionIds">[];
 	persisted?: MomentumPersistedState;
+	externalCardLoad?: ExternalCardLoadSummary;
 }
 
 const VALID_PRACTICE_OUTCOMES = new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
@@ -997,6 +1000,29 @@ export function computeHelperFriction(
 	return { active: false, minutes, message: null };
 }
 
+function buildExternalCardsTodaySummary(
+	cardLoad?: ExternalCardLoadSummary,
+): ExternalCardsTodaySummary | undefined {
+	if (!cardLoad) return undefined;
+	const ioOk = cardLoad.imageOcclusion.status === "ok";
+	const fcOk = cardLoad.flashcards.status === "ok";
+	if (!ioOk && !fcOk) return undefined;
+	const reviewedCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.reviewedTodayCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.reviewedTodayCount, 0))) : 0);
+	const dueCount = Math.max(0, Math.floor(finiteOr(cardLoad.totalDueToday, 0)));
+	const relearningCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.relearningCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.relearningCount, 0))) : 0);
+	const againCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.againTodayCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.againTodayCount, 0))) : 0);
+	if (reviewedCount === 0 && dueCount === 0 && relearningCount === 0 && againCount === 0) {
+		return undefined;
+	}
+	return { reviewedCount, dueCount, relearningCount, againCount };
+}
+
 export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSnapshot {
 	const safeNow = finiteOr(input.nowMs, Date.now());
 	const safeHour = sanitizeDayStartHour(input.dayStartHour);
@@ -1254,6 +1280,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	});
 
 	const pillLabel = formatPillLabel(todayProgressPct, paceMultiplier, pacePct, isPausedNow);
+	const externalCardsToday = buildExternalCardsTodaySummary(input.externalCardLoad);
 
 	return {
 		studyDay: todayKey,
@@ -1288,6 +1315,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		todayDeltaPct,
 		helperFriction,
 		focus,
+		...(externalCardsToday ? { externalCardsToday } : {}),
 	};
 }
 
@@ -1584,6 +1612,18 @@ export function buildFocusReport(input: {
 	});
 	const rolling7d = computeRolling7d(snap.studyDay, todayRollup, dailyHistory);
 
+	const ext = snap.externalCardsToday;
+	const externalCardsToday: ExternalCardsTodaySummary | undefined =
+		ext &&
+		(ext.reviewedCount > 0 || ext.dueCount > 0 || ext.relearningCount > 0 || ext.againCount > 0)
+			? {
+					reviewedCount: Math.max(0, Math.floor(finiteOr(ext.reviewedCount, 0))),
+					dueCount: Math.max(0, Math.floor(finiteOr(ext.dueCount, 0))),
+					relearningCount: Math.max(0, Math.floor(finiteOr(ext.relearningCount, 0))),
+					againCount: Math.max(0, Math.floor(finiteOr(ext.againCount, 0))),
+				}
+			: undefined;
+
 	const today: FocusReportToday = {
 		activeMin: todayRollup.activeMin,
 		currentFocusMin: round2(Math.max(0, finiteOr(snap.focus.currentFocusBlockMinutes, 0))),
@@ -1601,6 +1641,7 @@ export function buildFocusReport(input: {
 		tier: todayRollup.tier,
 		paused: Boolean(snap.paused),
 		pillHidden: Boolean(snap.pillHidden),
+		...(externalCardsToday ? { externalCardsToday } : {}),
 		awayIntervals: awayItems,
 	};
 
@@ -1653,6 +1694,9 @@ function formatFocusReportJson(report: FocusReport, includeGeneratedAt: boolean)
 		`    "tier": ${JSON.stringify(t.tier)},`,
 		`    "paused": ${t.paused},`,
 		`    "pillHidden": ${t.pillHidden},`,
+		...(t.externalCardsToday
+			? [`    "externalCardsToday": ${JSON.stringify(t.externalCardsToday)},`]
+			: []),
 		`    "awayIntervals": ${awayLines}`,
 		`  },`,
 		`  "rolling7d": ${JSON.stringify(r7)},`,

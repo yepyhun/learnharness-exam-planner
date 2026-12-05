@@ -1583,6 +1583,20 @@
 	font-weight: 600;
 }
 
+.ep-card-health-pill {
+	font-variant-numeric: tabular-nums;
+}
+
+.ep-card-health-warn {
+	border-color: color-mix(in srgb, var(--lh-warning, #f59e0b) 45%, var(--border));
+	color: var(--lh-warning, #f59e0b);
+}
+
+.ep-course-card-health {
+	margin-top: 0.2rem;
+	font-variant-numeric: tabular-nums;
+}
+
 /* ─── Live Momentum Popover & Today Compact Bar ───────────────────────── */
 
 .ep-tabular {
