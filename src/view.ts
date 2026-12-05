@@ -30,6 +30,7 @@ import {
 	type BundleImportCommitResult,
 	type ConfidenceLevel,
 	type Course,
+	type CourseCardHealth,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
@@ -42,6 +43,7 @@ import {
 	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
+	type TopicCardHealth,
 	type TopicEvidenceSummary,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -93,6 +95,28 @@ function createNotesMetaRow(
 	textarea.addEventListener("input", syncMeta, { signal: opts.signal });
 	metaRow.append(counterEl, budgetEl);
 	return metaRow;
+}
+
+export function formatTopicCardHealthText(health: TopicCardHealth): string {
+	const parts: string[] = [`Kártyák: ${health.strongCount}/${health.totalCards} stabil`];
+	if (health.dueCount > 0) parts.push(`${health.dueCount} esedékes`);
+	if (health.relearningCount > 0) parts.push(`${health.relearningCount} újratanulás`);
+	if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+	return parts.join(" · ");
+}
+
+export function formatCourseCardHealthSegment(health: CourseCardHealth): string {
+	const parts: string[] = [`Kártyák: ${health.strongCount}/${health.totalCards} stabil`];
+	if (health.dueCount > 0) {
+		const breakdown: string[] = [];
+		if (health.flashcardsDue > 0) breakdown.push(`FC ${health.flashcardsDue}`);
+		if (health.imageOcclusionDue > 0) breakdown.push(`IO ${health.imageOcclusionDue}`);
+		const detail = breakdown.length > 0 ? ` (${breakdown.join(" + ")})` : "";
+		parts.push(`${health.dueCount} esedékes${detail}`);
+	}
+	if (health.relearningCount > 0) parts.push(`${health.relearningCount} újratanulás`);
+	if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+	return parts.join(" · ");
 }
 
 export interface TopicEvidenceBadgeDescriptor {
@@ -2978,12 +3002,14 @@ export function mountPlannerView(
 		// Kapcsolt sessionök, élő haladás-jelek, manuális és derivált (propositions-only) fogalmak
 		if (enrichment) {
 			const live = enrichment.live;
+			const cardHealth = live.cardHealth && live.cardHealth.totalCards > 0 ? live.cardHealth : null;
 			const hasLinks =
 				enrichment.resolvedSessions.length > 0 ||
 				enrichment.resolvedNodes.length > 0 ||
 				enrichment.resolvedDerivedNodes.length > 0 ||
 				live.pendingProposalCount > 0 ||
-				topic.lastReviewedAt !== null;
+				topic.lastReviewedAt !== null ||
+				cardHealth !== null;
 
 			if (hasLinks) {
 				const linkRow = createEl("div", { className: "ep-links-row" });
@@ -3009,6 +3035,20 @@ export function mountPlannerView(
 						createEl("span", {
 							className: "ep-meta-pill",
 							text: `${live.totalUniquePropositionCount} állítás`,
+						}),
+					);
+				}
+				if (cardHealth) {
+					const pillClass =
+						cardHealth.relearningCount > 0
+							? "ep-meta-pill ep-card-health-pill ep-card-health-warn"
+							: "ep-meta-pill ep-card-health-pill";
+					linkRow.appendChild(
+						createEl("span", {
+							className: pillClass,
+							text: formatTopicCardHealthText(cardHealth),
+							title: `FSRS-6 kártyaállapot (csak olvasható): ${cardHealth.totalCards} aktív, ${cardHealth.strongCount} stabil, ${cardHealth.dueCount} esedékes, ${cardHealth.relearningCount} újratanulás, ${cardHealth.lapsedCount} felejtett, ma átnézve: ${cardHealth.reviewedTodayCount}`,
+							attrs: { "data-ep-topic-card-health": "true" },
 						}),
 					);
 				}
@@ -3579,12 +3619,23 @@ export function mountPlannerView(
 				selectedLive && (selectedLive.linkedSessionCount > 0 || selectedLive.uniquePropositionCount > 0)
 					? ` • Élő: ${selectedLive.studiedTopicsCount} tanult, ${selectedLive.practicedTopicsCount} gyakorolt, ${selectedLive.uniquePropositionCount} állítás`
 					: "";
+			const courseCardHealth =
+				selectedLive?.cardHealth && selectedLive.cardHealth.totalCards > 0 ? selectedLive.cardHealth : null;
 			titleBlock.appendChild(
 				createEl("div", {
 					className: "ep-muted ep-small",
 					text: `Vizsga: ${selectedCourse.examDate} (${formatDaysUntilExam(selectedMetrics.daysUntilExam)}) • Puffer: ${selectedCourse.bufferDays} nap • Hatékony tanulási napok: ${selectedMetrics.effectiveStudyDays} • Napi kvóta: ${selectedMetrics.dailyQuota} tétel${liveText}`,
 				}),
 			);
+			if (courseCardHealth) {
+				titleBlock.appendChild(
+					createEl("div", {
+						className: "ep-course-card-health ep-small ep-muted",
+						attrs: { "data-ep-course-card-health": "true" },
+						text: formatCourseCardHealthSegment(courseCardHealth),
+					}),
+				);
+			}
 		}
 		detailHeader.appendChild(titleBlock);
 

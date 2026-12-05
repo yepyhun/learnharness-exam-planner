@@ -17,7 +17,7 @@ import {
 	type SearchSourceHitItem,
 } from "./agent-tools.ts";
 import { ExamBundleService } from "./bundle-service.ts";
-import { readExternalCardLoad } from "./card-load-sync.ts";
+import { ExternalCardSyncReader } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
 	buildDailyRollup,
@@ -549,6 +549,7 @@ function buildSnapshot(
 	digestCache: PracticeDigestCache,
 	telemetryCache: SessionTelemetryCache,
 	externalSync: ExternalSyncReader,
+	externalCardSync: ExternalCardSyncReader,
 	momentumOptions?: {
 		activeChatId?: string | null;
 		nowMs?: number;
@@ -693,11 +694,6 @@ function buildSnapshot(
 	if (pulseText) {
 		smartDashboard.summary.gpsPulseText = pulseText;
 	}
-
-	// Fázis 4 (W3): Read-only napi FSRS-6 kártyaterhelés (image-occlusion + core flashcards, 0 keresztbe-írás!)
-	const cardLoadNow =
-		todayIso === localTodayIso() ? new Date() : new Date(`${todayIso}T12:00:00`);
-	smartDashboard.externalCardLoad = readExternalCardLoad(ctx.learning.directory, cardLoadNow);
 
 	const courseSessionIds = new Map<string, Set<string>>();
 	const courseBusySessionIds = new Map<string, Set<string>>();
@@ -880,6 +876,36 @@ function buildSnapshot(
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
 	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
+	// Read-only FSRS-6 kártyaterhelés + tétel/tantárgy kártyaegészség (image-occlusion + core flashcards, 0 írás!)
+	const cardLoadNow =
+		momentumOptions?.explicitTodayIso === true && todayIso !== localTodayIso()
+			? new Date(`${todayIso}T12:00:00`)
+			: new Date(momentumNowMs);
+	const cardProjection = externalCardSync.readSnapshotProjection({
+		now: cardLoadNow,
+		courses: state.courses,
+		topics: state.topics.map((topic) => ({
+			id: topic.id,
+			courseId: topic.courseId,
+			linkedNodeIds: topic.linkedNodeIds,
+			linkedSessionIds: topic.linkedSessionIds,
+			derivedNodeIds: enrichmentsByTopic[topic.id]?.derivedNodeIds ?? [],
+		})),
+	});
+	smartDashboard.externalCardLoad = cardProjection.summary;
+	for (const [topicId, health] of cardProjection.topicHealthByTopicId) {
+		const enrichment = enrichmentsByTopic[topicId];
+		if (enrichment) {
+			enrichment.live.cardHealth = health;
+		}
+	}
+	for (const [courseId, health] of cardProjection.courseHealthByCourseId) {
+		const summary = liveSummaryByCourse[courseId];
+		if (summary) {
+			summary.cardHealth = health;
+		}
+	}
+
 	const momentumTodayKey = momentumOptions?.explicitTodayIso
 		? todayIso
 		: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
@@ -902,6 +928,7 @@ function buildSnapshot(
 		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
 		topics: state.topics,
 		persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
+		externalCardLoad: cardProjection.summary,
 	});
 
 	const snapshot: PlannerSnapshot = {
@@ -937,6 +964,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const store = new ExamPlannerStore(ctx.dataDirectory);
 	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
+	const externalCardSync = new ExternalCardSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
@@ -1008,6 +1036,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			digestCache,
 			telemetryCache,
 			externalSync,
+			externalCardSync,
 			momentumOptions ?? { activeChatId: lastActiveChatId },
 		);
 	const snapshotFor = (
@@ -1315,6 +1344,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 						event.pluginId === "flashcards")
 				) {
 					ctx.events.emit("state-changed", { revision: state.revision });
+					if (event.pluginId === "image-occlusion" || event.pluginId === "flashcards") {
+						scheduleMomentumEmit();
+					}
 				}
 			}),
 		);

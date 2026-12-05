@@ -292,6 +292,19 @@ export function formatExamReadinessLine(snap: Pick<MomentumSnapshot, "examReadin
 	return `Vizsgakészültség: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
 }
 
+export function formatMomentumExternalCardsLine(
+	ext: MomentumSnapshot["externalCardsToday"],
+): string | null {
+	if (!ext) return null;
+	if (ext.reviewedCount <= 0 && ext.dueCount <= 0 && ext.relearningCount <= 0) return null;
+	const parts: string[] = [];
+	if (ext.reviewedCount > 0) parts.push(`${ext.reviewedCount} átismételve`);
+	if (ext.dueCount > 0) parts.push(`${ext.dueCount} esedékes`);
+	if (ext.relearningCount > 0) parts.push(`${ext.relearningCount} újratanulás`);
+	if (ext.againCount > 0) parts.push(`${ext.againCount} újra`);
+	return `Kártyák ma: ${parts.join(" · ")}`;
+}
+
 function createStreakBadge(cleanStreak: number): HTMLElement | null {
 	if (cleanStreak < 2) return null;
 	let tierClass = "ep-mom-streak";
@@ -918,6 +931,7 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 
 function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string {
 	const f = snap.focus ?? EMPTY_FOCUS;
+	const ext = snap.externalCardsToday;
 	return JSON.stringify([
 		snap.paused,
 		snap.soundEnabled,
@@ -942,6 +956,10 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.helperFriction.message,
 		Math.round(f.longestFocusBlockMinutes),
 		f.interruptionCount,
+		ext?.reviewedCount ?? 0,
+		ext?.dueCount ?? 0,
+		ext?.relearningCount ?? 0,
+		ext?.againCount ?? 0,
 		busy,
 	]);
 }
@@ -1273,6 +1291,16 @@ export function registerMomentumTopBar(
 				createEl("div", {
 					className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
 					text: `Ellenőrzések ma: ${formatHuCheckCount(snap.passedChecks)}/${snap.totalChecks}`,
+				}),
+			);
+		}
+		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+		if (externalCardsLine) {
+			metaLines.push(
+				createEl("div", {
+					className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
+					text: externalCardsLine,
+					attrs: { "data-ep-momentum-external-cards": "true" },
 				}),
 			);
 		}

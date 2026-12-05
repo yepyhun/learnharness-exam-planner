@@ -620,8 +620,17 @@ describe("Fázis 4: Read-only FSRS-6 kártyaterhelés olvasó (image-occlusion +
 				assert.ok(part.dueNewCount >= 0 && part.dueNewCount <= part.totalCards);
 				assert.equal(part.totalDueToday, part.dueReviewCount + part.dueNewCount);
 				assert.ok(part.totalDueToday <= part.totalCards);
+				assert.equal(part.totalActiveCards, part.totalCards);
+				assert.ok((part.strongCount ?? -1) >= 0 && (part.strongCount ?? 0) <= part.totalCards - part.dueReviewCount);
+				assert.ok((part.relearningCount ?? -1) >= 0 && (part.relearningCount ?? 0) + (part.strongCount ?? 0) <= part.totalCards);
+				assert.ok((part.lapsedCardCount ?? -1) >= 0 && (part.lapsedCardCount ?? 0) <= part.totalCards);
+				assert.ok((part.againTodayCount ?? -1) >= 0 && (part.againTodayCount ?? 0) <= (part.reviewedTodayCount ?? 0));
 			}
 			assert.equal(resNow.totalDueToday, resNow.imageOcclusion.totalDueToday + resNow.flashcards.totalDueToday);
+			assert.equal(
+				resNow.reviewedTodayCount,
+				(resNow.imageOcclusion.reviewedTodayCount ?? 0) + (resNow.flashcards.reviewedTodayCount ?? 0),
+			);
 
 			// Monotonitás: 7 nappal később minden változatlan schedule esetén a dueReviewCount nem csökkenhet!
 			const resLater = readExternalCardLoad(root, laterNow);

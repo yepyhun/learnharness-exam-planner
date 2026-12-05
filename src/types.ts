@@ -128,6 +128,13 @@ export interface FocusReportAwayItem {
 	durSec: number;
 }
 
+export interface ExternalCardsTodaySummary {
+	reviewedCount: number;
+	dueCount: number;
+	relearningCount: number;
+	againCount: number;
+}
+
 export interface FocusReportToday {
 	activeMin: number;
 	currentFocusMin: number;
@@ -145,6 +152,7 @@ export interface FocusReportToday {
 	tier: MomentumTierId;
 	paused: boolean;
 	pillHidden: boolean;
+	externalCardsToday?: ExternalCardsTodaySummary;
 	awayIntervals: FocusReportAwayItem[];
 }
 
@@ -237,6 +245,7 @@ export interface MomentumSnapshot {
 	todayDeltaPct: number | null;
 	helperFriction: MomentumHelperFriction;
 	focus: MomentumFocusMetrics;
+	externalCardsToday?: ExternalCardsTodaySummary;
 }
 
 export interface GetMomentumInput {
@@ -492,6 +501,26 @@ export interface ResolvedNodeRef {
 	missing: boolean;
 }
 
+export interface TopicCardHealth {
+	totalCards: number;
+	dueCount: number;
+	strongCount: number;
+	relearningCount: number;
+	lapsedCount: number;
+	reviewedTodayCount: number;
+}
+
+export interface CourseCardHealth {
+	totalCards: number;
+	dueCount: number;
+	strongCount: number;
+	relearningCount: number;
+	lapsedCount: number;
+	reviewedTodayCount: number;
+	flashcardsDue: number;
+	imageOcclusionDue: number;
+}
+
 export interface TopicLiveSignals {
 	linkedSessionCount: number;
 	teachSessionCount: number;
@@ -505,6 +534,7 @@ export interface TopicLiveSignals {
 	totalUniquePropositionCount: number;
 	pendingProposalCount: number;
 	needsPracticeHint: boolean;
+	cardHealth?: TopicCardHealth;
 }
 
 export interface CourseLiveSummary {
@@ -516,6 +546,7 @@ export interface CourseLiveSummary {
 	pendingProposalCount: number;
 	activeBusyCount: number;
 	lastActivityAt: string | null;
+	cardHealth?: CourseCardHealth;
 }
 
 export interface TopicEnrichment {
@@ -894,12 +925,24 @@ export interface PluginCardLoadCount {
 	totalDueToday: number;
 	totalCards: number;
 	warnings: string[];
+	reviewedTodayCount?: number;
+	againTodayCount?: number;
+	relearningCount?: number;
+	lapsedCardCount?: number;
+	strongCount?: number;
+	totalActiveCards?: number;
 }
 
 export interface ExternalCardLoadSummary {
 	imageOcclusion: PluginCardLoadCount;
 	flashcards: PluginCardLoadCount;
 	totalDueToday: number;
+	reviewedTodayCount?: number;
+	againTodayCount?: number;
+	relearningCount?: number;
+	lapsedCardCount?: number;
+	strongCount?: number;
+	totalActiveCards?: number;
 }
 
 export interface AvailableLearningPathOption {
