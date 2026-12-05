@@ -71,16 +71,110 @@ export const DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES = 90;
 export const MIN_DAILY_MOMENTUM_BUDGET_MINUTES = 30;
 export const MAX_DAILY_MOMENTUM_BUDGET_MINUTES = 360;
 export const MAX_MOMENTUM_PAUSES = 200;
+export const MOMENTUM_AWAY_MIN_MS = 15_000;
+export const MAX_MOMENTUM_AWAY_INTERVALS = 200;
+export const MAX_MOMENTUM_AWAY_BATCH = 50;
+export const MOMENTUM_MICRO_GLANCE_MIN_MS = 1_000;
+export const MAX_MOMENTUM_MICRO_GLANCES = 1_000;
+export const MAX_MOMENTUM_OPENS_PER_DAY = 500;
+export const MAX_MOMENTUM_SEEN_BOOT_IDS = 32;
+export const MAX_MOMENTUM_SEEN_BATCH_IDS = 128;
+export const MAX_MOMENTUM_DAILY_HISTORY = 30;
+export const FOCUS_REPORT_SCHEMA_VERSION = 1 as const;
+export const FOCUS_REPORT_FILENAME = "focus-report.json" as const;
+export const MAX_FOCUS_REPORT_BYTES = 16_384;
+export const MAX_REPORT_AWAY_INTERVALS = 80;
 
 export interface MomentumPauseInterval {
 	startMs: number;
 	endMs: number | null;
 }
 
+export interface MomentumAwayInterval {
+	startMs: number;
+	endMs: number;
+}
+
+export interface MomentumFocusMetrics {
+	currentFocusBlockMinutes: number;
+	longestFocusBlockMinutes: number;
+	interruptionCount: number;
+	awayMinutes: number;
+}
+
+export interface MomentumDailyRollup {
+	day: string;
+	activeMin: number;
+	bestFocusMin: number;
+	awayCount: number;
+	awayMin: number;
+	microGlanceCount: number;
+	appOpenCount: number;
+	lessonOpenCount: number;
+	completedTeu: number;
+	progressPct: number;
+	pacePct: number;
+	paceMultiplier: number;
+	tier: MomentumTierId;
+}
+
+export interface FocusReportAwayItem {
+	startIso: string;
+	endIso: string;
+	durSec: number;
+}
+
+export interface FocusReportToday {
+	activeMin: number;
+	currentFocusMin: number;
+	bestFocusMin: number;
+	awayCount: number;
+	awayMin: number;
+	microGlanceCount: number;
+	appOpenCount: number;
+	lessonOpenCount: number;
+	completedTeu: number;
+	targetTeu: number;
+	progressPct: number;
+	pacePct: number;
+	paceMultiplier: number;
+	tier: MomentumTierId;
+	paused: boolean;
+	pillHidden: boolean;
+	awayIntervals: FocusReportAwayItem[];
+}
+
+export interface FocusReportRolling7d {
+	daysTracked: number;
+	avgActiveMin: number;
+	avgBestFocusMin: number;
+	avgAwayCount: number;
+	avgMicroGlanceCount: number;
+	totalAppOpens: number;
+	totalLessonOpens: number;
+}
+
+export interface FocusReport {
+	schemaVersion: typeof FOCUS_REPORT_SCHEMA_VERSION;
+	generatedAt: string;
+	studyDay: string;
+	today: FocusReportToday;
+	rolling7d: FocusReportRolling7d;
+	dailyHistory: MomentumDailyRollup[];
+}
+
 export interface MomentumPersistedState {
 	studyDay: string;
 	pauses: MomentumPauseInterval[];
+	awayIntervals?: MomentumAwayInterval[];
+	microGlanceCount?: number;
+	appOpenCount?: number;
+	lessonOpenCount?: number;
+	seenBootIds?: string[];
+	todayRollup?: MomentumDailyRollup;
+	dailyHistory?: MomentumDailyRollup[];
 	soundEnabled?: boolean;
+	pillHidden?: boolean;
 	dailyMinutesBudget?: number;
 }
 
@@ -112,6 +206,7 @@ export interface MomentumSnapshot {
 	activeChatId: string | null;
 	paused: boolean;
 	soundEnabled: boolean;
+	pillHidden: boolean;
 	isWarmup: boolean;
 	hasActiveExams: boolean;
 	activeMinutes: number;
@@ -137,6 +232,7 @@ export interface MomentumSnapshot {
 	examReadinessPct: number | null;
 	todayDeltaPct: number | null;
 	helperFriction: MomentumHelperFriction;
+	focus: MomentumFocusMetrics;
 }
 
 export interface GetMomentumInput {
@@ -145,10 +241,24 @@ export interface GetMomentumInput {
 }
 
 export interface UpdateMomentumStateInput {
-	action: "toggle-pause" | "set-pause" | "set-sound" | "set-budget";
+	action:
+		| "toggle-pause"
+		| "set-pause"
+		| "set-sound"
+		| "set-budget"
+		| "toggle-hidden"
+		| "record-away"
+		| "record-telemetry";
 	paused?: boolean;
 	soundEnabled?: boolean;
+	pillHidden?: boolean;
 	dailyMinutesBudget?: number;
+	awayIntervals?: MomentumAwayInterval[];
+	microGlances?: MomentumAwayInterval[];
+	appOpenDelta?: number;
+	lessonOpenDelta?: number;
+	bootId?: string;
+	batchId?: string;
 	activeChatId?: string | null;
 	todayIso?: string;
 }

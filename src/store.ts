@@ -18,7 +18,12 @@ import {
 	MAX_EFFORT_WEIGHT,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
+	MAX_MOMENTUM_AWAY_INTERVALS,
+	MAX_MOMENTUM_DAILY_HISTORY,
+	MAX_MOMENTUM_MICRO_GLANCES,
+	MAX_MOMENTUM_OPENS_PER_DAY,
 	MAX_MOMENTUM_PAUSES,
+	MAX_MOMENTUM_SEEN_BOOT_IDS,
 	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
@@ -52,8 +57,11 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type MomentumAwayInterval,
+	type MomentumDailyRollup,
 	type MomentumPauseInterval,
 	type MomentumPersistedState,
+	type MomentumTierId,
 	type PathOverlayConfig,
 	type PracticeFsrsSettings,
 	type ProposalStatus,
@@ -921,6 +929,55 @@ export function pruneRoadmapOverlay(
 	};
 }
 
+const VALID_MOMENTUM_TIERS = new Set<MomentumTierId>([
+	"very_behind",
+	"behind",
+	"normal",
+	"accelerated",
+	"ultra",
+	"godlike",
+]);
+const OPAQUE_BOOT_ID_RE = /^[\x21-\x7e]{1,64}$/;
+
+function validateMomentumDailyRollup(raw: unknown, label: string): MomentumDailyRollup {
+	if (!isPlainObject(raw)) {
+		throw new Error(`A ${label} mező objektum kell legyen.`);
+	}
+	if (!isValidCalendarDate(raw.day)) {
+		throw new Error(`Érvénytelen ${label}.day dátum (valós YYYY-MM-DD szükséges).`);
+	}
+	const nonNegFinite = (val: unknown, field: string): number => {
+		if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+			throw new Error(`Érvénytelen ${label}.${field} érték.`);
+		}
+		return Number(val.toFixed(2));
+	};
+	const boundedInt = (val: unknown, field: string, max: number): number => {
+		if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > max) {
+			throw new Error(`Érvénytelen ${label}.${field} egész szám (0..${max}).`);
+		}
+		return val;
+	};
+	if (typeof raw.tier !== "string" || !VALID_MOMENTUM_TIERS.has(raw.tier as MomentumTierId)) {
+		throw new Error(`Érvénytelen ${label}.tier érték.`);
+	}
+	return {
+		day: raw.day,
+		activeMin: nonNegFinite(raw.activeMin, "activeMin"),
+		bestFocusMin: nonNegFinite(raw.bestFocusMin, "bestFocusMin"),
+		awayCount: boundedInt(raw.awayCount, "awayCount", MAX_MOMENTUM_AWAY_INTERVALS),
+		awayMin: nonNegFinite(raw.awayMin, "awayMin"),
+		microGlanceCount: boundedInt(raw.microGlanceCount, "microGlanceCount", MAX_MOMENTUM_MICRO_GLANCES),
+		appOpenCount: boundedInt(raw.appOpenCount, "appOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+		lessonOpenCount: boundedInt(raw.lessonOpenCount, "lessonOpenCount", MAX_MOMENTUM_OPENS_PER_DAY),
+		completedTeu: nonNegFinite(raw.completedTeu, "completedTeu"),
+		progressPct: boundedInt(raw.progressPct, "progressPct", 300),
+		pacePct: boundedInt(raw.pacePct, "pacePct", 300),
+		paceMultiplier: nonNegFinite(raw.paceMultiplier, "paceMultiplier"),
+		tier: raw.tier as MomentumTierId,
+	};
+}
+
 export function validateMomentumState(raw: unknown): MomentumPersistedState {
 	if (!isPlainObject(raw)) {
 		throw new Error("A momentum mező objektum kell legyen.");
@@ -956,11 +1013,142 @@ export function validateMomentumState(raw: unknown): MomentumPersistedState {
 		studyDay: raw.studyDay,
 		pauses,
 	};
+	if (raw.awayIntervals !== undefined) {
+		if (!Array.isArray(raw.awayIntervals)) {
+			throw new Error("A momentum.awayIntervals mező tömb kell legyen.");
+		}
+		if (raw.awayIntervals.length > MAX_MOMENTUM_AWAY_INTERVALS) {
+			throw new Error(`Túl sok momentum ablakváltás-intervallum (max. ${MAX_MOMENTUM_AWAY_INTERVALS}).`);
+		}
+		const awayIntervals: MomentumAwayInterval[] = [];
+		for (const entry of raw.awayIntervals) {
+			if (!isPlainObject(entry)) {
+				throw new Error("Minden momentum ablakváltás-intervallum objektum kell legyen.");
+			}
+			if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+				throw new Error("Érvénytelen momentum ablakváltás startMs időbélyeg.");
+			}
+			if (
+				typeof entry.endMs !== "number" ||
+				!Number.isFinite(entry.endMs) ||
+				entry.endMs <= entry.startMs
+			) {
+				throw new Error("Érvénytelen momentum ablakváltás endMs időbélyeg.");
+			}
+			awayIntervals.push({ startMs: entry.startMs, endMs: entry.endMs });
+		}
+		if (awayIntervals.length > 0) {
+			result.awayIntervals = awayIntervals;
+		}
+	}
+	if (raw.microGlanceCount !== undefined) {
+		if (
+			typeof raw.microGlanceCount !== "number" ||
+			!Number.isInteger(raw.microGlanceCount) ||
+			raw.microGlanceCount < 0 ||
+			raw.microGlanceCount > MAX_MOMENTUM_MICRO_GLANCES
+		) {
+			throw new Error(
+				`A momentum.microGlanceCount 0 és ${MAX_MOMENTUM_MICRO_GLANCES} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.microGlanceCount > 0) {
+			result.microGlanceCount = raw.microGlanceCount;
+		}
+	}
+	if (raw.appOpenCount !== undefined) {
+		if (
+			typeof raw.appOpenCount !== "number" ||
+			!Number.isInteger(raw.appOpenCount) ||
+			raw.appOpenCount < 0 ||
+			raw.appOpenCount > MAX_MOMENTUM_OPENS_PER_DAY
+		) {
+			throw new Error(
+				`A momentum.appOpenCount 0 és ${MAX_MOMENTUM_OPENS_PER_DAY} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.appOpenCount > 0) {
+			result.appOpenCount = raw.appOpenCount;
+		}
+	}
+	if (raw.lessonOpenCount !== undefined) {
+		if (
+			typeof raw.lessonOpenCount !== "number" ||
+			!Number.isInteger(raw.lessonOpenCount) ||
+			raw.lessonOpenCount < 0 ||
+			raw.lessonOpenCount > MAX_MOMENTUM_OPENS_PER_DAY
+		) {
+			throw new Error(
+				`A momentum.lessonOpenCount 0 és ${MAX_MOMENTUM_OPENS_PER_DAY} közötti egész szám kell legyen.`,
+			);
+		}
+		if (raw.lessonOpenCount > 0) {
+			result.lessonOpenCount = raw.lessonOpenCount;
+		}
+	}
+	if (raw.seenBootIds !== undefined) {
+		if (!Array.isArray(raw.seenBootIds)) {
+			throw new Error("A momentum.seenBootIds mező tömb kell legyen.");
+		}
+		if (raw.seenBootIds.length > MAX_MOMENTUM_SEEN_BOOT_IDS) {
+			throw new Error(`Túl sok momentum.seenBootIds elem (max. ${MAX_MOMENTUM_SEEN_BOOT_IDS}).`);
+		}
+		const seen = new Set<string>();
+		const bootIds: string[] = [];
+		for (const item of raw.seenBootIds) {
+			if (typeof item !== "string" || !OPAQUE_BOOT_ID_RE.test(item)) {
+				throw new Error("Érvénytelen momentum.seenBootIds azonosító.");
+			}
+			if (!seen.has(item)) {
+				seen.add(item);
+				bootIds.push(item);
+			}
+		}
+		if (bootIds.length > 0) {
+			result.seenBootIds = bootIds;
+		}
+	}
+	if (raw.todayRollup !== undefined) {
+		result.todayRollup = validateMomentumDailyRollup(raw.todayRollup, "momentum.todayRollup");
+	}
+	if (raw.dailyHistory !== undefined) {
+		if (!Array.isArray(raw.dailyHistory)) {
+			throw new Error("A momentum.dailyHistory mező tömb kell legyen.");
+		}
+		if (raw.dailyHistory.length > MAX_MOMENTUM_DAILY_HISTORY) {
+			throw new Error(`Túl sok momentum.dailyHistory nap (max. ${MAX_MOMENTUM_DAILY_HISTORY}).`);
+		}
+		const seenDays = new Set<string>();
+		const history: MomentumDailyRollup[] = [];
+		for (const entry of raw.dailyHistory) {
+			const rollup = validateMomentumDailyRollup(entry, "momentum.dailyHistory[]");
+			if (rollup.day >= raw.studyDay) {
+				throw new Error(`A momentum.dailyHistory nap (${rollup.day}) nem lehet >= studyDay (${raw.studyDay}).`);
+			}
+			if (seenDays.has(rollup.day)) {
+				throw new Error(`Duplikált momentum.dailyHistory nap: ${rollup.day}.`);
+			}
+			seenDays.add(rollup.day);
+			history.push(rollup);
+		}
+		history.sort((a, b) => b.day.localeCompare(a.day));
+		if (history.length > 0) {
+			result.dailyHistory = history;
+		}
+	}
 	if (raw.soundEnabled !== undefined) {
 		if (typeof raw.soundEnabled !== "boolean") {
 			throw new Error("A momentum.soundEnabled mező boolean kell legyen.");
 		}
 		result.soundEnabled = raw.soundEnabled;
+	}
+	if (raw.pillHidden !== undefined) {
+		if (typeof raw.pillHidden !== "boolean") {
+			throw new Error("A momentum.pillHidden mező boolean kell legyen.");
+		}
+		if (raw.pillHidden) {
+			result.pillHidden = true;
+		}
 	}
 	if (raw.dailyMinutesBudget !== undefined) {
 		if (
@@ -1031,14 +1219,42 @@ export function withStatePreserved(
 	if (roadmapOverlay !== undefined) {
 		next.roadmapOverlay = roadmapOverlay;
 	}
-	const momentum =
+	const rawMomentum =
 		patch.momentum === null
 			? undefined
 			: patch.momentum !== undefined
 				? patch.momentum
 				: prev.momentum;
-	if (momentum !== undefined) {
-		next.momentum = momentum;
+	if (rawMomentum !== undefined) {
+		const normalizedMomentum: MomentumPersistedState = {
+			studyDay: rawMomentum.studyDay,
+			pauses: rawMomentum.pauses,
+			...(rawMomentum.awayIntervals && rawMomentum.awayIntervals.length > 0
+				? { awayIntervals: rawMomentum.awayIntervals }
+				: {}),
+			...(typeof rawMomentum.microGlanceCount === "number" && rawMomentum.microGlanceCount > 0
+				? { microGlanceCount: rawMomentum.microGlanceCount }
+				: {}),
+			...(typeof rawMomentum.appOpenCount === "number" && rawMomentum.appOpenCount > 0
+				? { appOpenCount: rawMomentum.appOpenCount }
+				: {}),
+			...(typeof rawMomentum.lessonOpenCount === "number" && rawMomentum.lessonOpenCount > 0
+				? { lessonOpenCount: rawMomentum.lessonOpenCount }
+				: {}),
+			...(rawMomentum.seenBootIds && rawMomentum.seenBootIds.length > 0
+				? { seenBootIds: rawMomentum.seenBootIds }
+				: {}),
+			...(rawMomentum.todayRollup !== undefined ? { todayRollup: rawMomentum.todayRollup } : {}),
+			...(rawMomentum.dailyHistory && rawMomentum.dailyHistory.length > 0
+				? { dailyHistory: rawMomentum.dailyHistory }
+				: {}),
+			...(rawMomentum.soundEnabled !== undefined ? { soundEnabled: rawMomentum.soundEnabled } : {}),
+			...(rawMomentum.pillHidden === true ? { pillHidden: true } : {}),
+			...(rawMomentum.dailyMinutesBudget !== undefined
+				? { dailyMinutesBudget: rawMomentum.dailyMinutesBudget }
+				: {}),
+		};
+		next.momentum = normalizedMomentum;
 	}
 	return next;
 }
