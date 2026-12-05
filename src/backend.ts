@@ -18,6 +18,11 @@ import { ExamBundleService } from "./bundle-service.ts";
 import { readExternalCardLoad } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
+	computeMomentumSnapshot,
+	getStudyDayKey,
+	type MomentumSessionInput,
+} from "./momentum.ts";
+import {
 	buildPracticePrompt,
 	buildSessionTitle,
 	buildStudyPrompt,
@@ -31,7 +36,7 @@ import {
 	resolveDefaultBufferDaysForExamDate,
 	resolveTodayIso,
 } from "./planner.ts";
-import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
+import { PracticeDigestCache, classifyProblemDigest, extractChatPracticeDigests } from "./practice-extractor.ts";
 import {
 	MAX_LAUNCH_SAMPLES,
 	QuestionBankStore,
@@ -112,9 +117,11 @@ import {
 	DEFAULT_DAILY_TARGET,
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_COURSES,
+	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_GRAPH_CONTEXT_PICKS,
+	MAX_MOMENTUM_PAUSES,
 	MAX_PATH_CONFIGS,
 	MAX_QUESTIONS_PER_CONTAINER,
 	MAX_RAW_SOURCE_READ_BYTES,
@@ -123,6 +130,7 @@ import {
 	MAX_STYLE_PROFILE_LEN,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TOPICS,
+	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
 	QUESTION_BANK_BACKUP_FORMAT,
 	type AdaptiveRoadmapSnapshot,
 	type ApplyProgressProposalResult,
@@ -146,6 +154,9 @@ import {
 	type GetQuestionBankResult,
 	type GraphContextPick,
 	type ListAiModelsResult,
+	type MomentumPauseInterval,
+	type MomentumPersistedState,
+	type MomentumSnapshot,
 	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
@@ -448,6 +459,57 @@ function buildExamFocusLookup(
 	};
 }
 
+function loadTodayMomentumSessions(
+	ctx: PluginBackendContext,
+	sessions: readonly ChatListItem[],
+	todayKey: string,
+	dayStartHour: number,
+	preferredActiveChatId: string | null,
+): { momentumSessions: MomentumSessionInput[]; effectiveActiveChatId: string | null } {
+	const todayList = sessions
+		.filter((s) => {
+			const updatedMs = Date.parse(s.updatedAt);
+			return Number.isFinite(updatedMs) && getStudyDayKey(updatedMs, dayStartHour) === todayKey;
+		})
+		.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+	const idsToLoad = new Set<string>(todayList.map((s) => s.id));
+	if (preferredActiveChatId) {
+		idsToLoad.add(preferredActiveChatId);
+	}
+
+	const momentumSessions: MomentumSessionInput[] = [];
+	const loadedIds = new Set<string>();
+	for (const id of idsToLoad) {
+		let record = null;
+		try {
+			record = ctx.learning.getSession(id);
+		} catch {
+			record = null;
+		}
+		if (!record) continue;
+		loadedIds.add(record.id);
+		const messages = Array.isArray(record.messages) ? record.messages : [];
+		const kind = record.kind ?? "teach";
+		momentumSessions.push({
+			chatId: record.id,
+			kind,
+			updatedAt: record.updatedAt,
+			messages,
+			sideChats: record.sideChats,
+			practiceDigests:
+				kind === "practice" ? extractChatPracticeDigests(record.id, messages, dayStartHour) : undefined,
+		});
+	}
+
+	const effectiveActiveChatId =
+		preferredActiveChatId && loadedIds.has(preferredActiveChatId)
+			? preferredActiveChatId
+			: todayList.find((s) => loadedIds.has(s.id))?.id ?? null;
+
+	return { momentumSessions, effectiveActiveChatId };
+}
+
 function buildSnapshot(
 	ctx: PluginBackendContext,
 	state: ExamPlannerState,
@@ -457,6 +519,11 @@ function buildSnapshot(
 	digestCache: PracticeDigestCache,
 	telemetryCache: SessionTelemetryCache,
 	externalSync: ExternalSyncReader,
+	momentumOptions?: {
+		activeChatId?: string | null;
+		nowMs?: number;
+		explicitTodayIso?: boolean;
+	},
 ) {
 	const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
 	const practiceSettings = resolvePracticeSettings(state);
@@ -780,6 +847,30 @@ function buildSnapshot(
 		}))
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
+	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
+	const momentumTodayKey = momentumOptions?.explicitTodayIso
+		? todayIso
+		: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
+	const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions(
+		ctx,
+		sessions,
+		momentumTodayKey,
+		practiceSettings.dayStartHour,
+		momentumOptions?.activeChatId ?? null,
+	);
+	const momentum = computeMomentumSnapshot({
+		nowMs: momentumNowMs,
+		todayKey: momentumTodayKey,
+		dayStartHour: practiceSettings.dayStartHour,
+		activeChatId: effectiveActiveChatId,
+		sessions: momentumSessions,
+		roadmap: adaptiveRoadmap,
+		dailyPracticeCap: practiceSettings.dailyPracticeCap,
+		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+		topics: state.topics,
+		persisted: state.momentum,
+	});
+
 	const snapshot: PlannerSnapshot = {
 		todayIso,
 		state,
@@ -796,6 +887,7 @@ function buildSnapshot(
 		smartDashboard,
 		adaptiveRoadmap,
 		questionBankSummary,
+		momentum,
 	};
 	return { snapshot, dashboard: dashInternal };
 }
@@ -836,6 +928,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 	});
 
 	let strategyInFlight = false;
+	let lastActiveChatId: string | null = null;
+	let momentumDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let pendingMomentumChatId: string | null = null;
+
+	const clearMomentumTimer = (): void => {
+		if (momentumDebounceTimer) {
+			clearTimeout(momentumDebounceTimer);
+			momentumDebounceTimer = null;
+		}
+		pendingMomentumChatId = null;
+	};
+	ctx.signal.addEventListener("abort", clearMomentumTimer, { once: true });
 
 	const collectCurrentValidTargetKeys = (nextState: ExamPlannerState): Set<string> => {
 		const valid = new Set<string>();
@@ -853,9 +957,68 @@ export function activate(ctx: PluginBackendContext): () => void {
 		return valid;
 	};
 
-	const snapshotWithDashboardFor = (todayIso: string) =>
-		buildSnapshot(ctx, state, qBankState, recoveryWarning, todayIso, digestCache, telemetryCache, externalSync);
-	const snapshotFor = (todayIso: string) => snapshotWithDashboardFor(todayIso).snapshot;
+	const snapshotWithDashboardFor = (
+		todayIso: string,
+		momentumOptions?: { activeChatId?: string | null; nowMs?: number; explicitTodayIso?: boolean },
+	) =>
+		buildSnapshot(
+			ctx,
+			state,
+			qBankState,
+			recoveryWarning,
+			todayIso,
+			digestCache,
+			telemetryCache,
+			externalSync,
+			momentumOptions ?? { activeChatId: lastActiveChatId },
+		);
+	const snapshotFor = (
+		todayIso: string,
+		momentumOptions?: { activeChatId?: string | null; nowMs?: number; explicitTodayIso?: boolean },
+	) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
+
+	const computeCurrentMomentum = (opts?: {
+		activeChatId?: string | null;
+		todayIso?: string;
+		nowMs?: number;
+	}): MomentumSnapshot => {
+		const nowMs = opts?.nowMs ?? Date.now();
+		const hasExplicitToday = typeof opts?.todayIso === "string" && opts.todayIso.trim().length > 0;
+		const practiceSettings = resolvePracticeSettings(state);
+		const effectiveTodayIso = hasExplicitToday
+			? resolveTodayIso(opts.todayIso)
+			: getStudyDayKey(nowMs, practiceSettings.dayStartHour);
+		const preferredChatId = opts?.activeChatId ?? lastActiveChatId;
+		return snapshotFor(effectiveTodayIso, {
+			activeChatId: preferredChatId,
+			nowMs,
+			explicitTodayIso: hasExplicitToday,
+		}).momentum!;
+	};
+
+	const scheduleMomentumEmit = (chatId?: string | null): void => {
+		if (ctx.signal.aborted) return;
+		if (typeof chatId === "string" && chatId.trim().length > 0 && chatId.length <= 200) {
+			lastActiveChatId = chatId.trim();
+			pendingMomentumChatId = chatId.trim();
+		}
+		if (momentumDebounceTimer) {
+			clearTimeout(momentumDebounceTimer);
+		}
+		momentumDebounceTimer = setTimeout(() => {
+			momentumDebounceTimer = null;
+			if (ctx.signal.aborted) return;
+			const targetChatId = pendingMomentumChatId ?? lastActiveChatId;
+			pendingMomentumChatId = null;
+			try {
+				const momentumSnap = computeCurrentMomentum({ activeChatId: targetChatId });
+				ctx.events.emit("momentum-updated", momentumSnap);
+			} catch {
+				// Live notification must never crash the backend event loop
+			}
+		}, 200);
+		momentumDebounceTimer.unref?.();
+	};
 
 	let queue: Promise<unknown> = Promise.resolve();
 	function enqueue<T>(task: () => T | Promise<T>): Promise<T> {
@@ -942,6 +1105,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (event.type === "turn-settled" || event.type === "record-changed") {
 					digestCache.invalidateChat(event.chatId);
 					telemetryCache.invalidateChat(event.chatId);
+					scheduleMomentumEmit(event.chatId);
+				} else if (event.type === "side-chats-changed") {
+					scheduleMomentumEmit(event.chatId);
 				} else if (
 					event.type === "plugin-message" &&
 					((event.pluginId === "learning-path" && event.topic === "paths-changed") ||
@@ -1171,9 +1337,119 @@ export function activate(ctx: PluginBackendContext): () => void {
 	unregisters.push(
 		ctx.handle("get-state", (rawInput) => {
 			const input = asInputObject(rawInput);
+			const hasExplicitToday = input.todayIso !== undefined;
 			const todayIso = resolveTodayIso(input.todayIso);
-			return snapshotFor(todayIso);
+			return snapshotFor(todayIso, {
+				activeChatId: lastActiveChatId,
+				explicitTodayIso: hasExplicitToday,
+			});
 		}),
+	);
+
+	unregisters.push(
+		ctx.handle("get-momentum", (rawInput): MomentumSnapshot => {
+			const input = asInputObject(rawInput);
+			let activeChatId: string | null | undefined = undefined;
+			if (typeof input.activeChatId === "string" && input.activeChatId.trim()) {
+				const trimmed = input.activeChatId.trim();
+				if (trimmed.length <= 200) {
+					lastActiveChatId = trimmed;
+					activeChatId = trimmed;
+				}
+			} else if (input.activeChatId === null) {
+				activeChatId = null;
+			}
+			const todayIso = typeof input.todayIso === "string" ? input.todayIso : undefined;
+			return computeCurrentMomentum({ activeChatId, todayIso });
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("update-momentum-state", (rawInput): Promise<MomentumSnapshot> =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const action = input.action;
+				if (
+					action !== "toggle-pause" &&
+					action !== "set-pause" &&
+					action !== "set-sound" &&
+					action !== "set-budget"
+				) {
+					throw new Error("Érvénytelen momentum művelet.");
+				}
+				const nowMs = Date.now();
+				const practiceSettings = resolvePracticeSettings(state);
+				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
+				const todayKey = hasExplicitToday
+					? resolveTodayIso(input.todayIso)
+					: getStudyDayKey(nowMs, practiceSettings.dayStartHour);
+
+				if (typeof input.activeChatId === "string" && input.activeChatId.trim() && input.activeChatId.length <= 200) {
+					lastActiveChatId = input.activeChatId.trim();
+				}
+
+				const prev = state.momentum;
+				const pauses: MomentumPauseInterval[] =
+					prev && prev.studyDay === todayKey
+						? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs }))
+						: [];
+
+				const nextMomentum: MomentumPersistedState = {
+					studyDay: todayKey,
+					pauses,
+					...(prev?.soundEnabled !== undefined ? { soundEnabled: prev.soundEnabled } : {}),
+					...(prev?.dailyMinutesBudget !== undefined ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}),
+				};
+
+				if (action === "toggle-pause" || action === "set-pause") {
+					const openIdx = nextMomentum.pauses.findIndex((p) => p.endMs === null);
+					const wantPaused = action === "toggle-pause" ? openIdx === -1 : Boolean(input.paused);
+					if (wantPaused && openIdx === -1) {
+						while (nextMomentum.pauses.length >= MAX_MOMENTUM_PAUSES) {
+							nextMomentum.pauses.shift();
+						}
+						nextMomentum.pauses.push({ startMs: nowMs, endMs: null });
+					} else if (!wantPaused && openIdx !== -1) {
+						for (const p of nextMomentum.pauses) {
+							if (p.endMs === null) {
+								p.endMs = Math.max(p.startMs, nowMs);
+							}
+						}
+					}
+				} else if (action === "set-sound") {
+					if (typeof input.soundEnabled !== "boolean") {
+						throw new Error("A soundEnabled mező logikai érték (boolean) kell legyen.");
+					}
+					nextMomentum.soundEnabled = input.soundEnabled;
+				} else if (action === "set-budget") {
+					if (
+						typeof input.dailyMinutesBudget !== "number" ||
+						!Number.isFinite(input.dailyMinutesBudget) ||
+						input.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES ||
+						input.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES
+					) {
+						throw new Error(
+							`A napi időkeret ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} és ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc közötti szám kell legyen.`,
+						);
+					}
+					nextMomentum.dailyMinutesBudget = Math.round(input.dailyMinutesBudget);
+				}
+
+				const nextState = withStatePreserved(state, { momentum: nextMomentum });
+				commit(nextState);
+
+				const snap = computeCurrentMomentum({
+					activeChatId:
+						typeof input.activeChatId === "string" && input.activeChatId.trim()
+							? input.activeChatId.trim()
+							: lastActiveChatId,
+					todayIso: hasExplicitToday ? todayKey : undefined,
+					nowMs,
+				});
+				ctx.events.emit("momentum-updated", snap);
+				return snap;
+			}),
+		),
 	);
 
 	unregisters.push(
@@ -3098,6 +3374,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	return () => {
+		ctx.signal.removeEventListener("abort", clearMomentumTimer);
+		clearMomentumTimer();
 		for (const unregister of unregisters) {
 			unregister();
 		}

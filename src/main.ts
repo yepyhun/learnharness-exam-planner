@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { registerMomentumTopBar } from "./momentum-ui.ts";
 import { registerExamPlannerSettings } from "./settings.ts";
 import { registerExamPlannerToolRenderers } from "./tool-card.ts";
 import { STATIC_CALENDAR_SVG } from "./ui-helpers.ts";
@@ -26,12 +27,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		location: "sidebar",
 	});
 
+	const momentumController = registerMomentumTopBar(ctx);
 	const unregisterToolRenderers = registerExamPlannerToolRenderers(ctx);
 	const unregisterSettings = registerExamPlannerSettings(ctx);
 
 	return () => {
 		unregisterSettings();
 		unregisterToolRenderers();
+		momentumController.dispose();
 		unregisterPlacement();
 		unregisterAction();
 		unregisterView();
