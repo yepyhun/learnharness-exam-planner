@@ -100,6 +100,7 @@ import {
 	validateBufferDays,
 	validateConfidence,
 	validateCourseName,
+	validateCourseNotes,
 	validateCoursesAndTopics,
 	validateDailyTarget,
 	validateHexColor,
@@ -942,13 +943,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 	const loaded = store.load();
 	let state: ExamPlannerState = loaded.state;
-	let recoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
+	let stateRecoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
 
 	const qBankLoaded = questionBankStore.load();
 	let qBankState: QuestionBankState = qBankLoaded.state;
-	if (!recoveryWarning && qBankLoaded.recoveryWarning) {
-		recoveryWarning = qBankLoaded.recoveryWarning;
-	}
+	let qBankRecoveryWarning: RecoveryWarning | null = qBankLoaded.recoveryWarning;
+	const currentRecoveryWarning = (): RecoveryWarning | null => stateRecoveryWarning ?? qBankRecoveryWarning;
 
 	const telemetryCache = new SessionTelemetryCache(ctx.dataDirectory, {
 		signal: ctx.signal,
@@ -1003,7 +1003,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			ctx,
 			state,
 			qBankState,
-			recoveryWarning,
+			currentRecoveryWarning(),
 			todayIso,
 			digestCache,
 			telemetryCache,
@@ -1129,6 +1129,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			const targetChatId = pendingMomentumChatId ?? lastActiveChatId;
 			pendingMomentumChatId = null;
 			try {
+				syncFromDiskIfChanged({ strictOnInvalid: false });
 				const nowMs = Date.now();
 				const practiceSettings = resolvePracticeSettings(state);
 				const todayKey = getStudyDayKey(nowMs, practiceSettings.dayStartHour);
@@ -1172,12 +1173,48 @@ export function activate(ctx: PluginBackendContext): () => void {
 		momentumDebounceTimer.unref?.();
 	};
 
+	const syncFromDiskIfChanged = (opts: { strictOnInvalid: boolean }): void => {
+		const stateReload = store.reloadIfChangedOnDisk();
+		const qBankReload = questionBankStore.reloadIfChangedOnDisk();
+
+		let adoptedAny = false;
+		if (stateReload.changed && "result" in stateReload) {
+			state = stateReload.result.state;
+			if (!stateRecoveryWarning || stateRecoveryWarning.corruptBackupFile === "") {
+				stateRecoveryWarning = stateReload.result.recoveryWarning;
+			}
+			adoptedAny = true;
+		}
+		if (qBankReload.changed && "result" in qBankReload) {
+			qBankState = qBankReload.result.state;
+			if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
+				qBankRecoveryWarning = qBankReload.result.recoveryWarning;
+			}
+			adoptedAny = true;
+		}
+		if (adoptedAny && !ctx.signal.aborted) {
+			ctx.events.emit("state-changed", { revision: state.revision });
+		}
+
+		if (stateReload.changed && "error" in stateReload && opts.strictOnInvalid) {
+			throw new Error(
+				`Külső állapotfájl-változás nem olvasható biztonságosan, a mentés megszakítva: ${stateReload.error}`,
+			);
+		}
+		if (qBankReload.changed && "error" in qBankReload && opts.strictOnInvalid) {
+			throw new Error(
+				`Külső kérdésbank-változás nem olvasható biztonságosan, a mentés megszakítva: ${qBankReload.error}`,
+			);
+		}
+	};
+
 	let queue: Promise<unknown> = Promise.resolve();
 	function enqueue<T>(task: () => T | Promise<T>): Promise<T> {
 		const next = queue.then(async () => {
 			if (ctx.signal.aborted) {
 				throw new Error("A plugin deaktiválva lett, a művelet megszakítva.");
 			}
+			syncFromDiskIfChanged({ strictOnInvalid: true });
 			return await task();
 		});
 		queue = next.then(
@@ -1191,6 +1228,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 		if (ctx.signal.aborted) {
 			throw new Error("A plugin deaktiválva lett, a mentés megszakítva.");
 		}
+		if (store.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
+		}
 		store.save(nextState);
 		state = nextState;
 		ctx.events.emit("state-changed", { revision: state.revision });
@@ -1199,6 +1241,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 	function commitQuestionBank(nextQBank: QuestionBankState): void {
 		if (ctx.signal.aborted) {
 			throw new Error("A plugin deaktiválva lett, a kérdésbank mentése megszakítva.");
+		}
+		if (questionBankStore.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve a question-bank.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
 		}
 		questionBankStore.save(nextQBank);
 		qBankState = nextQBank;
@@ -1286,10 +1333,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 			create: (toolCtx) =>
 				createExamPlannerTools(
 					{
-						getState: () => state,
+						getState: () => {
+							syncFromDiskIfChanged({ strictOnInvalid: false });
+							return state;
+						},
 						learning: ctx.learning,
 						createProposal,
 						sampleQuestions: (req) => {
+							syncFromDiskIfChanged({ strictOnInvalid: false });
 							const excludeSet = new Set(req.excludeIds ?? []);
 							const wantedType = req.questionType ? req.questionType.trim().toLowerCase() : null;
 							const matching = qBankState.questions.filter((q) => {
@@ -1331,6 +1382,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						searchSource: (req) => {
+							syncFromDiskIfChanged({ strictOnInvalid: false });
 							const candidates: Array<{ course: Course; source: CourseSourceRef }> = [];
 							if (req.sourceId) {
 								for (const c of state.courses) {
@@ -1410,6 +1462,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						readSection: (req) => {
+							syncFromDiskIfChanged({ strictOnInvalid: false });
 							let foundCourse: Course | null = null;
 							let foundSource: CourseSourceRef | null = null;
 							for (const c of state.courses) {
@@ -1451,6 +1504,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						getRoadmapContext: (todayIsoArg) => {
+							syncFromDiskIfChanged({ strictOnInvalid: false });
 							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
 							const gpsByContainer = new Map<
 								string,
@@ -1488,6 +1542,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-state", (rawInput) => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			const hasExplicitToday = input.todayIso !== undefined;
 			const todayIso = resolveTodayIso(input.todayIso);
@@ -1500,6 +1555,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-momentum", (rawInput): MomentumSnapshot => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			let activeChatId: string | null | undefined = undefined;
 			if (typeof input.activeChatId === "string" && input.activeChatId.trim()) {
@@ -2008,6 +2064,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const nowIso = new Date().toISOString();
 				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+				const hasCourseNotesInput = "courseNotes" in input;
+				const parsedCourseNotes = hasCourseNotesInput ? validateCourseNotes(input.courseNotes) : undefined;
 				const hasLinkedPathInput = "linkedPathId" in input;
 				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
 				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
@@ -2033,6 +2091,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					const prev = state.courses[idx]!;
 					const bufferDays =
 						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
+					const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
 					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
 					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
 					const updated: Course = {
@@ -2044,6 +2103,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 						dailyTarget,
 						updatedAt: nowIso,
 					};
+					if (nextCourseNotes !== undefined) {
+						updated.courseNotes = nextCourseNotes;
+					} else {
+						delete updated.courseNotes;
+					}
 					if (nextLinkedPathId !== undefined) {
 						updated.linkedPathId = nextLinkedPathId;
 					} else {
@@ -2071,6 +2135,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						examDate: input.examDate,
 						bufferDays,
 						dailyTarget,
+						...(parsedCourseNotes !== undefined ? { courseNotes: parsedCourseNotes } : {}),
 						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
 						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
 						createdAt: nowIso,
@@ -2410,6 +2475,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("prepare-session-launch", (rawInput): PrepareSessionLaunchResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			if (typeof input.topicId !== "string" || !input.topicId.trim()) {
@@ -2526,6 +2592,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("list-ai-models", async (): Promise<ListAiModelsResult> => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const catalog = await ctx.inference.catalog();
 			const aiSettings = resolveAiSettings(state);
 			const models = listSelectableModels(catalog);
@@ -2585,6 +2652,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("extract-syllabus-topics", async (rawInput) => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -2617,6 +2685,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-progress-proposal", (rawInput): GetProgressProposalResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
 				throw new Error("Hiányzó proposalId.");
@@ -2667,7 +2736,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error("Ez a javaslat már elvetett (dismissed), ezért nem alkalmazható.");
 				}
 
-				// 3. Pending: teljes validáció (beleértve validateTopicNotes <= 5000) a státuszátmenet ELŐTT!
+				// 3. Pending: teljes validáció (beleértve validateTopicNotes <= MAX_TOPIC_NOTES_LEN) a státuszátmenet ELŐTT!
 				const topicIdx = state.topics.findIndex((t) => t.id === proposal.topicId);
 				if (topicIdx === -1) {
 					throw new Error("A javaslathoz tartozó tétel már nem létezik.");
@@ -2889,6 +2958,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("prepare-smart-practice-launch", (rawInput): PrepareSmartPracticeLaunchResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			const sessionKind = input.sessionKind;
@@ -2977,6 +3047,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("export-backup", (): ExportBackupResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const backup: ExamPlannerBackupPayload = {
 				format: BACKUP_FORMAT,
 				version: 1,
@@ -3045,7 +3116,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						);
 					}
 					// BLOCKER-1: összevont linkedPathId egyediség és hivatkozási épség ellenőrzése commit() előtt!
-					validateCoursesAndTopics(nextCourses, nextTopics);
+					validateCoursesAndTopics(nextCourses, nextTopics, { allowOversizedNotes: true });
 
 					if (state.pathConfigs !== undefined || payload.pathConfigs !== undefined) {
 						const mergedPaths: Record<string, PathOverlayConfig> = {
@@ -3110,6 +3181,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			}
 			strategyInFlight = true;
 			try {
+				syncFromDiskIfChanged({ strictOnInvalid: false });
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				const baseRevision = state.revision;
@@ -3289,6 +3361,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// --- v4.1 Karcsú Vizsgakérdés-Bank RPC-k (külön question-bank.json tároló, 0 ai_variant!) ---
 	unregisters.push(
 		ctx.handle("get-question-bank", (rawInput): GetQuestionBankResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.containerId !== "string" || !input.containerId.trim()) {
 				throw new Error("Hiányzó containerId.");
@@ -3305,6 +3378,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("extract-exam-questions", async (rawInput) => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.containerId !== "string" || !input.containerId.trim()) {
 				throw new Error("Hiányzó containerId.");
@@ -3483,6 +3557,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("export-question-bank", (): ExportQuestionBankResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const payload = {
 				format: QUESTION_BANK_BACKUP_FORMAT,
 				version: 1,
@@ -3510,8 +3585,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error("Hiányzó rawJson kérdésbank tartalom.");
 				}
 				const imported = validateQuestionBankBackupPayload(input.rawJson);
-				if (imported.recoveryWarning && !recoveryWarning) {
-					recoveryWarning = imported.recoveryWarning;
+				if (imported.recoveryWarning && !qBankRecoveryWarning) {
+					qBankRecoveryWarning = imported.recoveryWarning;
 				}
 				let nextQuestions: ExamQuestionItem[];
 				let nextProfiles: Record<string, string>;
@@ -3544,7 +3619,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 			enqueue(() => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				recoveryWarning = null;
+				stateRecoveryWarning = null;
+				qBankRecoveryWarning = null;
 				ctx.events.emit("state-changed", { revision: state.revision });
 				return snapshotFor(todayIso);
 			}),
@@ -3726,6 +3802,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("read-course-source-raw", (rawInput): ReadCourseSourceRawResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -3817,6 +3894,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("bundle-export-begin", (rawInput): BundleExportBeginResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -3858,6 +3936,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("read-course-assets-batch", (rawInput): ReadCourseAssetsBatchResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");

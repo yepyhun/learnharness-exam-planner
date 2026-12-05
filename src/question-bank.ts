@@ -6,10 +6,16 @@ import {
 	assertNoForbiddenKeys,
 	assertNotSymlinkDirectory,
 	assertSafeChildFile,
+	computeFileFingerprint,
+	fingerprintFromBuffer,
+	fingerprintsEqual,
 	isForbiddenKey,
 	isPlainObject,
+	isTransientIoError,
+	missingFileFingerprint,
 	renameWithRetrySync,
 	writeFileAtomicSync,
+	type FileFingerprint,
 } from "./store.ts";
 import {
 	DEFAULT_EXTRACTOR_TIMEOUT_MS,
@@ -499,16 +505,119 @@ export interface QuestionBankLoadResult {
 	recoveryWarning: RecoveryWarning | null;
 }
 
+export type QuestionBankReloadResult =
+	| { changed: false }
+	| { changed: true; result: QuestionBankLoadResult }
+	| { changed: true; error: string };
+
 /** Atomi tároló külön question-bank.json fájlban (.bak recovery + assertSafeChildFile + version>1 fail-closed). */
 export class QuestionBankStore {
 	readonly dataDirectory: string;
 	readonly filePath: string;
 	readonly backupPath: string;
+	private lastFingerprint: FileFingerprint | null = null;
 
 	constructor(dataDirectory: string) {
 		this.dataDirectory = path.resolve(dataDirectory);
 		this.filePath = path.join(this.dataDirectory, QBANK_FILENAME);
 		this.backupPath = path.join(this.dataDirectory, QBANK_BACKUP_FILENAME);
+	}
+
+	getLastFingerprint(): FileFingerprint | null {
+		return this.lastFingerprint ? { ...this.lastFingerprint } : null;
+	}
+
+	hasExternalDiskChange(): boolean {
+		if (!this.lastFingerprint) return false;
+		try {
+			const current = computeFileFingerprint(this.dataDirectory, this.filePath, MAX_QUESTION_BANK_BYTES);
+			return !fingerprintsEqual(this.lastFingerprint, current);
+		} catch {
+			return true;
+		}
+	}
+
+	reloadIfChangedOnDisk(): QuestionBankReloadResult {
+		let stat: fs.Stats | undefined;
+		let rawBuf: Buffer;
+		let nextFp: FileFingerprint;
+		try {
+			assertNotSymlinkDirectory(this.dataDirectory);
+			assertSafeChildFile(this.dataDirectory, this.filePath);
+			stat = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
+			if (!stat) {
+				if (!this.lastFingerprint || !this.lastFingerprint.exists) {
+					return { changed: false };
+				}
+				return {
+					changed: true,
+					error: "A question-bank.json fájl külsőleg törölve lett a lemezről.",
+				};
+			}
+			if (stat.size > MAX_QUESTION_BANK_BYTES) {
+				return {
+					changed: true,
+					error: "A question-bank.json meghaladja a 4 MiB méretkorlátot.",
+				};
+			}
+			rawBuf = fs.readFileSync(this.filePath);
+			nextFp = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
+		} catch (error) {
+			if (isTransientIoError(error)) {
+				return {
+					changed: true,
+					error:
+						error instanceof Error
+							? `Átmeneti lemezolvasási hiba (question-bank.json): ${error.message}`
+							: "Átmeneti lemezolvasási hiba (question-bank.json).",
+				};
+			}
+			throw error;
+		}
+
+		if (this.lastFingerprint && fingerprintsEqual(this.lastFingerprint, nextFp)) {
+			return { changed: false };
+		}
+
+		const rawText = rawBuf.toString("utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawText);
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? `Hibás JSON: ${error.message}` : "Hibás JSON szintaxis.",
+			};
+		}
+
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const rawVersion = (parsed as Record<string, unknown>).version;
+			if (typeof rawVersion === "number" && rawVersion > 1) {
+				return {
+					changed: true,
+					error: `A kérdésbank adatfájl újabb verziójú (version: ${String(rawVersion)}), mint amit ez a plugin támogat (v1).`,
+				};
+			}
+		}
+
+		try {
+			assertNoForbiddenKeys(parsed);
+			const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+			this.lastFingerprint = nextFp;
+			const recoveryWarning =
+				detailed.clampedStyleProfileContainers.length > 0
+					? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers)
+					: null;
+			return {
+				changed: true,
+				result: { state: detailed.state, recoveryWarning },
+			};
+		} catch (error) {
+			return {
+				changed: true,
+				error: error instanceof Error ? error.message : "Érvénytelen v1 kérdésbank adatstruktúra.",
+			};
+		}
 	}
 
 	load(): QuestionBankLoadResult {
@@ -517,13 +626,15 @@ export class QuestionBankStore {
 
 		const stat = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
 		if (!stat) {
+			this.lastFingerprint = missingFileFingerprint();
 			return { state: createEmptyQuestionBankState(), recoveryWarning: null };
 		}
 		if (stat.size > MAX_QUESTION_BANK_BYTES) {
 			return this.recoverCorruptFile("A question-bank.json meghaladja a 4 MiB méretkorlátot.");
 		}
 
-		const rawText = fs.readFileSync(this.filePath, "utf8");
+		const rawBuf = fs.readFileSync(this.filePath);
+		const rawText = rawBuf.toString("utf8");
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(rawText);
@@ -546,6 +657,7 @@ export class QuestionBankStore {
 		try {
 			assertNoForbiddenKeys(parsed);
 			const detailed = validateQuestionBankStateDetailed(parsed, { allowLegacyStyleProfileClamp: true });
+			this.lastFingerprint = fingerprintFromBuffer(rawBuf, stat.mtimeMs);
 			const recoveryWarning =
 				detailed.clampedStyleProfileContainers.length > 0
 					? buildLegacyStyleProfileWarning(detailed.clampedStyleProfileContainers)
@@ -649,6 +761,8 @@ export class QuestionBankStore {
 		}
 
 		writeFileAtomicSync(this.dataDirectory, this.filePath, serialized);
+		const savedStat = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
+		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
 	}
 }

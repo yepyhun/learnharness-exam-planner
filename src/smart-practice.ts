@@ -18,7 +18,14 @@ import {
 	selectHeroPracticeRows,
 	studyDay,
 } from "./fsrs-practice.ts";
-import { buildSessionTitle, diffCalendarDays, formatExamFocusBlock, formatLaunchNotes } from "./planner.ts";
+import {
+	buildSessionTitle,
+	diffCalendarDays,
+	formatCompactSourceAnchors,
+	formatExamFocusBlock,
+	formatLaunchCourseNotes,
+	formatLaunchNotes,
+} from "./planner.ts";
 import {
 	PracticeDigestCache,
 	aggregateDailyRatings,
@@ -38,6 +45,7 @@ import {
 	COURSE_COLOR_PALETTE,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_GRAPH_CONTEXT_PICKS,
 	MAX_STYLE_PROFILE_LEN,
 	type AvailableLearningPathOption,
@@ -1059,6 +1067,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 	let goalOrNotes = "";
 	let examDate: string | null = null;
 	let sourceAnchor: string | null = null;
+	let topicSourceAnchors = "";
 	let progression: string | null = null;
 	let directNodeIds: string[] = [];
 	let linkedSessionIds: string[] = [];
@@ -1072,7 +1081,8 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		focusCourse = course;
 		containerName = course.name;
 		topicTitle = topic.title;
-		goalOrNotes = formatLaunchNotes(topic.notes);
+		goalOrNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
+		topicSourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
 		examDate = course.examDate;
 		directNodeIds = topic.linkedNodeIds;
 		linkedSessionIds = contextsByKey.get(key)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
@@ -1094,7 +1104,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		focusCourse = linkedCourse;
 		containerName = linkedCourse?.name ?? foundPath.title;
 		topicTitle = foundNode.title;
-		goalOrNotes = formatLaunchNotes(foundNode.goal);
+		goalOrNotes = formatLaunchNotes(foundNode.goal, LAUNCH_TOPIC_NOTES_BUDGET);
 		sourceAnchor = foundNode.sourceAnchor;
 		progression = foundNode.progression;
 		examDate = linkedCourse?.examDate ?? input.state.pathConfigs?.[foundPath.id]?.examDate ?? null;
@@ -1104,6 +1114,8 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		]);
 		linkedSessionIds = [...merged];
 	}
+
+	const courseNotes = focusCourse?.courseNotes ? formatLaunchCourseNotes(focusCourse.courseNotes) : "";
 
 	// Kizárólag valódi graph.propositions (<= 64, 0 arg_...)
 	const propIds = new Set<string>();
@@ -1134,7 +1146,9 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			const days = diffCalendarDays(input.todayIso, examDate);
 			lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
 		}
+		if (courseNotes) lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
 		if (sourceAnchor) lines.push(`Forráshely: ${sourceAnchor}`);
+		if (topicSourceAnchors) lines.push(`Forráshelyek: ${topicSourceAnchors}`);
 		if (progression) lines.push(`Haladási állapot: ${progression}`);
 		if (goalOrNotes) lines.push(`Cél / jegyzet: ${goalOrNotes}`);
 		const examFocus = getTargetExamFocus(
@@ -1159,8 +1173,14 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		const days = diffCalendarDays(input.todayIso, examDate);
 		lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
 	}
+	if (courseNotes) {
+		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
+	}
 	if (sourceAnchor) {
 		lines.push(`Forráshely: ${sourceAnchor}`);
+	}
+	if (topicSourceAnchors) {
+		lines.push(`Forráshelyek: ${topicSourceAnchors}`);
 	}
 	if (progression) {
 		lines.push(`Haladási állapot: ${progression}`);
