@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { isMomentumSnapshot } from "./momentum-ui.ts";
 import {
 	bindAdaptiveBufferDaysInputs,
 	buildPracticePrompt,
@@ -4123,6 +4124,13 @@ export function mountPlannerView(
 	const unsubNotif = ctx.onNotification((event) => {
 		if (event.topic === "state-changed") {
 			void refreshState();
+		} else if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
+			if (snapshot) {
+				snapshot = { ...snapshot, momentum: event.data };
+				if (activeTab === "today") {
+					render();
+				}
+			}
 		}
 	});
 	const unsubResync = ctx.onResync(() => {

@@ -67,6 +67,91 @@ export const DEFAULT_TARGET_RETENTION = 0.9;
 export const MIN_TARGET_RETENTION = 0.8;
 export const MAX_TARGET_RETENTION = 0.97;
 export const DEFAULT_DAY_START_HOUR = 4;
+export const DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES = 90;
+export const MIN_DAILY_MOMENTUM_BUDGET_MINUTES = 30;
+export const MAX_DAILY_MOMENTUM_BUDGET_MINUTES = 360;
+export const MAX_MOMENTUM_PAUSES = 200;
+
+export interface MomentumPauseInterval {
+	startMs: number;
+	endMs: number | null;
+}
+
+export interface MomentumPersistedState {
+	studyDay: string;
+	pauses: MomentumPauseInterval[];
+	soundEnabled?: boolean;
+	dailyMinutesBudget?: number;
+}
+
+export type MomentumTierId =
+	| "very_behind"
+	| "behind"
+	| "normal"
+	| "accelerated"
+	| "ultra"
+	| "godlike";
+
+export interface MomentumTierDescriptor {
+	id: MomentumTierId;
+	fullLabel: string;
+	pillSuffix: string;
+	accent: string;
+	isHighTier: boolean;
+}
+
+export interface MomentumHelperFriction {
+	active: boolean;
+	minutes: number;
+	message: string | null;
+}
+
+export interface MomentumSnapshot {
+	studyDay: string;
+	computedAtMs: number;
+	activeChatId: string | null;
+	paused: boolean;
+	soundEnabled: boolean;
+	isWarmup: boolean;
+	hasActiveExams: boolean;
+	activeMinutes: number;
+	todayTargetMinutes: number;
+	todayProgressTEU: number;
+	todayTargetTEU: number;
+	todayProgressPct: number;
+	todayRingPct: number;
+	isOvercharged: boolean;
+	activeVelocity: number;
+	baselineVelocity: number;
+	requiredExamVelocity: number | null;
+	historicalVelocity: number;
+	vsPersonalPct: number | null;
+	checkAccuracyFactor: number;
+	passedChecks: number;
+	totalChecks: number;
+	cleanStreak: number;
+	paceMultiplier: number;
+	pacePct: number;
+	tier: MomentumTierDescriptor;
+	pillLabel: string;
+	examReadinessPct: number | null;
+	todayDeltaPct: number | null;
+	helperFriction: MomentumHelperFriction;
+}
+
+export interface GetMomentumInput {
+	activeChatId?: string | null;
+	todayIso?: string;
+}
+
+export interface UpdateMomentumStateInput {
+	action: "toggle-pause" | "set-pause" | "set-sound" | "set-budget";
+	paused?: boolean;
+	soundEnabled?: boolean;
+	dailyMinutesBudget?: number;
+	activeChatId?: string | null;
+	todayIso?: string;
+}
 
 export interface PathOverlayConfig {
 	examDate: string | null;
@@ -242,6 +327,7 @@ export interface ExamPlannerState {
 	externalSessionLinks?: Record<string, string[]>;
 	practiceSettings?: PracticeFsrsSettings;
 	roadmapOverlay?: RoadmapOverlayState;
+	momentum?: MomentumPersistedState;
 }
 
 export interface CourseMetrics {
@@ -361,6 +447,7 @@ export interface PlannerSnapshot {
 	smartDashboard: SmartDashboardSnapshot;
 	adaptiveRoadmap: AdaptiveRoadmapSnapshot;
 	questionBankSummary: QuestionBankSummary;
+	momentum?: MomentumSnapshot;
 }
 
 export interface ExamPlannerBackupPayload {

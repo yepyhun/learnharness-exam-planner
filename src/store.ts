@@ -12,11 +12,13 @@ import {
 	MAX_CLOSED_PROPOSALS,
 	MAX_COURSE_NAME_LEN,
 	MAX_COURSES,
+	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_DAILY_PRACTICE_CAP,
 	MAX_DAILY_TARGET,
 	MAX_EFFORT_WEIGHT,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
+	MAX_MOMENTUM_PAUSES,
 	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
@@ -36,6 +38,7 @@ import {
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
 	MAX_TRIGGER_KEY_LEN,
+	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MIN_DAILY_PRACTICE_CAP,
 	MIN_EFFORT_WEIGHT,
 	MIN_TARGET_RETENTION,
@@ -49,6 +52,8 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type MomentumPauseInterval,
+	type MomentumPersistedState,
 	type PathOverlayConfig,
 	type PracticeFsrsSettings,
 	type ProposalStatus,
@@ -916,6 +921,63 @@ export function pruneRoadmapOverlay(
 	};
 }
 
+export function validateMomentumState(raw: unknown): MomentumPersistedState {
+	if (!isPlainObject(raw)) {
+		throw new Error("A momentum mező objektum kell legyen.");
+	}
+	if (!isValidCalendarDate(raw.studyDay)) {
+		throw new Error("Érvénytelen momentum.studyDay dátum (valós YYYY-MM-DD szükséges).");
+	}
+	if (!Array.isArray(raw.pauses)) {
+		throw new Error("A momentum.pauses mező tömb kell legyen.");
+	}
+	if (raw.pauses.length > MAX_MOMENTUM_PAUSES) {
+		throw new Error(`Túl sok momentum pihenő-intervallum (max. ${MAX_MOMENTUM_PAUSES}).`);
+	}
+	const pauses: MomentumPauseInterval[] = [];
+	for (const entry of raw.pauses) {
+		if (!isPlainObject(entry)) {
+			throw new Error("Minden momentum pihenő-intervallum objektum kell legyen.");
+		}
+		if (typeof entry.startMs !== "number" || !Number.isFinite(entry.startMs) || entry.startMs <= 0) {
+			throw new Error("Érvénytelen momentum pihenő startMs időbélyeg.");
+		}
+		let endMs: number | null;
+		if (entry.endMs === null) {
+			endMs = null;
+		} else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs >= entry.startMs) {
+			endMs = entry.endMs;
+		} else {
+			throw new Error("Érvénytelen momentum pihenő endMs időbélyeg.");
+		}
+		pauses.push({ startMs: entry.startMs, endMs });
+	}
+	const result: MomentumPersistedState = {
+		studyDay: raw.studyDay,
+		pauses,
+	};
+	if (raw.soundEnabled !== undefined) {
+		if (typeof raw.soundEnabled !== "boolean") {
+			throw new Error("A momentum.soundEnabled mező boolean kell legyen.");
+		}
+		result.soundEnabled = raw.soundEnabled;
+	}
+	if (raw.dailyMinutesBudget !== undefined) {
+		if (
+			typeof raw.dailyMinutesBudget !== "number" ||
+			!Number.isFinite(raw.dailyMinutesBudget) ||
+			raw.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES ||
+			raw.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES
+		) {
+			throw new Error(
+				`A momentum.dailyMinutesBudget ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} és ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc közötti szám kell legyen.`,
+			);
+		}
+		result.dailyMinutesBudget = Math.round(raw.dailyMinutesBudget);
+	}
+	return result;
+}
+
 /** Központi állapot-megőrző helper: egyetlen v1 mutáció sem törli el az opcionális mezőket,
  *  és hiányuk esetén nem injektálja őket (v1 store.test.ts deepEqual 100% kompatibilis). */
 export function withStatePreserved(
@@ -930,6 +992,7 @@ export function withStatePreserved(
 		externalSessionLinks?: Record<string, string[]>;
 		practiceSettings?: PracticeFsrsSettings;
 		roadmapOverlay?: RoadmapOverlayState | null;
+		momentum?: MomentumPersistedState | null;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -967,6 +1030,15 @@ export function withStatePreserved(
 				: prev.roadmapOverlay;
 	if (roadmapOverlay !== undefined) {
 		next.roadmapOverlay = roadmapOverlay;
+	}
+	const momentum =
+		patch.momentum === null
+			? undefined
+			: patch.momentum !== undefined
+				? patch.momentum
+				: prev.momentum;
+	if (momentum !== undefined) {
+		next.momentum = momentum;
 	}
 	return next;
 }
@@ -1014,6 +1086,9 @@ export function validateStateRecords(raw: unknown): ExamPlannerState {
 	}
 	if (raw.roadmapOverlay !== undefined) {
 		result.roadmapOverlay = validateRoadmapOverlay(raw.roadmapOverlay);
+	}
+	if (raw.momentum !== undefined) {
+		result.momentum = validateMomentumState(raw.momentum);
 	}
 	return result;
 }
