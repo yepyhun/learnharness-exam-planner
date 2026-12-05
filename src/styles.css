@@ -1917,6 +1917,284 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 	white-space: nowrap;
 }
 
+/* ─── Live Momentum Sidebar Widget & 36x36 Stealth Square ─────────────── */
+
+@property --ep-ring-deg {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0deg;
+}
+
+.ep-mom-sb-card {
+	position: relative;
+	width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	transition: border-color 220ms ease, background-color 220ms ease, box-shadow 220ms ease;
+}
+
+.ep-mom-sb-card:hover {
+	border-color: color-mix(in srgb, var(--foreground) 24%, var(--border));
+}
+
+.ep-mom-sb-card-overcharge {
+	border-color: color-mix(in srgb, #ca8a04 52%, transparent);
+}
+
+.ep-mom-sb-card-godlike {
+	box-shadow: 0 0 0 1px color-mix(in srgb, #ca8a04 22%, transparent);
+}
+
+.ep-mom-sb-card-paused {
+	opacity: 0.92;
+}
+
+.ep-mom-sb-trigger {
+	display: flex;
+	flex-direction: column;
+	gap: 0.45rem;
+	width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+	padding: 0.6rem 0.65rem;
+	margin: 0;
+	border: 0;
+	border-radius: inherit;
+	background: transparent;
+	color: var(--foreground);
+	text-align: left;
+	font: inherit;
+	cursor: pointer;
+	transition: background-color 160ms ease;
+}
+
+.ep-mom-sb-trigger:hover {
+	background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.ep-mom-sb-trigger:focus-visible {
+	outline: 2px solid var(--ring, var(--lh-accent, #3b82f6));
+	outline-offset: -2px;
+}
+
+.ep-mom-sb-trigger:disabled {
+	opacity: 0.65;
+	cursor: wait;
+}
+
+.ep-mom-sb-hide {
+	position: absolute;
+	top: 0.4rem;
+	right: 0.4rem;
+	z-index: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	margin: 0;
+	border: 1px solid transparent;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--muted-foreground);
+	cursor: pointer;
+	transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.ep-mom-sb-hide:hover {
+	background: var(--accent);
+	color: var(--foreground);
+	border-color: var(--border);
+}
+
+.ep-mom-sb-hide:focus-visible {
+	outline: 2px solid var(--ring, var(--lh-accent, #3b82f6));
+	outline-offset: 1px;
+}
+
+.ep-mom-sb-hide:disabled {
+	opacity: 0.5;
+	cursor: wait;
+}
+
+.ep-mom-sb-hide-icon {
+	display: block;
+	width: 10px;
+	height: 1.5px;
+	border-radius: 999px;
+	background: currentColor;
+}
+
+.ep-mom-sb-head {
+	display: flex;
+	align-items: center;
+	gap: 0.55rem;
+	min-width: 0;
+	padding-right: 1.5rem;
+}
+
+.ep-mom-sb-ring {
+	position: relative;
+	width: 34px;
+	height: 34px;
+	flex-shrink: 0;
+	border-radius: 999px;
+	--ep-ring-deg: 0deg;
+	--ep-ring-color: var(--lh-accent, #3b82f6);
+	background: conic-gradient(
+		var(--ep-ring-color) var(--ep-ring-deg),
+		color-mix(in srgb, var(--foreground) 12%, transparent) 0deg
+	);
+	transition: --ep-ring-deg 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ep-mom-sb-ring-hole {
+	position: absolute;
+	inset: 4px;
+	border-radius: 999px;
+	background: var(--card);
+}
+
+.ep-mom-sb-friction-dot {
+	position: absolute;
+	top: -1px;
+	right: -1px;
+	width: 8px;
+	height: 8px;
+	border-radius: 999px;
+	background: #f59e0b;
+	border: 1.5px solid var(--card);
+	box-sizing: border-box;
+}
+
+.ep-mom-sb-id {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.2rem;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.ep-mom-sb-mult {
+	font-size: 1.15rem;
+	font-weight: 700;
+	line-height: 1.05;
+	letter-spacing: -0.02em;
+	white-space: nowrap;
+}
+
+.ep-mom-sb-tier {
+	display: block;
+	max-width: 100%;
+	box-sizing: border-box;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 0.7rem;
+	padding: 0.1rem 0.42rem;
+}
+
+.ep-mom-sb-progress {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	min-width: 0;
+}
+
+.ep-mom-sb-stat {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.2rem;
+	min-width: 0;
+	font-size: 0.75rem;
+	font-weight: 600;
+	line-height: 1.25;
+}
+
+.ep-mom-sb-focus {
+	display: flex;
+	align-items: center;
+	gap: 0.32rem;
+	min-width: 0;
+	font-size: 0.74rem;
+	line-height: 1.25;
+	color: var(--muted-foreground);
+}
+
+.ep-mom-sb-interrupts {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	min-width: 0;
+}
+
+.ep-mom-sb-cards {
+	font-size: 0.71rem;
+	line-height: 1.25;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ep-mom-sb-stealth {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 36px;
+	height: 36px;
+	min-width: 36px;
+	min-height: 36px;
+	padding: 0;
+	margin: 0;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+	color: var(--muted-foreground);
+	cursor: pointer;
+	transition: border-color 180ms ease, background-color 180ms ease, color 180ms ease;
+}
+
+.ep-mom-sb-stealth:hover {
+	background: var(--accent);
+	color: var(--foreground);
+	border-color: color-mix(in srgb, var(--foreground) 24%, var(--border));
+}
+
+.ep-mom-sb-stealth:focus-visible {
+	outline: 2px solid var(--ring, var(--lh-accent, #3b82f6));
+	outline-offset: 2px;
+}
+
+.ep-mom-sb-stealth:disabled {
+	opacity: 0.6;
+	cursor: wait;
+}
+
+.ep-mom-sb-stealth-ring {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	border-radius: 999px;
+	border: 1.6px solid color-mix(in srgb, currentColor 55%, transparent);
+	box-sizing: border-box;
+}
+
+.ep-mom-sb-stealth-dot {
+	display: block;
+	width: 4px;
+	height: 4px;
+	border-radius: 999px;
+	background: color-mix(in srgb, currentColor 65%, transparent);
+}
+
 @keyframes ep-mom-shimmer {
 	0% {
 		transform: translateX(-100%);
@@ -1982,7 +2260,12 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 	}
 	.ep-mom-bar-fill,
 	.ep-mom-ring-arc,
-	.ep-mom-tier-badge {
+	.ep-mom-tier-badge,
+	.ep-mom-sb-card,
+	.ep-mom-sb-trigger,
+	.ep-mom-sb-hide,
+	.ep-mom-sb-ring,
+	.ep-mom-sb-stealth {
 		transition: none;
 	}
 }

@@ -2,6 +2,7 @@ import type {
 	PluginAction,
 	PluginActionContext,
 	PluginFrontendContext,
+	PluginView,
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
@@ -979,6 +980,38 @@ export interface MomentumTopBarOptions {
 	documentTarget?: FocusTelemetryDocumentLike | null;
 }
 
+function setCssVar(el: HTMLElement, name: string, value: string): void {
+	if (typeof el.style?.setProperty === "function") {
+		el.style.setProperty(name, value);
+	} else if (el.style) {
+		(el.style as unknown as Record<string, string>)[name] = value;
+	}
+}
+
+type SidebarWidgetRegistrar = (widget: PluginView) => () => void;
+
+type FrontendContextWithSidebarWidget = PluginFrontendContext & {
+	registerSidebarWidget?: SidebarWidgetRegistrar;
+};
+
+interface SidebarExpandedRefs {
+	card: HTMLDivElement;
+	triggerBtn: HTMLButtonElement;
+	hideBtn: HTMLButtonElement;
+	ring: HTMLDivElement;
+	frictionDot: HTMLSpanElement;
+	multEl: HTMLSpanElement;
+	tierBadge: HTMLSpanElement;
+	pctEl: HTMLSpanElement;
+	minutesEl: HTMLSpanElement;
+	barTrack: HTMLDivElement;
+	barFill: HTMLDivElement;
+	liveDot: HTMLSpanElement;
+	clockEl: HTMLSpanElement;
+	interruptsEl: HTMLSpanElement;
+	cardsEl: HTMLDivElement;
+}
+
 export interface MomentumTopBarController {
 	dispose: () => void;
 	getLatestSnapshot: () => MomentumSnapshot;
@@ -993,6 +1026,9 @@ export function registerMomentumTopBar(
 	const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
 	const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
 
+	const registerSidebarWidget = (ctx as FrontendContextWithSidebarWidget).registerSidebarWidget;
+	const useSidebarWidget = typeof registerSidebarWidget === "function";
+
 	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
 	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
@@ -1004,6 +1040,13 @@ export function registerMomentumTopBar(
 	let openClockEl: HTMLElement | null = null;
 	let openLiveDotEl: HTMLElement | null = null;
 	let openClockTimer: ReturnType<typeof setInterval> | null = null;
+	let sidebarMountToken = 0;
+	let sidebarContainer: HTMLElement | null = null;
+	let sidebarSignal: AbortSignal | null = null;
+	let sidebarRenderedMode: "expanded" | "stealth" | null = null;
+	let sidebarClockTimer: ReturnType<typeof setInterval> | null = null;
+	let sidebarRefs: SidebarExpandedRefs | null = null;
+	let sidebarStealthBtn: HTMLButtonElement | null = null;
 	let lastRenderedPopoverSig = "";
 	let actionBusy = false;
 	let pendingWaveHighlight = false;
@@ -1026,30 +1069,34 @@ export function registerMomentumTopBar(
 		return activeId !== null && thinkingChatIds.has(activeId);
 	}
 
-	const pillAction: PluginAction = {
-		id: "exam-planner-momentum",
-		name: displaySnapshot.pillLabel,
-		icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
-		run: (actionCtx) => {
-			if (baseSnapshot.pillHidden) {
-				void runMomentumUpdate({
-					action: "toggle-hidden",
-					pillHidden: false,
-					activeChatId: resolveActiveChatId(ctx, actionCtx),
-				});
-				return;
-			}
-			openPopover(actionCtx);
-		},
-	};
-
-	const unregisterAction = ctx.registerAction(pillAction);
-	const unregisterPlacement = ctx.placeAction({
-		id: "exam-planner-momentum-top-bar",
-		actionId: "exam-planner-momentum",
-		location: "top-bar",
-		sessions: ["teaching", "practice"],
-	});
+	let pillAction: PluginAction | null = null;
+	let unregisterAction: () => void = () => undefined;
+	let unregisterPlacement: () => void = () => undefined;
+	if (!useSidebarWidget) {
+		pillAction = {
+			id: "exam-planner-momentum",
+			name: displaySnapshot.pillLabel,
+			icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
+			run: (actionCtx) => {
+				if (baseSnapshot.pillHidden) {
+					void runMomentumUpdate({
+						action: "toggle-hidden",
+						pillHidden: false,
+						activeChatId: resolveActiveChatId(ctx, actionCtx),
+					});
+					return;
+				}
+				openPopover(actionCtx);
+			},
+		};
+		unregisterAction = ctx.registerAction(pillAction);
+		unregisterPlacement = ctx.placeAction({
+			id: "exam-planner-momentum-top-bar",
+			actionId: "exam-planner-momentum",
+			location: "top-bar",
+			sessions: ["teaching", "practice"],
+		});
+	}
 
 	function clearOpenClockTimer(): void {
 		if (openClockTimer !== null) {
@@ -1058,6 +1105,23 @@ export function registerMomentumTopBar(
 		}
 		openClockEl = null;
 		openLiveDotEl = null;
+	}
+
+	function stopSidebarClockTimer(): void {
+		if (sidebarClockTimer !== null) {
+			clearInterval(sidebarClockTimer);
+			sidebarClockTimer = null;
+		}
+	}
+
+	function clearSidebarMount(expectedToken?: number): void {
+		if (expectedToken !== undefined && expectedToken !== sidebarMountToken) return;
+		stopSidebarClockTimer();
+		sidebarContainer = null;
+		sidebarSignal = null;
+		sidebarRenderedMode = null;
+		sidebarRefs = null;
+		sidebarStealthBtn = null;
 	}
 
 	function cancelStateChangeHydrate(): void {
@@ -1076,6 +1140,34 @@ export function registerMomentumTopBar(
 		openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
 		if (openLiveDotEl) {
 			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+		}
+	}
+
+	function updateSidebarClockDom(): void {
+		if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
+		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+			isAiThinking: isCurrentChatAiThinking(),
+			isActive: telemetry.getIsActive(),
+		});
+		sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+		sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+	}
+
+	function ensureSidebarClockTimer(): void {
+		if (sidebarClockTimer !== null || clockTickMs <= 0) return;
+		if (!sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+		if (displaySnapshot.pillHidden) return;
+		sidebarClockTimer = setInterval(updateSidebarClockDom, clockTickMs);
+		(sidebarClockTimer as { unref?: () => void }).unref?.();
+	}
+
+	function syncSidebarBusyState(): void {
+		if (sidebarRefs) {
+			sidebarRefs.triggerBtn.disabled = actionBusy;
+			sidebarRefs.hideBtn.disabled = actionBusy;
+		}
+		if (sidebarStealthBtn) {
+			sidebarStealthBtn.disabled = actionBusy;
 		}
 	}
 
@@ -1131,10 +1223,12 @@ export function registerMomentumTopBar(
 			}
 			activeRouteChatId = nextChatId;
 			updateOpenClockDom();
+			updateSidebarClockDom();
 		},
 	});
 
 	function updatePillChrome(snap: MomentumSnapshot): void {
+		if (!pillAction) return;
 		if (snap.pillHidden) {
 			pillAction.name = "";
 			pillAction.icon = buildStealthRingSvg();
@@ -1148,6 +1242,266 @@ export function registerMomentumTopBar(
 			});
 		}
 		ctx.refreshActions();
+	}
+
+	function createSidebarExpandedRefs(signal: AbortSignal): SidebarExpandedRefs {
+		const card = createEl("div", { className: "ep-mom-sb-card" });
+
+		const triggerBtn = createEl("button", {
+			className: "ep-mom-sb-trigger",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-sidebar": "true",
+				"aria-label": "Napi tempó és haladás megnyitása",
+			},
+		});
+		triggerBtn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				openPopover();
+			},
+			{ signal },
+		);
+
+		const head = createEl("div", { className: "ep-mom-sb-head" });
+		const ring = createEl("div", {
+			className: "ep-mom-sb-ring",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" },
+		});
+		const ringHole = createEl("span", {
+			className: "ep-mom-sb-ring-hole",
+			attrs: { "aria-hidden": "true" },
+		});
+		const frictionDot = createEl("span", {
+			className: "ep-mom-sb-friction-dot",
+			attrs: {
+				"aria-hidden": "true",
+				"data-ep-momentum-sidebar-friction": "true",
+				"data-active": "false",
+			},
+		});
+		frictionDot.style.display = "none";
+		ring.append(ringHole, frictionDot);
+
+		const idCol = createEl("div", { className: "ep-mom-sb-id" });
+		const multEl = createEl("span", {
+			className: "ep-mom-sb-mult ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-mult": "true" },
+		});
+		const tierBadge = createEl("span", {
+			className: "ep-mom-tier-badge ep-mom-sb-tier",
+			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
+		});
+		idCol.append(multEl, tierBadge);
+		head.append(ring, idCol);
+
+		const progress = createEl("div", { className: "ep-mom-sb-progress" });
+		const stat = createEl("div", { className: "ep-mom-sb-stat ep-tabular" });
+		const pctEl = createEl("span", { attrs: { "data-ep-momentum-sidebar-pct": "true" } });
+		const minutesEl = createEl("span", {
+			className: "ep-muted",
+			attrs: { "data-ep-momentum-sidebar-minutes": "true" },
+		});
+		stat.append(pctEl, minutesEl);
+
+		const barTrack = createEl("div", {
+			className: "ep-mom-bar-track ep-mom-bar-track-compact",
+			attrs: {
+				role: "progressbar",
+				"aria-valuemin": "0",
+				"aria-valuemax": "100",
+				"aria-valuenow": "0",
+				"aria-label": "Mai cél haladás: 0%",
+			},
+		});
+		const barFill = createEl("div", { className: "ep-mom-bar-fill" });
+		barTrack.appendChild(barFill);
+		progress.append(stat, barTrack);
+
+		const focusRow = createEl("div", {
+			className: "ep-mom-sb-focus ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-focus": "true" },
+		});
+		const liveDot = createEl("span", {
+			className: "ep-mom-live-dot",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-live-dot": "true" },
+		});
+		const clockEl = createEl("span", {
+			text: "00:00",
+			attrs: { "data-ep-momentum-sidebar-clock": "true" },
+		});
+		const interruptsEl = createEl("span", {
+			className: "ep-muted ep-mom-sb-interrupts",
+			attrs: { "data-ep-momentum-sidebar-interrupts": "true" },
+		});
+		focusRow.append(liveDot, clockEl, interruptsEl);
+
+		const cardsEl = createEl("div", {
+			className: "ep-mom-sb-cards ep-muted ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-cards": "true" },
+		});
+		cardsEl.style.display = "none";
+
+		triggerBtn.append(head, progress, focusRow, cardsEl);
+
+		const hideBtn = createEl("button", {
+			className: "ep-mom-sb-hide",
+			title: "Elrejtés",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-hide": "true",
+				"aria-label": "Elrejtés",
+			},
+		});
+		hideBtn.appendChild(
+			createEl("span", {
+				className: "ep-mom-sb-hide-icon",
+				attrs: { "aria-hidden": "true" },
+			}),
+		);
+		hideBtn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				void runMomentumUpdate({
+					action: "toggle-hidden",
+					pillHidden: true,
+					activeChatId: resolveActiveChatId(ctx),
+				});
+			},
+			{ signal },
+		);
+
+		card.append(triggerBtn, hideBtn);
+
+		return {
+			card,
+			triggerBtn,
+			hideBtn,
+			ring,
+			frictionDot,
+			multEl,
+			tierBadge,
+			pctEl,
+			minutesEl,
+			barTrack,
+			barFill,
+			liveDot,
+			clockEl,
+			interruptsEl,
+			cardsEl,
+		};
+	}
+
+	function createSidebarStealthButton(signal: AbortSignal): HTMLButtonElement {
+		const btn = createEl("button", {
+			className: "ep-mom-sb-stealth",
+			title: "Tanulási tempó megjelenítése",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-stealth": "true",
+				"aria-label": "Tanulási tempó megjelenítése",
+			},
+		});
+		const ring = createEl("span", {
+			className: "ep-mom-sb-stealth-ring",
+			attrs: { "aria-hidden": "true" },
+		});
+		ring.appendChild(createEl("span", { className: "ep-mom-sb-stealth-dot" }));
+		btn.appendChild(ring);
+		btn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				void runMomentumUpdate({
+					action: "toggle-hidden",
+					pillHidden: false,
+					activeChatId: resolveActiveChatId(ctx),
+				});
+			},
+			{ signal },
+		);
+		return btn;
+	}
+
+	function syncSidebarWidget(snap: MomentumSnapshot): void {
+		if (!useSidebarWidget || !sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+
+		if (snap.pillHidden) {
+			stopSidebarClockTimer();
+			if (sidebarRenderedMode !== "stealth" || !sidebarStealthBtn) {
+				const stealthBtn = createSidebarStealthButton(sidebarSignal);
+				sidebarRefs = null;
+				sidebarStealthBtn = stealthBtn;
+				sidebarRenderedMode = "stealth";
+				sidebarContainer.replaceChildren(stealthBtn);
+			}
+			sidebarStealthBtn.disabled = actionBusy;
+			return;
+		}
+
+		if (sidebarRenderedMode !== "expanded" || !sidebarRefs) {
+			const refs = createSidebarExpandedRefs(sidebarSignal);
+			sidebarStealthBtn = null;
+			sidebarRefs = refs;
+			sidebarRenderedMode = "expanded";
+			sidebarContainer.replaceChildren(refs.card);
+		}
+
+		const refs = sidebarRefs;
+		const isGodlike = !snap.paused && snap.tier.id === "godlike";
+		const clampedRingPct = Math.min(
+			100,
+			Math.max(0, Number.isFinite(snap.todayRingPct) ? Math.round(snap.todayRingPct) : 0),
+		);
+		const ringColor = snap.paused
+			? "var(--muted-foreground)"
+			: isGodlike || snap.isOvercharged
+				? GOLD_ACCENT
+				: snap.tier.accent;
+		const ringDeg = `${Number((clampedRingPct * 3.6).toFixed(1))}deg`;
+
+		refs.card.className = `ep-mom-sb-card${isGodlike ? " ep-mom-sb-card-godlike" : ""}${snap.isOvercharged ? " ep-mom-sb-card-overcharge" : ""}${snap.paused ? " ep-mom-sb-card-paused" : ""}`;
+		setCssVar(refs.ring, "--ep-ring-deg", ringDeg);
+		setCssVar(refs.ring, "--ep-ring-color", ringColor);
+
+		refs.frictionDot.style.display = snap.helperFriction.active ? "" : "none";
+		refs.frictionDot.setAttribute("data-active", snap.helperFriction.active ? "true" : "false");
+
+		refs.multEl.className = `ep-mom-sb-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`;
+		refs.multEl.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier);
+		refs.multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+
+		refs.tierBadge.className = `ep-mom-tier-badge ep-mom-sb-tier${isGodlike ? " ep-mom-tier-godlike" : ""}`;
+		refs.tierBadge.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel;
+		refs.tierBadge.setAttribute("data-ep-momentum-sidebar-tier", snap.tier.id);
+		refs.tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+		refs.tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+
+		refs.pctEl.className = snap.isOvercharged ? "ep-mom-bonus-text" : "";
+		refs.pctEl.textContent = snap.isOvercharged ? `${snap.todayProgressPct}% · Bónusz` : `${snap.todayProgressPct}%`;
+		refs.minutesEl.textContent = ` · ${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`;
+
+		refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
+		refs.barTrack.setAttribute("aria-valuenow", String(clampedRingPct));
+		refs.barTrack.setAttribute("aria-label", `Mai cél haladás: ${snap.todayProgressPct}%`);
+		refs.barFill.className = `ep-mom-bar-fill${isGodlike ? " ep-mom-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
+		refs.barFill.style.width = `${clampedRingPct}%`;
+		refs.barFill.style.backgroundColor = ringColor;
+
+		const focus = snap.focus ?? EMPTY_FOCUS;
+		refs.interruptsEl.textContent = ` · ${focus.interruptionCount} ablakváltás`;
+
+		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+		refs.cardsEl.textContent = externalCardsLine ?? "";
+		refs.cardsEl.style.display = externalCardsLine ? "" : "none";
+
+		refs.triggerBtn.disabled = actionBusy;
+		refs.hideBtn.disabled = actionBusy;
+
+		updateSidebarClockDom();
+		ensureSidebarClockTimer();
 	}
 
 	function renderPopoverContent(animateHero: boolean): void {
@@ -1373,7 +1727,9 @@ export function registerMomentumTopBar(
 				variant: "ghost",
 				size: "sm",
 				disabled: actionBusy,
-				title: "Felső tempó jelvény elrejtése (háttérmérés tovább fut)",
+				title: useSidebarWidget
+					? "Oldalsáv tempó kártya elrejtése (háttérmérés tovább fut)"
+					: "Felső tempó jelvény elrejtése (háttérmérés tovább fut)",
 				onClick: () => {
 					const targetChatId = activeDialogChatId ?? snap.activeChatId;
 					closePopover();
@@ -1445,6 +1801,7 @@ export function registerMomentumTopBar(
 		}
 		displaySnapshot = next;
 		updatePillChrome(next);
+		syncSidebarWidget(next);
 		if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
 			const nextSig = popoverDisplaySignature(next, actionBusy);
 			if (
@@ -1476,6 +1833,7 @@ export function registerMomentumTopBar(
 	async function runMomentumUpdate(payload: Record<string, unknown>): Promise<void> {
 		if (actionBusy || ctx.signal.aborted) return;
 		actionBusy = true;
+		syncSidebarBusyState();
 		if (openDialogContainer) renderPopoverContent(false);
 		try {
 			const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", payload);
@@ -1487,6 +1845,7 @@ export function registerMomentumTopBar(
 			// Ignore transient RPC error; next resync will recover
 		} finally {
 			actionBusy = false;
+			syncSidebarBusyState();
 			if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
 				renderPopoverContent(false);
 			}
@@ -1556,6 +1915,35 @@ export function registerMomentumTopBar(
 		}
 	}
 
+	const unregisterSidebarWidget: () => void = useSidebarWidget
+		? registerSidebarWidget.call(ctx, {
+				id: "exam-planner-momentum-sidebar",
+				name: "Tanulási tempó",
+				mount: (container, signal) => {
+					if (ctx.signal.aborted || signal.aborted) return;
+					sidebarMountToken += 1;
+					const myToken = sidebarMountToken;
+					stopSidebarClockTimer();
+					sidebarRenderedMode = null;
+					sidebarRefs = null;
+					sidebarStealthBtn = null;
+					sidebarContainer = container;
+					sidebarSignal = signal;
+					signal.addEventListener(
+						"abort",
+						() => {
+							clearSidebarMount(myToken);
+						},
+						{ once: true },
+					);
+					syncSidebarWidget(displaySnapshot);
+					return () => {
+						clearSidebarMount(myToken);
+					};
+				},
+			})
+		: () => undefined;
+
 	const unsubNotif = ctx.onNotification((event) => {
 		if (ctx.signal.aborted) return;
 		if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
@@ -1580,6 +1968,7 @@ export function registerMomentumTopBar(
 					if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
 						thinkingChatIds.add(event.chatId);
 						updateOpenClockDom();
+						updateSidebarClockDom();
 					} else if (
 						(event.type === "turn-settled" || event.type === "record-changed") &&
 						typeof event.chatId === "string" &&
@@ -1587,12 +1976,15 @@ export function registerMomentumTopBar(
 					) {
 						thinkingChatIds.delete(event.chatId);
 						updateOpenClockDom();
+						updateSidebarClockDom();
 					}
 				})
 			: () => undefined;
 
 	const unsubResync = ctx.onResync(() => {
 		thinkingChatIds.clear();
+		updateOpenClockDom();
+		updateSidebarClockDom();
 		void hydrate();
 	});
 
@@ -1628,11 +2020,13 @@ export function registerMomentumTopBar(
 			liveTickTimer = null;
 		}
 		cancelStateChangeHydrate();
+		clearSidebarMount();
 		telemetry.dispose();
 		closePopover();
 		unsubAppEvent();
 		unsubResync();
 		unsubNotif();
+		unregisterSidebarWidget();
 		unregisterPlacement();
 		unregisterAction();
 	};

@@ -13,12 +13,14 @@ import type {
 	PluginDialogProps,
 	PluginFrontendContext,
 	PluginNotification,
+	PluginView,
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
 import { activate as activateFrontend } from "../src/main.ts";
 import {
 	MOMENTUM_IDLE_GAP_MS,
 	MOMENTUM_MAX_PILL_CHARS,
+	MOMENTUM_PAUSED_LABEL,
 	buildDailyRollup,
 	buildFocusReport,
 	classifyMomentumTier,
@@ -373,11 +375,24 @@ class StubTextNode extends StubNode {
 	}
 }
 
+class StubStyle {
+	[key: string]: unknown;
+	private props = new Map<string, string>();
+	setProperty(name: string, value: string): void {
+		this.props.set(name, String(value));
+		this[name] = String(value);
+	}
+	getPropertyValue(name: string): string {
+		return this.props.get(name) ?? (typeof this[name] === "string" ? (this[name] as string) : "");
+	}
+}
+
 class StubElement extends StubNode {
 	tagName: string;
 	className = "";
 	title = "";
-	style: Record<string, string> = {};
+	disabled = false;
+	style: StubStyle = new StubStyle();
 	attrs = new Map<string, string>();
 	listeners = new Map<string, Array<() => void>>();
 
@@ -3914,5 +3929,654 @@ describe("lh-7bc S5: Real C-03 E2E On-Disk focus-report.json Pipeline", () => {
 			disposeBackend();
 			abort.abort();
 		}
+	});
+});
+
+describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth, Re-Mount Continuity & Stock Fallback", () => {
+	it("S3: registers sidebar widget (0 top-bar actions, 0 refreshActions), renders sibling buttons (0 nested interactives), updates ring/bar/text/friction/cards in-place, and ticks/freezes 1s clock", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s3-");
+			const nowMs = Date.now();
+			const chatId = "chat-lhit1-s3";
+			const sessionBaseMs = nowMs - 12 * 60_000;
+			const chatRecord: ChatRecord = {
+				id: chatId,
+				title: "Mikroökonómia",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 1 },
+					{ kind: "check_quiz", offsetMin: 4, correct: true },
+					{ kind: "user", offsetMin: 8 },
+					{ kind: "check_quiz", offsetMin: 11, correct: true },
+				]),
+			} as unknown as ChatRecord;
+
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const notifListeners: Array<(ev: PluginNotification) => void> = [];
+			const appEventListeners: Array<(ev: { type: string; chatId?: string }) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: chatRecord.title,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === chatId ? chatRecord : null),
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic: string, data?: unknown) => {
+						for (const l of [...notifListeners]) l({ pluginId: "exam-planner", topic, data });
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let registeredActions = 0;
+			let placedActions = 0;
+			let refreshCalls = 0;
+			let openDialogCount = 0;
+			let registeredWidget: PluginView | null = null;
+			let unregisteredWidgetCount = 0;
+
+			const win = new StubEventTarget();
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+
+			let clock = nowMs;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => {
+					registeredActions += 1;
+					return () => undefined;
+				},
+				placeAction: () => {
+					placedActions += 1;
+					return () => undefined;
+				},
+				refreshActions: () => {
+					refreshCalls += 1;
+				},
+				registerSidebarWidget: (widget: PluginView) => {
+					registeredWidget = widget;
+					return () => {
+						unregisteredWidgetCount += 1;
+					};
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> =>
+					(await rpcHandlers.get(op)!(input)) as T,
+				onNotification: (l: (ev: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: (l: (ev: { type: string; chatId?: string }) => void) => {
+					appEventListeners.push(l);
+					return () => undefined;
+				},
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${chatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (_props: PluginDialogProps) => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 25,
+				awayDebounceMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => clock,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			const mountAbort = new AbortController();
+			const container = new StubElement("div");
+
+			try {
+				assert.equal(registeredActions, 0, "sidebar mode must skip top-bar registerAction");
+				assert.equal(placedActions, 0, "sidebar mode must skip top-bar placeAction");
+				assert.ok(registeredWidget !== null, "sidebar widget must be registered");
+				assert.equal((registeredWidget as PluginView).id, "exam-planner-momentum-sidebar");
+				assert.equal((registeredWidget as PluginView).name, "Tanulási tempó");
+
+				// Wait for initial hydrate
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(refreshCalls, 0, "sidebar mode must never call refreshActions");
+
+				(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+
+				const card = container.findOne((el) => el.className.includes("ep-mom-sb-card"));
+				const triggerBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true");
+				const hideBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true");
+				assert.ok(card && triggerBtn && hideBtn, "expanded sidebar card + sibling trigger & hide buttons must mount");
+				assert.equal(card.tagName, "DIV");
+				assert.equal(triggerBtn.tagName, "BUTTON");
+				assert.equal(hideBtn.tagName, "BUTTON");
+				assert.equal(triggerBtn.parentNode, card, "trigger button must be direct child of card");
+				assert.equal(hideBtn.parentNode, card, "hide button must be sibling child of card (not nested inside trigger)");
+				assert.equal(
+					triggerBtn.findAll((el) => el !== triggerBtn && (el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT")).length,
+					0,
+					"0 nested interactive controls inside trigger button",
+				);
+				assert.equal(container.findAll((el) => el.tagName === "SVG").length, 0, "pure CSS ring uses 0 SVG elements");
+
+				const ring = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
+				const frictionDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
+				const multEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const tierBadge = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
+				const pctEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pct") === "true")!;
+				const barTrack = container.findOne((el) => el.getAttribute("role") === "progressbar")!;
+				const barFill = container.findOne((el) => el.className.includes("ep-mom-bar-fill"))!;
+				const liveDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!;
+				const clockEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const cardsEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
+
+				assert.equal(frictionDot.style.display, "none");
+				assert.equal(cardsEl.style.display, "none");
+				assert.ok(ring.style.getPropertyValue("--ep-ring-deg").endsWith("deg"));
+
+				// Clicking trigger opens popover (let its hydrate settle before synthetic snapshot assertions)
+				triggerBtn.click();
+				assert.equal(openDialogCount, 1);
+				await new Promise((r) => setTimeout(r, 30));
+
+				// In-place update: emit snapshot with overcharge (112%), friction dot, external cards -> exact same DOM nodes!
+				const baseSnap = ctrl.getLatestSnapshot();
+				const updatedSnap: MomentumSnapshot = {
+					...baseSnap,
+					computedAtMs: clock,
+					isWarmup: false,
+					paused: false,
+					todayProgressPct: 112,
+					todayRingPct: 100,
+					isOvercharged: true,
+					paceMultiplier: 1.45,
+					pacePct: 145,
+					tier: classifyMomentumTier(145),
+					helperFriction: { active: true, minutes: 6, message: "Rövid ismétlés javasolt" },
+					externalCardsToday: { reviewedCount: 4, dueCount: 2, relearningCount: 1, againCount: 0 },
+					focus: { currentFocusBlockMinutes: 10, longestFocusBlockMinutes: 15, interruptionCount: 2, awayMinutes: 1 },
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: updatedSnap });
+
+				assert.equal(container.findOne((el) => el.className.includes("ep-mom-sb-card")), card, "card updated in-place without DOM rebuild");
+				assert.equal(container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
+				assert.equal(container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
+				assert.equal(ring.style.getPropertyValue("--ep-ring-deg"), "360deg");
+				assert.equal(ring.style.getPropertyValue("--ep-ring-color"), "#ca8a04");
+				assert.equal(multEl.textContent, "1.45x");
+				assert.equal(tierBadge.textContent, "GODLIKE tempó ↑");
+				assert.equal(pctEl.textContent, "112% · Bónusz");
+				assert.equal(barTrack.getAttribute("aria-valuenow"), "100");
+				assert.equal(barFill.style.width, "100%");
+				assert.equal(frictionDot.style.display, "");
+				assert.equal(cardsEl.style.display, "");
+				assert.equal(cardsEl.textContent, "Kártyák ma: 4 átismételve · 2 esedékes · 1 újratanulás");
+				assert.equal(clockEl.textContent, "10:00");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false);
+
+				// Live 1s clock ticks in-place
+				clock += 3_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(clockEl.textContent, "10:03");
+
+				// Instant freeze on AI turn-started -> unfreeze on turn-settled
+				for (const l of appEventListeners) l({ type: "turn-started", chatId });
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "turn-started must freeze sidebar dot immediately");
+				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "turn-settled must unfreeze sidebar dot immediately");
+
+				// Instant freeze on window blur -> unfreeze on focus (telemetry.onActiveChange)
+				win.dispatch("blur");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "blur must freeze sidebar dot immediately");
+				win.dispatch("focus");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "focus must unfreeze sidebar dot immediately");
+
+				// Paused state + clearing friction & external cards in-place
+				const pausedSnap: MomentumSnapshot = {
+					...updatedSnap,
+					paused: true,
+					helperFriction: { active: false, minutes: 0, message: null },
+					externalCardsToday: undefined,
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: pausedSnap });
+				assert.equal(multEl.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(tierBadge.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(frictionDot.style.display, "none");
+				assert.equal(cardsEl.style.display, "none");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(refreshCalls, 0, "sidebar mode must NEVER call ctx.refreshActions");
+			} finally {
+				mountAbort.abort();
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+				assert.equal(unregisteredWidgetCount, 1);
+			}
+		});
+	});
+
+	it("S4: 1-click sibling Hide -> 36x36 stealth square (0 text, clock stopped, telemetry active, busy synced) -> 1-click restore, unmount/re-mount continuity & stale abort guard", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s4-");
+			const nowMs = Date.now();
+			const chatId = "chat-lhit1-s4";
+			const sessionBaseMs = nowMs - 10 * 60_000;
+			const chatRecord: ChatRecord = {
+				id: chatId,
+				title: "Makroökonómia",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 1 },
+					{ kind: "check_quiz", offsetMin: 5, correct: true },
+					{ kind: "user", offsetMin: 10 },
+				]),
+			} as unknown as ChatRecord;
+
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const notifListeners: Array<(ev: PluginNotification) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: chatRecord.title,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === chatId ? chatRecord : null),
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic: string, data?: unknown) => {
+						for (const l of [...notifListeners]) l({ pluginId: "exam-planner", topic, data });
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let openDialogCount = 0;
+			let registeredWidget: PluginView | null = null;
+			const getWidget = (): PluginView => {
+				assert.ok(registeredWidget !== null, "sidebar widget must be registered");
+				return registeredWidget;
+			};
+			let gateResolve: (() => void) | null = null;
+			let gateNextUpdate = false;
+
+			const win = new StubEventTarget();
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+			let clock = nowMs - 45_000;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSidebarWidget: (widget: PluginView) => {
+					registeredWidget = widget;
+					return () => undefined;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					if (op === "update-momentum-state" && gateNextUpdate) {
+						gateNextUpdate = false;
+						await new Promise<void>((resolve) => {
+							gateResolve = resolve;
+						});
+					}
+					return (await rpcHandlers.get(op)!(input)) as T;
+				},
+				onNotification: (l: (ev: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${chatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 20,
+				awayDebounceMs: 20,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => clock,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			const mount1Abort = new AbortController();
+			const mount2Abort = new AbortController();
+			const mount3Abort = new AbortController();
+
+			try {
+				await new Promise((r) => setTimeout(r, 30));
+				const container1 = new StubElement("div");
+				getWidget().mount(container1 as unknown as HTMLElement, mount1Abort.signal);
+
+				const triggerBtn = container1.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
+				const hideBtn = container1.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!;
+
+				// Gate RPC to verify actionBusy disabled sync on sidebar controls
+				gateNextUpdate = true;
+				hideBtn.click();
+				assert.equal(openDialogCount, 0, "sibling Hide button must NEVER open popover");
+				assert.equal(hideBtn.disabled, true, "Hide button disabled while actionBusy");
+				assert.equal(triggerBtn.disabled, true, "Trigger button disabled while actionBusy");
+
+				gateResolve!();
+				await new Promise((r) => setTimeout(r, 30));
+
+				const stealthBtn1 = container1.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true");
+				assert.ok(stealthBtn1, "container must switch to 36x36 stealth button");
+				assert.equal(stealthBtn1.tagName, "BUTTON");
+				assert.equal(stealthBtn1.title, "Tanulási tempó megjelenítése");
+				assert.equal(stealthBtn1.textContent, "", "stealth button must have 0 digits and 0 text");
+				assert.equal(stealthBtn1.disabled, false, "stealth button re-enabled after actionBusy");
+				assert.equal(container1.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true"), null);
+				assert.equal(openDialogCount, 0, "popover still never opened");
+
+				const persistedHidden = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+				assert.equal(persistedHidden.momentum?.pillHidden, true);
+
+				// Telemetry MUST stay active while hidden (record >=15s away)
+				win.dispatch("blur");
+				clock += 20_000;
+				win.dispatch("focus");
+				await new Promise((r) => setTimeout(r, 60));
+				assert.equal(ctrl.getLatestSnapshot().focus.interruptionCount, 1, "background telemetry keeps tracking while stealth");
+
+				// Unmount #1 -> Re-mount #2 preserves telemetry & immediately renders latest stealth state!
+				mount1Abort.abort();
+				const container2 = new StubElement("div");
+				getWidget().mount(container2 as unknown as HTMLElement, mount2Abort.signal);
+				const stealthBtn2 = container2.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true");
+				assert.ok(stealthBtn2, "re-mount while hidden must render stealth immediately");
+				assert.equal(stealthBtn2.textContent, "");
+
+				// 1-click stealth restore (with busy sync)
+				gateNextUpdate = true;
+				stealthBtn2.click();
+				assert.equal(stealthBtn2.disabled, true, "stealth button disabled while restoring");
+				gateResolve!();
+				await new Promise((r) => setTimeout(r, 30));
+
+				const restoredCard2 = container2.findOne((el) => el.className.includes("ep-mom-sb-card"));
+				const interrupts2 = container2.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true");
+				assert.ok(restoredCard2, "1-click stealth click must restore expanded card");
+				assert.ok(interrupts2?.textContent.includes("1 ablakváltás"), "away recorded during stealth appears on restore");
+
+				// Stale abort race: Mount #3 BEFORE aborting Mount #2 -> aborting Mount #2 must NEVER clobber Mount #3!
+				const container3 = new StubElement("div");
+				getWidget().mount(container3 as unknown as HTMLElement, mount3Abort.signal);
+				mount2Abort.abort();
+
+				const clock3 = container3.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const mult3 = container3.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const snapForMount3: MomentumSnapshot = {
+					...ctrl.getLatestSnapshot(),
+					computedAtMs: clock,
+					isWarmup: false,
+					paused: false,
+					paceMultiplier: 1.25,
+					pacePct: 125,
+					tier: classifyMomentumTier(125),
+					focus: { currentFocusBlockMinutes: 5, longestFocusBlockMinutes: 10, interruptionCount: 1, awayMinutes: 0.3 },
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: snapForMount3 });
+				assert.equal(mult3.textContent, "1.25x", "mount #3 must keep receiving updates after stale mount #2 abort");
+				assert.equal(clock3.textContent, "05:00");
+				clock += 2_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(clock3.textContent, "05:02", "mount #3 1s clock must keep ticking after stale mount #2 abort");
+			} finally {
+				mount1Abort.abort();
+				mount2Abort.abort();
+				mount3Abort.abort();
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
+	});
+
+	it("S5: stock-host fallback (no registerSidebarWidget) keeps legacy top-bar action, placement & refreshActions untouched", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s5-");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [],
+					getSession: () => null,
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: { on: () => () => undefined, emit: () => undefined },
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let registeredAction: PluginAction | null = null;
+			let registeredPlacement: PluginActionPlacement | null = null;
+			let refreshCalls = 0;
+			let openDialogCount = 0;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (action: PluginAction) => {
+					registeredAction = action;
+					return () => undefined;
+				},
+				placeAction: (placement: PluginActionPlacement) => {
+					registeredPlacement = placement;
+					return () => undefined;
+				},
+				refreshActions: () => {
+					refreshCalls += 1;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> =>
+					(await rpcHandlers.get(op)!(input)) as T,
+				onNotification: () => () => undefined,
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/stock-1",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 0,
+				awayDebounceMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+			});
+
+			try {
+				await new Promise((r) => setTimeout(r, 30));
+				assert.ok(registeredAction !== null, "stock host must register legacy top-bar action");
+				assert.equal((registeredAction as PluginAction).id, "exam-planner-momentum");
+				assert.ok(registeredPlacement !== null, "stock host must place legacy top-bar action");
+				const placement = registeredPlacement as PluginActionPlacement;
+				assert.equal(placement.location, "top-bar");
+				if (placement.location === "top-bar") {
+					assert.deepEqual(placement.sessions, ["teaching", "practice"]);
+				}
+				assert.ok(refreshCalls >= 1, "stock host must refreshActions on hydrate");
+				assert.ok(String((registeredAction as PluginAction).icon).includes("<svg"));
+
+				(registeredAction as PluginAction).run({ surface: "session", sessionId: "stock-1" } as unknown as PluginActionContext);
+				assert.equal(openDialogCount, 1, "clicking stock top-bar pill opens popover");
+			} finally {
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
 	});
 });
