@@ -19,6 +19,7 @@ import {
 	MOMENTUM_MILESTONE_FLOOR_TEU,
 	classifyMomentumTier,
 	computeMomentumSnapshot,
+	computePacedVelocity,
 	formatPillLabel,
 	projectLiveMomentum,
 	type MomentumSessionInput,
@@ -2002,6 +2003,329 @@ describe("6. Bug 2: Live-drift recovery sound cue + 120s per-cue cooldown", () =
 			);
 		} finally {
 			h.dispose();
+		}
+	});
+
+	it("6. deterministic property-based sound cue state-machine (180 seeded steps on real registerMomentumTopBar)", async () => {
+		// Seeded Mulberry32 PRNG
+		let seed = 0x534f554e;
+		const rng = () => {
+			seed = (seed + 0x6d2b79f5) >>> 0;
+			let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 6; i += 1) {
+				await Promise.resolve();
+			}
+		};
+
+		// Deterministically intercept ONLY the unique liveTickMs sentinel so we can fire the real live-tick callback synchronously
+		const LIVE_TICK_SENTINEL_MS = 77_777;
+		const realSetInterval = globalThis.setInterval;
+		const realClearInterval = globalThis.clearInterval;
+		let capturedLiveTick: (() => void) | null = null;
+		const sentinelHandle = { __sentinel: true, unref: () => undefined } as unknown as ReturnType<typeof setInterval>;
+
+		globalThis.setInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+			if (ms === LIVE_TICK_SENTINEL_MS) {
+				capturedLiveTick = () => fn(...rest);
+				return sentinelHandle;
+			}
+			return realSetInterval(fn, ms, ...rest);
+		}) as typeof setInterval;
+		globalThis.clearInterval = ((id?: ReturnType<typeof setInterval>) => {
+			if (id === sentinelHandle) {
+				capturedLiveTick = null;
+				return;
+			}
+			return realClearInterval(id);
+		}) as typeof clearInterval;
+
+		const dayKeys = ["2026-06-15", "2026-06-16", "2026-06-17"];
+		let dayIdx = 0;
+		let nowMs = localMs(2026, 6, 15, 9, 0);
+		let activeMinutes = 35;
+		let paceProgressTEU = 0.85;
+		let totalChecks = 3;
+		let passedChecks = 3;
+		let paused = false;
+		let isWarmup = false;
+		let soundEnabled = true;
+		let todayProgressPct = 45;
+		let isOvercharged = false;
+		const baselineVelocity = 1.5;
+
+		// Algebraically consistent snapshot builder: pacePct always matches computePacedVelocity so
+		// live projection strictly drifts downward (exact same physics as real backend computeMomentumSnapshot).
+		const buildCurrentSnap = (): MomentumSnapshot => {
+			const pacePct = isWarmup
+				? 100
+				: Math.round(
+						Math.min(3.0, Math.max(0, computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity) / baselineVelocity)) *
+							100,
+					);
+			const tier = classifyMomentumTier(pacePct);
+			const paceMultiplier = Number((pacePct / 100).toFixed(2));
+			return makeSnap({
+				studyDay: dayKeys[dayIdx]!,
+				computedAtMs: nowMs,
+				activeMinutes,
+				todayProgressTEU: paceProgressTEU,
+				paceProgressTEU,
+				baselineVelocity,
+				checkAccuracyFactor: 1.0,
+				passedChecks,
+				totalChecks,
+				paused,
+				isWarmup,
+				soundEnabled,
+				todayProgressPct,
+				todayRingPct: Math.min(100, todayProgressPct),
+				isOvercharged,
+				paceMultiplier,
+				pacePct,
+				tier,
+			});
+		};
+
+		let lastEmittedBaseSnap = buildCurrentSnap();
+		const h = createSoundHarness(lastEmittedBaseSnap, {
+			liveTickMs: LIVE_TICK_SENTINEL_MS,
+			soundCooldownMs: MOMENTUM_SOUND_COOLDOWN_MS,
+		});
+
+		try {
+			await flushMicrotasks();
+			assert.equal(typeof capturedLiveTick, "function", "liveTick callback must be registered");
+			assert.deepEqual(h.playedCues, [], "initial hydration must play 0 cues");
+
+			// Independent oracle tracking per-cue cooldown & one-shot overcharge across 180 steps
+			const lastTierCueAt = new Map<string, number>();
+			let overchargeFiredInEpoch = false;
+			let liveDriftCount = 0;
+			let driftRecoveryCueCount = 0;
+			let zeroProgressReboundCount = 0;
+			let cooldownSuppressCount = 0;
+			let resetOrRolloverCount = 0;
+			let overchargeCount = 0;
+
+			const STEPS = 180;
+			for (let step = 0; step < STEPS; step += 1) {
+				const advanceSec = 5 + Math.floor(rng() * 176); // 5s..180s
+				nowMs += advanceSec * 1000;
+				h.setNow(nowMs);
+
+				const prevCuesLen: number = h.playedCues.length;
+				const prevDisplayTier = h.ctrl.getLatestSnapshot().tier.id;
+				const prevBaseSnap = lastEmittedBaseSnap;
+				const roll = rng();
+
+				let actionKind:
+					| "live-drift"
+					| "zero-rebound"
+					| "quiz-update"
+					| "overcharge"
+					| "pause-toggle"
+					| "sound-toggle"
+					| "reset-today"
+					| "day-rollover";
+
+				if (roll < 0.22) {
+					actionKind = "live-drift";
+				} else if (roll < 0.36) {
+					actionKind = "zero-rebound";
+				} else if (roll < 0.72) {
+					actionKind = "quiz-update";
+				} else if (roll < 0.80) {
+					actionKind = "overcharge";
+				} else if (roll < 0.86) {
+					actionKind = "pause-toggle";
+				} else if (roll < 0.90) {
+					actionKind = "sound-toggle";
+				} else if (roll < 0.96) {
+					actionKind = "reset-today";
+				} else {
+					actionKind = "day-rollover";
+				}
+
+				if (actionKind === "live-drift") {
+					// Advance extra minutes so live projection genuinely drifts downward when active
+					nowMs += 6 * 60_000;
+					h.setNow(nowMs);
+					capturedLiveTick!();
+					await flushMicrotasks();
+					liveDriftCount += 1;
+					assert.equal(
+						h.playedCues.length,
+						prevCuesLen,
+						`step ${step}: live-tick projection must NEVER play sound`,
+					);
+					continue;
+				}
+
+				if (actionKind === "zero-rebound") {
+					// Hydrate/resync returning identical last baseSnapshot (0 new progress)
+					h.setHydrateSnap(prevBaseSnap);
+					h.triggerResync();
+					await flushMicrotasks();
+					const emitted = h.playedCues.slice(prevCuesLen);
+					zeroProgressReboundCount += 1;
+					assert.deepEqual(
+						emitted,
+						[],
+						`step ${step}: zero-progress hydrate/resync rebound after drift (${prevDisplayTier} -> ${prevBaseSnap.tier.id}) must stay silent`,
+					);
+					continue;
+				}
+
+				const wasWarmup = isWarmup;
+				const prevStudyDay = dayKeys[dayIdx]!;
+
+				if (actionKind === "quiz-update") {
+					// Sweep full 40..160 pacePct while keeping activeMinutes >= 40 and TEU/minutes monotonic & algebraically exact
+					const targetPct = 40 + Math.floor(rng() * 121); // 40..160
+					activeMinutes = Math.max(40, activeMinutes);
+					const currentPct = Math.round(
+						Math.min(3.0, Math.max(0, computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity) / baselineVelocity)) *
+							100,
+					);
+					if (targetPct >= currentPct) {
+						const neededTeu = Number(((targetPct / 100) * baselineVelocity * (activeMinutes / 60)).toFixed(2));
+						paceProgressTEU = Number(Math.max(paceProgressTEU + 0.12, neededTeu).toFixed(2));
+						totalChecks += 1;
+						passedChecks += 1;
+						todayProgressPct = Math.min(200, todayProgressPct + 6);
+					} else {
+						const neededMin = Math.round((paceProgressTEU / ((targetPct / 100) * baselineVelocity)) * 60);
+						if (neededMin <= 420) {
+							activeMinutes = Math.max(activeMinutes + 2, neededMin);
+						} else {
+							// Cap reached: advance to a fresh studyDay cleanly
+							dayIdx = (dayIdx + 1) % dayKeys.length;
+							if (dayKeys[dayIdx] === prevStudyDay) dayIdx = (dayIdx + 1) % dayKeys.length;
+							activeMinutes = 40;
+							paceProgressTEU = Number(((targetPct / 100) * baselineVelocity * (activeMinutes / 60)).toFixed(2));
+							totalChecks = 2;
+							passedChecks = 2;
+							todayProgressPct = 20;
+							isOvercharged = false;
+							resetOrRolloverCount += 1;
+						}
+					}
+					isWarmup = false;
+					if (todayProgressPct >= 100) isOvercharged = true;
+				} else if (actionKind === "overcharge") {
+					isWarmup = false;
+					paceProgressTEU = Number((paceProgressTEU + 0.25).toFixed(2));
+					totalChecks += 1;
+					passedChecks += 1;
+					todayProgressPct = Math.max(105, todayProgressPct + 10);
+					isOvercharged = true;
+				} else if (actionKind === "pause-toggle") {
+					paused = !paused;
+				} else if (actionKind === "sound-toggle") {
+					// Spend ~80% of steps with sound enabled while still exercising muted transitions
+					soundEnabled = soundEnabled ? rng() > 0.45 : true;
+				} else if (actionKind === "reset-today") {
+					isWarmup = true;
+					paused = false;
+					activeMinutes = 0;
+					paceProgressTEU = 0;
+					totalChecks = 0;
+					passedChecks = 0;
+					todayProgressPct = 0;
+					isOvercharged = false;
+					resetOrRolloverCount += 1;
+				} else if (actionKind === "day-rollover") {
+					dayIdx = (dayIdx + 1) % dayKeys.length;
+					if (dayKeys[dayIdx] === prevStudyDay) {
+						dayIdx = (dayIdx + 1) % dayKeys.length;
+					}
+					isWarmup = false;
+					paused = false;
+					activeMinutes = 25;
+					paceProgressTEU = 0.6;
+					totalChecks = 2;
+					passedChecks = 2;
+					todayProgressPct = 20;
+					isOvercharged = false;
+					resetOrRolloverCount += 1;
+				}
+
+				const nextSnap = buildCurrentSnap();
+				lastEmittedBaseSnap = nextSnap;
+				const clearedEpoch = nextSnap.studyDay !== prevStudyDay || (nextSnap.isWarmup && !wasWarmup);
+				if (clearedEpoch) {
+					lastTierCueAt.clear();
+					overchargeFiredInEpoch = false;
+				}
+
+				// Detect whether a tier cue would have been suppressed by cooldown
+				const expectedRaw = selectMomentumSoundCue(h.ctrl.getLatestSnapshot(), nextSnap);
+				if (
+					expectedRaw !== null &&
+					expectedRaw !== "overcharge" &&
+					lastTierCueAt.has(expectedRaw) &&
+					nowMs - lastTierCueAt.get(expectedRaw)! < MOMENTUM_SOUND_COOLDOWN_MS
+				) {
+					cooldownSuppressCount += 1;
+				}
+
+				const displayBeforeEmit = h.ctrl.getLatestSnapshot();
+				h.emitSnap(nextSnap);
+				await flushMicrotasks();
+
+				const emitted = h.playedCues.slice(prevCuesLen);
+				assert.ok(emitted.length <= 1, `step ${step}: at most 1 cue per snapshot`);
+
+				if (nextSnap.paused || nextSnap.isWarmup || !nextSnap.soundEnabled) {
+					assert.deepEqual(
+						emitted,
+						[],
+						`step ${step}: ZERO cues allowed when paused=${nextSnap.paused}, isWarmup=${nextSnap.isWarmup}, soundEnabled=${nextSnap.soundEnabled}`,
+					);
+				}
+
+				for (const cue of emitted) {
+					if (cue === "overcharge") {
+						assert.equal(
+							overchargeFiredInEpoch,
+							false,
+							`step ${step}: overcharge must NEVER fire twice without reset-today/day rollover`,
+						);
+						overchargeFiredInEpoch = true;
+						overchargeCount += 1;
+					} else {
+						const lastAt = lastTierCueAt.get(cue);
+						assert.ok(
+							lastAt === undefined || nowMs - lastAt >= MOMENTUM_SOUND_COOLDOWN_MS,
+							`step ${step}: duplicate tier cue "${cue}" fired after ${lastAt !== undefined ? nowMs - lastAt : 0}ms (< ${MOMENTUM_SOUND_COOLDOWN_MS}ms)`,
+						);
+						lastTierCueAt.set(cue, nowMs);
+						if (displayBeforeEmit.tier.id !== prevBaseSnap.tier.id && nextSnap.tier.id === prevBaseSnap.tier.id) {
+							driftRecoveryCueCount += 1;
+						}
+					}
+				}
+			}
+
+			// C-03 non-vacuity checks: verify all state-machine paths were genuinely exercised
+			assert.ok(h.playedCues.length >= 8, `expected >= 8 real cues played, got ${h.playedCues.length}`);
+			assert.ok(liveDriftCount >= 10, `expected >= 10 live drifts, got ${liveDriftCount}`);
+			assert.ok(zeroProgressReboundCount >= 5, `expected >= 5 zero-progress rebounds, got ${zeroProgressReboundCount}`);
+			assert.ok(resetOrRolloverCount >= 3, `expected >= 3 resets/rollovers, got ${resetOrRolloverCount}`);
+			assert.ok(overchargeCount >= 1, `expected >= 1 overcharge, got ${overchargeCount}`);
+			assert.ok(
+				cooldownSuppressCount >= 1 || driftRecoveryCueCount >= 1,
+				`expected cooldown suppression or drift recovery exercise (suppressed=${cooldownSuppressCount}, driftRecovery=${driftRecoveryCueCount})`,
+			);
+		} finally {
+			h.dispose();
+			globalThis.setInterval = realSetInterval;
+			globalThis.clearInterval = realClearInterval;
 		}
 	});
 });
