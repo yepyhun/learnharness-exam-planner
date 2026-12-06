@@ -198,6 +198,7 @@ export interface FocusReport {
 export interface MomentumPersistedState {
 	studyDay: string;
 	resetAtMs?: number;
+	dayStartReadinessPct?: number;
 	pauses: MomentumPauseInterval[];
 	awayIntervals?: MomentumAwayInterval[];
 	microGlanceCount?: number;

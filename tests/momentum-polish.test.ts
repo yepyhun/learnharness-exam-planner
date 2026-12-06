@@ -24,6 +24,7 @@ import {
 	type MomentumSessionInput,
 } from "../src/momentum.ts";
 import {
+	MOMENTUM_SOUND_COOLDOWN_MS,
 	formatFocusClockHuman,
 	formatTodayRealityLine,
 	playMomentumChime,
@@ -1548,5 +1549,459 @@ describe("5. Momentum Popover UX Polish (Readiness Card, Check %, Human Focus Cl
 				abort.abort();
 			}
 		});
+	});
+});
+
+describe("6. Bug 2: Live-drift recovery sound cue + 120s per-cue cooldown", () => {
+	const createSoundHarness = (initialSnap: MomentumSnapshot, opts?: { liveTickMs?: number; soundCooldownMs?: number }) => {
+		const prevAudio = (globalThis as { Audio?: unknown }).Audio;
+		const playedCues: string[] = [];
+		class StubAudio {
+			src: string;
+			volume = 1;
+			constructor(src = "") {
+				this.src = src;
+			}
+			play() {
+				const b64 = this.src.split(",")[1] ?? "";
+				playedCues.push(Buffer.from(b64, "base64").toString("utf8"));
+				return Promise.resolve();
+			}
+		}
+		(globalThis as { Audio?: unknown }).Audio = StubAudio;
+
+		let fakeNow = initialSnap.computedAtMs;
+		let currentHydrateSnap: MomentumSnapshot = initialSnap;
+		const notifListeners: Array<(e: PluginNotification) => void> = [];
+		const resyncListeners: Array<() => void> = [];
+		const abort = new AbortController();
+
+		const mockCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+			signal: abort.signal,
+			cleanup: () => undefined,
+			registerView: () => () => undefined,
+			registerAction: () => () => undefined,
+			placeAction: () => () => undefined,
+			refreshActions: () => undefined,
+			registerSettings: () => () => undefined,
+			registerToolRenderer: () => () => undefined,
+			call: async (name: string, input: unknown) => {
+				if (name === "read-momentum-sound") {
+					const cue = String((input as { cue?: string })?.cue ?? "");
+					return { mime: "audio/mpeg", base64: Buffer.from(cue, "utf8").toString("base64") };
+				}
+				return currentHydrateSnap;
+			},
+			onNotification: (l: (e: PluginNotification) => void) => {
+				notifListeners.push(l);
+				return () => undefined;
+			},
+			onAppEvent: () => () => undefined,
+			onResync: (l: () => void) => {
+				resyncListeners.push(l);
+				return () => undefined;
+			},
+			app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+			ui: {
+				mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+				mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+				openDialog: () => ({ update: () => undefined, dispose: () => undefined }),
+			},
+		} as unknown as PluginFrontendContext;
+
+		const ctrl = registerMomentumTopBar(mockCtx, {
+			liveTickMs: opts?.liveTickMs ?? 15,
+			clockTickMs: 0,
+			awaySafetyFlushMs: 0,
+			routePollMs: 0,
+			...(opts?.soundCooldownMs !== undefined ? { soundCooldownMs: opts.soundCooldownMs } : {}),
+			now: () => fakeNow,
+			windowTarget: null,
+			documentTarget: null,
+		});
+
+		const emitSnap = (snap: MomentumSnapshot) => {
+			currentHydrateSnap = snap;
+			for (const l of notifListeners) {
+				l({ pluginId: "exam-planner", topic: "momentum-updated", data: snap });
+			}
+		};
+
+		const triggerResync = () => {
+			for (const l of resyncListeners) l();
+		};
+
+		const dispose = () => {
+			ctrl.dispose();
+			abort.abort();
+			if (prevAudio === undefined) delete (globalThis as { Audio?: unknown }).Audio;
+			else (globalThis as { Audio?: unknown }).Audio = prevAudio;
+		};
+
+		return {
+			ctrl,
+			playedCues,
+			getNow: () => fakeNow,
+			setNow: (ms: number) => {
+				fakeNow = ms;
+			},
+			setHydrateSnap: (snap: MomentumSnapshot) => {
+				currentHydrateSnap = snap;
+			},
+			emitSnap,
+			triggerResync,
+			dispose,
+		};
+	};
+
+	it("1. live drift down from accelerated -> normal + new quiz back to accelerated MUST play accelerated cue", async () => {
+		assert.equal(
+			MOMENTUM_SOUND_COOLDOWN_MS,
+			120_000,
+			"MOMENTUM_SOUND_COOLDOWN_MS must be exported as 120_000",
+		);
+
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const accelSnap = makeSnap({
+			computedAtMs: t0,
+			activeMinutes: 40,
+			todayProgressTEU: 1.12,
+			paceProgressTEU: 1.12,
+			baselineVelocity: 1.5,
+			checkAccuracyFactor: 1.0,
+			passedChecks: 3,
+			totalChecks: 3,
+			paceMultiplier: 1.08,
+			pacePct: 108,
+			tierId: "accelerated",
+		});
+
+		const h = createSoundHarness(accelSnap, { liveTickMs: 15 });
+		try {
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(h.ctrl.getLatestSnapshot().tier.id, "accelerated");
+			assert.deepEqual(h.playedCues, []);
+
+			// Live projection drifts displaySnapshot down from accelerated -> normal (silent)
+			h.setNow(t0 + 6 * 60_000);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(
+				h.ctrl.getLatestSnapshot().tier.id,
+				"normal",
+				`expected live drift to normal, got ${h.ctrl.getLatestSnapshot().tier.id}`,
+			);
+			assert.deepEqual(h.playedCues, [], "live drift downward must not play sound");
+
+			// Learner completes a new quiz -> backend emits accelerated with increased paceProgressTEU & totalChecks
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					activeMinutes: 46,
+					todayProgressTEU: 1.24,
+					paceProgressTEU: 1.24,
+					baselineVelocity: 1.5,
+					checkAccuracyFactor: 1.0,
+					passedChecks: 4,
+					totalChecks: 4,
+					paceMultiplier: 1.06,
+					pacePct: 106,
+					tierId: "accelerated",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(
+				h.playedCues,
+				["accelerated"],
+				"returning to accelerated with real new progress after live drift MUST play accelerated cue",
+			);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("2. 120s per-cue cooldown suppresses rapid oscillation and re-arms after 120s", async () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const normal0 = makeSnap({
+			computedAtMs: t0,
+			activeMinutes: 40,
+			todayProgressTEU: 0.9,
+			paceProgressTEU: 0.9,
+			passedChecks: 2,
+			totalChecks: 2,
+			pacePct: 92,
+			tierId: "normal",
+		});
+
+		const h = createSoundHarness(normal0, { liveTickMs: 0 });
+		try {
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(h.playedCues, []);
+
+			// First normal -> accelerated at t0 + 10s: plays
+			h.setNow(t0 + 10_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					todayProgressTEU: 1.1,
+					paceProgressTEU: 1.1,
+					passedChecks: 3,
+					totalChecks: 3,
+					pacePct: 105,
+					tierId: "accelerated",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["accelerated"]);
+
+			// Drop back to normal at t0 + 30s
+			h.setNow(t0 + 30_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					todayProgressTEU: 1.1,
+					paceProgressTEU: 1.1,
+					passedChecks: 3,
+					totalChecks: 3,
+					pacePct: 96,
+					tierId: "normal",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+
+			// Return to accelerated at t0 + 70s (60s < 120s cooldown): MUST be suppressed!
+			h.setNow(t0 + 70_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					todayProgressTEU: 1.25,
+					paceProgressTEU: 1.25,
+					passedChecks: 4,
+					totalChecks: 4,
+					pacePct: 106,
+					tierId: "accelerated",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["accelerated"], "rapid re-entry within 120s cooldown must be suppressed");
+
+			// Drop back to normal at t0 + 100s, then re-enter accelerated at t0 + 131s (121s >= 120s): MUST play again!
+			h.setNow(t0 + 100_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					todayProgressTEU: 1.25,
+					paceProgressTEU: 1.25,
+					passedChecks: 4,
+					totalChecks: 4,
+					pacePct: 95,
+					tierId: "normal",
+				}),
+			);
+			h.setNow(t0 + 131_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					todayProgressTEU: 1.4,
+					paceProgressTEU: 1.4,
+					passedChecks: 5,
+					totalChecks: 5,
+					pacePct: 108,
+					tierId: "accelerated",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["accelerated", "accelerated"], "cue must re-arm after 120s cooldown");
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("3. per-cue independence: accelerated -> ultra -> godlike within 30s all play", async () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const h = createSoundHarness(makeSnap({ computedAtMs: t0, pacePct: 95, tierId: "normal" }), { liveTickMs: 0 });
+		try {
+			await new Promise((r) => setTimeout(r, 25));
+
+			h.setNow(t0 + 5_000);
+			h.emitSnap(makeSnap({ computedAtMs: h.getNow(), pacePct: 108, tierId: "accelerated", paceProgressTEU: 1.6 }));
+			h.setNow(t0 + 15_000);
+			h.emitSnap(makeSnap({ computedAtMs: h.getNow(), pacePct: 125, tierId: "ultra", paceProgressTEU: 1.9 }));
+			h.setNow(t0 + 25_000);
+			h.emitSnap(makeSnap({ computedAtMs: h.getNow(), pacePct: 148, tierId: "godlike", paceProgressTEU: 2.3 }));
+			await new Promise((r) => setTimeout(r, 25));
+
+			assert.deepEqual(h.playedCues, ["accelerated", "ultra", "godlike"]);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("4. phantom rebound on hydrate/resync with 0 new progress stays silent, while very_behind confirmation plays once", async () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const accelSnap = makeSnap({
+			computedAtMs: t0,
+			activeMinutes: 40,
+			todayProgressTEU: 1.12,
+			paceProgressTEU: 1.12,
+			baselineVelocity: 1.5,
+			checkAccuracyFactor: 1.0,
+			passedChecks: 3,
+			totalChecks: 3,
+			paceMultiplier: 1.08,
+			pacePct: 108,
+			tierId: "accelerated",
+		});
+
+		const h = createSoundHarness(accelSnap, { liveTickMs: 15 });
+		try {
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(h.ctrl.getLatestSnapshot().tier.id, "accelerated");
+
+			// Drift displaySnapshot down to normal via live tick
+			h.setNow(t0 + 6 * 60_000);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(h.ctrl.getLatestSnapshot().tier.id, "normal");
+
+			// Resync / hydrate returns the SAME accelerated snapshot (0 new progress!) -> MUST stay silent
+			h.triggerResync();
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(h.playedCues, [], "phantom rebound with 0 new progress must stay silent");
+
+			// Now drop to behind, let live tick drift to very_behind, then backend confirms very_behind -> plays once
+			const t1 = t0 + 10 * 60_000;
+			h.setNow(t1);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: t1,
+					activeMinutes: 40,
+					todayProgressTEU: 0.65,
+					paceProgressTEU: 0.65,
+					baselineVelocity: 1.5,
+					checkAccuracyFactor: 1.0,
+					paceMultiplier: 0.65,
+					pacePct: 65,
+					tierId: "behind",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, []);
+
+			h.setNow(t1 + 8 * 60_000);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(h.ctrl.getLatestSnapshot().tier.id, "very_behind");
+			assert.deepEqual(h.playedCues, []);
+
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					activeMinutes: 48,
+					todayProgressTEU: 0.65,
+					paceProgressTEU: 0.65,
+					baselineVelocity: 1.5,
+					checkAccuracyFactor: 1.0,
+					paceMultiplier: 0.54,
+					pacePct: 54,
+					tierId: "very_behind",
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["very_behind"]);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("5. overcharge plays one-shot without cooldown interference, and reset-today (warmup) / new studyDay clears cooldown", async () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const h = createSoundHarness(
+			makeSnap({ computedAtMs: t0, pacePct: 95, tierId: "normal", todayProgressPct: 80, isOvercharged: false }),
+			{ liveTickMs: 0 },
+		);
+		try {
+			await new Promise((r) => setTimeout(r, 25));
+
+			// Play accelerated at t0 + 5s (arms 120s cooldown for accelerated)
+			h.setNow(t0 + 5_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					pacePct: 108,
+					tierId: "accelerated",
+					todayProgressPct: 90,
+					isOvercharged: false,
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["accelerated"]);
+
+			// Cross overcharge at t0 + 10s -> plays overcharge once
+			h.setNow(t0 + 10_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					pacePct: 108,
+					tierId: "accelerated",
+					todayProgressPct: 105,
+					isOvercharged: true,
+				}),
+			);
+			h.setNow(t0 + 15_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					pacePct: 108,
+					tierId: "accelerated",
+					todayProgressPct: 112,
+					isOvercharged: true,
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(h.playedCues, ["accelerated", "overcharge"]);
+
+			// Reset-today puts snapshot back into warmup -> clears cooldown map!
+			h.setNow(t0 + 20_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: true,
+					pacePct: 100,
+					tierId: "normal",
+					todayProgressPct: 0,
+					isOvercharged: false,
+				}),
+			);
+			// Exit warmup to normal, then hit accelerated at t0 + 30s (only 25s after first accelerated!) -> MUST play!
+			h.setNow(t0 + 25_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					pacePct: 95,
+					tierId: "normal",
+					todayProgressPct: 10,
+					isOvercharged: false,
+				}),
+			);
+			h.setNow(t0 + 30_000);
+			h.emitSnap(
+				makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					pacePct: 108,
+					tierId: "accelerated",
+					todayProgressPct: 20,
+					isOvercharged: false,
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(
+				h.playedCues,
+				["accelerated", "overcharge", "accelerated"],
+				"reset-today warmup transition must clear per-cue cooldown map",
+			);
+		} finally {
+			h.dispose();
+		}
 	});
 });

@@ -28,6 +28,7 @@ import {
 } from "./types.ts";
 import { createEl } from "./ui-helpers.ts";
 
+export const MOMENTUM_SOUND_COOLDOWN_MS = 120_000;
 const RING_RADIUS = 6;
 const RING_CIRCUMFERENCE = Number((2 * Math.PI * RING_RADIUS).toFixed(2)); // 37.70
 const GOLD_ACCENT = "#ca8a04";
@@ -1162,6 +1163,7 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 export interface MomentumTopBarOptions {
 	liveTickMs?: number;
 	clockTickMs?: number;
+	soundCooldownMs?: number;
 	awayDebounceMs?: number;
 	awaySafetyFlushMs?: number;
 	routePollMs?: number;
@@ -1218,6 +1220,12 @@ export function registerMomentumTopBar(
 	const nowFn = options.now ?? (() => Date.now());
 	const liveTickMs = options.liveTickMs ?? LIVE_PILL_TICK_MS;
 	const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
+	const soundCooldownMs =
+		typeof options.soundCooldownMs === "number" &&
+		Number.isFinite(options.soundCooldownMs) &&
+		options.soundCooldownMs >= 0
+			? options.soundCooldownMs
+			: MOMENTUM_SOUND_COOLDOWN_MS;
 	const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
 
 	const registerSidebarWidget = (ctx as FrontendContextWithSidebarWidget).registerSidebarWidget;
@@ -1247,6 +1255,7 @@ export function registerMomentumTopBar(
 	let pendingOdometerFrom: number | null = null;
 	let stateChangeHydrateTimer: ReturnType<typeof setTimeout> | null = null;
 	const thinkingChatIds = new Set<string>();
+	const lastCuePlayedAtMs = new Map<MomentumSoundCue, number>();
 
 	const loadMomentumSound = async (cue: MomentumSoundCue): Promise<ReadMomentumSoundResult> => {
 		if (ctx.signal.aborted) return null;
@@ -2062,18 +2071,55 @@ export function registerMomentumTopBar(
 	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
 		const isLiveProjection = opts.isLiveProjection === true;
 		if (hasHydrated && !isLiveProjection) {
-			const prev = baseSnapshot;
-			const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
-			const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
+			if (next.studyDay !== baseSnapshot.studyDay || (next.isWarmup && !baseSnapshot.isWarmup)) {
+				lastCuePlayedAtMs.clear();
+			}
+			const prevPaceTeu = baseSnapshot.paceProgressTEU ?? baseSnapshot.todayProgressTEU;
+			const nextPaceTeu = next.paceProgressTEU ?? next.todayProgressTEU;
+			const hasNewProgress =
+				nextPaceTeu > prevPaceTeu ||
+				next.totalChecks > baseSnapshot.totalChecks ||
+				next.passedChecks > baseSnapshot.passedChecks;
+
+			const displayRank = MOMENTUM_TIER_RANK[displaySnapshot.tier.id];
+			const baseRank = MOMENTUM_TIER_RANK[baseSnapshot.tier.id];
+			const nextRank = MOMENTUM_TIER_RANK[next.tier.id];
+			const isDriftRecovery = displayRank < baseRank && nextRank > displayRank && nextRank <= baseRank;
+
+			const crossedGodlike =
+				!next.paused &&
+				next.tier.id === "godlike" &&
+				(baseSnapshot.tier.id !== "godlike" || (displaySnapshot.tier.id !== "godlike" && hasNewProgress));
+			const crossedOvercharge = baseSnapshot.todayProgressPct < 100 && next.todayProgressPct >= 100;
 			if (crossedGodlike) {
 				pendingOdometerFrom = displaySnapshot.paceMultiplier;
 			}
 			if (crossedOvercharge) {
 				pendingWaveHighlight = true;
 			}
-			const soundCue = selectMomentumSoundCue(prev, next);
-			if (soundCue !== null) {
-				void playMomentumCue(soundCue, loadMomentumSound);
+
+			let rawCue = selectMomentumSoundCue(displaySnapshot, next);
+			if (rawCue === null && next.tier.id === "very_behind" && baseSnapshot.tier.id !== "very_behind") {
+				rawCue = selectMomentumSoundCue(baseSnapshot, next);
+			}
+			if (
+				rawCue !== null &&
+				rawCue !== "overcharge" &&
+				rawCue !== "very_behind" &&
+				isDriftRecovery &&
+				!hasNewProgress
+			) {
+				rawCue = null;
+			}
+			if (rawCue === "overcharge") {
+				void playMomentumCue("overcharge", loadMomentumSound);
+			} else if (rawCue !== null) {
+				const nowMs = nowFn();
+				const lastAt = lastCuePlayedAtMs.get(rawCue);
+				if (lastAt === undefined || nowMs - lastAt >= soundCooldownMs) {
+					lastCuePlayedAtMs.set(rawCue, nowMs);
+					void playMomentumCue(rawCue, loadMomentumSound);
+				}
 			}
 		}
 		if (!isLiveProjection) {

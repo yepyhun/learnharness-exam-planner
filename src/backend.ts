@@ -24,6 +24,7 @@ import { ExternalSyncReader } from "./external-sync.ts";
 import {
 	buildDailyRollup,
 	buildFocusReport,
+	computeExamReadinessStats,
 	computeMomentumSnapshot,
 	countValidMicroGlances,
 	getStudyDayKey,
@@ -1097,6 +1098,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}).momentum!;
 	};
 
+	const computeExactReadinessForDay = (todayKey: string, nowMs: number): number | null =>
+		computeExamReadinessStats(
+			snapshotFor(todayKey, { activeChatId: lastActiveChatId, nowMs, explicitTodayIso: true }).adaptiveRoadmap,
+		)?.exactPct ?? null;
+
 	const OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
 	let lastWrittenFocusReportFingerprint: string | null = null;
 	const seenBatchIdsSet = new Set<string>();
@@ -1141,6 +1147,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		prev: MomentumPersistedState,
 		targetStudyDay: string,
 		dayStartHour: number,
+		targetReadinessOverride?: number | null,
 	): MomentumPersistedState => {
 		const prevWindow = studyDayWindowMs(prev.studyDay, dayStartHour);
 		const prevFinalSnap = computeCurrentMomentum({
@@ -1157,13 +1164,47 @@ export function activate(ctx: PluginBackendContext): () => void {
 		});
 		const reconciled = reconcileRolloverRollup(recomputed, prev.todayRollup);
 		const nextHistory = upsertDailyHistory(prev.dailyHistory, reconciled, targetStudyDay);
+		const targetReadiness =
+			targetReadinessOverride !== undefined
+				? targetReadinessOverride
+				: computeExactReadinessForDay(targetStudyDay, Date.now());
 		return {
 			studyDay: targetStudyDay,
 			pauses: [],
+			...(targetReadiness !== null ? { dayStartReadinessPct: targetReadiness } : {}),
 			...(nextHistory.length > 0 ? { dailyHistory: nextHistory } : {}),
 			...(prev.soundEnabled !== undefined ? { soundEnabled: prev.soundEnabled } : {}),
 			...(prev.pillHidden === true ? { pillHidden: true } : {}),
 			...(prev.dailyMinutesBudget !== undefined ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}),
+		};
+	};
+
+	const captureDayStartReadinessBeforeMutation = (
+		studyDayKey: string,
+		nowMs: number,
+	): MomentumPersistedState | undefined => {
+		if (state.momentum && state.momentum.studyDay > studyDayKey) {
+			return undefined;
+		}
+		if (state.momentum?.studyDay === studyDayKey && state.momentum.dayStartReadinessPct !== undefined) {
+			return undefined;
+		}
+		const preReadiness = computeExactReadinessForDay(studyDayKey, nowMs);
+		if (preReadiness === null) {
+			return undefined;
+		}
+		if (state.momentum && state.momentum.studyDay < studyDayKey) {
+			return finalizeStaleMomentumDay(
+				state.momentum,
+				studyDayKey,
+				resolvePracticeSettings(state).dayStartHour,
+				preReadiness,
+			);
+		}
+		return {
+			...(state.momentum ?? { studyDay: studyDayKey, pauses: [] }),
+			studyDay: studyDayKey,
+			dayStartReadinessPct: preReadiness,
 		};
 	};
 
@@ -1186,7 +1227,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nowMs = Date.now();
 				const practiceSettings = resolvePracticeSettings(state);
 				const todayKey = getStudyDayKey(nowMs, practiceSettings.dayStartHour);
-				if (state.momentum && state.momentum.studyDay < todayKey) {
+				const needsRollover = Boolean(state.momentum && state.momentum.studyDay < todayKey);
+				const needsBaselineSeed =
+					!needsRollover &&
+					state.momentum?.studyDay === todayKey &&
+					state.momentum.dayStartReadinessPct === undefined &&
+					computeExactReadinessForDay(todayKey, nowMs) !== null;
+				if (needsRollover || needsBaselineSeed) {
 					void enqueue(() => {
 						const curNowMs = Date.now();
 						const curSettings = resolvePracticeSettings(state);
@@ -1207,6 +1254,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 							syncFocusReport(snap, state.momentum);
 							ctx.events.emit("momentum-updated", snap);
 							return;
+						}
+						if (state.momentum?.studyDay === curTodayKey && state.momentum.dayStartReadinessPct === undefined) {
+							const seededReadiness = computeExactReadinessForDay(curTodayKey, curNowMs);
+							if (seededReadiness !== null) {
+								const seededMomentum: MomentumPersistedState = {
+									...state.momentum,
+									dayStartReadinessPct: seededReadiness,
+								};
+								const nextState = withStatePreserved(state, { momentum: seededMomentum });
+								commit(nextState);
+							}
 						}
 						const snap = computeCurrentMomentum({ activeChatId: targetChatId, nowMs: curNowMs });
 						syncFocusReport(snap, state.momentum);
@@ -1755,6 +1813,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 					const preserved: MomentumPersistedState = {
 						studyDay: prev.studyDay,
 						...(typeof prev.resetAtMs === "number" && prev.resetAtMs > 0 ? { resetAtMs: prev.resetAtMs } : {}),
+						...(typeof prev.dayStartReadinessPct === "number" && Number.isFinite(prev.dayStartReadinessPct)
+							? { dayStartReadinessPct: prev.dayStartReadinessPct }
+							: {}),
 						pauses: prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
 						...(prev.awayIntervals && prev.awayIntervals.length > 0
 							? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1835,6 +1896,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 							...(typeof prev?.resetAtMs === "number" && prev.resetAtMs > 0
 								? { resetAtMs: prev.resetAtMs }
 								: {}),
+							...(typeof prev?.dayStartReadinessPct === "number" &&
+							Number.isFinite(prev.dayStartReadinessPct)
+								? { dayStartReadinessPct: prev.dayStartReadinessPct }
+								: {}),
 							pauses: prev ? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })) : [],
 							...(prev?.awayIntervals && prev.awayIntervals.length > 0
 								? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1877,6 +1942,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const existingAway = nextMomentum.awayIntervals ?? [];
 				let snapNowMs = nowMs;
 				let batchIdToRemember: string | null = null;
+				let seededBaseline = false;
+				if (action !== "reset-today" && nextMomentum.dayStartReadinessPct === undefined) {
+					const seededReadiness = computeExactReadinessForDay(todayKey, nowMs);
+					if (seededReadiness !== null) {
+						nextMomentum.dayStartReadinessPct = seededReadiness;
+						seededBaseline = true;
+					}
+				}
 
 				const validateIntervalBatch = (
 					rawList: unknown,
@@ -2000,7 +2073,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							: dayStartMs;
 					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
 					const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
-					if (!changed && !didRollover) {
+					if (!changed && !didRollover && !seededBaseline) {
 						return computeCurrentMomentum({
 							activeChatId: resolvedChatId,
 							todayIso: hasExplicitToday ? todayKey : undefined,
@@ -2025,6 +2098,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 					delete nextMomentum.appOpenCount;
 					delete nextMomentum.lessonOpenCount;
 					delete nextMomentum.todayRollup;
+					const resetReadiness = computeExactReadinessForDay(todayKey, nowMs);
+					if (resetReadiness !== null) {
+						nextMomentum.dayStartReadinessPct = resetReadiness;
+					} else {
+						delete nextMomentum.dayStartReadinessPct;
+					}
 				} else if (action === "record-telemetry") {
 					let batchId: string | null = null;
 					if (input.batchId !== undefined) {
@@ -2089,7 +2168,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 					// In-memory retry dedup for retried telemetry batches (including across 04:00 rollover!)
 					const isDuplicateBatch = batchId !== null && seenBatchIdsSet.has(batchId);
-					if (isDuplicateBatch && !didRollover) {
+					if (isDuplicateBatch && !didRollover && !seededBaseline) {
 						return computeCurrentMomentum({
 							activeChatId: resolvedChatId,
 							todayIso: hasExplicitToday ? todayKey : undefined,
@@ -2213,7 +2292,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						}
 					}
 
-					if (!telemetryChanged && !didRollover) {
+					if (!telemetryChanged && !didRollover && !seededBaseline) {
 						if (batchId !== null) rememberBatchId(batchId);
 						return computeCurrentMomentum({
 							activeChatId: resolvedChatId,
@@ -2415,6 +2494,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nowIso = new Date().toISOString();
 
 				let nextTopics: Topic[];
+				let seededMomentum: MomentumPersistedState | undefined;
 				if (existingId) {
 					const idx = state.topics.findIndex((t) => t.id === existingId);
 					if (idx === -1) {
@@ -2475,6 +2555,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
 						updatedAt: nowIso,
 					};
+					const nowMs = Date.now();
+					const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
+					const studyDayKey = hasExplicitToday
+						? todayIso
+						: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
+					seededMomentum = captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
 					nextTopics = [...state.topics];
 					nextTopics[idx] = updated;
 				} else {
@@ -2531,7 +2617,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 					nextTopics = [...state.topics, created];
 				}
 
-				const nextState = withStatePreserved(state, { topics: nextTopics });
+				const nextState = withStatePreserved(state, {
+					topics: nextTopics,
+					...(seededMomentum ? { momentum: seededMomentum } : {}),
+				});
 				commit(nextState);
 				return snapshotFor(todayIso);
 			}),
@@ -3005,6 +3094,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 				};
 
 				// 4. Atomikus mentés
+				const nowMs = Date.now();
+				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
+				const studyDayKey = hasExplicitToday
+					? todayIso
+					: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
+				const seededMomentum = captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
+
 				const nextTopics = [...state.topics];
 				nextTopics[topicIdx] = updatedTopic;
 				const nextProposals = [...proposals];
@@ -3013,6 +3109,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nextState = withStatePreserved(state, {
 					topics: nextTopics,
 					proposals: pruneProposals(nextProposals),
+					...(seededMomentum ? { momentum: seededMomentum } : {}),
 				});
 				commit(nextState);
 

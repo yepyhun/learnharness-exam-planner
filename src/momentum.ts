@@ -181,6 +181,27 @@ function round2(v: number): number {
 	return Number(v.toFixed(2));
 }
 
+export function computeExamReadinessStats(
+	roadmap?: AdaptiveRoadmapSnapshot,
+): { exactPct: number; roundedPct: number } | null {
+	const activeExams = (roadmap?.exams ?? []).filter((e) => e.status !== "expired" && e.status !== "done");
+	if (activeExams.length === 0) return null;
+	let totalWorkTEU = 0;
+	let remainingWorkTEU = 0;
+	for (const exam of activeExams) {
+		const rem = Math.max(0, finiteOr(exam.remainingWorkTEU, 0));
+		const tot = Math.max(rem, finiteOr(exam.totalWorkTEU, 0));
+		remainingWorkTEU += rem;
+		totalWorkTEU += tot;
+	}
+	if (totalWorkTEU <= 0) return null;
+	const raw = clamp(((totalWorkTEU - remainingWorkTEU) / totalWorkTEU) * 100, 0, 100);
+	return {
+		exactPct: round1(raw),
+		roundedPct: clamp(Math.round(raw), 0, 100),
+	};
+}
+
 export function sanitizeDayStartHour(dayStartHour?: number): number {
 	if (typeof dayStartHour === "number" && Number.isInteger(dayStartHour) && dayStartHour >= 0 && dayStartHour <= 23) {
 		return dayStartHour;
@@ -1422,8 +1443,17 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let examReadinessPct: number | null = null;
 	let todayDeltaPct: number | null = null;
 	if (hasActiveExams && totalWorkTEU > 0) {
-		examReadinessPct = clamp(Math.round(((totalWorkTEU - remainingWorkTEU) / totalWorkTEU) * 100), 0, 100);
-		todayDeltaPct = round1(clamp((todayProgressTEU / Math.max(0.5, totalWorkTEU)) * 100, 0, 100));
+		const rawReadinessPct = clamp(((totalWorkTEU - remainingWorkTEU) / totalWorkTEU) * 100, 0, 100);
+		examReadinessPct = clamp(Math.round(rawReadinessPct), 0, 100);
+		const exactReadinessPct = round1(rawReadinessPct);
+		const hasSameDayBaseline =
+			persisted?.studyDay === todayKey &&
+			typeof persisted.dayStartReadinessPct === "number" &&
+			Number.isFinite(persisted.dayStartReadinessPct);
+		const baseline = hasSameDayBaseline
+			? round1(clamp(persisted!.dayStartReadinessPct!, 0, 100))
+			: exactReadinessPct;
+		todayDeltaPct = round1(clamp(exactReadinessPct - baseline, 0, examReadinessPct));
 	}
 
 	// 5. Helper Friction on active chat
