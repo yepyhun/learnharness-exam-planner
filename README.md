@@ -67,5 +67,5 @@ npm test
 
 ## License
 
-- Plugin source code: MIT (`LICENSE`)
-- FSRS algorithm reference attribution: `FSRS-LICENSE.txt`
+- Plugin source code: MPL-2.0 (`LICENSE`)
+- FSRS algorithm reference attribution (MIT): `FSRS-LICENSE.txt`
