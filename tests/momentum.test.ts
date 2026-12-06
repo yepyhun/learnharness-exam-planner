@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
 	ChatListItem,
 	ChatRecord,
@@ -35,6 +37,7 @@ import {
 	classifyMomentumTier,
 	computeCheckAccuracyFactor,
 	computeCleanStreak,
+	computeExamReadinessStats,
 	computeHelperFriction,
 	computeMomentumActiveMs,
 	computeMomentumSnapshot,
@@ -583,7 +586,34 @@ describe("S2: Exam-Required Baseline (100% = 1.00x) & Zero Historical Leak", () 
 			`expected positive vsPersonalPct vs slow history, got ${String(slowHistorySnap.vsPersonalPct)}`,
 		);
 		assert.equal(slowHistorySnap.examReadinessPct, 50);
-		assert.ok(slowHistorySnap.todayDeltaPct !== null && slowHistorySnap.todayDeltaPct > 0);
+		assert.equal(
+			slowHistorySnap.todayDeltaPct,
+			0,
+			"without a persisted same-day baseline, todayDeltaPct must be 0 instead of leaking chat TEU",
+		);
+
+		const withBaselineSnap = computeMomentumSnapshot({
+			nowMs: base + 45 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "chat-econ-1",
+			sessions: [session],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				minutesPerTEU: 180,
+				reviewOverheadTodayTEU: 0.05,
+				exams: [{ daysUntilExam: 5, bufferDays: 1, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 3,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				dayStartReadinessPct: 45,
+			},
+		});
+		assert.equal(withBaselineSnap.examReadinessPct, 50);
+		assert.equal(withBaselineSnap.todayDeltaPct, 5);
 	});
 });
 
@@ -5085,6 +5115,997 @@ describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card
 			assert.equal(after.paused, false, "closed neutral pause must NEVER set paused=true");
 			assert.equal(after.focus.interruptionCount, 0, "neutral card detour must NOT increment awayCount");
 			assert.equal(after.focus.awayMinutes, 0, "neutral card detour must NOT increment awayMinutes");
+		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("Bug 1: Exam readiness todayDeltaPct baseline & pre-mutation capture", () => {
+	const makeBackendHarness = (dir: string, initialState?: ExamPlannerState) => {
+		if (initialState) {
+			fs.writeFileSync(path.join(dir, "exam-planner.json"), JSON.stringify(initialState, null, 2), "utf8");
+		}
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+			directory: dir,
+			dataDirectory: dir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+		const dispose = activateBackend(backendCtx);
+		return {
+			rpcHandlers,
+			dispose: () => {
+				dispose();
+				abort.abort();
+			},
+		};
+	};
+
+	const makeCourseWithTopicsState = (todayKey: string, opts?: { momentum?: ExamPlannerState["momentum"]; proposals?: ExamPlannerState["proposals"] }): ExamPlannerState => {
+		const iso = `${todayKey}T08:00:00.000Z`;
+		return {
+			version: 2,
+			revision: 1,
+			courses: [
+				{
+					id: "course-bio",
+					name: "Biokémia",
+					color: "#3b82f6",
+					examDate: "2026-07-01",
+					bufferDays: 2,
+					dailyTarget: 0,
+					createdAt: iso,
+					updatedAt: iso,
+				},
+			],
+			topics: [
+				{
+					id: "t1",
+					courseId: "course-bio",
+					order: 0,
+					title: "Glikolízis",
+					status: "understood",
+					confidence: 9,
+					notes: "",
+					lastReviewedAt: "2026-06-10",
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: iso,
+					updatedAt: iso,
+				},
+				{
+					id: "t2",
+					courseId: "course-bio",
+					order: 1,
+					title: "Citrátciklus",
+					status: "not_started",
+					confidence: 1,
+					notes: "",
+					lastReviewedAt: null,
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: iso,
+					updatedAt: iso,
+				},
+				{
+					id: "t3",
+					courseId: "course-bio",
+					order: 2,
+					title: "Terminális oxidáció",
+					status: "not_started",
+					confidence: 1,
+					notes: "",
+					lastReviewedAt: null,
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: iso,
+					updatedAt: iso,
+				},
+				{
+					id: "t4",
+					courseId: "course-bio",
+					order: 3,
+					title: "Lipidanyagcsere",
+					status: "not_started",
+					confidence: 1,
+					notes: "",
+					lastReviewedAt: null,
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: iso,
+					updatedAt: iso,
+				},
+			],
+			...(opts?.momentum ? { momentum: opts.momentum } : {}),
+			...(opts?.proposals ? { proposals: opts.proposals } : {}),
+		};
+	};
+
+	it("1. incompatible-unit repro: 17% readiness + heavy 4.1 TEU chat/practice yields todayDeltaPct === 0 when mastery unchanged", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+		// Build ~4.1 TEU of today chat/practice work (13 solved practice digests = 3.9 TEU + 2 checks = 0.24 TEU = 4.14 TEU)
+		const digests = Array.from({ length: 13 }, (_, idx) => ({
+			concludeCallId: `c-${idx}`,
+			chatId: "chat-prac",
+			timestamp: base + (idx + 1) * 5 * 60_000,
+			studyDay: todayKey,
+			outcome: "solved" as const,
+		}));
+		const sessions: MomentumSessionInput[] = [
+			{
+				chatId: "chat-prac",
+				kind: "practice",
+				messages: [
+					{ role: "user", content: "start", timestamp: base },
+					{ role: "assistant", content: "ok", timestamp: base + 5 * 60_000 },
+				],
+				practiceDigests: digests,
+			},
+			{
+				chatId: "chat-teach",
+				kind: "teach",
+				messages: makeTeachingMessages(base, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "check_quiz", offsetMin: 2, correct: true },
+					{ kind: "check_quiz", offsetMin: 4, correct: true },
+				]),
+			},
+		];
+
+		// 46 total TEU, 38.18 remaining -> 17.0% readiness
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 14, bufferDays: 2, totalWorkTEU: 46, remainingWorkTEU: 38.18 }],
+		});
+
+		const snapWithSameBaseline = computeMomentumSnapshot({
+			nowMs: base + 75 * 60_000,
+			todayKey,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				dayStartReadinessPct: 17.0,
+			},
+		});
+		assert.ok(snapWithSameBaseline.todayProgressTEU >= 4.0, `expected >= 4.0 TEU, got ${snapWithSameBaseline.todayProgressTEU}`);
+		assert.equal(snapWithSameBaseline.examReadinessPct, 17);
+		assert.equal(
+			snapWithSameBaseline.todayDeltaPct,
+			0,
+			"heavy chat TEU without real exam readiness gain must report todayDeltaPct === 0 (never +8.9%)",
+		);
+
+		const snapWithoutBaseline = computeMomentumSnapshot({
+			nowMs: base + 75 * 60_000,
+			todayKey,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(snapWithoutBaseline.examReadinessPct, 17);
+		assert.equal(snapWithoutBaseline.todayDeltaPct, 0);
+	});
+
+	it("2. real mastery gain: dayStartReadinessPct 17 -> current readiness 22 yields +5.0% even with 0 chat TEU + computeExamReadinessStats helper", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 12, bufferDays: 2, totalWorkTEU: 50, remainingWorkTEU: 39 }],
+		});
+
+		assert.deepEqual(computeExamReadinessStats(roadmap), { exactPct: 22, roundedPct: 22 });
+		assert.equal(
+			computeExamReadinessStats(
+				makeRoadmap({
+					todayIso: todayKey,
+					exams: [{ daysUntilExam: 0, totalWorkTEU: 10, remainingWorkTEU: 5, status: "expired" }],
+				}),
+			),
+			null,
+		);
+
+		const snap = computeMomentumSnapshot({
+			nowMs: base,
+			todayKey,
+			sessions: [],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				dayStartReadinessPct: 17,
+			},
+		});
+		assert.equal(snap.examReadinessPct, 22);
+		assert.equal(snap.todayDeltaPct, 5);
+	});
+
+	it("3. rounding boundary invariant: 0 <= todayDeltaPct <= examReadinessPct on 0.4% and 17.4% readiness", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+
+		const snapTiny = computeMomentumSnapshot({
+			nowMs: base,
+			todayKey,
+			sessions: [],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 10, totalWorkTEU: 1000, remainingWorkTEU: 996 }], // 0.4%
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], dayStartReadinessPct: 0 },
+		});
+		assert.equal(snapTiny.examReadinessPct, 0);
+		assert.equal(snapTiny.todayDeltaPct, 0, "todayDeltaPct must be clamped to examReadinessPct (0) on 0.4%");
+
+		const snap174 = computeMomentumSnapshot({
+			nowMs: base,
+			todayKey,
+			sessions: [],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 10, totalWorkTEU: 1000, remainingWorkTEU: 826 }], // 17.4%
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], dayStartReadinessPct: 0 },
+		});
+		assert.equal(snap174.examReadinessPct, 17);
+		assert.equal(snap174.todayDeltaPct, 17, "todayDeltaPct must never exceed rounded examReadinessPct (17 vs 17.4)");
+	});
+
+	it("4. readiness drop: dayStartReadinessPct 30 -> current readiness 20 clamps todayDeltaPct to 0", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		const snap = computeMomentumSnapshot({
+			nowMs: base,
+			todayKey,
+			sessions: [],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 10, totalWorkTEU: 100, remainingWorkTEU: 80 }], // 20%
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], dayStartReadinessPct: 30 },
+		});
+		assert.equal(snap.examReadinessPct, 20);
+		assert.equal(snap.todayDeltaPct, 0);
+	});
+
+	it("5. mid-day upgrade: get-momentum/get-state do 0 disk writes, while save-topic & apply-progress-proposal capture pre-mutation baseline", async () => {
+		const todayKey = "2026-06-15";
+
+		// (a) Legacy state without dayStartReadinessPct -> get-momentum/get-state 0 writes -> save-topic captures pre-mutation baseline
+		const dirA = makeTempDir("ep-bug1-save-topic-");
+		const statePathA = path.join(dirA, "exam-planner.json");
+		const harnessA = makeBackendHarness(dirA, makeCourseWithTopicsState(todayKey));
+		try {
+			const beforeRaw = fs.readFileSync(statePathA, "utf8");
+			const mom0 = (await harnessA.rpcHandlers.get("get-momentum")!({ todayIso: todayKey })) as MomentumSnapshot;
+			await harnessA.rpcHandlers.get("get-state")!({ todayIso: todayKey });
+			const afterReadRaw = fs.readFileSync(statePathA, "utf8");
+			assert.equal(afterReadRaw, beforeRaw, "get-momentum and get-state must be 100% read-only (0 disk writes)");
+			assert.equal(mom0.todayDeltaPct, 0);
+			assert.ok(mom0.examReadinessPct !== null && mom0.examReadinessPct > 0);
+			const preReadiness = mom0.examReadinessPct!;
+
+			await harnessA.rpcHandlers.get("save-topic")!({
+				id: "t2",
+				courseId: "course-bio",
+				title: "Citrátciklus",
+				status: "understood",
+				confidence: 9,
+				todayIso: todayKey,
+			});
+
+			const persistedA = JSON.parse(fs.readFileSync(statePathA, "utf8")) as ExamPlannerState;
+			assert.equal(persistedA.momentum?.studyDay, todayKey);
+			assert.equal(
+				typeof persistedA.momentum?.dayStartReadinessPct,
+				"number",
+				"save-topic update must capture pre-mutation dayStartReadinessPct",
+			);
+
+			const mom1 = (await harnessA.rpcHandlers.get("get-momentum")!({ todayIso: todayKey })) as MomentumSnapshot;
+			assert.ok(mom1.examReadinessPct! > preReadiness, "examReadinessPct should increase after topic understood");
+			assert.ok(
+				mom1.todayDeltaPct !== null && mom1.todayDeltaPct > 0,
+				`expected positive todayDeltaPct after save-topic mastery gain, got ${String(mom1.todayDeltaPct)}`,
+			);
+			assert.ok(mom1.todayDeltaPct! <= mom1.examReadinessPct!);
+		} finally {
+			harnessA.dispose();
+		}
+
+		// (b) Legacy state without dayStartReadinessPct -> apply-progress-proposal captures pre-mutation baseline
+		const dirB = makeTempDir("ep-bug1-proposal-");
+		const statePathB = path.join(dirB, "exam-planner.json");
+		const iso = `${todayKey}T08:00:00.000Z`;
+		const harnessB = makeBackendHarness(
+			dirB,
+			makeCourseWithTopicsState(todayKey, {
+				proposals: [
+					{
+						id: "prop-1",
+						status: "pending",
+						chatId: "chat-p1",
+						toolCallId: "tc-1",
+						topicId: "t2",
+						courseId: "course-bio",
+						topicTitleSnapshot: "Citrátciklus",
+						courseNameSnapshot: "Biokémia",
+						beforeStatus: "not_started",
+						beforeConfidence: 1,
+						proposedStatus: "understood",
+						proposedConfidence: 9,
+						noteAppend: "",
+						reason: "Sikeres lezárás",
+						linkCurrentSession: false,
+						createdAt: iso,
+						updatedAt: iso,
+					},
+				],
+			}),
+		);
+		try {
+			const momBefore = (await harnessB.rpcHandlers.get("get-momentum")!({ todayIso: todayKey })) as MomentumSnapshot;
+			assert.equal(momBefore.todayDeltaPct, 0);
+
+			await harnessB.rpcHandlers.get("apply-progress-proposal")!({
+				proposalId: "prop-1",
+				todayIso: todayKey,
+			});
+
+			const persistedB = JSON.parse(fs.readFileSync(statePathB, "utf8")) as ExamPlannerState;
+			assert.equal(persistedB.momentum?.studyDay, todayKey);
+			assert.equal(
+				typeof persistedB.momentum?.dayStartReadinessPct,
+				"number",
+				"apply-progress-proposal must capture pre-mutation dayStartReadinessPct",
+			);
+
+			const momAfter = (await harnessB.rpcHandlers.get("get-momentum")!({ todayIso: todayKey })) as MomentumSnapshot;
+			assert.ok(
+				momAfter.todayDeltaPct !== null && momAfter.todayDeltaPct > 0,
+				`expected positive todayDeltaPct after apply-progress-proposal, got ${String(momAfter.todayDeltaPct)}`,
+			);
+			assert.ok(momAfter.examReadinessPct! > momBefore.examReadinessPct!);
+		} finally {
+			harnessB.dispose();
+		}
+	});
+
+	it("6. day rollover resets dayStartReadinessPct to new day readiness (never yesterday's) & reset-today re-baselines delta to 0", async () => {
+		const dir = makeTempDir("ep-bug1-rollover-reset-");
+		const statePath = path.join(dir, "exam-planner.json");
+		const initial = makeCourseWithTopicsState("2026-06-15", {
+			momentum: {
+				studyDay: "2026-06-14",
+				pauses: [],
+				dayStartReadinessPct: 5,
+			},
+		});
+		// Mark 2 of 4 topics understood so readiness is ~50% on 2026-06-15 (much higher than yesterday's 5%)
+		initial.topics[1]!.status = "understood";
+		initial.topics[1]!.confidence = 9;
+		initial.topics[1]!.lastReviewedAt = "2026-06-14";
+
+		const harness = makeBackendHarness(dir, initial);
+		try {
+			const rolledSnap = (await harness.rpcHandlers.get("update-momentum-state")!({
+				action: "set-sound",
+				soundEnabled: true,
+				todayIso: "2026-06-15",
+			})) as MomentumSnapshot;
+
+			const persistedAfterRollover = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			assert.equal(persistedAfterRollover.momentum?.studyDay, "2026-06-15");
+			const baselineAfterRollover = persistedAfterRollover.momentum?.dayStartReadinessPct;
+			assert.equal(typeof baselineAfterRollover, "number");
+			assert.ok(baselineAfterRollover! > 20, `expected new-day readiness baseline, got ${String(baselineAfterRollover)}`);
+			assert.equal(rolledSnap.todayDeltaPct, 0, "rollover must start new day at +0% delta");
+
+			// Now master another topic on 2026-06-15 -> todayDeltaPct becomes positive
+			await harness.rpcHandlers.get("save-topic")!({
+				id: "t3",
+				courseId: "course-bio",
+				title: "Terminális oxidáció",
+				status: "understood",
+				confidence: 9,
+				todayIso: "2026-06-15",
+			});
+			const afterGain = (await harness.rpcHandlers.get("get-momentum")!({ todayIso: "2026-06-15" })) as MomentumSnapshot;
+			assert.ok(afterGain.todayDeltaPct !== null && afterGain.todayDeltaPct > 0);
+
+			// reset-today must re-baseline dayStartReadinessPct to current readiness -> todayDeltaPct === 0
+			const afterReset = (await harness.rpcHandlers.get("update-momentum-state")!({
+				action: "reset-today",
+				todayIso: "2026-06-15",
+			})) as MomentumSnapshot;
+			assert.equal(afterReset.todayDeltaPct, 0, "reset-today must re-baseline todayDeltaPct to 0");
+			const persistedAfterReset = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			const baselineAfterReset = persistedAfterReset.momentum?.dayStartReadinessPct;
+			assert.ok(
+				typeof baselineAfterReset === "number" && baselineAfterReset > baselineAfterRollover!,
+				"reset-today must persist new readiness baseline",
+			);
+		} finally {
+			harness.dispose();
+		}
+	});
+
+	it("7. store validateMomentumState & withStatePreserved validate, normalize (1 decimal), and preserve dayStartReadinessPct", () => {
+		const valid = validateMomentumState({
+			studyDay: "2026-06-15",
+			pauses: [],
+			dayStartReadinessPct: 17.46,
+		});
+		assert.equal(valid.dayStartReadinessPct, 17.5);
+
+		const zero = validateMomentumState({ studyDay: "2026-06-15", pauses: [], dayStartReadinessPct: 0 });
+		assert.equal(zero.dayStartReadinessPct, 0);
+
+		const hundred = validateMomentumState({ studyDay: "2026-06-15", pauses: [], dayStartReadinessPct: 100 });
+		assert.equal(hundred.dayStartReadinessPct, 100);
+
+		const omitted = validateMomentumState({ studyDay: "2026-06-15", pauses: [] });
+		assert.equal("dayStartReadinessPct" in omitted, false);
+
+		for (const bad of [-0.1, 100.1, Number.NaN, Number.POSITIVE_INFINITY, "17", null]) {
+			assert.throws(
+				() =>
+					validateMomentumState({
+						studyDay: "2026-06-15",
+						pauses: [],
+						dayStartReadinessPct: bad,
+					}),
+				`expected validateMomentumState to reject ${String(bad)}`,
+			);
+		}
+
+		const baseState: ExamPlannerState = {
+			version: 2,
+			revision: 3,
+			courses: [],
+			topics: [],
+			momentum: {
+				studyDay: "2026-06-15",
+				pauses: [],
+				dayStartReadinessPct: 42.34,
+			},
+		};
+		const preserved = withStatePreserved(baseState, { courses: [] });
+		assert.equal(preserved.momentum?.dayStartReadinessPct, 42.3);
+	});
+
+	it("8. deterministic property-based readiness invariants (500 seeded Mulberry32 cases)", () => {
+		const rng = makeRng(0x52454144);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 8, 0);
+		const CASES = 500;
+
+		for (let i = 0; i < CASES; i += 1) {
+			// Fuzz totalWorkTEU in 0..200 (including edge cases 0, 0.5, 46, 100, 1000)
+			const edgeTotals = [0, 0.5, 1, 10, 46, 100, 200];
+			const totalWorkTEU =
+				i < edgeTotals.length
+					? edgeTotals[i]!
+					: i % 25 === 0
+						? 0
+						: Number((rng() * 200).toFixed(2));
+
+			// Fuzz remainingWorkTEU in 0..totalWorkTEU (including rounding boundaries like 0.4%, 17.4%, 99.6%)
+			let remainingWorkTEU: number;
+			if (totalWorkTEU <= 0) {
+				remainingWorkTEU = 0;
+			} else if (i % 19 === 0) {
+				remainingWorkTEU = Number((totalWorkTEU * 0.996).toFixed(4)); // 0.4% readiness
+			} else if (i % 23 === 0) {
+				remainingWorkTEU = Number((totalWorkTEU * 0.826).toFixed(4)); // 17.4% readiness
+			} else if (i % 29 === 0) {
+				remainingWorkTEU = 0; // 100% readiness
+			} else if (i % 31 === 0) {
+				remainingWorkTEU = totalWorkTEU; // 0% readiness
+			} else {
+				remainingWorkTEU = Number((rng() * totalWorkTEU).toFixed(4));
+			}
+
+			// Fuzz persisted baseline mode: missing, undefined baseline, same-day 0..100, stale day, future day
+			const mode = i % 5;
+			let persisted: ExamPlannerState["momentum"] | undefined;
+			let sameDayBaseline: number | null = null;
+			if (mode === 0) {
+				persisted = undefined;
+			} else if (mode === 1) {
+				persisted = { studyDay: todayKey, pauses: [] };
+			} else if (mode === 2) {
+				const rawBase = i % 10 === 2 ? 0 : Number((rng() * 100).toFixed(1));
+				persisted = { studyDay: todayKey, pauses: [], dayStartReadinessPct: rawBase };
+				sameDayBaseline = rawBase;
+			} else if (mode === 3) {
+				persisted = {
+					studyDay: "2026-06-14",
+					pauses: [],
+					dayStartReadinessPct: Number((rng() * 100).toFixed(1)),
+				};
+			} else {
+				persisted = {
+					studyDay: "2026-06-16",
+					pauses: [],
+					dayStartReadinessPct: Number((rng() * 100).toFixed(1)),
+				};
+			}
+
+			// Fuzz heavy todayProgressTEU (0..50 quizzes/digests + cards) & activeMinutes (0..600)
+			const quizCount = Math.floor(rng() * 51);
+			const activeSpanMin = Math.floor(rng() * 601);
+			const cardReviews = Math.floor(rng() * 51);
+
+			const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			if (activeSpanMin > 0) {
+				const steps = Math.min(80, Math.max(1, Math.ceil(activeSpanMin / 8)));
+				for (let s = 0; s < steps; s += 1) {
+					const offsetMin = Math.min(activeSpanMin, Math.round(((s + 1) / steps) * activeSpanMin));
+					evs.push(s % 2 === 0 ? { kind: "user", offsetMin } : { kind: "assistant", offsetMin });
+				}
+			}
+			for (let q = 0; q < quizCount; q += 1) {
+				evs.push({
+					kind: "check_quiz",
+					offsetMin: Math.min(600, q * 2 + 1),
+					correct: rng() > 0.2,
+				});
+			}
+
+			const sessions: MomentumSessionInput[] =
+				evs.length > 1
+					? [{ chatId: `c-${i}`, kind: "teach", messages: makeTeachingMessages(base, evs) }]
+					: [];
+
+			const roadmap = makeRoadmap({
+				todayIso: todayKey,
+				exams:
+					totalWorkTEU > 0 || i % 2 === 0
+						? [{ daysUntilExam: 1 + Math.floor(rng() * 40), bufferDays: 1, totalWorkTEU, remainingWorkTEU }]
+						: [],
+			});
+
+			const snap = computeMomentumSnapshot({
+				nowMs: base + Math.max(1, activeSpanMin) * 60_000,
+				todayKey,
+				sessions,
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: Math.floor(rng() * 6),
+				persisted,
+				externalCardLoad:
+					cardReviews > 0
+						? {
+								imageOcclusion: {
+									status: "ok",
+									dueReviewCount: 0,
+									dueNewCount: 0,
+									totalDueToday: 0,
+									totalCards: cardReviews,
+									warnings: [],
+								},
+								flashcards: {
+									status: "ok",
+									dueReviewCount: 0,
+									dueNewCount: 0,
+									totalDueToday: 0,
+									totalCards: cardReviews,
+									warnings: [],
+									reviewedTodayCount: cardReviews,
+									againTodayCount: Math.floor(cardReviews * 0.1),
+								},
+								totalDueToday: 0,
+								reviewedTodayCount: cardReviews,
+								againTodayCount: Math.floor(cardReviews * 0.1),
+							}
+						: undefined,
+			});
+
+			// Global non-NaN / non-Infinity / non-negative guards
+			assert.equal(Number.isFinite(snap.todayProgressTEU), true, `case ${i}: todayProgressTEU finite`);
+			assert.ok(snap.todayProgressTEU >= 0, `case ${i}: todayProgressTEU >= 0`);
+			assert.equal(Number.isFinite(snap.activeMinutes), true, `case ${i}: activeMinutes finite`);
+			assert.ok(snap.activeMinutes >= 0, `case ${i}: activeMinutes >= 0`);
+			assert.equal(Number.isFinite(snap.pacePct), true, `case ${i}: pacePct finite`);
+			assert.ok(snap.pacePct >= 0, `case ${i}: pacePct >= 0`);
+
+			const stats = computeExamReadinessStats(roadmap);
+			if (totalWorkTEU > 0) {
+				assert.ok(stats !== null, `case ${i}: computeExamReadinessStats non-null for totalWorkTEU=${totalWorkTEU}`);
+				assert.equal(typeof snap.examReadinessPct, "number", `case ${i}: examReadinessPct number`);
+				assert.equal(Number.isInteger(snap.examReadinessPct), true, `case ${i}: examReadinessPct integer`);
+				assert.ok(
+					snap.examReadinessPct! >= 0 && snap.examReadinessPct! <= 100,
+					`case ${i}: examReadinessPct in [0,100], got ${snap.examReadinessPct}`,
+				);
+				assert.equal(snap.examReadinessPct, stats!.roundedPct, `case ${i}: matches computeExamReadinessStats`);
+
+				assert.equal(typeof snap.todayDeltaPct, "number", `case ${i}: todayDeltaPct number`);
+				assert.equal(Number.isFinite(snap.todayDeltaPct), true, `case ${i}: todayDeltaPct finite`);
+				assert.ok(
+					snap.todayDeltaPct! >= 0 && snap.todayDeltaPct! <= snap.examReadinessPct!,
+					`case ${i}: 0 <= todayDeltaPct (${snap.todayDeltaPct}) <= examReadinessPct (${snap.examReadinessPct})`,
+				);
+
+				if (sameDayBaseline === null) {
+					assert.equal(
+						snap.todayDeltaPct,
+						0,
+						`case ${i}: missing/stale baseline must yield todayDeltaPct === 0 (got ${snap.todayDeltaPct})`,
+					);
+				} else if (stats!.exactPct <= sameDayBaseline) {
+					assert.equal(
+						snap.todayDeltaPct,
+						0,
+						`case ${i}: exactPct (${stats!.exactPct}) <= baseline (${sameDayBaseline}) must yield 0`,
+					);
+				}
+			} else {
+				assert.equal(stats, null, `case ${i}: stats null when totalWorkTEU=0`);
+				assert.equal(snap.examReadinessPct, null, `case ${i}: examReadinessPct null when totalWorkTEU=0`);
+				assert.equal(snap.todayDeltaPct, null, `case ${i}: todayDeltaPct null when totalWorkTEU=0`);
+			}
+		}
+	});
+
+	it("9. compiled dist/backend.cjs E2E + sound canary: 14-topic mid-day upgrade, save-topic baseline capture, read-momentum-sound MP3 & reset-today", async () => {
+		const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+		const distBackendPath = path.join(projectRoot, "dist", "backend.cjs");
+		assert.equal(fs.existsSync(distBackendPath), true, "dist/backend.cjs missing — run npm run build first");
+
+		const require = createRequire(import.meta.url);
+		delete require.cache[distBackendPath];
+		const distMod = require(distBackendPath) as { activate?: (ctx: PluginBackendContext) => () => void };
+		assert.equal(typeof distMod.activate, "function", "dist/backend.cjs must export activate()");
+
+		const lhRoot = makeTempDir("ep-dist-bug1-canary-");
+		const dataDir = path.join(lhRoot, "plugins", "exam-planner", "data");
+		const soundsDir = path.join(dataDir, "sounds");
+		fs.mkdirSync(soundsDir, { recursive: true });
+
+		// Real minimal MP3 header canary buffer
+		const mp3Canary = Buffer.from([
+			0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x00, 0x00, 0x00,
+		]);
+		fs.writeFileSync(path.join(soundsDir, "accelerated.mp3"), mp3Canary);
+
+		const todayKey = "2026-06-15";
+		const baseMs = localMs(2026, 6, 15, 10, 0);
+		const createdIso = "2026-06-01T08:00:00.000Z";
+
+		// Realistic 14-topic mid-day upgrade fixture (NO dayStartReadinessPct, ~17% readiness:
+		// 3 understood conf=8, 1 in_progress conf=1, 10 not_started conf=1)
+		const topics: ExamPlannerState["topics"] = Array.from({ length: 14 }, (_, idx) => {
+			const id = `topic-${idx + 1}`;
+			if (idx < 3) {
+				return {
+					id,
+					courseId: "course-algo",
+					order: idx,
+					title: `Algoritmusok tétel ${idx + 1}`,
+					status: "understood" as const,
+					confidence: 8 as const,
+					notes: "",
+					lastReviewedAt: "2026-06-12",
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: createdIso,
+					updatedAt: createdIso,
+				};
+			}
+			if (idx === 3) {
+				return {
+					id,
+					courseId: "course-algo",
+					order: idx,
+					title: "Algoritmusok tétel 4 (folyamatban)",
+					status: "in_progress" as const,
+					confidence: 1 as const,
+					notes: "",
+					lastReviewedAt: "2026-06-14",
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: createdIso,
+					updatedAt: createdIso,
+				};
+			}
+			return {
+				id,
+				courseId: "course-algo",
+				order: idx,
+				title: `Algoritmusok tétel ${idx + 1}`,
+				status: "not_started" as const,
+				confidence: 1 as const,
+				notes: "",
+				lastReviewedAt: null,
+				linkedSessionIds: [],
+				linkedNodeIds: [],
+				createdAt: createdIso,
+				updatedAt: createdIso,
+			};
+		});
+
+		const initialState: ExamPlannerState = {
+			version: 2,
+			revision: 4,
+			courses: [
+				{
+					id: "course-algo",
+					name: "Algoritmusok",
+					color: "#3b82f6",
+					examDate: "2026-07-10",
+					bufferDays: 3,
+					dailyTarget: 0,
+					createdAt: createdIso,
+					updatedAt: createdIso,
+				},
+			],
+			topics,
+		};
+		const statePath = path.join(dataDir, "exam-planner.json");
+		fs.writeFileSync(statePath, JSON.stringify(initialState, null, 2), "utf8");
+
+		// Seed heavy external flashcard reviews for today in core-plugin-data/flashcards/flashcards.json
+		const fcPath = path.join(lhRoot, "core-plugin-data", "flashcards", "flashcards.json");
+		fs.mkdirSync(path.dirname(fcPath), { recursive: true });
+		fs.writeFileSync(
+			fcPath,
+			JSON.stringify(
+				{
+					version: 1,
+					settings: { dayStart: 4 },
+					decks: [
+						{
+							id: "deck-algo",
+							name: "Algoritmusok",
+							sourceId: "chat-heavy-quiz",
+							newLimit: 20,
+							propositionIds: ["p1"],
+						},
+					],
+					propositions: {
+						p1: {
+							id: "p1",
+							origin: "manual",
+							cues: [{ id: "c1", question: "Q", answer: "A" }],
+							schedule: {
+								due: baseMs + 86_400_000 * 10,
+								dueDay: "2026-06-25",
+								stability: 12,
+								difficulty: 5,
+								elapsed_days: 1,
+								scheduled_days: 10,
+								reps: 5,
+								lapses: 0,
+								learning_steps: 0,
+								state: 2,
+								last_review: baseMs,
+							},
+						},
+					},
+					reviews: Array.from({ length: 25 }, (_, rIdx) => ({
+						id: `rev-${rIdx}`,
+						propositionId: "p1",
+						rating: 3,
+						introduced: false,
+						at: baseMs + rIdx * 30_000,
+						deckIds: ["deck-algo"],
+					})),
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		// Heavy quiz chat session on todayKey (~2.5+ TEU)
+		const heavyChatId = "chat-heavy-quiz";
+		const heavyQuizEvs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		for (let q = 0; q < 20; q += 1) {
+			heavyQuizEvs.push({ kind: "check_quiz", offsetMin: q * 2 + 1, correct: true });
+		}
+		const heavyChat: ChatRecord = {
+			id: heavyChatId,
+			title: "Algoritmusok intenzív",
+			createdAt: new Date(baseMs).toISOString(),
+			updatedAt: new Date(baseMs + 42 * 60_000).toISOString(),
+			kind: "teach",
+			messages: makeTeachingMessages(baseMs, heavyQuizEvs),
+		} as unknown as ChatRecord;
+
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+			directory: path.join(lhRoot, "plugins", "exam-planner"),
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: lhRoot,
+				listSessions: () => [
+					{
+						id: heavyChatId,
+						title: heavyChat.title,
+						kind: "teach",
+						createdAt: heavyChat.createdAt,
+						updatedAt: heavyChat.updatedAt,
+						messageCount: heavyChat.messages.length,
+						phase: "teach",
+						busy: false,
+						compacting: false,
+						pendingQuestion: false,
+						pendingProblem: false,
+					} as unknown as ChatListItem,
+				],
+				getSession: (id: string) => (id === heavyChatId ? heavyChat : null),
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = distMod.activate!(backendCtx);
+		try {
+			// 1. Read-only get-momentum: 0 disk writes, heavy TEU present, todayDeltaPct === 0
+			const rawBeforeRead = fs.readFileSync(statePath, "utf8");
+			const stateSnapBefore = (await rpcHandlers.get("get-state")!({ todayIso: todayKey })) as PlannerSnapshot;
+			const oldStats = computeExamReadinessStats(stateSnapBefore.adaptiveRoadmap)!;
+			assert.ok(oldStats !== null && oldStats.roundedPct >= 14 && oldStats.roundedPct <= 22, `expected ~17% readiness, got ${oldStats?.roundedPct}%`);
+
+			const momBefore = (await rpcHandlers.get("get-momentum")!({
+				activeChatId: heavyChatId,
+				todayIso: todayKey,
+			})) as MomentumSnapshot;
+			assert.equal(fs.readFileSync(statePath, "utf8"), rawBeforeRead, "compiled get-momentum must perform 0 disk writes");
+			assert.ok(momBefore.todayProgressTEU >= 2.0, `expected heavy quiz+card TEU >= 2.0, got ${momBefore.todayProgressTEU}`);
+			assert.equal(momBefore.examReadinessPct, oldStats.roundedPct);
+			assert.equal(momBefore.todayDeltaPct, 0, "mid-day upgrade without mastery gain must report todayDeltaPct === 0");
+			assert.ok(momBefore.todayDeltaPct! >= 0 && momBefore.todayDeltaPct! <= momBefore.examReadinessPct!);
+
+			// 2. save-topic upgrading topic-4 (in_progress conf 1 -> understood conf 7) captures pre-mutation baseline
+			const afterSaveState = (await rpcHandlers.get("save-topic")!({
+				id: "topic-4",
+				courseId: "course-algo",
+				title: "Algoritmusok tétel 4 (folyamatban)",
+				status: "understood",
+				confidence: 7,
+				todayIso: todayKey,
+			})) as PlannerSnapshot;
+			const newStats = computeExamReadinessStats(afterSaveState.adaptiveRoadmap)!;
+			assert.ok(newStats.exactPct > oldStats.exactPct, "topic mastery upgrade must increase exact readiness");
+
+			const persistedAfterSave = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			assert.equal(
+				persistedAfterSave.momentum?.dayStartReadinessPct,
+				oldStats.exactPct,
+				"save-topic must atomically anchor pre-mutation dayStartReadinessPct",
+			);
+
+			const momAfterSave = (await rpcHandlers.get("get-momentum")!({
+				activeChatId: heavyChatId,
+				todayIso: todayKey,
+			})) as MomentumSnapshot;
+			const expectedDelta = Number(Math.min(newStats.roundedPct, Math.max(0, newStats.exactPct - oldStats.exactPct)).toFixed(1));
+			assert.equal(momAfterSave.examReadinessPct, newStats.roundedPct);
+			assert.equal(momAfterSave.todayDeltaPct, expectedDelta);
+			assert.ok(momAfterSave.todayDeltaPct! > 0 && momAfterSave.todayDeltaPct! <= momAfterSave.examReadinessPct!);
+
+			// 3. read-momentum-sound canary through compiled dist/backend.cjs security guards
+			const soundRes = (await rpcHandlers.get("read-momentum-sound")!({ cue: "accelerated" })) as {
+				mime: string;
+				base64: string;
+			} | null;
+			assert.deepEqual(soundRes, {
+				mime: "audio/mpeg",
+				base64: mp3Canary.toString("base64"),
+			});
+
+			// 4. update-momentum-state reset-today resets todayDeltaPct === 0 and re-anchors baseline
+			const momAfterReset = (await rpcHandlers.get("update-momentum-state")!({
+				action: "reset-today",
+				activeChatId: heavyChatId,
+				todayIso: todayKey,
+			})) as MomentumSnapshot;
+			assert.equal(momAfterReset.todayDeltaPct, 0, "reset-today must reset todayDeltaPct to 0");
+			const persistedAfterReset = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			assert.equal(persistedAfterReset.momentum?.dayStartReadinessPct, newStats.exactPct);
 		} finally {
 			dispose();
 			abort.abort();

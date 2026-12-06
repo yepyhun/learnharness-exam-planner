@@ -1179,6 +1179,17 @@ export function validateMomentumState(raw: unknown): MomentumPersistedState {
 		}
 		result.resetAtMs = raw.resetAtMs;
 	}
+	if (raw.dayStartReadinessPct !== undefined) {
+		if (
+			typeof raw.dayStartReadinessPct !== "number" ||
+			!Number.isFinite(raw.dayStartReadinessPct) ||
+			raw.dayStartReadinessPct < 0 ||
+			raw.dayStartReadinessPct > 100
+		) {
+			throw new Error("A momentum.dayStartReadinessPct 0 és 100 közötti véges szám kell legyen.");
+		}
+		result.dayStartReadinessPct = Math.round(raw.dayStartReadinessPct * 10) / 10;
+	}
 	if (raw.awayIntervals !== undefined) {
 		if (!Array.isArray(raw.awayIntervals)) {
 			throw new Error("A momentum.awayIntervals mező tömb kell legyen.");
@@ -1399,6 +1410,13 @@ export function withStatePreserved(
 			Number.isInteger(rawMomentum.resetAtMs) &&
 			rawMomentum.resetAtMs > 0
 				? { resetAtMs: rawMomentum.resetAtMs }
+				: {}),
+			...(typeof rawMomentum.dayStartReadinessPct === "number" &&
+			Number.isFinite(rawMomentum.dayStartReadinessPct)
+				? {
+						dayStartReadinessPct:
+							Math.round(Math.min(100, Math.max(0, rawMomentum.dayStartReadinessPct)) * 10) / 10,
+					}
 				: {}),
 			pauses: rawMomentum.pauses,
 			...(rawMomentum.awayIntervals && rawMomentum.awayIntervals.length > 0
