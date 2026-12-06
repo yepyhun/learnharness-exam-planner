@@ -1,0 +1,1364 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type {
+	ChatListItem,
+	ChatRecord,
+	PluginAction,
+	PluginActionContext,
+	PluginBackendContext,
+	PluginDialogProps,
+	PluginFrontendContext,
+	PluginNotification,
+} from "learnharness-plugin-api";
+import { activate as activateBackend } from "../src/backend.ts";
+import {
+	MOMENTUM_MAX_PILL_CHARS,
+	MOMENTUM_MILESTONE_FLOOR_TEU,
+	classifyMomentumTier,
+	computeMomentumSnapshot,
+	formatPillLabel,
+	projectLiveMomentum,
+	type MomentumSessionInput,
+} from "../src/momentum.ts";
+import {
+	formatTodayRealityLine,
+	playMomentumChime,
+	playMomentumCue,
+	registerMomentumTopBar,
+	selectMomentumSoundCue,
+} from "../src/momentum-ui.ts";
+import { validateMomentumState } from "../src/store.ts";
+import type {
+	AdaptiveRoadmapSnapshot,
+	MomentumPersistedState,
+	MomentumSnapshot,
+	MomentumSoundCue,
+	MomentumTierId,
+	ReadMomentumSoundResult,
+} from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "exam-planner-polish-"): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function localMs(year: number, month: number, day: number, hour: number, minute = 0): number {
+	return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+}
+
+function makeRoadmap(overrides: {
+	todayIso?: string;
+	minutesPerTEU?: number;
+	exams?: Array<{
+		daysUntilExam: number;
+		bufferDays?: number;
+		totalWorkTEU: number;
+		remainingWorkTEU: number;
+		status?: "done" | "expired" | "on_track" | "tight" | "behind";
+	}>;
+} = {}): AdaptiveRoadmapSnapshot {
+	const exams = (overrides.exams ?? []).map((ex, idx) => ({
+		containerId: `course-${idx + 1}`,
+		containerName: `Tantárgy ${idx + 1}`,
+		containerColor: "#3b82f6",
+		sourceKind: "manual" as const,
+		examDate: "2026-07-01",
+		daysUntilExam: ex.daysUntilExam,
+		bufferDays: ex.bufferDays ?? 0,
+		dailyTarget: 0,
+		mode: "auto" as const,
+		status: ex.status ?? ("on_track" as const),
+		totalWorkTEU: ex.totalWorkTEU,
+		remainingWorkTEU: ex.remainingWorkTEU,
+		completedPct:
+			ex.totalWorkTEU > 0
+				? Math.round(((ex.totalWorkTEU - ex.remainingWorkTEU) / ex.totalWorkTEU) * 100)
+				: 100,
+		examYieldMultiplier: 1,
+		daysSinceLastTeachActivity: 0,
+		todayAllocTEU: 1,
+		todayNewSlots: 1,
+		etaDate: "2026-06-28",
+		marginDays: 1,
+		unmetWorkAtExam: 0,
+		extraMinutesPerDayNeeded: 0,
+		bottleneckCount: 0,
+		bottlenecks: [],
+		remainingItems: [],
+	}));
+	return {
+		todayIso: overrides.todayIso ?? "2026-06-15",
+		hasActiveExams: exams.some((e) => e.status !== "done" && e.status !== "expired"),
+		horizonDays: 180,
+		calibration: {
+			activeDaysLast14: 5,
+			completedTopicsCount: 6,
+			ewmaActiveDayMinutes: 90,
+			effectiveActiveDayMinutes: 90,
+			effectiveStudyFreq: 0.75,
+			minutesPerTEU: overrides.minutesPerTEU ?? 45,
+			effectiveDailyCapacityTEU: 1.5,
+			calibrationLevel: "calibrated",
+			calibrationLabel: "Mért tempód alapján",
+		},
+		totalDailyCapacityTEU: 1.5,
+		reviewOverheadTodayTEU: 0,
+		newCapacityTodayTEU: 1.5,
+		exams,
+		dailyNewSlotAllocation: {},
+		trigger: null,
+		appliedOverlay: null,
+		hydratingTelemetry: false,
+	};
+}
+
+function makeSnap(overrides: Partial<MomentumSnapshot> & { tierId?: MomentumTierId } = {}): MomentumSnapshot {
+	const tierId = overrides.tierId ?? overrides.tier?.id ?? "normal";
+	const tierPctById: Record<MomentumTierId, number> = {
+		very_behind: 40,
+		behind: 75,
+		normal: 95,
+		accelerated: 110,
+		ultra: 130,
+		godlike: 150,
+	};
+	const pacePct = overrides.pacePct ?? tierPctById[tierId];
+	const tier = overrides.tier ?? classifyMomentumTier(pacePct);
+	const todayProgressPct = overrides.todayProgressPct ?? 50;
+	const paceMultiplier = overrides.paceMultiplier ?? Number((pacePct / 100).toFixed(2));
+	const paused = overrides.paused ?? false;
+	return {
+		studyDay: "2026-06-15",
+		computedAtMs: localMs(2026, 6, 15, 11, 0),
+		activeChatId: "c1",
+		paused,
+		soundEnabled: true,
+		pillHidden: false,
+		isWarmup: false,
+		hasActiveExams: true,
+		activeMinutes: 30,
+		todayTargetMinutes: 250,
+		todayProgressTEU: 1.5,
+		paceProgressTEU: 1.5,
+		todayTargetTEU: 6.25,
+		todayProgressPct,
+		todayRingPct: Math.min(100, todayProgressPct),
+		isOvercharged: todayProgressPct >= 100,
+		activeVelocity: 1.25,
+		baselineVelocity: 1.5,
+		requiredExamVelocity: 1.5,
+		historicalVelocity: 1.33,
+		vsPersonalPct: -6,
+		checkAccuracyFactor: 1.0,
+		passedChecks: 3,
+		totalChecks: 3,
+		cleanStreak: 3,
+		paceMultiplier,
+		pacePct,
+		tier,
+		pillLabel: formatPillLabel(todayProgressPct, paceMultiplier, pacePct, paused),
+		examReadinessPct: 40,
+		todayDeltaPct: 3.5,
+		helperFriction: { active: false, minutes: 0, message: null },
+		focus: { currentFocusBlockMinutes: 15, longestFocusBlockMinutes: 15, interruptionCount: 0, awayMinutes: 0 },
+		...overrides,
+	};
+}
+
+class StubNode {
+	nodeName: string;
+	children: StubNode[] = [];
+	parentNode: StubNode | null = null;
+	private _text = "";
+	constructor(nodeName: string) {
+		this.nodeName = nodeName;
+	}
+	get textContent(): string {
+		if (this.children.length === 0) return this._text;
+		return this.children.map((c) => c.textContent).join("");
+	}
+	set textContent(v: string) {
+		this.children = [];
+		this._text = String(v ?? "");
+	}
+	appendChild(child: StubNode): StubNode {
+		child.parentNode = this;
+		this.children.push(child);
+		return child;
+	}
+	append(...items: Array<StubNode | string>): void {
+		for (const item of items) {
+			if (typeof item === "string") {
+				this.appendChild(new StubTextNode(item));
+			} else {
+				this.appendChild(item);
+			}
+		}
+	}
+	replaceChildren(...items: Array<StubNode | string>): void {
+		this.children = [];
+		this._text = "";
+		this.append(...items);
+	}
+}
+
+class StubTextNode extends StubNode {
+	constructor(text: string) {
+		super("#text");
+		this.textContent = text;
+	}
+}
+
+class StubElement extends StubNode {
+	tagName: string;
+	className = "";
+	title = "";
+	disabled = false;
+	style: Record<string, string> & { setProperty: (k: string, v: string) => void } = Object.assign(
+		{} as Record<string, string>,
+		{
+			setProperty(this: Record<string, string>, k: string, v: string) {
+				this[k] = v;
+			},
+		},
+	);
+	attrs = new Map<string, string>();
+	listeners = new Map<string, Array<() => void>>();
+
+	constructor(tag: string) {
+		super(tag.toUpperCase());
+		this.tagName = tag.toUpperCase();
+	}
+	setAttribute(name: string, value: string): void {
+		this.attrs.set(name, value);
+	}
+	getAttribute(name: string): string | null {
+		return this.attrs.get(name) ?? null;
+	}
+	addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }): void {
+		if (opts?.signal?.aborted) return;
+		const list = this.listeners.get(type) ?? [];
+		list.push(fn);
+		this.listeners.set(type, list);
+	}
+	click(): void {
+		for (const fn of [...(this.listeners.get("click") ?? [])]) {
+			fn();
+		}
+	}
+	findAll(predicate: (el: StubElement) => boolean): StubElement[] {
+		const out: StubElement[] = [];
+		const walk = (node: StubNode) => {
+			if (node instanceof StubElement && predicate(node)) out.push(node);
+			for (const c of node.children) walk(c);
+		};
+		walk(this);
+		return out;
+	}
+	findOne(predicate: (el: StubElement) => boolean): StubElement | null {
+		return this.findAll(predicate)[0] ?? null;
+	}
+}
+
+function withStubDocument<T>(fn: () => Promise<T> | T): Promise<T> | T {
+	const prevDoc = (globalThis as { document?: unknown }).document;
+	(globalThis as { document?: unknown }).document = {
+		createElement: (tag: string) => new StubElement(tag),
+		createTextNode: (text: string) => new StubTextNode(text),
+	};
+	const restore = () => {
+		if (prevDoc === undefined) {
+			delete (globalThis as { document?: unknown }).document;
+		} else {
+			(globalThis as { document?: unknown }).document = prevDoc;
+		}
+	};
+	try {
+		const res = fn();
+		if (res && typeof (res as Promise<T>).then === "function") {
+			return (res as Promise<T>).finally(restore);
+		}
+		restore();
+		return res;
+	} catch (err) {
+		restore();
+		throw err;
+	}
+}
+
+function createBackendHarness(opts: {
+	dataDir: string;
+	sessions?: ChatRecord[];
+}) {
+	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const emitted: Array<{ topic: string; data: unknown }> = [];
+	const abort = new AbortController();
+	const sessions = opts.sessions ?? [];
+	const listItems: ChatListItem[] = sessions.map((s) => ({
+		id: s.id,
+		title: s.title,
+		kind: s.kind ?? "teach",
+		createdAt: s.createdAt,
+		updatedAt: s.updatedAt,
+		busy: false,
+		compacting: false,
+		messageCount: s.messages.length,
+		phase: "teach",
+		pendingQuestion: false,
+		pendingProblem: false,
+	}));
+
+	const ctx = {
+		manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+		directory: opts.dataDir,
+		dataDirectory: opts.dataDir,
+		signal: abort.signal,
+		cleanup: () => undefined,
+		learning: {
+			directory: opts.dataDir,
+			listSessions: () => listItems,
+			getSession: (id: string) => sessions.find((s) => s.id === id) ?? null,
+			readGraphFile: () => null,
+			graph: () => ({
+				nodes: [],
+				propositions: [],
+				edges: [],
+				logicalEdges: [],
+				impLinks: [],
+				chains: [],
+				sessions: {},
+				fileSources: {},
+				nodeSessions: {},
+				clusters: [],
+			}),
+		},
+		inference: {
+			catalog: async () => ({
+				models: [],
+				defaults: null,
+				rolePins: {},
+				slots: { strong: null, cheap: null, vision: null },
+				providers: [],
+			}),
+			stream: async function* () {
+				throw new Error("unused");
+			},
+			complete: async () => {
+				throw new Error("unused");
+			},
+		},
+		registerInstructions: () => () => undefined,
+		registerTools: () => () => undefined,
+		handle(name: string, fn: (input: unknown) => unknown | Promise<unknown>) {
+			handlers.set(name, fn);
+			return () => handlers.delete(name);
+		},
+		events: {
+			on: () => () => undefined,
+			emit(topic: string, data?: unknown) {
+				emitted.push({ topic, data });
+			},
+		},
+	} as unknown as PluginBackendContext;
+
+	const dispose = activateBackend(ctx);
+	return {
+		handlers,
+		emitted,
+		call: <T>(name: string, input?: unknown): Promise<T> => {
+			const h = handlers.get(name);
+			if (!h) throw new Error(`Missing handler: ${name}`);
+			return Promise.resolve(h(input) as T);
+		},
+		dispose: () => {
+			abort.abort();
+			if (typeof dispose === "function") dispose();
+		},
+	};
+}
+
+describe("1. Winnable Exam-Crunch Baseline Velocity", () => {
+	it("scales 6.25 TEU/day -> 1.50 TEU/hr & 250m target, caps 10 TEU/day -> 1.80 TEU/hr & 300m, and scores 1.25 TEU/hr at ~0.83x", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+
+		// 60m active study producing 1.25 TEU (1.25 TEU/hr, 100% check accuracy):
+		// 4 solved practice problems (1.20 TEU) + 0.05 via a teach session with 1 user turn (0.04) -> let's use exact 1.25:
+		// 4 solved practice (1.20) + 1 unconcluded thinking turn? Wait: let's build 1 practice session (4 solved = 1.20) + 1 teach (1 user turn = 0.04) = 1.24 TEU over 60m -> 1.24 TEU/hr (~0.83x)
+		const practiceMsgs: unknown[] = [];
+		for (let i = 0; i < 4; i += 1) {
+			const ts = base + (i + 1) * 15 * 60_000;
+			const callId = `c-${i}`;
+			if (i === 0) {
+				practiceMsgs.push({ id: "u0", role: "user", content: "Kezdjük", timestamp: base });
+			}
+			practiceMsgs.push({ id: `u-${i}-mid`, role: "user", content: "Gondolkodom", timestamp: ts - 7 * 60_000 });
+			practiceMsgs.push({
+				id: `a-${i}`,
+				role: "assistant",
+				timestamp: ts - 10_000,
+				content: [{ type: "toolCall", id: callId, name: "conclude", arguments: { outcome: "solved" } }],
+			});
+			practiceMsgs.push({
+				id: `r-${i}`,
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "conclude",
+				isError: false,
+				timestamp: ts,
+			});
+		}
+
+		// 6.25 TEU/day: 25 remaining / 4 study days = 6.25 TEU/day
+		const snap625 = computeMomentumSnapshot({
+			nowMs: base + 60 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [{ chatId: "p1", kind: "practice", messages: practiceMsgs }],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 4, bufferDays: 0, totalWorkTEU: 40, remainingWorkTEU: 25 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		assert.equal(snap625.baselineVelocity, 1.5);
+		assert.equal(snap625.requiredExamVelocity, 1.5);
+		assert.equal(snap625.todayTargetMinutes, 250);
+		assert.equal(snap625.todayTargetTEU, 6.25);
+		// 1.20 TEU / 1h = 1.20 TEU/hr against 1.50 baseline -> 0.80x (honest behind/pressure, NOT 0.25x red!)
+		assert.ok(snap625.paceMultiplier >= 0.78 && snap625.paceMultiplier <= 0.85, `expected ~0.80x, got ${snap625.paceMultiplier}x`);
+		assert.equal(snap625.tier.id, "behind");
+		// Ring reflects real material progress (1.20 / 6.25 = 19%), NOT inflated 90m floor (0.75 * 60/90 = 50%!)
+		assert.ok(snap625.todayProgressPct <= 25, `expected honest ~19% ring, got ${snap625.todayProgressPct}%`);
+
+		// 10 TEU/day: 20 remaining / 2 study days = 10.0 TEU/day -> effectiveStudyHours clamped to 5.0h -> velocity clamped to 1.80 TEU/hr
+		const snap10 = computeMomentumSnapshot({
+			nowMs: base + 60 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [{ chatId: "p1", kind: "practice", messages: practiceMsgs }],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 2, bufferDays: 0, totalWorkTEU: 30, remainingWorkTEU: 20 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(snap10.baselineVelocity, 1.8);
+		assert.equal(snap10.requiredExamVelocity, 1.8);
+		assert.equal(snap10.todayTargetMinutes, 300);
+
+		// Explicit dailyMinutesBudget IS honored
+		const snapExplicit = computeMomentumSnapshot({
+			nowMs: base + 60 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [{ chatId: "p1", kind: "practice", messages: practiceMsgs }],
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 5, bufferDays: 0, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				dailyMinutesBudget: 120,
+			},
+		});
+		// 2.0 TEU/day / 2.0h explicit budget = 1.0 TEU/hr, todayTargetMinutes = 120
+		assert.equal(snapExplicit.todayTargetMinutes, 120);
+		assert.equal(snapExplicit.requiredExamVelocity, 1.0);
+		assert.equal(snapExplicit.baselineVelocity, 1.0);
+	});
+});
+
+describe("2. 1-Line Reality Check inside Popover (Pill stays clean)", () => {
+	it("formats Hungarian comma decimals, ETA at active/baseline rate, >12 óra cap, and done state", () => {
+		const line = formatTodayRealityLine({
+			todayProgressTEU: 1.5,
+			todayTargetTEU: 6.25,
+			activeVelocity: 1.25,
+			baselineVelocity: 1.5,
+		});
+		assert.equal(line, "Ma: 1,5 / 6,3 tétel · ~3,8 óra ezen a tempón");
+
+		// Low/zero activeVelocity falls back to max(0.5, baselineVelocity)
+		const fallbackLine = formatTodayRealityLine({
+			todayProgressTEU: 0,
+			todayTargetTEU: 3.0,
+			activeVelocity: 0.1,
+			baselineVelocity: 1.5,
+		});
+		assert.equal(fallbackLine, "Ma: 0,0 / 3,0 tétel · ~2,0 óra ezen a tempón");
+
+		// >12 hours cap
+		const cappedLine = formatTodayRealityLine({
+			todayProgressTEU: 0,
+			todayTargetTEU: 10.0,
+			activeVelocity: 0.5,
+			baselineVelocity: 1.5,
+		});
+		assert.equal(cappedLine, "Ma: 0,0 / 10,0 tétel · >12 óra ezen a tempón");
+
+		// Remaining <= 0.05 omits ETA
+		const doneLine = formatTodayRealityLine({
+			todayProgressTEU: 2.0,
+			todayTargetTEU: 2.0,
+			activeVelocity: 1.5,
+			baselineVelocity: 1.5,
+		});
+		assert.equal(doneLine, "Ma: 2,0 / 2,0 tétel");
+
+		// Target <= 0 returns null
+		assert.equal(
+			formatTodayRealityLine({
+				todayProgressTEU: 0,
+				todayTargetTEU: 0,
+				activeVelocity: 1.0,
+				baselineVelocity: 1.0,
+			}),
+			null,
+		);
+	});
+
+	it("renders reality line in popover while keeping top-bar pill clean", async () => {
+		await withStubDocument(async () => {
+			const snap = makeSnap({
+				todayProgressTEU: 1.5,
+				todayTargetTEU: 6.25,
+				activeVelocity: 1.25,
+				baselineVelocity: 1.5,
+			});
+			let dialogContainer: StubElement | null = null;
+			const actions = new Map<string, PluginAction>();
+			const abort = new AbortController();
+
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (a: PluginAction) => {
+					actions.set(a.id, a);
+					return () => actions.delete(a.id);
+				},
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async () => snap,
+				onNotification: () => () => undefined,
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+				ui: {
+					mountButton: (host: HTMLElement, props: { label: string; onClick?: () => void }) => {
+						const b = new StubElement("button");
+						b.textContent = props.label;
+						if (props.onClick) b.addEventListener("click", props.onClick);
+						(host as unknown as StubElement).replaceChildren(b);
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						const dAbort = new AbortController();
+						dialogContainer = new StubElement("div");
+						if (typeof props.content === "function") {
+							props.content(dialogContainer as unknown as HTMLElement, dAbort.signal);
+						}
+						return { update: () => undefined, dispose: () => dAbort.abort() };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 0,
+				clockTickMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				windowTarget: null,
+				documentTarget: null,
+			});
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				const pillAction = actions.get("exam-planner-momentum")!;
+				assert.ok(pillAction.name.length <= MOMENTUM_MAX_PILL_CHARS);
+				assert.equal(pillAction.name.includes("tétel"), false, "pill must NOT contain tétel");
+				assert.equal(pillAction.name.includes("óra"), false, "pill must NOT contain óra");
+
+				pillAction.run({ placement: "top-bar", surface: "session", sessionId: "c1", kind: "teaching" } as unknown as PluginActionContext);
+				const realityEl = dialogContainer!.findOne((el) => el.getAttribute("data-ep-momentum-reality") === "true");
+				assert.ok(realityEl, "popover must render reality check line");
+				assert.equal(realityEl!.textContent, "Ma: 1,5 / 6,3 tétel · ~3,8 óra ezen a tempón");
+			} finally {
+				ctrl.dispose();
+				abort.abort();
+			}
+		});
+	});
+});
+
+describe("3. Day-Scoped resetAtMs & All 5 Arbiter Edge-Case Guards", () => {
+	it("validates resetAtMs in store.ts and omits when absent", () => {
+		const withoutReset = validateMomentumState({ studyDay: "2026-06-15", pauses: [] });
+		assert.equal("resetAtMs" in withoutReset, false);
+
+		const ts = localMs(2026, 6, 15, 11, 30);
+		const withReset = validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: ts });
+		assert.equal(withReset.resetAtMs, ts);
+
+		assert.throws(() => validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: 0 }));
+		assert.throws(() => validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: -10 }));
+		assert.throws(() => validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: 123.45 }));
+		assert.throws(() => validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: Number.NaN }));
+	});
+
+	it("ignores pre-cutoff spans, digests, unconcluded turns, quizzes, explain, pauses, away, friction, and milestone floor; counts post-cutoff cleanly", () => {
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 9, 0);
+		const resetAtMs = base + 30 * 60_000; // 09:30
+
+		const teachSession: MomentumSessionInput = {
+			chatId: "teach-1",
+			kind: "teach",
+			messages: [
+				{ id: "p0", role: "custom", customType: "probe-skipped", content: "", timestamp: base },
+				{ id: "u1", role: "user", content: "Pre-reset 1", timestamp: base + 5 * 60_000 },
+				{ id: "a1", role: "assistant", content: "Válasz 1", timestamp: base + 10 * 60_000 },
+				{
+					id: "q1a",
+					role: "assistant",
+					timestamp: base + 15 * 60_000 - 1000,
+					content: [{ type: "toolCall", id: "q1", name: "quiz", arguments: { type: "check" } }],
+				},
+				{
+					id: "q1r",
+					role: "toolResult",
+					toolCallId: "q1",
+					toolName: "quiz",
+					isError: false,
+					details: { kind: "quiz", questionType: "check", correct: true },
+					timestamp: base + 15 * 60_000,
+				},
+				{
+					id: "e1a",
+					role: "assistant",
+					timestamp: base + 20 * 60_000 - 1000,
+					content: [{ type: "toolCall", id: "e1", name: "explain", arguments: { type: "check" } }],
+				},
+				{
+					id: "e1r",
+					role: "toolResult",
+					toolCallId: "e1",
+					toolName: "explain",
+					isError: false,
+					details: { kind: "explain" },
+					timestamp: base + 20 * 60_000,
+				},
+				// Message at 09:28 (2m before reset) to prove pre->post pair across resetAtMs does NOT form a span!
+				{ id: "u-before", role: "user", content: "Before cutoff", timestamp: resetAtMs - 2 * 60_000 },
+			],
+			sideChats: [
+				{
+					messages: [
+						{ at: base + 16 * 60_000 },
+						{ at: base + 22 * 60_000 },
+						{ at: base + 29 * 60_000 },
+					],
+				},
+			],
+		};
+
+		const practiceSession: MomentumSessionInput = {
+			chatId: "prac-1",
+			kind: "practice",
+			messages: [
+				{ id: "pu1", role: "user", content: "Pre practice", timestamp: base + 5 * 60_000 },
+				{ id: "pa1", role: "assistant", content: "Feladat", timestamp: base + 12 * 60_000 },
+				{ id: "pu2", role: "custom", customType: "practice-thinking", content: "Tipp", timestamp: base + 25 * 60_000 },
+			],
+			practiceDigests: [
+				{
+					concludeCallId: "old-c1",
+					chatId: "prac-1",
+					timestamp: base + 15 * 60_000,
+					studyDay: todayKey,
+					outcome: "solved",
+				},
+			],
+		};
+
+		const topics = [
+			{ id: "t-done", status: "understood" as const, lastReviewedAt: todayKey, linkedSessionIds: [] },
+		];
+
+		// Without resetAtMs: milestone floor (+0.35) and all morning work are counted
+		const beforeReset = computeMomentumSnapshot({
+			nowMs: resetAtMs + 1000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "teach-1",
+			sessions: [teachSession, practiceSession],
+			topics,
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 5, bufferDays: 0, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [{ startMs: base + 6 * 60_000, endMs: base + 8 * 60_000 }],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 14 * 60_000 }],
+			},
+		});
+		assert.equal(beforeReset.isWarmup, false);
+		assert.ok(beforeReset.todayProgressTEU >= MOMENTUM_MILESTONE_FLOOR_TEU + 0.30);
+		assert.equal(beforeReset.helperFriction.active, true);
+		assert.equal(beforeReset.focus.interruptionCount, 1);
+
+		// With resetAtMs at 09:30: boots cleanly at 1.00x / 0% warmup, 0 phantom milestone boost, 0 pre-reset friction/away
+		const rightAfterReset = computeMomentumSnapshot({
+			nowMs: resetAtMs + 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "teach-1",
+			sessions: [teachSession, practiceSession],
+			topics,
+			roadmap: makeRoadmap({
+				todayIso: todayKey,
+				exams: [{ daysUntilExam: 5, bufferDays: 0, totalWorkTEU: 20, remainingWorkTEU: 10 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				resetAtMs,
+				pauses: [{ startMs: base + 6 * 60_000, endMs: base + 8 * 60_000 }],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 14 * 60_000 }],
+			},
+		});
+		assert.equal(rightAfterReset.isWarmup, true);
+		assert.equal(rightAfterReset.paceMultiplier, 1.0);
+		assert.equal(rightAfterReset.todayProgressPct, 0);
+		assert.equal(rightAfterReset.todayProgressTEU, 0);
+		assert.equal(rightAfterReset.activeMinutes, 0);
+		assert.equal(rightAfterReset.totalChecks, 0);
+		assert.equal(rightAfterReset.helperFriction.active, false);
+		assert.equal(rightAfterReset.focus.interruptionCount, 0);
+
+		// Single post-cutoff message at resetAtMs + 2m must NOT bridge with u-before (resetAtMs - 2m)!
+		const onePostMsg: MomentumSessionInput = {
+			...teachSession,
+			messages: [
+				...teachSession.messages,
+				{ id: "u-after-1", role: "user", content: "Első új üzenet", timestamp: resetAtMs + 2 * 60_000 },
+			],
+		};
+		const snapSinglePost = computeMomentumSnapshot({
+			nowMs: resetAtMs + 3 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [onePostMsg],
+			topics,
+			roadmap: makeRoadmap({ todayIso: todayKey }),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], resetAtMs },
+		});
+		assert.equal(snapSinglePost.activeMinutes, 0, "pre->post gap across resetAtMs must NOT form an active span");
+		assert.equal(snapSinglePost.todayProgressTEU, 0.04, "only post-reset user turn credited (no milestone ghost boost)");
+
+		// Two post-cutoff messages + quiz DO form active span & credit cleanly
+		const twoPostMsgs: MomentumSessionInput = {
+			...teachSession,
+			messages: [
+				...onePostMsg.messages,
+				{
+					id: "q2a",
+					role: "assistant",
+					timestamp: resetAtMs + 7 * 60_000 - 1000,
+					content: [{ type: "toolCall", id: "q2", name: "quiz", arguments: { type: "check" } }],
+				},
+				{
+					id: "q2r",
+					role: "toolResult",
+					toolCallId: "q2",
+					toolName: "quiz",
+					isError: false,
+					details: { kind: "quiz", questionType: "check", correct: true },
+					timestamp: resetAtMs + 7 * 60_000,
+				},
+			],
+		};
+		const snapTwoPost = computeMomentumSnapshot({
+			nowMs: resetAtMs + 8 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [twoPostMsgs],
+			topics,
+			roadmap: makeRoadmap({ todayIso: todayKey }),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], resetAtMs },
+		});
+		assert.equal(snapTwoPost.isWarmup, false);
+		assert.equal(snapTwoPost.activeMinutes, 5);
+		assert.equal(snapTwoPost.totalChecks, 1);
+		assert.equal(snapTwoPost.todayProgressTEU, 0.16);
+	});
+
+	it("backend action reset-today sets resetAtMs, clears today counters, preserves dailyHistory/soundEnabled/budget/seenBootIds, and drops resetAtMs on rollover", async () => {
+		const dataDir = makeTempDir();
+		const yesterday = "2026-06-14";
+		const today = "2026-06-15";
+		const tomorrow = "2026-06-16";
+
+		const initialState = {
+			version: 2,
+			revision: 1,
+			courses: [],
+			topics: [],
+			momentum: {
+				studyDay: today,
+				pauses: [{ startMs: localMs(2026, 6, 15, 9, 0), endMs: localMs(2026, 6, 15, 9, 10) }],
+				awayIntervals: [{ startMs: localMs(2026, 6, 15, 9, 20), endMs: localMs(2026, 6, 15, 9, 25) }],
+				microGlanceCount: 4,
+				appOpenCount: 2,
+				lessonOpenCount: 3,
+				seenBootIds: ["boot-1"],
+				todayRollup: {
+					day: today,
+					activeMin: 30,
+					bestFocusMin: 20,
+					awayCount: 1,
+					awayMin: 5,
+					microGlanceCount: 4,
+					appOpenCount: 2,
+					lessonOpenCount: 3,
+					completedTeu: 1.0,
+					progressPct: 50,
+					pacePct: 100,
+					paceMultiplier: 1.0,
+					tier: "normal",
+				},
+				dailyHistory: [
+					{
+						day: yesterday,
+						activeMin: 60,
+						bestFocusMin: 40,
+						awayCount: 1,
+						awayMin: 2,
+						microGlanceCount: 2,
+						appOpenCount: 1,
+						lessonOpenCount: 2,
+						completedTeu: 2.0,
+						progressPct: 100,
+						pacePct: 110,
+						paceMultiplier: 1.1,
+						tier: "accelerated",
+					},
+				],
+				soundEnabled: true,
+				pillHidden: true,
+				dailyMinutesBudget: 150,
+			} satisfies MomentumPersistedState,
+		};
+		fs.writeFileSync(path.join(dataDir, "exam-planner.json"), JSON.stringify(initialState), "utf8");
+
+		const harness = createBackendHarness({ dataDir });
+		try {
+			const resetSnap = await harness.call<MomentumSnapshot>("update-momentum-state", {
+				action: "reset-today",
+				todayIso: today,
+			});
+			assert.equal(resetSnap.isWarmup, true);
+			assert.equal(resetSnap.todayProgressPct, 0);
+			assert.equal(resetSnap.paceMultiplier, 1.0);
+			const liveAfterReset = projectLiveMomentum(resetSnap, resetSnap.computedAtMs + 5 * 60_000, {
+				isActive: true,
+				isAiThinking: false,
+			});
+			assert.equal(liveAfterReset.paceMultiplier, 1.0);
+			assert.equal(liveAfterReset.isWarmup, true);
+
+			const savedAfterReset = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"));
+			const mom = savedAfterReset.momentum as MomentumPersistedState;
+			assert.equal(mom.studyDay, today);
+			assert.ok(typeof mom.resetAtMs === "number" && mom.resetAtMs > 0);
+			assert.deepEqual(mom.pauses, []);
+			assert.equal(mom.awayIntervals, undefined);
+			assert.equal(mom.microGlanceCount, undefined);
+			assert.equal(mom.appOpenCount, undefined);
+			assert.equal(mom.lessonOpenCount, undefined);
+			assert.equal(mom.todayRollup, undefined);
+			assert.deepEqual(mom.seenBootIds, ["boot-1"]);
+			assert.equal(mom.dailyHistory?.length, 1);
+			assert.equal(mom.dailyHistory?.[0]?.day, yesterday);
+			assert.equal(mom.soundEnabled, true);
+			assert.equal(mom.pillHidden, true);
+			assert.equal(mom.dailyMinutesBudget, 150);
+
+			// Rollover to tomorrow drops resetAtMs cleanly
+			await harness.call<MomentumSnapshot>("update-momentum-state", {
+				action: "set-sound",
+				soundEnabled: true,
+				todayIso: tomorrow,
+			});
+			const savedAfterRollover = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8"));
+			assert.equal(savedAfterRollover.momentum.studyDay, tomorrow);
+			assert.equal(savedAfterRollover.momentum.resetAtMs, undefined);
+		} finally {
+			harness.dispose();
+		}
+	});
+});
+
+describe("4. Tier-Up Sound Cues, Quake very_behind Drop Cue & Custom Sound Pack RPC", () => {
+	it("selectMomentumSoundCue fires on upward tier transitions, overcharge, and crossing down into very_behind; silent otherwise", () => {
+		const sVeryBehind = makeSnap({ tierId: "very_behind" });
+		const sBehind = makeSnap({ tierId: "behind" });
+		const sNormal = makeSnap({ tierId: "normal" });
+		const sAccel = makeSnap({ tierId: "accelerated" });
+		const sUltra = makeSnap({ tierId: "ultra" });
+		const sGodlike = makeSnap({ tierId: "godlike" });
+
+		// Upward tier-ups
+		assert.equal(selectMomentumSoundCue(sBehind, sNormal), "normal");
+		assert.equal(selectMomentumSoundCue(sVeryBehind, sNormal), "normal");
+		assert.equal(selectMomentumSoundCue(sNormal, sAccel), "accelerated");
+		assert.equal(selectMomentumSoundCue(sAccel, sUltra), "ultra");
+		assert.equal(selectMomentumSoundCue(sUltra, sGodlike), "godlike");
+		assert.equal(selectMomentumSoundCue(sVeryBehind, sBehind), null);
+
+		// Overcharge takes priority
+		const sOvercharge = makeSnap({ tierId: "godlike", todayProgressPct: 105, isOvercharged: true });
+		assert.equal(selectMomentumSoundCue(sNormal, sOvercharge), "overcharge");
+		assert.equal(selectMomentumSoundCue(sOvercharge, sOvercharge), null);
+
+		// Quake "Humiliation!" drop cue ONLY when crossing down into very_behind
+		assert.equal(selectMomentumSoundCue(sBehind, sVeryBehind), "very_behind");
+		assert.equal(selectMomentumSoundCue(sNormal, sVeryBehind), "very_behind");
+		assert.equal(selectMomentumSoundCue(sVeryBehind, sVeryBehind), null);
+		assert.equal(selectMomentumSoundCue(sNormal, sBehind), null);
+		assert.equal(selectMomentumSoundCue(sGodlike, sUltra), null);
+
+		// Same tier -> null
+		assert.equal(selectMomentumSoundCue(sNormal, sNormal), null);
+		assert.equal(selectMomentumSoundCue(sGodlike, sGodlike), null);
+
+		// Guards: soundEnabled=false, paused, prev.isWarmup, next.isWarmup
+		assert.equal(selectMomentumSoundCue(sBehind, makeSnap({ tierId: "normal", soundEnabled: false })), null);
+		assert.equal(selectMomentumSoundCue(sBehind, makeSnap({ tierId: "normal", paused: true })), null);
+		assert.equal(selectMomentumSoundCue(makeSnap({ tierId: "normal", isWarmup: true }), sAccel), null);
+		assert.equal(selectMomentumSoundCue(sNormal, makeSnap({ tierId: "normal", isWarmup: true })), null);
+		assert.equal(selectMomentumSoundCue(makeSnap({ tierId: "normal", isWarmup: true }), sVeryBehind), null);
+	});
+
+	it("playMomentumChime supports all 6 cues & playMomentumCue caches loader, plays Audio at 0.85, and falls back on null/rejection", async () => {
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const prevAudio = (globalThis as { Audio?: unknown }).Audio;
+		let synthCount = 0;
+		class StubAudioContext {
+			currentTime = 0;
+			destination = {};
+			createOscillator() {
+				synthCount += 1;
+				return {
+					type: "",
+					frequency: { setValueAtTime: () => undefined },
+					connect: () => undefined,
+					start: () => undefined,
+					stop: () => undefined,
+				};
+			}
+			createGain() {
+				return {
+					gain: { setValueAtTime: () => undefined, exponentialRampToValueAtTime: () => undefined },
+					connect: () => undefined,
+				};
+			}
+			close() {
+				return Promise.resolve();
+			}
+		}
+
+		const playedAudio: Array<{ src: string; volume: number }> = [];
+		let shouldRejectPlay = false;
+		class StubAudio {
+			src: string;
+			volume = 1;
+			constructor(src = "") {
+				this.src = src;
+			}
+			play() {
+				if (shouldRejectPlay) return Promise.reject(new Error("autoplay blocked"));
+				playedAudio.push({ src: this.src, volume: this.volume });
+				return Promise.resolve();
+			}
+		}
+
+		(globalThis as { AudioContext?: unknown }).AudioContext = StubAudioContext;
+		(globalThis as { Audio?: unknown }).Audio = StubAudio;
+
+		try {
+			const allCues: MomentumSoundCue[] = ["very_behind", "normal", "accelerated", "ultra", "godlike", "overcharge"];
+			for (const cue of allCues) {
+				assert.equal(playMomentumChime(cue), true, `chime failed for ${cue}`);
+			}
+
+			let loadCalls = 0;
+			const loader = async (cue: MomentumSoundCue): Promise<ReadMomentumSoundResult> => {
+				loadCalls += 1;
+				if (cue === "ultra") return { mime: "audio/mpeg", base64: "SUQzAw==" };
+				return null;
+			};
+
+			// First ultra load hits loader and plays Audio at 0.85
+			assert.equal(await playMomentumCue("ultra", loader), true);
+			assert.equal(loadCalls, 1);
+			assert.equal(playedAudio.length, 1);
+			assert.equal(playedAudio[0]!.src, "data:audio/mpeg;base64,SUQzAw==");
+			assert.equal(playedAudio[0]!.volume, 0.85);
+
+			// Second ultra call uses memory cache (0 extra loader calls)
+			assert.equal(await playMomentumCue("ultra", loader), true);
+			assert.equal(loadCalls, 1);
+			assert.equal(playedAudio.length, 2);
+
+			// Null miss is cached and falls back to WebAudio synth
+			const synthBefore = synthCount;
+			assert.equal(await playMomentumCue("very_behind", loader), true);
+			assert.equal(loadCalls, 2);
+			assert.ok(synthCount > synthBefore);
+			assert.equal(await playMomentumCue("very_behind", loader), true);
+			assert.equal(loadCalls, 2, "null miss must be cached");
+
+			// Audio.play() rejection falls back cleanly to WebAudio synth
+			shouldRejectPlay = true;
+			const synthBeforeReject = synthCount;
+			assert.equal(await playMomentumCue("ultra", loader), true);
+			assert.ok(synthCount > synthBeforeReject, "rejected Audio.play() must fall back to synth chime");
+		} finally {
+			if (prevAudioCtx === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+			else (globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			if (prevAudio === undefined) delete (globalThis as { Audio?: unknown }).Audio;
+			else (globalThis as { Audio?: unknown }).Audio = prevAudio;
+		}
+	});
+
+	it("read-momentum-sound RPC whitelists cues, rejects path traversal, enforces 512 KiB cap, and reads .mp3/.wav/.ogg", async () => {
+		const dataDir = makeTempDir();
+		const soundsDir = path.join(dataDir, "sounds");
+		fs.mkdirSync(soundsDir, { recursive: true });
+		fs.writeFileSync(path.join(soundsDir, "ultra.mp3"), Buffer.from([0x49, 0x44, 0x33, 0x03]));
+		fs.writeFileSync(path.join(soundsDir, "very_behind.mp3"), Buffer.from([0x49, 0x44, 0x33, 0x04]));
+		fs.writeFileSync(path.join(soundsDir, "normal.wav"), Buffer.from("RIFF"));
+		fs.writeFileSync(path.join(soundsDir, "godlike.mp3"), Buffer.alloc(512 * 1024 + 1, 0x41)); // oversized > 512 KiB
+		fs.writeFileSync(path.join(soundsDir, "accelerated.ogg"), Buffer.alloc(0)); // empty
+
+		const harness = createBackendHarness({ dataDir });
+		try {
+			// Path traversal & invalid cues rejected -> null
+			assert.equal(await harness.call("read-momentum-sound", { cue: "../secret" }), null);
+			assert.equal(await harness.call("read-momentum-sound", { cue: "unknown" }), null);
+			assert.equal(await harness.call("read-momentum-sound", { cue: "" }), null);
+
+			// Valid mp3
+			const ultra = await harness.call<ReadMomentumSoundResult>("read-momentum-sound", { cue: "ultra" });
+			assert.deepEqual(ultra, { mime: "audio/mpeg", base64: Buffer.from([0x49, 0x44, 0x33, 0x03]).toString("base64") });
+
+			const veryBehind = await harness.call<ReadMomentumSoundResult>("read-momentum-sound", { cue: "very_behind" });
+			assert.deepEqual(veryBehind, { mime: "audio/mpeg", base64: Buffer.from([0x49, 0x44, 0x33, 0x04]).toString("base64") });
+
+			// Valid wav
+			const normal = await harness.call<ReadMomentumSoundResult>("read-momentum-sound", { cue: "normal" });
+			assert.deepEqual(normal, { mime: "audio/wav", base64: Buffer.from("RIFF").toString("base64") });
+
+			// Missing, oversized (> 512 KiB), and empty -> null
+			assert.equal(await harness.call("read-momentum-sound", { cue: "overcharge" }), null);
+			assert.equal(await harness.call("read-momentum-sound", { cue: "godlike" }), null);
+			assert.equal(await harness.call("read-momentum-sound", { cue: "accelerated" }), null);
+		} finally {
+			harness.dispose();
+		}
+	});
+
+	it("popover wires Mai mérés nullázása button to reset-today and plays normal cue on Hang: Ki -> Hang: Be", async () => {
+		await withStubDocument(async () => {
+			const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+			let synthPlayed = 0;
+			class StubAudioContext {
+				currentTime = 0;
+				destination = {};
+				createOscillator() {
+					synthPlayed += 1;
+					return {
+						type: "",
+						frequency: { setValueAtTime: () => undefined },
+						connect: () => undefined,
+						start: () => undefined,
+						stop: () => undefined,
+					};
+				}
+				createGain() {
+					return {
+						gain: { setValueAtTime: () => undefined, exponentialRampToValueAtTime: () => undefined },
+						connect: () => undefined,
+					};
+				}
+				close() {
+					return Promise.resolve();
+				}
+			}
+			(globalThis as { AudioContext?: unknown }).AudioContext = StubAudioContext;
+
+			const calls: Array<{ name: string; input: unknown }> = [];
+			let snap = makeSnap({ soundEnabled: false });
+			let dialogContainer: StubElement | null = null;
+			const actions = new Map<string, PluginAction>();
+			const abort = new AbortController();
+
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (a: PluginAction) => {
+					actions.set(a.id, a);
+					return () => actions.delete(a.id);
+				},
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async (name: string, input: unknown) => {
+					calls.push({ name, input });
+					if (name === "read-momentum-sound") return null;
+					if (name === "update-momentum-state" && (input as { action?: string })?.action === "set-sound") {
+						snap = { ...snap, soundEnabled: Boolean((input as { soundEnabled?: boolean }).soundEnabled) };
+					}
+					return snap;
+				},
+				onNotification: () => () => undefined,
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+				ui: {
+					mountButton: (host: HTMLElement, props: { label: string; onClick?: () => void }) => {
+						const b = new StubElement("button");
+						b.textContent = props.label;
+						if (props.onClick) b.addEventListener("click", props.onClick);
+						(host as unknown as StubElement).replaceChildren(b);
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						const dAbort = new AbortController();
+						dialogContainer = new StubElement("div");
+						if (typeof props.content === "function") {
+							props.content(dialogContainer as unknown as HTMLElement, dAbort.signal);
+						}
+						return { update: () => undefined, dispose: () => dAbort.abort() };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 0,
+				clockTickMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				windowTarget: null,
+				documentTarget: null,
+			});
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				actions.get("exam-planner-momentum")!.run({ placement: "top-bar", surface: "session", sessionId: "c1", kind: "teaching" } as unknown as PluginActionContext);
+
+				const soundBtn = dialogContainer!.findOne((el) => el.tagName === "BUTTON" && el.textContent === "Hang: Ki");
+				assert.ok(soundBtn, "Hang: Ki button must exist");
+				soundBtn!.click();
+				assert.ok(synthPlayed > 0, "toggling Hang: Ki -> Hang: Be must play normal cue immediately");
+				await new Promise((r) => setTimeout(r, 20));
+
+				const resetBtn = dialogContainer!.findOne((el) => el.tagName === "BUTTON" && el.textContent === "Mai mérés nullázása");
+				assert.ok(resetBtn, "Mai mérés nullázása button must exist");
+				resetBtn!.click();
+				await new Promise((r) => setTimeout(r, 20));
+				const resetCall = calls.find(
+					(c) => c.name === "update-momentum-state" && (c.input as { action?: string })?.action === "reset-today",
+				);
+				assert.ok(resetCall, "clicking Mai mérés nullázása must call update-momentum-state reset-today");
+			} finally {
+				ctrl.dispose();
+				abort.abort();
+				if (prevAudioCtx === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+				else (globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			}
+		});
+	});
+
+	it("regression: live projection drift neither swallows backend very_behind drop cue nor triggers phantom tier-up on unchanged hydrate", async () => {
+		const prevAudio = (globalThis as { Audio?: unknown }).Audio;
+		const playedCues: string[] = [];
+		class StubAudio {
+			src: string;
+			volume = 1;
+			constructor(src = "") {
+				this.src = src;
+			}
+			play() {
+				const b64 = this.src.split(",")[1] ?? "";
+				playedCues.push(Buffer.from(b64, "base64").toString("utf8"));
+				return Promise.resolve();
+			}
+		}
+		(globalThis as { Audio?: unknown }).Audio = StubAudio;
+
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		let fakeNow = t0;
+		const notifListeners: Array<(e: PluginNotification) => void> = [];
+		const resyncListeners: Array<() => void> = [];
+		const abort = new AbortController();
+
+		const behindSnap = makeSnap({
+			computedAtMs: t0,
+			activeMinutes: 40,
+			todayProgressTEU: 0.65,
+			paceProgressTEU: 0.65,
+			baselineVelocity: 1.5,
+			checkAccuracyFactor: 1.0,
+			paceMultiplier: 0.65,
+			pacePct: 65,
+			tierId: "behind",
+		});
+		let currentHydrateSnap: MomentumSnapshot = behindSnap;
+
+		const mockCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+			signal: abort.signal,
+			cleanup: () => undefined,
+			registerView: () => () => undefined,
+			registerAction: () => () => undefined,
+			placeAction: () => () => undefined,
+			refreshActions: () => undefined,
+			registerSettings: () => () => undefined,
+			registerToolRenderer: () => () => undefined,
+			call: async (name: string, input: unknown) => {
+				if (name === "read-momentum-sound") {
+					const cue = String((input as { cue?: string })?.cue ?? "");
+					return { mime: "audio/mpeg", base64: Buffer.from(cue, "utf8").toString("base64") };
+				}
+				return currentHydrateSnap;
+			},
+			onNotification: (l: (e: PluginNotification) => void) => {
+				notifListeners.push(l);
+				return () => undefined;
+			},
+			onAppEvent: () => () => undefined,
+			onResync: (l: () => void) => {
+				resyncListeners.push(l);
+				return () => undefined;
+			},
+			app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+			ui: {
+				mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+				mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+				openDialog: () => ({ update: () => undefined, dispose: () => undefined }),
+			},
+		} as unknown as PluginFrontendContext;
+
+		const ctrl = registerMomentumTopBar(mockCtx, {
+			liveTickMs: 15,
+			clockTickMs: 0,
+			awaySafetyFlushMs: 0,
+			routePollMs: 0,
+			now: () => fakeNow,
+			windowTarget: null,
+			documentTarget: null,
+		});
+
+		try {
+			await new Promise((r) => setTimeout(r, 25));
+			assert.equal(ctrl.getLatestSnapshot().tier.id, "behind");
+			assert.deepEqual(playedCues, []);
+
+			// (a) Live tick drifts displaySnapshot behind -> very_behind; subsequent backend very_behind MUST still fire once!
+			fakeNow = t0 + 8 * 60_000;
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(ctrl.getLatestSnapshot().tier.id, "very_behind", "live projection should drift displaySnapshot to very_behind");
+			assert.deepEqual(playedCues, [], "live projection itself must not play sound");
+
+			const backendVeryBehind = makeSnap({
+				computedAtMs: fakeNow,
+				activeMinutes: 48,
+				todayProgressTEU: 0.65,
+				paceProgressTEU: 0.65,
+				baselineVelocity: 1.5,
+				checkAccuracyFactor: 1.0,
+				paceMultiplier: 0.54,
+				pacePct: 54,
+				tierId: "very_behind",
+			});
+			for (const l of notifListeners) {
+				l({ pluginId: "exam-planner", topic: "momentum-updated", data: backendVeryBehind });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(playedCues, ["very_behind"], "backend very_behind after live drift must fire drop cue once");
+
+			// (b) Move backend to normal, clear playedCues, let live tick drift displaySnapshot normal -> behind,
+			// then hydrate() returns unchanged backend normal -> MUST fire 0 phantom cues!
+			const t1 = fakeNow + 60_000;
+			fakeNow = t1;
+			const normalSnap = makeSnap({
+				computedAtMs: t1,
+				activeMinutes: 40,
+				todayProgressTEU: 0.9,
+				paceProgressTEU: 0.9,
+				baselineVelocity: 1.5,
+				checkAccuracyFactor: 1.0,
+				paceMultiplier: 0.9,
+				pacePct: 90,
+				tierId: "normal",
+			});
+			currentHydrateSnap = normalSnap;
+			for (const l of notifListeners) {
+				l({ pluginId: "exam-planner", topic: "momentum-updated", data: normalSnap });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			playedCues.length = 0;
+
+			fakeNow = t1 + 8 * 60_000;
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(ctrl.getLatestSnapshot().tier.id, "behind", "live projection should drift displaySnapshot normal -> behind");
+
+			for (const l of resyncListeners) {
+				l();
+			}
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(playedCues, [], "unchanged hydrate returning normal after live drift must fire 0 phantom cues");
+		} finally {
+			ctrl.dispose();
+			abort.abort();
+			if (prevAudio === undefined) delete (globalThis as { Audio?: unknown }).Audio;
+			else (globalThis as { Audio?: unknown }).Audio = prevAudio;
+		}
+	});
+});

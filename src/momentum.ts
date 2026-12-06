@@ -234,6 +234,7 @@ export function normalizePauseIntervals(
 		todayKey: string;
 		dayStartHour?: number;
 		persistedStudyDay?: string;
+		resetAtMs?: number | null;
 	},
 ): { intervals: NormalizedPauseInterval[]; isPausedNow: boolean } {
 	if (!Array.isArray(pauses) || pauses.length === 0) {
@@ -241,6 +242,10 @@ export function normalizePauseIntervals(
 	}
 	const safeNow = finiteOr(options.nowMs, Date.now());
 	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+	const effectiveStartMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? Math.max(dayStartMs, options.resetAtMs)
+			: dayStartMs;
 
 	if (options.persistedStudyDay && options.persistedStudyDay !== options.todayKey) {
 		return { intervals: [], isPausedNow: false };
@@ -266,12 +271,13 @@ export function normalizePauseIntervals(
 			}
 			e = clampedNow;
 		} else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs > s) {
+			if (entry.endMs <= effectiveStartMs) continue;
 			e = entry.endMs;
 		} else {
 			continue;
 		}
 
-		const cs = Math.max(s, dayStartMs);
+		const cs = Math.max(s, effectiveStartMs);
 		const ce = Math.min(e, dayEndMs);
 		if (ce > cs) {
 			rawValid.push({ startMs: cs, endMs: ce });
@@ -398,6 +404,7 @@ export function normalizeAwayIntervals(
 		dayStartHour?: number;
 		persistedStudyDay?: string;
 		mergedPauses?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	},
 ): NormalizedPauseInterval[] {
 	if (!Array.isArray(awayIntervals) || awayIntervals.length === 0) {
@@ -408,6 +415,10 @@ export function normalizeAwayIntervals(
 	}
 	const safeNow = finiteOr(options.nowMs, Date.now());
 	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+	const effectiveStartMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? Math.max(dayStartMs, options.resetAtMs)
+			: dayStartMs;
 	const upperBound = Math.min(safeNow, dayEndMs);
 
 	const rawValid: NormalizedPauseInterval[] = [];
@@ -416,10 +427,11 @@ export function normalizeAwayIntervals(
 		const s = entry.startMs;
 		const e = entry.endMs;
 		if (typeof s !== "number" || !Number.isFinite(s) || s < dayStartMs) continue;
-		if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+		if (typeof e !== "number" || !Number.isFinite(e) || e <= s || e <= effectiveStartMs) continue;
+		const cs = Math.max(s, effectiveStartMs);
 		const ce = Math.min(e, upperBound);
-		if (ce > s) {
-			rawValid.push({ startMs: s, endMs: ce });
+		if (ce > cs) {
+			rawValid.push({ startMs: cs, endMs: ce });
 		}
 	}
 
@@ -627,6 +639,7 @@ function collectSessionEligibleSpans(
 	todayKey: string,
 	safeHour: number,
 	mergedPauses: readonly NormalizedPauseInterval[],
+	resetAtMs: number | null = null,
 ): NormalizedPauseInterval[] {
 	const messages = session.messages;
 	if (!Array.isArray(messages) || messages.length === 0) return [];
@@ -651,6 +664,7 @@ function collectSessionEligibleSpans(
 		}
 		const ts = parseFiniteTimestamp(raw.timestamp);
 		if (ts === null) continue;
+		if (resetAtMs !== null && ts < resetAtMs) continue;
 		if (getStudyDayKey(ts, safeHour) !== todayKey) continue;
 
 		if (isHumanInteractiveMessage(raw)) {
@@ -687,12 +701,17 @@ export function computeMomentumActiveMs(
 		dayStartHour?: number;
 		mergedPauses?: readonly NormalizedPauseInterval[];
 		mergedAway?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	} = {},
 ): number {
 	const safeHour = sanitizeDayStartHour(options.dayStartHour);
 	const mergedPauses = options.mergedPauses ?? [];
 	const mergedAway = options.mergedAway ?? [];
-	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+	const resetAtMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? options.resetAtMs
+			: null;
+	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, resetAtMs);
 	if (spans.length === 0) return 0;
 
 	const mergedExcluded =
@@ -928,6 +947,7 @@ export function computeHelperFriction(
 	options: {
 		dayStartHour?: number;
 		mergedPauses?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	} = {},
 ): MomentumHelperFriction {
 	if (!activeSession) {
@@ -936,6 +956,10 @@ export function computeHelperFriction(
 
 	const safeHour = sanitizeDayStartHour(options.dayStartHour);
 	const mergedPauses = options.mergedPauses ?? [];
+	const cutoffMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? options.resetAtMs
+			: null;
 	const messages = Array.isArray(activeSession.messages) ? activeSession.messages : [];
 	const isPractice = activeSession.kind === "practice";
 	const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
@@ -947,7 +971,7 @@ export function computeHelperFriction(
 		const raw = messages[i];
 		if (!isRecord(raw) || raw.role !== "toolResult" || raw.isError === true) continue;
 		const ts = parseFiniteTimestamp(raw.timestamp);
-		if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+		if (ts === null || (cutoffMs !== null && ts < cutoffMs) || getStudyDayKey(ts, safeHour) !== todayKey) continue;
 		const callId = typeof raw.toolCallId === "string" ? raw.toolCallId : "";
 		const matched = callId ? toolCallsById.get(callId) : undefined;
 		const toolName = typeof raw.toolName === "string" ? raw.toolName : matched?.name ?? "";
@@ -968,7 +992,12 @@ export function computeHelperFriction(
 
 	if (isPractice && Array.isArray(activeSession.practiceDigests)) {
 		for (const d of activeSession.practiceDigests) {
-			if (d.studyDay === todayKey && Number.isFinite(d.timestamp) && d.timestamp > lastAnchorTs) {
+			if (
+				d.studyDay === todayKey &&
+				Number.isFinite(d.timestamp) &&
+				(cutoffMs === null || d.timestamp >= cutoffMs) &&
+				d.timestamp > lastAnchorTs
+			) {
 				lastAnchorTs = d.timestamp;
 			}
 		}
@@ -980,7 +1009,12 @@ export function computeHelperFriction(
 		if (!thread || !Array.isArray(thread.messages)) continue;
 		for (const msg of thread.messages) {
 			const ts = parseFiniteTimestamp(msg?.at);
-			if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+			if (
+				ts !== null &&
+				(cutoffMs === null || ts >= cutoffMs) &&
+				getStudyDayKey(ts, safeHour) === todayKey &&
+				ts > lastAnchorTs
+			) {
 				sidePoints.push(ts);
 			}
 		}
@@ -992,7 +1026,12 @@ export function computeHelperFriction(
 			if (!isRecord(raw) || raw.role !== "custom") continue;
 			if (raw.customType !== "side-question" && raw.customType !== "side-question-told") continue;
 			const ts = parseFiniteTimestamp(raw.timestamp);
-			if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+			if (
+				ts !== null &&
+				(cutoffMs === null || ts >= cutoffMs) &&
+				getStudyDayKey(ts, safeHour) === todayKey &&
+				ts > lastAnchorTs
+			) {
 				sidePoints.push(ts);
 			}
 		}
@@ -1059,11 +1098,19 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			: getStudyDayKey(safeNow, safeHour);
 
 	const persisted = input.persisted;
+	const activeResetAtMs =
+		persisted?.studyDay === todayKey &&
+		typeof persisted.resetAtMs === "number" &&
+		Number.isFinite(persisted.resetAtMs) &&
+		persisted.resetAtMs > 0
+			? persisted.resetAtMs
+			: null;
 	const { intervals: mergedPauses, isPausedNow } = normalizePauseIntervals(persisted?.pauses, {
 		nowMs: safeNow,
 		todayKey,
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
+		resetAtMs: activeResetAtMs,
 	});
 	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
 		nowMs: safeNow,
@@ -1071,11 +1118,14 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 	const mergedExcluded =
 		effectiveAway.length > 0 ? mergeIntervals([...mergedPauses, ...effectiveAway]) : mergedPauses;
 	const soundEnabled = persisted?.soundEnabled === true;
 	const pillHidden = persisted?.pillHidden === true;
+	const hasExplicitBudget =
+		typeof persisted?.dailyMinutesBudget === "number" && Number.isFinite(persisted.dailyMinutesBudget);
 	const budgetMin = clamp(
 		Math.round(finiteOr(persisted?.dailyMinutesBudget, DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES)),
 		MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
@@ -1097,7 +1147,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
-		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, activeResetAtMs);
 		let sessionActiveMs = 0;
 		for (const span of sessionSpans) {
 			allEligibleSpans.push(span);
@@ -1114,6 +1164,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 					: extractFallbackPracticeDigests(session.chatId, session.messages, safeHour);
 			let latestConcludeTs = Number.NEGATIVE_INFINITY;
 			for (const d of digests) {
+				if (activeResetAtMs !== null && (!Number.isFinite(d.timestamp) || d.timestamp < activeResetAtMs)) {
+					continue;
+				}
 				if (Number.isFinite(d.timestamp) && d.timestamp > latestConcludeTs) {
 					latestConcludeTs = d.timestamp;
 				}
@@ -1136,6 +1189,8 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			}
 
 			// Escrow substantive Practice turns strictly after the latest conclude (max 1 per assistant exchange)
+			const practiceTurnCutoff =
+				activeResetAtMs !== null ? Math.max(latestConcludeTs, activeResetAtMs) : latestConcludeTs;
 			let sessionUnconcludedTurns = 0;
 			let exchangeCredited = false;
 			for (const raw of session.messages) {
@@ -1145,7 +1200,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 					continue;
 				}
 				const ts = parseFiniteTimestamp(raw.timestamp);
-				if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey || ts <= latestConcludeTs) continue;
+				if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey || ts <= practiceTurnCutoff) continue;
 				const isPracticeSubstantive =
 					(raw.role === "custom" && typeof raw.customType === "string" && HUMAN_CUSTOM_TYPES.has(raw.customType)) ||
 					hasSubstantiveUserContent(raw);
@@ -1175,7 +1230,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			const raw = session.messages[i];
 			if (!isRecord(raw)) continue;
 			const ts = parseFiniteTimestamp(raw.timestamp);
-			if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+			if (ts === null || (activeResetAtMs !== null && ts < activeResetAtMs) || getStudyDayKey(ts, safeHour) !== todayKey) {
+				continue;
+			}
 
 			if (raw.role === "user") {
 				if (hasSubstantiveUserContent(raw)) {
@@ -1237,7 +1294,8 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	// Optional milestone floor gated strictly on topic.lastReviewedAt === todayKey && status === "understood"
 	// ONLY for topics with zero today chat events (editing notes on old topics never spikes todayProgressTEU,
 	// and approving a Course Mock wrap-up proposal never double-credits on top of today's mock Practice TEU).
-	if (Array.isArray(input.topics)) {
+	// Skipped when activeResetAtMs is set so timestamp-less pre-reset topics never ghost-boost post-reset TEU.
+	if (activeResetAtMs === null && Array.isArray(input.topics)) {
 		const mockChatIdsByTopicId = new Map<string, string[]>();
 		if (input.courseMockSessions) {
 			for (const link of Object.values(input.courseMockSessions)) {
@@ -1309,7 +1367,12 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	const examReviewOverheadTEU = Math.min(safeDailyCap, safeDueToday) * PRACTICE_UNIT_TEU;
 	const requiredDailyTEU = examNewDailyTEU + examReviewOverheadTEU;
-	const requiredExamVelocity = hasActiveExams ? clamp(requiredDailyTEU / (budgetMin / 60), 0.5, 4.0) : null;
+	const effectiveStudyHours = hasActiveExams
+		? hasExplicitBudget
+			? budgetMin / 60
+			: clamp(Math.max(budgetMin / 60, requiredDailyTEU / 1.5), 1.5, 5.0)
+		: budgetMin / 60;
+	const requiredExamVelocity = hasActiveExams ? clamp(requiredDailyTEU / effectiveStudyHours, 0.5, 1.8) : null;
 
 	const safeMinutesPerTEU = clamp(finiteOr(input.roadmap?.calibration?.minutesPerTEU, 45), 15, 180);
 	const historicalVelocity = 60 / safeMinutesPerTEU;
@@ -1342,7 +1405,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const tier = classifyMomentumTier(pacePct);
 
 	// 4. Today Targets, Overcharge & Exam Readiness
-	const todayTargetMinutes = budgetMin;
+	const todayTargetMinutes = hasActiveExams ? Math.round(effectiveStudyHours * 60) : budgetMin;
 	const todayTargetTEU = hasActiveExams
 		? Math.max(0.5, requiredDailyTEU)
 		: Math.max(0.5, baselineVelocity * (todayTargetMinutes / 60));
@@ -1369,6 +1432,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const helperFriction = computeHelperFriction(activeSession, todayKey, {
 		dayStartHour: safeHour,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 
 	const pillLabel = formatPillLabel(todayProgressPct, paceMultiplier, pacePct, isPausedNow);
@@ -1663,12 +1727,20 @@ export function buildFocusReport(input: {
 	const sameDay = persisted?.studyDay === snap.studyDay;
 	const safeHour = sanitizeDayStartHour(input.dayStartHour);
 	const safeNow = finiteOr(snap.computedAtMs, Date.now());
+	const activeResetAtMs =
+		sameDay &&
+		typeof persisted?.resetAtMs === "number" &&
+		Number.isFinite(persisted.resetAtMs) &&
+		persisted.resetAtMs > 0
+			? persisted.resetAtMs
+			: null;
 
 	const { intervals: mergedPauses } = normalizePauseIntervals(persisted?.pauses, {
 		nowMs: safeNow,
 		todayKey: snap.studyDay,
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
+		resetAtMs: activeResetAtMs,
 	});
 	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
 		nowMs: safeNow,
@@ -1676,6 +1748,7 @@ export function buildFocusReport(input: {
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 
 	const awayItems: FocusReportAwayItem[] = effectiveAway

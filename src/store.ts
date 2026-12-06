@@ -1173,6 +1173,12 @@ export function validateMomentumState(raw: unknown): MomentumPersistedState {
 		studyDay: raw.studyDay,
 		pauses,
 	};
+	if (raw.resetAtMs !== undefined) {
+		if (typeof raw.resetAtMs !== "number" || !Number.isInteger(raw.resetAtMs) || raw.resetAtMs <= 0) {
+			throw new Error("A momentum.resetAtMs pozitív egész időbélyeg kell legyen.");
+		}
+		result.resetAtMs = raw.resetAtMs;
+	}
 	if (raw.awayIntervals !== undefined) {
 		if (!Array.isArray(raw.awayIntervals)) {
 			throw new Error("A momentum.awayIntervals mező tömb kell legyen.");
@@ -1389,6 +1395,11 @@ export function withStatePreserved(
 	if (rawMomentum !== undefined) {
 		const normalizedMomentum: MomentumPersistedState = {
 			studyDay: rawMomentum.studyDay,
+			...(typeof rawMomentum.resetAtMs === "number" &&
+			Number.isInteger(rawMomentum.resetAtMs) &&
+			rawMomentum.resetAtMs > 0
+				? { resetAtMs: rawMomentum.resetAtMs }
+				: {}),
 			pauses: rawMomentum.pauses,
 			...(rawMomentum.awayIntervals && rawMomentum.awayIntervals.length > 0
 				? { awayIntervals: rawMomentum.awayIntervals }

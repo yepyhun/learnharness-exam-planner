@@ -96,6 +96,7 @@ import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
 	assertNotSymlinkDirectory,
+	assertSafeChildFile,
 	isForbiddenKey,
 	isPlainObject,
 	pruneCourseMockSessions,
@@ -196,6 +197,7 @@ import {
 	type MomentumPauseInterval,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
+	type MomentumSoundCue,
 	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
@@ -205,6 +207,7 @@ import {
 	type QuestionBankState,
 	type ReadCourseAssetsBatchResult,
 	type ReadCourseSourceRawResult,
+	type ReadMomentumSoundResult,
 	type RecoveryWarning,
 	type ResolvedNodeRef,
 	type ResolvedSessionRef,
@@ -1636,6 +1639,55 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}),
 	);
 
+	const ALLOWED_MOMENTUM_SOUND_CUES = new Set<MomentumSoundCue>([
+		"very_behind",
+		"normal",
+		"accelerated",
+		"ultra",
+		"godlike",
+		"overcharge",
+	]);
+	const MOMENTUM_SOUND_EXTS: ReadonlyArray<{ ext: string; mime: string }> = [
+		{ ext: ".mp3", mime: "audio/mpeg" },
+		{ ext: ".wav", mime: "audio/wav" },
+		{ ext: ".ogg", mime: "audio/ogg" },
+	];
+	const MAX_MOMENTUM_SOUND_BYTES = 512 * 1024;
+
+	unregisters.push(
+		ctx.handle("read-momentum-sound", (rawInput): ReadMomentumSoundResult => {
+			try {
+				const input = asInputObject(rawInput);
+				const cue = typeof input.cue === "string" ? input.cue : "";
+				if (!ALLOWED_MOMENTUM_SOUND_CUES.has(cue as MomentumSoundCue)) {
+					return null;
+				}
+				assertNotSymlinkDirectory(ctx.dataDirectory);
+				const soundsDir = path.join(ctx.dataDirectory, "sounds");
+				if (!fs.existsSync(soundsDir)) {
+					return null;
+				}
+				assertNotSymlinkDirectory(soundsDir);
+				for (const { ext, mime } of MOMENTUM_SOUND_EXTS) {
+					const filePath = path.join(soundsDir, `${cue}${ext}`);
+					assertSafeChildFile(soundsDir, filePath);
+					const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+					if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > MAX_MOMENTUM_SOUND_BYTES) {
+						continue;
+					}
+					const buf = fs.readFileSync(filePath);
+					if (buf.byteLength <= 0 || buf.byteLength > MAX_MOMENTUM_SOUND_BYTES) {
+						continue;
+					}
+					return { mime, base64: buf.toString("base64") };
+				}
+				return null;
+			} catch {
+				return null;
+			}
+		}),
+	);
+
 	unregisters.push(
 		ctx.handle("get-momentum", (rawInput): MomentumSnapshot => {
 			syncFromDiskIfChanged({ strictOnInvalid: false });
@@ -1667,7 +1719,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					action !== "set-budget" &&
 					action !== "toggle-hidden" &&
 					action !== "record-away" &&
-					action !== "record-telemetry"
+					action !== "record-telemetry" &&
+					action !== "reset-today"
 				) {
 					throw new Error("Érvénytelen momentum művelet.");
 				}
@@ -1701,6 +1754,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					}
 					const preserved: MomentumPersistedState = {
 						studyDay: prev.studyDay,
+						...(typeof prev.resetAtMs === "number" && prev.resetAtMs > 0 ? { resetAtMs: prev.resetAtMs } : {}),
 						pauses: prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
 						...(prev.awayIntervals && prev.awayIntervals.length > 0
 							? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1778,6 +1832,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 					? finalizeStaleMomentumDay(prev!, todayKey, practiceSettings.dayStartHour)
 					: {
 							studyDay: todayKey,
+							...(typeof prev?.resetAtMs === "number" && prev.resetAtMs > 0
+								? { resetAtMs: prev.resetAtMs }
+								: {}),
 							pauses: prev ? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })) : [],
 							...(prev?.awayIntervals && prev.awayIntervals.length > 0
 								? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1937,8 +1994,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 						todayKey,
 						practiceSettings.dayStartHour,
 					);
+					const effectiveStartMs =
+						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
+							? Math.max(dayStartMs, nextMomentum.resetAtMs)
+							: dayStartMs;
 					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
-					const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+					const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
 					if (!changed && !didRollover) {
 						return computeCurrentMomentum({
 							activeChatId: resolvedChatId,
@@ -1955,6 +2016,15 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
 						snapNowMs = capped[capped.length - 1]!.endMs;
 					}
+				} else if (action === "reset-today") {
+					nextMomentum.studyDay = todayKey;
+					nextMomentum.resetAtMs = Math.floor(nowMs);
+					nextMomentum.pauses = [];
+					delete nextMomentum.awayIntervals;
+					delete nextMomentum.microGlanceCount;
+					delete nextMomentum.appOpenCount;
+					delete nextMomentum.lessonOpenCount;
+					delete nextMomentum.todayRollup;
 				} else if (action === "record-telemetry") {
 					let batchId: string | null = null;
 					if (input.batchId !== undefined) {
@@ -2031,6 +2101,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 						todayKey,
 						practiceSettings.dayStartHour,
 					);
+					const effectiveStartMs =
+						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
+							? Math.max(dayStartMs, nextMomentum.resetAtMs)
+							: dayStartMs;
 					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
 					let telemetryChanged = false;
 
@@ -2038,7 +2112,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						if (rawNeutral.length > 0) {
 							const acceptedNeutral: MomentumAwayInterval[] = [];
 							for (const entry of rawNeutral) {
-								const cs = Math.max(entry.startMs, dayStartMs);
+								const cs = Math.max(entry.startMs, effectiveStartMs);
 								const ce = Math.min(entry.endMs, upperBound);
 								if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
 									acceptedNeutral.push({ startMs: cs, endMs: ce });
@@ -2075,7 +2149,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						}
 
 						if (rawAway.length > 0) {
-							const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+							const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
 							if (changed) {
 								nextMomentum.awayIntervals = capped;
 								telemetryChanged = true;
@@ -2091,9 +2165,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 								todayKey,
 								dayStartHour: practiceSettings.dayStartHour,
 								persistedStudyDay: todayKey,
+								resetAtMs: nextMomentum.resetAtMs,
 							});
 							const validMicro = countValidMicroGlances(rawMicro, {
-								dayStartMs,
+								dayStartMs: effectiveStartMs,
 								upperBoundMs: upperBound,
 								mergedPauses,
 							});

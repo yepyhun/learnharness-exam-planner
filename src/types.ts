@@ -197,6 +197,7 @@ export interface FocusReport {
 
 export interface MomentumPersistedState {
 	studyDay: string;
+	resetAtMs?: number;
 	pauses: MomentumPauseInterval[];
 	awayIntervals?: MomentumAwayInterval[];
 	microGlanceCount?: number;
@@ -209,6 +210,19 @@ export interface MomentumPersistedState {
 	pillHidden?: boolean;
 	dailyMinutesBudget?: number;
 }
+
+export type MomentumSoundCue =
+	| "very_behind"
+	| "normal"
+	| "accelerated"
+	| "ultra"
+	| "godlike"
+	| "overcharge";
+
+export type ReadMomentumSoundResult = {
+	mime: string;
+	base64: string;
+} | null;
 
 export type MomentumTierId =
 	| "very_behind"
@@ -282,7 +296,8 @@ export interface UpdateMomentumStateInput {
 		| "set-budget"
 		| "toggle-hidden"
 		| "record-away"
-		| "record-telemetry";
+		| "record-telemetry"
+		| "reset-today";
 	paused?: boolean;
 	soundEnabled?: boolean;
 	pillHidden?: boolean;

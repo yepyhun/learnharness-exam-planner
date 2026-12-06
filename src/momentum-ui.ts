@@ -22,6 +22,9 @@ import {
 	type MomentumAwayInterval,
 	type MomentumFocusMetrics,
 	type MomentumSnapshot,
+	type MomentumSoundCue,
+	type MomentumTierId,
+	type ReadMomentumSoundResult,
 } from "./types.ts";
 import { createEl } from "./ui-helpers.ts";
 
@@ -153,10 +156,56 @@ export function prefersReducedMotion(): boolean {
 	}
 }
 
+const MOMENTUM_TIER_RANK: Readonly<Record<MomentumTierId, number>> = {
+	very_behind: 0,
+	behind: 1,
+	normal: 2,
+	accelerated: 3,
+	ultra: 4,
+	godlike: 5,
+};
+
+const CHIME_NOTES_BY_CUE: Readonly<Record<MomentumSoundCue, readonly number[]>> = {
+	very_behind: [330, 246.94],
+	normal: [523.25, 659.25],
+	accelerated: [587.33, 783.99],
+	ultra: [659.25, 880, 1174.66],
+	godlike: [783.99, 1046.5, 1318.51, 1567.98],
+	overcharge: [784, 1046.5, 1318.5],
+};
+
+export function selectMomentumSoundCue(
+	prev: MomentumSnapshot,
+	next: MomentumSnapshot,
+): MomentumSoundCue | null {
+	if (!next.soundEnabled || next.paused || prev.isWarmup || next.isWarmup) {
+		return null;
+	}
+	if (!prev.isOvercharged && next.isOvercharged) {
+		return "overcharge";
+	}
+	const prevRank = MOMENTUM_TIER_RANK[prev.tier.id];
+	const nextRank = MOMENTUM_TIER_RANK[next.tier.id];
+	if (nextRank > prevRank) {
+		if (
+			next.tier.id === "normal" ||
+			next.tier.id === "accelerated" ||
+			next.tier.id === "ultra" ||
+			next.tier.id === "godlike"
+		) {
+			return next.tier.id;
+		}
+	}
+	if (prev.tier.id !== "very_behind" && next.tier.id === "very_behind") {
+		return "very_behind";
+	}
+	return null;
+}
+
 /**
- * Opt-in ~220ms synthesized WebAudio 2-note chime (0 audio files, fail-silent when AudioContext missing).
+ * Opt-in synthesized WebAudio cue chime (0 audio files, fail-silent when AudioContext missing).
  */
-export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge"): boolean {
+export function playMomentumChime(kind: MomentumSoundCue = "overcharge"): boolean {
 	try {
 		const g = globalThis as unknown as {
 			AudioContext?: new () => AudioContext;
@@ -166,13 +215,16 @@ export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge")
 		if (typeof AudioCtor !== "function") return false;
 		const audioCtx = new AudioCtor();
 		const now = audioCtx.currentTime;
-		const notes = kind === "godlike" ? [880, 1318.5] : [784, 1046.5];
+		const notes = CHIME_NOTES_BY_CUE[kind] ?? CHIME_NOTES_BY_CUE.overcharge;
+
+		const stepSec = notes.length > 2 ? 0.055 : 0.085;
+		const noteDurSec = notes.length > 2 ? 0.105 : 0.135;
 
 		for (let i = 0; i < notes.length; i += 1) {
 			const osc = audioCtx.createOscillator();
 			const gain = audioCtx.createGain();
-			const start = now + i * 0.085;
-			const end = start + 0.135;
+			const start = now + i * stepSec;
+			const end = start + noteDurSec;
 			osc.type = "triangle";
 			osc.frequency.setValueAtTime(notes[i]!, start);
 			gain.gain.setValueAtTime(0.0001, start);
@@ -184,18 +236,83 @@ export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge")
 			osc.stop(end + 0.01);
 		}
 
+		const closeAfterMs = Math.ceil(((notes.length - 1) * stepSec + noteDurSec) * 1000) + 80;
 		const closeTimer = setTimeout(() => {
 			try {
 				void Promise.resolve(audioCtx.close?.()).catch(() => undefined);
 			} catch {
 				// fail-silent
 			}
-		}, 320);
+		}, closeAfterMs);
 		(closeTimer as { unref?: () => void }).unref?.();
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+const soundCacheByLoader = new WeakMap<
+	(cue: MomentumSoundCue) => Promise<ReadMomentumSoundResult>,
+	Map<MomentumSoundCue, Promise<ReadMomentumSoundResult>>
+>();
+
+function isValidSoundPayload(val: unknown): val is { mime: string; base64: string } {
+	if (!val || typeof val !== "object") return false;
+	const v = val as Record<string, unknown>;
+	return (
+		typeof v.mime === "string" &&
+		v.mime.startsWith("audio/") &&
+		typeof v.base64 === "string" &&
+		v.base64.length > 0
+	);
+}
+
+/**
+ * Plays a local custom sound pack cue via HTMLAudioElement (volume 0.85, cached per cue including null misses)
+ * and falls back cleanly to the synthesized WebAudio chime when missing, unavailable, or rejected.
+ */
+export async function playMomentumCue(
+	cue: MomentumSoundCue,
+	loadSound?: (cue: MomentumSoundCue) => Promise<ReadMomentumSoundResult>,
+): Promise<boolean> {
+	const g = globalThis as unknown as {
+		Audio?: new (src?: string) => { volume: number; play: () => Promise<void> | void };
+	};
+	const AudioCtor = g.Audio;
+	if (typeof AudioCtor !== "function" || typeof loadSound !== "function") {
+		return playMomentumChime(cue);
+	}
+
+	let cache = soundCacheByLoader.get(loadSound);
+	if (!cache) {
+		cache = new Map<MomentumSoundCue, Promise<ReadMomentumSoundResult>>();
+		soundCacheByLoader.set(loadSound, cache);
+	}
+
+	let pending = cache.get(cue);
+	if (!pending) {
+		pending = Promise.resolve()
+			.then(() => loadSound(cue))
+			.then((raw) => (isValidSoundPayload(raw) ? { mime: raw.mime, base64: raw.base64 } : null))
+			.catch(() => null);
+		cache.set(cue, pending);
+	}
+
+	const payload = await pending;
+	if (payload) {
+		try {
+			const audio = new AudioCtor(`data:${payload.mime};base64,${payload.base64}`);
+			audio.volume = 0.85;
+			const playRes = audio.play();
+			if (playRes && typeof (playRes as Promise<void>).then === "function") {
+				await playRes;
+			}
+			return true;
+		} catch {
+			// Fall back to synthesized chime on playback error/autoplay rejection
+		}
+	}
+	return playMomentumChime(cue);
 }
 
 function animateMultiplierOdometer(
@@ -291,6 +408,26 @@ export function computeLiveFocusClockSeconds(
 export function formatExamReadinessLine(snap: Pick<MomentumSnapshot, "examReadinessPct" | "todayDeltaPct">): string | null {
 	if (snap.examReadinessPct === null || snap.todayDeltaPct === null) return null;
 	return `Vizsgakészültség: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
+}
+
+export function formatTodayRealityLine(
+	snap: Pick<MomentumSnapshot, "todayProgressTEU" | "todayTargetTEU" | "activeVelocity" | "baselineVelocity">,
+): string | null {
+	if (!Number.isFinite(snap.todayTargetTEU) || snap.todayTargetTEU <= 0) return null;
+	const progress = Math.max(0, Number.isFinite(snap.todayProgressTEU) ? snap.todayProgressTEU : 0);
+	const target = snap.todayTargetTEU;
+	const base = `Ma: ${formatHuDecimal1(progress)} / ${formatHuDecimal1(target)} tétel`;
+	const remainingTeu = target - progress;
+	if (remainingTeu <= 0.05) {
+		return base;
+	}
+	const effectiveRate =
+		Number.isFinite(snap.activeVelocity) && snap.activeVelocity >= 0.25
+			? snap.activeVelocity
+			: Math.max(0.5, Number.isFinite(snap.baselineVelocity) ? snap.baselineVelocity : 0.5);
+	const estHours = remainingTeu / effectiveRate;
+	const etaText = estHours > 12 ? ">12 óra" : `~${formatHuDecimal1(estHours)} óra`;
+	return `${base} · ${etaText} ezen a tempón`;
 }
 
 export function formatMomentumExternalCardsLine(
@@ -994,6 +1131,7 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.isOvercharged,
 		Math.round(snap.activeMinutes),
 		snap.todayTargetMinutes,
+		formatTodayRealityLine(snap),
 		snap.cleanStreak,
 		snap.examReadinessPct,
 		snap.todayDeltaPct,
@@ -1101,6 +1239,15 @@ export function registerMomentumTopBar(
 	let pendingOdometerFrom: number | null = null;
 	let stateChangeHydrateTimer: ReturnType<typeof setTimeout> | null = null;
 	const thinkingChatIds = new Set<string>();
+
+	const loadMomentumSound = async (cue: MomentumSoundCue): Promise<ReadMomentumSoundResult> => {
+		if (ctx.signal.aborted) return null;
+		try {
+			return await ctx.call<ReadMomentumSoundResult>("read-momentum-sound", { cue });
+		} catch {
+			return null;
+		}
+	};
 
 	const safeGetPathname = (): string => {
 		try {
@@ -1627,6 +1774,17 @@ export function registerMomentumTopBar(
 		barBlock.append(barHead, buildTodayBarElement(snap, { waveHighlight: pendingWaveHighlight }));
 		pendingWaveHighlight = false;
 
+		const realityLine = formatTodayRealityLine(snap);
+		if (realityLine) {
+			barBlock.appendChild(
+				createEl("div", {
+					className: "ep-mom-reality-line ep-muted ep-small ep-tabular",
+					text: realityLine,
+					attrs: { "data-ep-momentum-reality": "true" },
+				}),
+			);
+		}
+
 		if (snap.isWarmup) {
 			barBlock.appendChild(
 				createEl("div", {
@@ -1728,9 +1886,10 @@ export function registerMomentumTopBar(
 		const actions = createEl("div", { className: "ep-mom-actions" });
 		const pauseSlot = createEl("span");
 		const soundSlot = createEl("span");
+		const resetSlot = createEl("span");
 		const hideSlot = createEl("span");
 		const plannerSlot = createEl("span");
-		actions.append(pauseSlot, soundSlot, hideSlot, plannerSlot);
+		actions.append(pauseSlot, soundSlot, resetSlot, hideSlot, plannerSlot);
 
 		ctx.ui.mountButton(
 			pauseSlot,
@@ -1756,11 +1915,33 @@ export function registerMomentumTopBar(
 				variant: "outline",
 				size: "sm",
 				disabled: actionBusy,
-				title: "Rövid hangjelzés napi 100% vagy GODLIKE elérésekor",
+				title: "Hangjelzés szintváltáskor és napi 100% elérésekor",
 				onClick: () => {
+					const nextSound = !snap.soundEnabled;
+					if (nextSound) {
+						void playMomentumCue("normal", loadMomentumSound);
+					}
 					void runMomentumUpdate({
 						action: "set-sound",
-						soundEnabled: !snap.soundEnabled,
+						soundEnabled: nextSound,
+						activeChatId: activeDialogChatId ?? snap.activeChatId,
+					});
+				},
+			},
+			{ signal: renderSignal },
+		);
+
+		ctx.ui.mountButton(
+			resetSlot,
+			{
+				label: "Mai mérés nullázása",
+				variant: "ghost",
+				size: "sm",
+				disabled: actionBusy,
+				title: "Mai aktív idő és tempó nullázása ettől a pillanattól",
+				onClick: () => {
+					void runMomentumUpdate({
+						action: "reset-today",
 						activeChatId: activeDialogChatId ?? snap.activeChatId,
 					});
 				},
@@ -1825,22 +2006,19 @@ export function registerMomentumTopBar(
 
 	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
 		const isLiveProjection = opts.isLiveProjection === true;
-		const prev = displaySnapshot;
 		if (hasHydrated && !isLiveProjection) {
+			const prev = baseSnapshot;
 			const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
 			const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
 			if (crossedGodlike) {
-				pendingOdometerFrom = prev.paceMultiplier;
+				pendingOdometerFrom = displaySnapshot.paceMultiplier;
 			}
 			if (crossedOvercharge) {
 				pendingWaveHighlight = true;
 			}
-			if (next.soundEnabled) {
-				if (crossedGodlike) {
-					playMomentumChime("godlike");
-				} else if (crossedOvercharge) {
-					playMomentumChime("overcharge");
-				}
+			const soundCue = selectMomentumSoundCue(prev, next);
+			if (soundCue !== null) {
+				void playMomentumCue(soundCue, loadMomentumSound);
 			}
 		}
 		if (!isLiveProjection) {

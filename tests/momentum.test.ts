@@ -4593,14 +4593,14 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 });
 
 describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card Review", () => {
-	it("finite-horizon decaying prior: 2026-12-06 live scenario (11m, 1 solvedWithHints, baseline=4.0) gives ~0.65x amber, 30s live tick has 0 jump, raw activeVelocity/vsPersonalPct preserved, 35m+ slacking gives <0.10x red", () => {
+	it("finite-horizon decaying prior: 2026-12-06 live scenario (11m, 1 solvedWithHints, winnable crunch baseline=1.8) gives ~0.80x amber, 30s live tick has 0 jump, raw activeVelocity/vsPersonalPct preserved, 35m+ slacking gives <0.10x red", () => {
 		const todayKey = "2026-12-06";
 		const base = localMs(2026, 12, 6, 10, 0);
-		// Exam requiring baselineVelocity = 4.0 TEU/h (budget = 90m -> requiredDailyTEU >= 6.0 TEU)
+		// Exam requiring winnable crunch cap baselineVelocity = 1.8 TEU/h (10 TEU/day / 5.0h -> capped at 1.8)
 		const roadmap = makeRoadmap({
 			todayIso: todayKey,
 			minutesPerTEU: 45, // historicalVelocity = 1.333 TEU/h
-			exams: [{ daysUntilExam: 2, bufferDays: 0, totalWorkTEU: 30, remainingWorkTEU: 15 }],
+			exams: [{ daysUntilExam: 2, bufferDays: 0, totalWorkTEU: 30, remainingWorkTEU: 20 }],
 		});
 
 		const session11m: MomentumSessionInput = {
@@ -4640,14 +4640,15 @@ describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card
 
 		assert.equal(snap.isWarmup, false);
 		assert.equal(snap.activeMinutes, 11);
-		assert.equal(snap.baselineVelocity, 4.0);
+		assert.equal(snap.baselineVelocity, 1.8);
+		assert.equal(snap.todayTargetMinutes, 300);
 		assert.equal(snap.todayProgressTEU, 0.22);
 		// Raw activeVelocity = 0.22 / (11/60) = 1.20 TEU/h (NOT vPaced!)
 		assert.equal(snap.activeVelocity, 1.2);
-		// vsPersonalPct computed from raw activeVelocity (1.20 / 1.3333 - 1 = -10%), NOT vPaced (+106%)!
+		// vsPersonalPct computed from raw activeVelocity (1.20 / 1.3333 - 1 = -10%), NOT vPaced!
 		assert.ok(snap.vsPersonalPct !== null && snap.vsPersonalPct <= 0, `expected raw negative vsPersonalPct, got ${String(snap.vsPersonalPct)}`);
-		// Decaying prior paceMultiplier ~0.65x -> amber ("behind"), NOT 0.13x red!
-		assert.ok(snap.paceMultiplier >= 0.60 && snap.paceMultiplier <= 0.70, `expected ~0.65x amber, got ${snap.paceMultiplier}x`);
+		// Decaying prior paceMultiplier ~0.80x -> amber ("behind"), NOT 0.13x red!
+		assert.ok(snap.paceMultiplier >= 0.75 && snap.paceMultiplier <= 0.84, `expected ~0.80x amber, got ${snap.paceMultiplier}x`);
 		assert.equal(snap.tier.id, "behind");
 
 		// 30s live tick must match computePacedVelocity smoothly without jumping
@@ -4657,7 +4658,7 @@ describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card
 			`30s live tick jumped from ${snap.paceMultiplier}x to ${live30s.paceMultiplier}x`,
 		);
 
-		// Genuine slacking at 35m+ with 0.10 TEU -> prior completely faded (0m), pace < 0.10x red!
+		// Genuine slacking at 35m+ with 0.08 TEU -> prior completely faded (0m), pace < 0.10x red!
 		assert.equal(MOMENTUM_PRIOR_MINUTES, 20);
 		assert.equal(MOMENTUM_PRIOR_FADE_MINUTES, 35);
 		assert.equal(MOMENTUM_PRACTICE_SOLVED_TEU, 0.30);
@@ -4667,8 +4668,8 @@ describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card
 		assert.equal(MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU, 0.12);
 		assert.equal(MOMENTUM_CARD_REVIEW_TEU, 0.01);
 		assert.equal(MOMENTUM_CARD_DAILY_CAP_TEU, 0.45);
-		const vSlack = computePacedVelocity(0.10, 35, 4.0);
-		const slackMult = Number((vSlack / 4.0).toFixed(2));
+		const vSlack = computePacedVelocity(0.08, 35, 1.8);
+		const slackMult = Number((vSlack / 1.8).toFixed(2));
 		assert.ok(slackMult < 0.10, `expected genuine 35m slacking < 0.10x red, got ${slackMult}x`);
 		assert.equal(classifyMomentumTier(Math.round(slackMult * 100)).id, "very_behind");
 	});
