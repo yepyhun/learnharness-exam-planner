@@ -939,12 +939,18 @@ export function projectLiveMomentum(
 	}
 
 	const activeClockRunning = options.isAiThinking !== true && options.isActive !== false;
+	const hasValidDayEnd =
+		typeof snapshot.scheduleDayEndMs === "number" && Number.isFinite(snapshot.scheduleDayEndMs);
+	const effectiveScheduleNowMs = hasValidDayEnd ? Math.min(nowMs, snapshot.scheduleDayEndMs!) : nowMs;
 	const scheduleClockRunning =
 		snapshot.hasActiveExams &&
 		!snapshot.isOvercharged &&
 		typeof snapshot.scheduleWindowMinutes === "number" &&
+		Number.isFinite(snapshot.scheduleWindowMinutes) &&
 		snapshot.scheduleWindowMinutes > 0 &&
 		typeof snapshot.scheduleElapsedMinutes === "number" &&
+		Number.isFinite(snapshot.scheduleElapsedMinutes) &&
+		effectiveScheduleNowMs > snapshot.computedAtMs &&
 		options.isNeutralRoute !== true;
 
 	if (!activeClockRunning && !scheduleClockRunning) {
@@ -988,11 +994,7 @@ export function projectLiveMomentum(
 	let paceMultiplier: number;
 
 	if (scheduleClockRunning) {
-		const effectiveNowMs =
-			typeof snapshot.scheduleDayEndMs === "number" && Number.isFinite(snapshot.scheduleDayEndMs)
-				? Math.min(nowMs, snapshot.scheduleDayEndMs)
-				: nowMs;
-		const deltaScheduleMin = Math.max(0, effectiveNowMs - snapshot.computedAtMs) / 60_000;
+		const deltaScheduleMin = Math.max(0, effectiveScheduleNowMs - snapshot.computedAtMs) / 60_000;
 		const nextScheduleElapsedMin = round2(snapshot.scheduleElapsedMinutes! + deltaScheduleMin);
 		const sched = computeSchedulePace(
 			snapshot.todayProgressTEU,

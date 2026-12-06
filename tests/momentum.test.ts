@@ -6536,6 +6536,96 @@ describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", ()
 			projPastRollover.scheduleElapsedMinutes,
 			snap1400.scheduleElapsedMinutes! + (snap1400.scheduleDayEndMs! - snap1400.computedAtMs) / 60_000,
 		);
+
+		// Snapshot already at or past scheduleDayEndMs while away: returns exact same reference (0 alloc, 0 drift)
+		const dayEndMs = snap1400.scheduleDayEndMs!;
+		const snapAtDayEnd: MomentumSnapshot = { ...snap1400, computedAtMs: dayEndMs };
+		assert.equal(
+			projectLiveMomentum(snapAtDayEnd, dayEndMs + 5 * 60_000, { isActive: false }),
+			snapAtDayEnd,
+			"snapshot at scheduleDayEndMs while away must return exact same reference",
+		);
+		const snapPastDayEnd: MomentumSnapshot = { ...snap1400, computedAtMs: dayEndMs + 60_000 };
+		assert.equal(
+			projectLiveMomentum(snapPastDayEnd, dayEndMs + 10 * 60_000, { isActive: false }),
+			snapPastDayEnd,
+			"snapshot past scheduleDayEndMs while away must return exact same reference",
+		);
+
+		// Non-finite scheduleWindowMinutes / scheduleElapsedMinutes while away: returns snapshot safely with zero NaN propagation
+		const nanWindowSnap: MomentumSnapshot = { ...snap1400, scheduleWindowMinutes: Number.NaN };
+		assert.equal(
+			projectLiveMomentum(nanWindowSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			nanWindowSnap,
+			"NaN scheduleWindowMinutes must return snapshot safely",
+		);
+		const infWindowSnap: MomentumSnapshot = { ...snap1400, scheduleWindowMinutes: Number.POSITIVE_INFINITY };
+		assert.equal(
+			projectLiveMomentum(infWindowSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			infWindowSnap,
+			"Infinity scheduleWindowMinutes must return snapshot safely",
+		);
+		const nanElapsedSnap: MomentumSnapshot = { ...snap1400, scheduleElapsedMinutes: Number.NaN };
+		assert.equal(
+			projectLiveMomentum(nanElapsedSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			nanElapsedSnap,
+			"NaN scheduleElapsedMinutes must return snapshot safely",
+		);
+	});
+
+	it("resetAtMs isolates firstActivityMs: pre-reset morning session is ignored and schedule window anchors at post-reset activity", () => {
+		const morning09 = localMs(2026, 6, 15, 9, 0);
+		const reset15 = localMs(2026, 6, 15, 15, 0);
+		const postReset16 = localMs(2026, 6, 15, 16, 0);
+		const now17 = localMs(2026, 6, 15, 17, 0);
+
+		const morningSession: MomentumSessionInput = {
+			chatId: "chat-pre-reset",
+			kind: "teach",
+			messages: makeTeachingMessages(morning09, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0, text: "Reggeli blokk" },
+				{ kind: "check_quiz", offsetMin: 5, correct: true },
+				{ kind: "assistant", offsetMin: 10, text: "Rendben." },
+			]),
+		};
+		const afternoonSession: MomentumSessionInput = {
+			chatId: "chat-post-reset",
+			kind: "teach",
+			messages: makeTeachingMessages(postReset16, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0, text: "Délutáni újraindított blokk" },
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+				{ kind: "check_quiz", offsetMin: 16, correct: true },
+				{ kind: "check_quiz", offsetMin: 24, correct: true },
+				{ kind: "assistant", offsetMin: 30, text: "Kész." },
+			]),
+		};
+
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+
+		const snap = computeMomentumSnapshot({
+			nowMs: now17,
+			todayKey: TODAY,
+			sessions: [morningSession, afternoonSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: TODAY,
+				pauses: [],
+				resetAtMs: reset15,
+				dailyMinutesBudget: 240,
+			},
+		});
+
+		// Schedule must anchor at 16:00 (post-reset), NOT 09:00 (pre-reset)!
+		// 16:00 -> 17:00 = 60m elapsed (NOT 480m from 09:00); 16:00 -> 22:30 = 390m window (NOT 810m from 09:00).
+		assert.equal(snap.scheduleElapsedMinutes, 60, "pre-reset 09:00 session must not pollute scheduleElapsedMinutes");
+		assert.equal(snap.scheduleWindowMinutes, 390, "schedule window must anchor at 16:00 post-reset activity (390m to 22:30)");
 	});
 
 	it("Deterministic property-based invariants (500 seeded Mulberry32 cases across all hours 04:00..03:59)", () => {

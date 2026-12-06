@@ -2427,6 +2427,19 @@ describe("7. Dual Speedometer UI: formatScheduleConstraintLine, popover explaina
 			for (const fn of winListeners.get("focus") ?? []) fn();
 			assert.equal(tracker.getIsNeutralActive(), true);
 
+			// Switch tab / minimize while on /plugins/flashcards -> visibilitychange hidden stops neutral active
+			currentPath = "/plugins/flashcards";
+			tracker.checkRouteNow();
+			assert.equal(tracker.getIsNeutralActive(), true);
+			visState = "hidden";
+			for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), false, "hidden tab on /plugins/flashcards must stop neutral active");
+
+			// Restore tab visibility -> neutral active resumes
+			visState = "visible";
+			for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), true, "visible tab on /plugins/flashcards must resume neutral active");
+
 			// Back to chat -> neutral false, active true
 			currentPath = "/chat/c1";
 			tracker.checkRouteNow();
