@@ -1107,13 +1107,15 @@ describe("S4: Zero-Mutation, Momentum Isolation & focus-report.json byte-cap / o
 			externalCardLoad: heavyCardLoad,
 		});
 
-		// Zero false confidence: every core momentum metric must remain identical!
-		assert.equal(heavyMomentum.todayProgressTEU, baseMomentum.todayProgressTEU);
-		assert.equal(heavyMomentum.todayProgressPct, baseMomentum.todayProgressPct);
-		assert.equal(heavyMomentum.todayRingPct, baseMomentum.todayRingPct);
+		// lh-v82: non-Again external cards (47 -> capped at 0.45 TEU) advance daily-goal progress,
+		// while pace/velocity/accuracy metrics remain 100% isolated from card reviews!
+		assert.equal(heavyMomentum.paceProgressTEU, baseMomentum.paceProgressTEU);
+		assert.equal(heavyMomentum.todayProgressTEU, Number((baseMomentum.todayProgressTEU + 0.45).toFixed(2)));
+		assert.ok(heavyMomentum.todayProgressPct > baseMomentum.todayProgressPct);
+		assert.ok(heavyMomentum.todayRingPct > baseMomentum.todayRingPct);
+		assert.equal(heavyMomentum.activeVelocity, baseMomentum.activeVelocity);
 		assert.equal(heavyMomentum.paceMultiplier, baseMomentum.paceMultiplier);
 		assert.equal(heavyMomentum.pacePct, baseMomentum.pacePct);
-		assert.equal(heavyMomentum.pillLabel, baseMomentum.pillLabel);
 		assert.equal(heavyMomentum.checkAccuracyFactor, baseMomentum.checkAccuracyFactor);
 		assert.deepEqual(heavyMomentum.externalCardsToday, {
 			reviewedCount: 57,

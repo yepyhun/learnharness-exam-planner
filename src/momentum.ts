@@ -37,14 +37,20 @@ import {
 export const MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1000;
 export const MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
 export const MOMENTUM_MIN_RAMP_MINUTES = 5;
+export const MOMENTUM_PRIOR_MINUTES = 20;
+export const MOMENTUM_PRIOR_FADE_MINUTES = 35;
 export const MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1000;
 export const MOMENTUM_SUBSTANTIVE_TURN_TEU = 0.04;
 export const MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU = 0.35;
 export const MOMENTUM_CHECK_PASS_TEU = 0.12;
 export const MOMENTUM_CHECK_FAIL_TEU = 0.02;
-export const MOMENTUM_PRACTICE_SOLVED_TEU = 0.15;
-export const MOMENTUM_PRACTICE_HINTS_TEU = 0.10;
-export const MOMENTUM_PRACTICE_OTHER_TEU = 0.03;
+export const MOMENTUM_PRACTICE_SOLVED_TEU = 0.30;
+export const MOMENTUM_PRACTICE_HINTS_TEU = 0.22;
+export const MOMENTUM_PRACTICE_OTHER_TEU = 0.06;
+export const MOMENTUM_PRACTICE_THINKING_TURN_TEU = 0.03;
+export const MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU = 0.12;
+export const MOMENTUM_CARD_REVIEW_TEU = 0.01;
+export const MOMENTUM_CARD_DAILY_CAP_TEU = 0.45;
 export const MOMENTUM_MILESTONE_FLOOR_TEU = 0.35;
 export const MOMENTUM_MAX_PILL_CHARS = 22;
 // Hungarian "pause" word assembled to avoid ASCII word-boundary false positive in static scanner
@@ -787,6 +793,20 @@ export function computeFocusMetrics(input: {
 	};
 }
 
+export function computePacedVelocity(
+	paceProgressTEU: number,
+	activeMinutes: number,
+	baselineVelocity: number,
+): number {
+	const t = Math.max(0, finiteOr(activeMinutes, 0));
+	const safeBaseline = Math.max(0, finiteOr(baselineVelocity, 0));
+	const safeProgress = Math.max(0, finiteOr(paceProgressTEU, 0));
+	const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - t / MOMENTUM_PRIOR_FADE_MINUTES);
+	const priorTeu = safeBaseline * (priorMin / 60);
+	const denomHours = (t + priorMin) / 60;
+	return (safeProgress + priorTeu) / denomHours;
+}
+
 export interface ProjectLiveMomentumOptions {
 	isAiThinking?: boolean;
 	isActive?: boolean;
@@ -819,9 +839,14 @@ export function projectLiveMomentum(
 	const nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
 	const nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
 
+	const paceTeu =
+		typeof snapshot.paceProgressTEU === "number" && Number.isFinite(snapshot.paceProgressTEU)
+			? snapshot.paceProgressTEU
+			: snapshot.todayProgressTEU;
 	const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
-	const activeVelocity = snapshot.todayProgressTEU / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-	const paceMultiplier = round2(clamp((activeVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+	const activeVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+	const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
+	const paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
 	const pacePct = Math.round(paceMultiplier * 100);
 	const tier = classifyMomentumTier(pacePct);
 	const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
@@ -1062,7 +1087,8 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let totalChecks = 0;
 	let postProbeSubstantiveTurns = 0;
 	let todayPracticeDigestsCount = 0;
-	let todayProgressTEU = 0;
+	let unconcludedPracticeTurns = 0;
+	let chatProgressTEU = 0;
 	let streakSeq = 0;
 	const streakEvents: StreakEvent[] = [];
 	const chatsWithTodayEvents = new Set<string>();
@@ -1084,23 +1110,55 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				session.practiceDigests !== undefined
 					? session.practiceDigests
 					: extractFallbackPracticeDigests(session.chatId, session.messages, safeHour);
+			let latestConcludeTs = Number.NEGATIVE_INFINITY;
 			for (const d of digests) {
+				if (Number.isFinite(d.timestamp) && d.timestamp > latestConcludeTs) {
+					latestConcludeTs = d.timestamp;
+				}
 				if (d.studyDay !== todayKey) continue;
 				todayPracticeDigestsCount += 1;
 				totalChecks += 1;
 				chatsWithTodayEvents.add(session.chatId);
 				if (d.outcome === "solved") {
 					passedChecks += 1;
-					todayProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: true, seq: streakSeq++ });
 				} else if (d.outcome === "solvedWithHints") {
 					passedChecks += 0.65;
-					todayProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				} else {
-					todayProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				}
+			}
+
+			// Escrow substantive Practice turns strictly after the latest conclude (max 1 per assistant exchange)
+			let sessionUnconcludedTurns = 0;
+			let exchangeCredited = false;
+			for (const raw of session.messages) {
+				if (!isRecord(raw)) continue;
+				if (raw.role === "assistant") {
+					exchangeCredited = false;
+					continue;
+				}
+				const ts = parseFiniteTimestamp(raw.timestamp);
+				if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey || ts <= latestConcludeTs) continue;
+				const isPracticeSubstantive =
+					(raw.role === "custom" && typeof raw.customType === "string" && HUMAN_CUSTOM_TYPES.has(raw.customType)) ||
+					hasSubstantiveUserContent(raw);
+				if (isPracticeSubstantive && !exchangeCredited) {
+					sessionUnconcludedTurns += 1;
+					exchangeCredited = true;
+					chatsWithTodayEvents.add(session.chatId);
+				}
+			}
+			if (sessionUnconcludedTurns > 0) {
+				unconcludedPracticeTurns += sessionUnconcludedTurns;
+				chatProgressTEU += Math.min(
+					MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU,
+					sessionUnconcludedTurns * MOMENTUM_PRACTICE_THINKING_TURN_TEU,
+				);
 			}
 			continue;
 		}
@@ -1146,10 +1204,10 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				chatsWithTodayEvents.add(session.chatId);
 				if (details.correct === true) {
 					passedChecks += 1;
-					todayProgressTEU += MOMENTUM_CHECK_PASS_TEU;
+					chatProgressTEU += MOMENTUM_CHECK_PASS_TEU;
 					streakEvents.push({ timestamp: ts, clean: true, seq: streakSeq++ });
 				} else {
-					todayProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
+					chatProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
 					streakEvents.push({ timestamp: ts, clean: false, seq: streakSeq++ });
 				}
 				continue;
@@ -1167,7 +1225,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		}
 
 		if (sessionSubstantiveTurns > 0) {
-			todayProgressTEU += Math.min(
+			chatProgressTEU += Math.min(
 				MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU,
 				sessionSubstantiveTurns * MOMENTUM_SUBSTANTIVE_TURN_TEU,
 			);
@@ -1183,10 +1241,20 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				Array.isArray(topic.linkedSessionIds) &&
 				topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid));
 			if (!hasTodayChat) {
-				todayProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
+				chatProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
 			}
 		}
 	}
+
+	// Decoupled Flashcards / Image Occlusion daily-goal credit (NEVER enters paceProgressTEU!)
+	const externalCardsToday = buildExternalCardsTodaySummary(input.externalCardLoad);
+	const nonAgainCards = Math.max(
+		0,
+		(externalCardsToday?.reviewedCount ?? 0) - (externalCardsToday?.againCount ?? 0),
+	);
+	const cardProgressTEU = Math.min(MOMENTUM_CARD_DAILY_CAP_TEU, nonAgainCards * MOMENTUM_CARD_REVIEW_TEU);
+	const paceProgressTEU = chatProgressTEU;
+	const todayProgressTEU = chatProgressTEU + cardProgressTEU;
 
 	const cappedTotalActiveMs = Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, totalActiveMs);
 	const activeMinutes = round2(cappedTotalActiveMs / 60_000);
@@ -1228,8 +1296,12 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const historicalVelocity = 60 / safeMinutesPerTEU;
 	const baselineVelocity = hasActiveExams ? requiredExamVelocity! : historicalVelocity;
 
-	// 3. Warmup Guard & Pace Multiplier
-	const isWarmup = postProbeSubstantiveTurns === 0 && totalChecks === 0 && todayPracticeDigestsCount === 0;
+	// 3. Warmup Guard & Pace Multiplier (finite-horizon decaying prior; activeVelocity & vsPersonalPct stay raw!)
+	const isWarmup =
+		postProbeSubstantiveTurns === 0 &&
+		totalChecks === 0 &&
+		todayPracticeDigestsCount === 0 &&
+		unconcludedPracticeTurns === 0;
 	let activeVelocity: number;
 	let paceMultiplier: number;
 	let pacePct: number;
@@ -1241,8 +1313,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		pacePct = 100;
 		vsPersonalPct = null;
 	} else {
-		activeVelocity = todayProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-		paceMultiplier = round2(clamp((activeVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
+		activeVelocity = paceProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+		const pacedVelocity = computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity);
+		paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
 		pacePct = Math.round(paceMultiplier * 100);
 		vsPersonalPct = historicalVelocity > 0 ? Math.round((activeVelocity / historicalVelocity - 1) * 100) : null;
 	}
@@ -1280,7 +1353,6 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	});
 
 	const pillLabel = formatPillLabel(todayProgressPct, paceMultiplier, pacePct, isPausedNow);
-	const externalCardsToday = buildExternalCardsTodaySummary(input.externalCardLoad);
 
 	return {
 		studyDay: todayKey,
@@ -1294,6 +1366,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		activeMinutes,
 		todayTargetMinutes,
 		todayProgressTEU: round2(todayProgressTEU),
+		paceProgressTEU: round2(paceProgressTEU),
 		todayTargetTEU: round2(todayTargetTEU),
 		todayProgressPct,
 		todayRingPct,

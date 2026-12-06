@@ -420,8 +420,18 @@ export interface FocusTelemetryDocumentLike {
 	addEventListener?: (type: string, listener: () => void, options?: { signal?: AbortSignal }) => void;
 }
 
+export function isNeutralCardRoute(pathname: string): boolean {
+	return (
+		pathname === "/plugins/flashcards" ||
+		pathname.startsWith("/plugins/flashcards/") ||
+		pathname === "/plugins/image-occlusion" ||
+		pathname.startsWith("/plugins/image-occlusion/")
+	);
+}
+
 export interface FocusTelemetryBatch {
 	microGlances?: MomentumAwayInterval[];
+	neutralPauses?: MomentumAwayInterval[];
 	appOpenDelta?: number;
 	lessonOpenDelta?: number;
 	bootId?: string;
@@ -502,8 +512,10 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 	let engagedInLesson = currentChatId !== null && isWindowFocused && isDocVisible;
 	let isActive = engagedInLesson;
 	let awayStartMs: number | null = null;
+	let neutralStartMs: number | null = null;
 	let pendingBuffer: MomentumAwayInterval[] = [];
 	let pendingMicroGlances: MomentumAwayInterval[] = [];
+	let pendingNeutralPauses: MomentumAwayInterval[] = [];
 	let pendingAppOpenDelta = options.onFlushTelemetry && options.bootId ? 1 : 0;
 	let pendingLessonOpens = options.onFlushTelemetry && currentChatId !== null ? 1 : 0;
 	let pendingRetryBatch: FocusTelemetryBatch | null = null;
@@ -522,7 +534,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			}
 			return false;
 		}
-		const onActiveRoute = chatId !== null || path.startsWith("/plugins/");
+		const onActiveRoute = chatId !== null || (path.startsWith("/plugins/") && !isNeutralCardRoute(path));
 		return onActiveRoute && isWindowFocused && isDocVisible;
 	}
 
@@ -544,10 +556,20 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 		}
 	}
 
+	function enqueueNeutralPause(interval: MomentumAwayInterval): void {
+		if (interval.endMs - interval.startMs < MOMENTUM_AWAY_MIN_MS) return;
+		if (!options.onFlushTelemetry) return;
+		pendingNeutralPauses.push(interval);
+		if (pendingNeutralPauses.length > MAX_MOMENTUM_AWAY_BATCH) {
+			pendingNeutralPauses.splice(0, pendingNeutralPauses.length - MAX_MOMENTUM_AWAY_BATCH);
+		}
+	}
+
 	function getPendingTelemetryCount(): number {
 		return (
 			(pendingRetryBatch ? 1 : 0) +
 			pendingMicroGlances.length +
+			pendingNeutralPauses.length +
 			pendingAppOpenDelta +
 			pendingLessonOpens
 		);
@@ -616,6 +638,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			pendingRetryBatch = null;
 		} else {
 			const micro = pendingMicroGlances.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+			const neutral = pendingNeutralPauses.splice(0, MAX_MOMENTUM_AWAY_BATCH);
 			const appDelta = Math.min(10, pendingAppOpenDelta);
 			const lessonDelta = Math.min(MAX_MOMENTUM_AWAY_BATCH, pendingLessonOpens);
 			pendingAppOpenDelta -= appDelta;
@@ -623,6 +646,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			batch = {
 				batchId: generateOpaqueId().slice(0, 64),
 				...(micro.length > 0 ? { microGlances: micro } : {}),
+				...(neutral.length > 0 ? { neutralPauses: neutral } : {}),
 				...(appDelta > 0 ? { appOpenDelta: appDelta, ...(options.bootId ? { bootId: options.bootId } : {}) } : {}),
 				...(lessonDelta > 0 ? { lessonOpenDelta: lessonDelta } : {}),
 			};
@@ -663,22 +687,37 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 		isActive = nextActive;
 
 		if (engagedInLesson) {
-			if (prevActive && !nextActive) {
+			const onNeutralFocused = isNeutralCardRoute(path) && isWindowFocused && isDocVisible;
+			const isDistractedAway = !nextActive && !onNeutralFocused;
+
+			if (isDistractedAway) {
 				if (awayStartMs === null) {
 					awayStartMs = nowFn();
 				}
-			} else if (!prevActive && nextActive) {
-				if (awayStartMs !== null) {
-					const startMs = awayStartMs;
-					const endMs = nowFn();
-					awayStartMs = null;
-					const dur = endMs - startMs;
-					if (dur >= MOMENTUM_AWAY_MIN_MS) {
-						enqueueInterval({ startMs, endMs });
-						scheduleDebouncedFlush();
-					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
-						enqueueMicroGlance({ startMs, endMs });
-					}
+			} else if (awayStartMs !== null) {
+				const startMs = awayStartMs;
+				const endMs = nowFn();
+				awayStartMs = null;
+				const dur = endMs - startMs;
+				if (dur >= MOMENTUM_AWAY_MIN_MS) {
+					enqueueInterval({ startMs, endMs });
+					scheduleDebouncedFlush();
+				} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+					enqueueMicroGlance({ startMs, endMs });
+				}
+			}
+
+			if (onNeutralFocused) {
+				if (neutralStartMs === null) {
+					neutralStartMs = nowFn();
+				}
+			} else if (neutralStartMs !== null) {
+				const startMs = neutralStartMs;
+				const endMs = nowFn();
+				neutralStartMs = null;
+				if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+					enqueueNeutralPause({ startMs, endMs });
+					void flushTelemetryNow();
 				}
 			}
 		}
@@ -719,6 +758,14 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 						enqueueInterval({ startMs, endMs });
 					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
 						enqueueMicroGlance({ startMs, endMs });
+					}
+				}
+				if (neutralStartMs !== null) {
+					const startMs = neutralStartMs;
+					const endMs = nowFn();
+					neutralStartMs = null;
+					if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+						enqueueNeutralPause({ startMs, endMs });
 					}
 				}
 				if (pendingBuffer.length > 0) {
@@ -906,6 +953,7 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 		activeMinutes: 0,
 		todayTargetMinutes: 90,
 		todayProgressTEU: 0,
+		paceProgressTEU: 0,
 		todayTargetTEU: 1.5,
 		todayProgressPct: 0,
 		todayRingPct: 0,

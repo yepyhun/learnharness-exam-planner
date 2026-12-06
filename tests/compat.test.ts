@@ -275,7 +275,7 @@ describe("EARS-07: Host kompatibilitás, v4.4.0 manifest, biztonsági szkenner, 
 		});
 
 		try {
-			assert.equal(registeredInstructions, 1);
+			assert.equal(registeredInstructions, 3);
 			assert.equal(registeredTools, 1);
 
 			const c = (await handlers.get("save-course")!({

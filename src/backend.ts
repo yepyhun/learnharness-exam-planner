@@ -11,7 +11,9 @@ import {
 } from "./adaptive-roadmap.ts";
 import {
 	EXAM_PLANNER_AGENT_KINDS,
-	EXAM_PLANNER_INSTRUCTIONS,
+	EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS,
+	EXAM_PLANNER_SHARED_INSTRUCTIONS,
+	EXAM_PLANNER_TEACHER_INSTRUCTIONS,
 	createExamPlannerTools,
 	type CreateProposalRequest,
 	type SearchSourceHitItem,
@@ -1353,11 +1355,23 @@ export function activate(ctx: PluginBackendContext): () => void {
 		);
 	}
 
-	// Natív LearnHarness ágens-integráció (prober / teacher / practice) — B1: Path-only támogatással!
+	// Natív LearnHarness ágens-integráció (prober / teacher / practice) — B1 + lh-v82 ágens-szűrt szabályokkal
 	unregisters.push(
 		ctx.registerInstructions({
 			agents: EXAM_PLANNER_AGENT_KINDS,
-			text: EXAM_PLANNER_INSTRUCTIONS,
+			text: EXAM_PLANNER_SHARED_INSTRUCTIONS,
+		}),
+	);
+	unregisters.push(
+		ctx.registerInstructions({
+			agents: ["teacher"],
+			text: EXAM_PLANNER_TEACHER_INSTRUCTIONS,
+		}),
+	);
+	unregisters.push(
+		ctx.registerInstructions({
+			agents: ["practice"],
+			text: EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS,
 		}),
 	);
 	unregisters.push(
@@ -1948,6 +1962,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 						input.microGlances !== undefined
 							? validateIntervalBatch(input.microGlances, "microGlances", 0)
 							: [];
+					const rawNeutral =
+						input.neutralPauses !== undefined
+							? validateIntervalBatch(input.neutralPauses, "neutralPauses", 0)
+							: [];
 					const rawAway =
 						input.awayIntervals !== undefined
 							? validateIntervalBatch(input.awayIntervals, "awayIntervals", 0)
@@ -1956,6 +1974,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (
 						input.awayIntervals === undefined &&
 						input.microGlances === undefined &&
+						input.neutralPauses === undefined &&
 						input.appOpenDelta === undefined &&
 						input.lessonOpenDelta === undefined
 					) {
@@ -1980,6 +1999,45 @@ export function activate(ctx: PluginBackendContext): () => void {
 					let telemetryChanged = false;
 
 					if (!isDuplicateBatch) {
+						if (rawNeutral.length > 0) {
+							const acceptedNeutral: MomentumAwayInterval[] = [];
+							for (const entry of rawNeutral) {
+								const cs = Math.max(entry.startMs, dayStartMs);
+								const ce = Math.min(entry.endMs, upperBound);
+								if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
+									acceptedNeutral.push({ startMs: cs, endMs: ce });
+								}
+							}
+							if (acceptedNeutral.length > 0) {
+								const openPauses = nextMomentum.pauses.filter((p) => p.endMs === null);
+								const closedExisting = nextMomentum.pauses.filter(
+									(p): p is { startMs: number; endMs: number } =>
+										typeof p.endMs === "number" && p.endMs > p.startMs,
+								);
+								const mergedClosed = mergeIntervals([...closedExisting, ...acceptedNeutral]);
+								const maxClosed = Math.max(0, MAX_MOMENTUM_PAUSES - openPauses.length);
+								const cappedClosed =
+									mergedClosed.length > maxClosed
+										? mergedClosed.slice(mergedClosed.length - maxClosed)
+										: mergedClosed;
+								const combinedPauses: MomentumPauseInterval[] = [
+									...cappedClosed.map((c) => ({ startMs: c.startMs, endMs: c.endMs })),
+									...openPauses.map((o) => ({ startMs: o.startMs, endMs: o.endMs })),
+								];
+								const samePauses =
+									combinedPauses.length === nextMomentum.pauses.length &&
+									combinedPauses.every(
+										(p, idx) =>
+											p.startMs === nextMomentum.pauses[idx]!.startMs &&
+											p.endMs === nextMomentum.pauses[idx]!.endMs,
+									);
+								if (!samePauses) {
+									nextMomentum.pauses = combinedPauses;
+									telemetryChanged = true;
+								}
+							}
+						}
+
 						if (rawAway.length > 0) {
 							const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
 							if (changed) {
