@@ -440,6 +440,25 @@ export function formatTodayRealityLine(
 	return `${base} · ${etaText} ezen a tempón`;
 }
 
+export function formatScheduleConstraintLine(snap: MomentumSnapshot): string | null {
+	if (
+		snap.isWarmup ||
+		snap.paused ||
+		snap.isOvercharged ||
+		!snap.hasActiveExams ||
+		typeof snap.studyPaceMultiplier !== "number" ||
+		!Number.isFinite(snap.studyPaceMultiplier) ||
+		typeof snap.scheduleElapsedPct !== "number" ||
+		!Number.isFinite(snap.scheduleElapsedPct) ||
+		typeof snap.scheduleDonePct !== "number" ||
+		!Number.isFinite(snap.scheduleDonePct) ||
+		snap.studyPaceMultiplier - snap.paceMultiplier < 0.03 - 1e-9
+	) {
+		return null;
+	}
+	return `Nap ${snap.scheduleElapsedPct}%-a eltelt, ${snap.scheduleDonePct}% kész · aktív tempód: ${formatMultiplier(snap.studyPaceMultiplier)}`;
+}
+
 export function formatMomentumExternalCardsLine(
 	ext: MomentumSnapshot["externalCardsToday"],
 ): string | null {
@@ -603,6 +622,7 @@ export interface FocusTelemetryOptions {
 
 export interface FocusTelemetryTracker {
 	getIsActive: () => boolean;
+	getIsNeutralActive: () => boolean;
 	getCurrentChatId: () => string | null;
 	getEngaged: () => boolean;
 	getPendingCount: () => number;
@@ -990,6 +1010,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 
 	return {
 		getIsActive: () => isActive,
+		getIsNeutralActive: () => isNeutralCardRoute(lastPath) && isWindowFocused && isDocVisible,
 		getCurrentChatId: () => currentChatId,
 		getEngaged: () => engagedInLesson,
 		getPendingCount: () => pendingBuffer.length,
@@ -1142,6 +1163,7 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		Math.round(snap.activeMinutes),
 		snap.todayTargetMinutes,
 		formatTodayRealityLine(snap),
+		formatScheduleConstraintLine(snap) ?? "",
 		snap.cleanStreak,
 		snap.examReadinessPct,
 		snap.todayDeltaPct,
@@ -1802,6 +1824,17 @@ export function registerMomentumTopBar(
 			);
 		}
 
+		const scheduleNote = formatScheduleConstraintLine(snap);
+		if (scheduleNote) {
+			barBlock.appendChild(
+				createEl("div", {
+					className: "ep-mom-schedule-note ep-muted ep-small ep-tabular",
+					text: scheduleNote,
+					attrs: { "data-ep-momentum-schedule-note": "true" },
+				}),
+			);
+		}
+
 		if (snap.isWarmup) {
 			barBlock.appendChild(
 				createEl("div", {
@@ -2323,12 +2356,14 @@ export function registerMomentumTopBar(
 			const projected = projectLiveMomentum(baseSnapshot, nowFn(), {
 				isAiThinking: isCurrentChatAiThinking(),
 				isActive: telemetry.getIsActive(),
+				isNeutralRoute: telemetry.getIsNeutralActive(),
 			});
 			if (projected === displaySnapshot) return;
 			if (
 				projected.pillLabel === displaySnapshot.pillLabel &&
 				projected.todayRingPct === displaySnapshot.todayRingPct &&
 				projected.activeMinutes === displaySnapshot.activeMinutes &&
+				projected.scheduleElapsedPct === displaySnapshot.scheduleElapsedPct &&
 				projected.focus.currentFocusBlockMinutes === displaySnapshot.focus.currentFocusBlockMinutes &&
 				projected.focus.longestFocusBlockMinutes === displaySnapshot.focus.longestFocusBlockMinutes
 			) {

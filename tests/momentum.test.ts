@@ -43,6 +43,8 @@ import {
 	computeMomentumSnapshot,
 	computePacedVelocity,
 	computeRolling7d,
+	computeSchedulePace,
+	computeScheduleWindowMs,
 	countValidMicroGlances,
 	formatPillLabel,
 	getStudyDayKey,
@@ -2184,11 +2186,20 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 			const elapsedMs = Math.floor(rng() * 40 * 60_000); // 0..40m
 			const targetNow = snap.computedAtMs + elapsedMs;
 
-			// Frozen cases return exact same reference
+			// Frozen cases: paused/warmup freeze both clocks (exact same reference).
+			// Dual-clock split: isAiThinking/isActive:false freeze Clock 1 (activeMinutes/focus/studyPace) while Clock 2 (schedule) runs unless isNeutralRoute is true.
 			assert.equal(projectLiveMomentum({ ...snap, paused: true }, targetNow).activeMinutes, snap.activeMinutes);
 			assert.equal(projectLiveMomentum({ ...snap, isWarmup: true }, targetNow).activeMinutes, snap.activeMinutes);
-			assert.equal(projectLiveMomentum(snap, targetNow, { isAiThinking: true }), snap);
-			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: false }), snap);
+			const aiProj = projectLiveMomentum(snap, targetNow, { isAiThinking: true });
+			assert.equal(aiProj.activeMinutes, snap.activeMinutes);
+			assert.deepEqual(aiProj.focus, snap.focus);
+			assert.equal(aiProj.studyPaceMultiplier, snap.studyPaceMultiplier);
+			const awayProj = projectLiveMomentum(snap, targetNow, { isActive: false });
+			assert.equal(awayProj.activeMinutes, snap.activeMinutes);
+			assert.deepEqual(awayProj.focus, snap.focus);
+			assert.equal(awayProj.studyPaceMultiplier, snap.studyPaceMultiplier);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isAiThinking: true, isNeutralRoute: true }), snap);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: false, isNeutralRoute: true }), snap);
 
 			// Live projection checks
 			const live = projectLiveMomentum(snap, targetNow, { isAiThinking: false, isActive: true });
@@ -6107,6 +6118,833 @@ describe("Bug 1: Exam readiness todayDeltaPct baseline & pre-mutation capture", 
 			const persistedAfterReset = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
 			assert.equal(persistedAfterReset.momentum?.dayStartReadinessPct, newStats.exactPct);
 		} finally {
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", () => {
+	const TODAY = "2026-06-15";
+
+	/**
+	 * Builds the Arbiter reference morning burst:
+	 * - Exam requires 4.6 TEU/day (46 TEU over 10 study days), 240m budget -> baselineVelocity = 1.15 TEU/h.
+	 * - Active teaching session 11:00..12:51 (111 active min), 16 passed checks (1.92) + 8 user turns (0.32) = 2.24 TEU (49% of 4.6).
+	 * - studyPaceMultiplier = round2(2.24 / (111/60) / 1.15) = 1.05x ("Gyorsított ↑").
+	 * - Window 11:00..22:30 = 690 min.
+	 */
+	function makeMorningBurstFixture(extraPersisted?: Partial<NonNullable<ExamPlannerState["momentum"]>>) {
+		const start11 = localMs(2026, 6, 15, 11, 0);
+		const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		// Continuous intra-session steps (<= 8m gaps) from 11:00 to 12:51 -> 111 active minutes
+		// 8 substantive user turns (0.32 TEU) + 16 passed check_quiz (1.92 TEU) = 2.24 TEU (49%)
+		for (let i = 0; i < 8; i += 1) {
+			evs.push({ kind: "user", offsetMin: i * 14, text: `Kérdés ${i + 1} részletesen` });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 4, correct: true });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 9, correct: true });
+		}
+		// Final anchor at +111m (12:51) so activeMinutes === 111
+		evs.push({ kind: "assistant", offsetMin: 111, text: "Rendben, haladjunk tovább." });
+
+		const sessions: MomentumSessionInput[] = [
+			{
+				chatId: "chat-morning-burst",
+				kind: "teach",
+				messages: makeTeachingMessages(start11, evs),
+			},
+		];
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+		const persisted: NonNullable<ExamPlannerState["momentum"]> = {
+			studyDay: TODAY,
+			pauses: [],
+			dailyMinutesBudget: 240,
+			...extraPersisted,
+		};
+		return { start11, sessions, roadmap, persisted };
+	}
+
+	it("Arbiter #1 & #2: morning burst 11:00-13:00 (49%, 1.05x) is NOT inflated to 2.82x, and 1h earned lunch 13:00-14:00 keeps 1.05x", () => {
+		const { sessions, roadmap, persisted } = makeMorningBurstFixture();
+
+		// #1 At 13:00 (2h elapsed of 11.5h window): schedulePace ~ 2.80, clamped by min(studyPace, schedulePace) to 1.05x
+		const snap1300 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 13, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap1300.todayProgressPct, 49);
+		assert.equal(snap1300.activeMinutes, 111);
+		assert.equal(snap1300.studyPaceMultiplier, 1.05);
+		assert.ok(
+			snap1300.schedulePaceMultiplier !== null &&
+				snap1300.schedulePaceMultiplier !== undefined &&
+				snap1300.schedulePaceMultiplier >= 2.75 &&
+				snap1300.schedulePaceMultiplier <= 2.85,
+			`expected schedulePace ~2.80 at 13:00, got ${String(snap1300.schedulePaceMultiplier)}`,
+		);
+		assert.equal(snap1300.paceMultiplier, 1.05, "must stay 1.05x (not inflated to ~2.80x)");
+		assert.equal(snap1300.tier.id, "accelerated");
+		assert.equal(snap1300.scheduleWindowMinutes, 690);
+		assert.equal(snap1300.scheduleElapsedMinutes, 120);
+
+		// #2 At 14:00 (earned 1h lunch, NO Pause): stays 1.05x, zero false punishment
+		const snap1400 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 14, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap1400.studyPaceMultiplier, 1.05);
+		assert.ok(snap1400.schedulePaceMultiplier! > 1.8);
+		assert.equal(snap1400.paceMultiplier, 1.05, "1h earned lunch must keep 1.05x with zero punishment");
+		assert.equal(snap1400.tier.id, "accelerated");
+		assert.equal(snap1400.scheduleElapsedMinutes, 180);
+	});
+
+	it("Arbiter #3: afternoon slacking drops smoothly (17:30 -> ~0.86x, 18:30 -> 0.75x Húzz!, 20:30 -> 0.59x Húzz!!, 22:30 -> 0.49x NOT 0.00x)", () => {
+		const { sessions, roadmap, persisted } = makeMorningBurstFixture();
+
+		const at = (h: number, m: number) =>
+			computeMomentumSnapshot({
+				nowMs: localMs(2026, 6, 15, h, m),
+				todayKey: TODAY,
+				sessions,
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted,
+			});
+
+		const s1730 = at(17, 30);
+		assert.equal(s1730.studyPaceMultiplier, 1.05);
+		assert.ok(s1730.paceMultiplier >= 0.85 && s1730.paceMultiplier <= 0.88, `17:30 expected ~0.86-0.87x, got ${s1730.paceMultiplier}`);
+		assert.equal(s1730.tier.id, "normal");
+
+		const s1830 = at(18, 30);
+		assert.equal(s1830.paceMultiplier, 0.75);
+		assert.equal(s1830.tier.id, "behind");
+		assert.ok(s1830.pillLabel.includes("Húzz!"));
+
+		const s2030 = at(20, 30);
+		assert.equal(s2030.paceMultiplier, 0.59);
+		assert.equal(s2030.tier.id, "very_behind");
+		assert.ok(s2030.pillLabel.includes("Húzz!!"));
+		assert.equal(s2030.scheduleElapsedPct, 83);
+		assert.equal(s2030.scheduleDonePct, 49);
+		assert.equal(s2030.studyPaceMultiplier, 1.05);
+
+		const s2230 = at(22, 30);
+		assert.equal(s2230.paceMultiplier, 0.49, "22:30 must floor at todayDoneRatio (0.49x), NOT 0.00x");
+		assert.equal(s2230.tier.id, "very_behind");
+		assert.equal(s2230.scheduleElapsedPct, 100);
+	});
+
+	it("Arbiter #4: night owl starting at 21:30, 00:30, or 02:30 at 1.00x stays Normál (NOT penalized)", () => {
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+		const persisted: NonNullable<ExamPlannerState["momentum"]> = {
+			studyDay: TODAY,
+			pauses: [],
+			dailyMinutesBudget: 240, // baselineVelocity = 4.6 / 4 = 1.15 TEU/h
+		};
+
+		const starts = [
+			{ label: "21:30", startMs: localMs(2026, 6, 15, 21, 30) },
+			{ label: "00:30", startMs: localMs(2026, 6, 16, 0, 30) },
+			{ label: "02:30", startMs: localMs(2026, 6, 16, 2, 30) },
+		];
+
+		for (const { label, startMs } of starts) {
+			// Work 60 min continuously at >= 1.00x (1.16 TEU in 60 min vs 1.15 TEU/h baseline: 8 passed checks = 0.96 + 5 user turns = 0.20 -> 1.16 TEU)
+			const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			for (let i = 0; i < 8; i += 1) {
+				if (i < 5) evs.push({ kind: "user", offsetMin: i * 12, text: `Éjszakai tanulás ${i + 1}` });
+				evs.push({ kind: "check_quiz", offsetMin: i * 7 + 4, correct: true });
+			}
+			evs.push({ kind: "assistant", offsetMin: 60, text: "Kész az első óra." });
+
+			const win = computeScheduleWindowMs(startMs, TODAY, 4, 4.6, 1.15);
+			assert.equal(win.usableWindowMinutes, 240, `${label}: night-owl window must not clamp to dayEndMs (min 4h = 240m)`);
+
+			const snap = computeMomentumSnapshot({
+				nowMs: startMs + 60 * 60_000,
+				todayKey: TODAY,
+				sessions: [{ chatId: `owl-${label}`, kind: "teach", messages: makeTeachingMessages(startMs, evs) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted,
+			});
+			assert.ok(
+				snap.schedulePaceMultiplier !== null && snap.schedulePaceMultiplier! >= 1.0,
+				`${label}: night owl working at 1.00x must have schedulePace >= 1.0, got ${String(snap.schedulePaceMultiplier)}`,
+			);
+			assert.ok(
+				snap.paceMultiplier >= 1.0,
+				`${label}: night owl paceMultiplier must stay >= 1.00x, got ${snap.paceMultiplier}`,
+			);
+			assert.ok(
+				snap.tier.id === "normal" || snap.tier.id === "accelerated",
+				`${label}: expected normal/accelerated, got ${snap.tier.id}`,
+			);
+		}
+	});
+
+	it("Arbiter #5: finished 100% (isOvercharged) at 15:00 stays at studyPace all evening (NEVER dragged down)", () => {
+		const start11 = localMs(2026, 6, 15, 11, 0);
+		// Exam requires 2.0 TEU/day -> 20 passed checks (2.40 TEU) in 90 min -> 120% todayProgressPct (isOvercharged)
+		const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		for (let i = 0; i < 20; i += 1) {
+			evs.push({ kind: "check_quiz", offsetMin: Math.round((i + 1) * 4.5), correct: true });
+		}
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 20, remainingWorkTEU: 20 }],
+		});
+		const persisted: NonNullable<ExamPlannerState["momentum"]> = {
+			studyDay: TODAY,
+			pauses: [],
+			dailyMinutesBudget: 120,
+		};
+
+		const snap2200 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 22, 0),
+			todayKey: TODAY,
+			sessions: [{ chatId: "chat-done", kind: "teach", messages: makeTeachingMessages(start11, evs) }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap2200.isOvercharged, true);
+		assert.ok(snap2200.studyPaceMultiplier! >= 1.2);
+		assert.equal(
+			snap2200.paceMultiplier,
+			snap2200.studyPaceMultiplier,
+			"overcharged learner must NEVER be dragged down by schedulePace",
+		);
+	});
+
+	it("Arbiter #6: cold start (9m in, 0.04 TEU, and E = 0) uses Bayesian prior — no NaN and no false red", () => {
+		const zero = computeSchedulePace(0, 4.6, 0, 690);
+		assert.equal(Number.isFinite(zero.schedulePace), true);
+		assert.equal(zero.schedulePace, 1.0);
+		assert.equal(zero.scheduleElapsedPct, 0);
+		assert.equal(zero.scheduleDonePct, 0);
+
+		const cold9m = computeSchedulePace(0.04, 4.6, 9, 690);
+		assert.equal(Number.isFinite(cold9m.schedulePace), true);
+		assert.ok(cold9m.schedulePace >= 0.85, `cold start at 9m must not trigger false red, got ${cold9m.schedulePace}`);
+
+		const start11 = localMs(2026, 6, 15, 11, 0);
+		const snap9m = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 11, 9),
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "chat-cold",
+					kind: "teach",
+					messages: makeTeachingMessages(start11, [
+						{ kind: "probe_skip", offsetMin: 0 },
+						{ kind: "user", offsetMin: 0, text: "Kezdjük az első tétellel!" },
+						{ kind: "assistant", offsetMin: 9, text: "Itt a bevezető." },
+					]),
+				},
+			],
+			roadmap: makeRoadmap({
+				todayIso: TODAY,
+				exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+			}),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: TODAY, pauses: [], dailyMinutesBudget: 240 },
+		});
+		assert.equal(snap9m.isWarmup, false);
+		assert.ok(snap9m.schedulePaceMultiplier! >= 0.85, `cold start schedulePace must stay >= 0.85, got ${String(snap9m.schedulePaceMultiplier)}`);
+		assert.equal(snap9m.paceMultiplier, snap9m.studyPaceMultiplier, "cold start schedule prior must not drag down studyPace");
+		assert.notEqual(snap9m.tier.id, "very_behind", "cold start must never trigger false red");
+	});
+
+	it("Arbiter #7: explicit Pause 14:00-17:00 (Formula A2) freezes elapsed numerator without shrinking window (zero post-resume drop)", () => {
+		const pauseInterval = {
+			startMs: localMs(2026, 6, 15, 14, 0),
+			endMs: localMs(2026, 6, 15, 17, 0),
+		};
+		const { sessions, roadmap, persisted } = makeMorningBurstFixture({ pauses: [pauseInterval] });
+
+		const snap1400 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 14, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		const snap1700 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 17, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap1700.scheduleWindowMinutes, 690, "Formula A2 must NEVER shrink usableWindowMinutes by pause");
+		assert.equal(snap1700.scheduleElapsedMinutes, 180, "3h pause must be subtracted from elapsed numerator");
+		assert.equal(snap1700.schedulePaceMultiplier, snap1400.schedulePaceMultiplier, "zero post-resume schedule drop");
+		assert.equal(snap1700.paceMultiplier, 1.05);
+	});
+
+	it("Arbiter #8: heavy Flashcards/IO (neutralPauses + cardProgressTEU) freezes elapsed and credits todayProgressTEU", () => {
+		const neutralPause = {
+			startMs: localMs(2026, 6, 15, 13, 0),
+			endMs: localMs(2026, 6, 15, 16, 0),
+		};
+		const { sessions, roadmap, persisted } = makeMorningBurstFixture({ pauses: [neutralPause] });
+
+		const snapWithCards = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 18, 30),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+			externalCardLoad: {
+				imageOcclusion: {
+					status: "ok",
+					dueReviewCount: 0,
+					dueNewCount: 0,
+					totalDueToday: 0,
+					totalCards: 30,
+					warnings: [],
+					reviewedTodayCount: 25,
+					againTodayCount: 0,
+				},
+				flashcards: {
+					status: "ok",
+					dueReviewCount: 0,
+					dueNewCount: 0,
+					totalDueToday: 0,
+					totalCards: 30,
+					warnings: [],
+					reviewedTodayCount: 20,
+					againTodayCount: 0,
+				},
+				totalDueToday: 0,
+				reviewedTodayCount: 45,
+				againTodayCount: 0,
+			},
+		});
+		// 11:00 -> 18:30 is 450m raw minus 180m neutral pause = 270m unpaused elapsed
+		assert.equal(snapWithCards.scheduleElapsedMinutes, 270);
+		// todayProgressTEU = 2.24 + 0.45 = 2.69 TEU (58% of 4.6) while studyPaceMultiplier still uses 2.24 TEU (1.05x)
+		assert.equal(snapWithCards.todayProgressTEU, 2.69);
+		assert.equal(snapWithCards.scheduleDonePct, 58);
+		assert.equal(snapWithCards.studyPaceMultiplier, 1.05);
+		assert.equal(snapWithCards.paceMultiplier, 1.05);
+	});
+
+	it("Arbiter #9: no active exam (!hasActiveExams) sets all schedule fields to null and uses pure studyPace", () => {
+		const { sessions, persisted } = makeMorningBurstFixture();
+		const snapNoExam = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 22, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap: makeRoadmap({ todayIso: TODAY, exams: [] }),
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snapNoExam.hasActiveExams, false);
+		assert.equal(snapNoExam.schedulePaceMultiplier, null);
+		assert.equal(snapNoExam.scheduleElapsedPct, null);
+		assert.equal(snapNoExam.scheduleDonePct, null);
+		assert.equal(snapNoExam.scheduleWindowMinutes, null);
+		assert.equal(snapNoExam.scheduleElapsedMinutes, null);
+		assert.equal(snapNoExam.scheduleDayEndMs, null);
+		assert.equal(snapNoExam.paceMultiplier, snapNoExam.studyPaceMultiplier);
+	});
+
+	it("Dual-clock projectLiveMomentum: advances schedule clock when !isActive & past 10m without inflating activeMinutes/focus, and freezes on isNeutralRoute/paused/isOvercharged", () => {
+		const { sessions, roadmap, persisted } = makeMorningBurstFixture();
+		const snap1400 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 14, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap1400.paceMultiplier, 1.05);
+		assert.equal(snap1400.activeMinutes, 111);
+
+		// Away from 14:00 until 20:30 (+390m, way past 10m MOMENTUM_IDLE_GAP_MS!)
+		const projAway2030 = projectLiveMomentum(snap1400, localMs(2026, 6, 15, 20, 30), {
+			isActive: false,
+			isAiThinking: false,
+			isNeutralRoute: false,
+		});
+		assert.equal(projAway2030.activeMinutes, 111, "activeMinutes must NOT inflate while away");
+		assert.equal(projAway2030.focus.currentFocusBlockMinutes, snap1400.focus.currentFocusBlockMinutes);
+		assert.equal(projAway2030.focus.longestFocusBlockMinutes, snap1400.focus.longestFocusBlockMinutes);
+		assert.equal(projAway2030.studyPaceMultiplier, 1.05, "studyPaceMultiplier must remain anchored while away");
+		assert.equal(projAway2030.scheduleElapsedMinutes, 570);
+		assert.equal(projAway2030.scheduleElapsedPct, 83);
+		assert.equal(projAway2030.paceMultiplier, 0.59, "schedule clock must drop paceMultiplier to 0.59x while away");
+		assert.equal(projAway2030.tier.id, "very_behind");
+
+		// Neutral route (Flashcards/IO) while !isActive: both clocks frozen -> returns exact same snapshot reference
+		const projNeutral = projectLiveMomentum(snap1400, localMs(2026, 6, 15, 20, 30), {
+			isActive: false,
+			isNeutralRoute: true,
+		});
+		assert.equal(projNeutral, snap1400, "neutral route must freeze schedule clock and return same snapshot ref");
+
+		// Paused snapshot: frozen
+		const pausedSnap: MomentumSnapshot = { ...snap1400, paused: true };
+		assert.equal(
+			projectLiveMomentum(pausedSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			pausedSnap,
+		);
+
+		// Overcharged snapshot while away: schedule clock frozen -> returns same snapshot ref
+		const overchargedSnap: MomentumSnapshot = { ...snap1400, isOvercharged: true, todayProgressPct: 105 };
+		assert.equal(
+			projectLiveMomentum(overchargedSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			overchargedSnap,
+		);
+
+		// Clamps projection at scheduleDayEndMs (next day 04:00)
+		const projPastRollover = projectLiveMomentum(snap1400, localMs(2026, 6, 18, 12, 0), { isActive: false });
+		assert.equal(
+			projPastRollover.scheduleElapsedMinutes,
+			snap1400.scheduleElapsedMinutes! + (snap1400.scheduleDayEndMs! - snap1400.computedAtMs) / 60_000,
+		);
+
+		// Snapshot already at or past scheduleDayEndMs while away: returns exact same reference (0 alloc, 0 drift)
+		const dayEndMs = snap1400.scheduleDayEndMs!;
+		const snapAtDayEnd: MomentumSnapshot = { ...snap1400, computedAtMs: dayEndMs };
+		assert.equal(
+			projectLiveMomentum(snapAtDayEnd, dayEndMs + 5 * 60_000, { isActive: false }),
+			snapAtDayEnd,
+			"snapshot at scheduleDayEndMs while away must return exact same reference",
+		);
+		const snapPastDayEnd: MomentumSnapshot = { ...snap1400, computedAtMs: dayEndMs + 60_000 };
+		assert.equal(
+			projectLiveMomentum(snapPastDayEnd, dayEndMs + 10 * 60_000, { isActive: false }),
+			snapPastDayEnd,
+			"snapshot past scheduleDayEndMs while away must return exact same reference",
+		);
+
+		// Non-finite scheduleWindowMinutes / scheduleElapsedMinutes while away: returns snapshot safely with zero NaN propagation
+		const nanWindowSnap: MomentumSnapshot = { ...snap1400, scheduleWindowMinutes: Number.NaN };
+		assert.equal(
+			projectLiveMomentum(nanWindowSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			nanWindowSnap,
+			"NaN scheduleWindowMinutes must return snapshot safely",
+		);
+		const infWindowSnap: MomentumSnapshot = { ...snap1400, scheduleWindowMinutes: Number.POSITIVE_INFINITY };
+		assert.equal(
+			projectLiveMomentum(infWindowSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			infWindowSnap,
+			"Infinity scheduleWindowMinutes must return snapshot safely",
+		);
+		const nanElapsedSnap: MomentumSnapshot = { ...snap1400, scheduleElapsedMinutes: Number.NaN };
+		assert.equal(
+			projectLiveMomentum(nanElapsedSnap, localMs(2026, 6, 15, 20, 30), { isActive: false }),
+			nanElapsedSnap,
+			"NaN scheduleElapsedMinutes must return snapshot safely",
+		);
+	});
+
+	it("resetAtMs isolates firstActivityMs: pre-reset morning session is ignored and schedule window anchors at post-reset activity", () => {
+		const morning09 = localMs(2026, 6, 15, 9, 0);
+		const reset15 = localMs(2026, 6, 15, 15, 0);
+		const postReset16 = localMs(2026, 6, 15, 16, 0);
+		const now17 = localMs(2026, 6, 15, 17, 0);
+
+		const morningSession: MomentumSessionInput = {
+			chatId: "chat-pre-reset",
+			kind: "teach",
+			messages: makeTeachingMessages(morning09, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0, text: "Reggeli blokk" },
+				{ kind: "check_quiz", offsetMin: 5, correct: true },
+				{ kind: "assistant", offsetMin: 10, text: "Rendben." },
+			]),
+		};
+		const afternoonSession: MomentumSessionInput = {
+			chatId: "chat-post-reset",
+			kind: "teach",
+			messages: makeTeachingMessages(postReset16, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0, text: "Délutáni újraindított blokk" },
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+				{ kind: "check_quiz", offsetMin: 16, correct: true },
+				{ kind: "check_quiz", offsetMin: 24, correct: true },
+				{ kind: "assistant", offsetMin: 30, text: "Kész." },
+			]),
+		};
+
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+
+		const snap = computeMomentumSnapshot({
+			nowMs: now17,
+			todayKey: TODAY,
+			sessions: [morningSession, afternoonSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: TODAY,
+				pauses: [],
+				resetAtMs: reset15,
+				dailyMinutesBudget: 240,
+			},
+		});
+
+		// Schedule must anchor at 16:00 (post-reset), NOT 09:00 (pre-reset)!
+		// 16:00 -> 17:00 = 60m elapsed (NOT 480m from 09:00); 16:00 -> 22:30 = 390m window (NOT 810m from 09:00).
+		assert.equal(snap.scheduleElapsedMinutes, 60, "pre-reset 09:00 session must not pollute scheduleElapsedMinutes");
+		assert.equal(snap.scheduleWindowMinutes, 390, "schedule window must anchor at 16:00 post-reset activity (390m to 22:30)");
+	});
+
+	it("Deterministic property-based invariants (500 seeded Mulberry32 cases across all hours 04:00..03:59)", () => {
+		const rng = makeRng(0x53504545); // "SPEE"
+		const dayStart = localMs(2026, 6, 15, 4, 0);
+		const dayEnd = localMs(2026, 6, 16, 4, 0);
+		const CASES = 500;
+
+		let constrainedCases = 0;
+		let overchargedCases = 0;
+		let nightOwlContinuousCases = 0;
+
+		for (let i = 0; i < CASES; i += 1) {
+			// Fuzz firstActivityMs across full 24h study day [04:00 .. 03:59 next day]
+			const startOffsetMin = Math.floor(rng() * (24 * 60 - 15));
+			const firstMs = dayStart + startOffsetMin * 60_000;
+			const maxRemainingMin = Math.max(1, Math.floor((dayEnd - firstMs) / 60_000));
+			const elapsedTotalMin = Math.min(maxRemainingMin, 1 + Math.floor(rng() * Math.min(720, maxRemainingMin)));
+			const nowMs = firstMs + elapsedTotalMin * 60_000;
+
+			// Fuzz exam target & budget (including night-owl continuous study subset)
+			const isContinuousOnTrack = i % 5 === 0 && elapsedTotalMin >= 15 && elapsedTotalMin <= 360;
+			const daysUntilExam = 2 + Math.floor(rng() * 25);
+			const dailyTargetTeu = Number((1.0 + rng() * 6.0).toFixed(2));
+			const totalWorkTEU = Number((dailyTargetTeu * daysUntilExam * 1.4).toFixed(2));
+			const remainingWorkTEU = Number((dailyTargetTeu * daysUntilExam).toFixed(2));
+			const budgetMin = Math.max(60, Math.min(360, Math.round((dailyTargetTeu / (0.8 + rng() * 0.8)) * 60)));
+			const hasExams = i % 17 !== 0;
+
+			const roadmap = makeRoadmap({
+				todayIso: TODAY,
+				exams: hasExams
+					? [{ daysUntilExam, bufferDays: 0, totalWorkTEU, remainingWorkTEU }]
+					: [],
+			});
+
+			// Build pauses strictly inside [firstMs, nowMs]
+			const pauses: Array<{ startMs: number; endMs: number }> = [];
+			if (!isContinuousOnTrack && elapsedTotalMin > 30 && rng() < 0.45) {
+				const pStart = firstMs + Math.floor(rng() * (elapsedTotalMin - 15)) * 60_000;
+				const pDur = (5 + Math.floor(rng() * Math.min(180, Math.floor((nowMs - pStart) / 60_000)))) * 60_000;
+				if (pDur > 0 && pStart + pDur <= nowMs) {
+					pauses.push({ startMs: pStart, endMs: pStart + pDur });
+				}
+			}
+
+			// Build session activity
+			const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			if (isContinuousOnTrack) {
+				// Continuous active work from firstMs to nowMs at >= 1.00x baselineVelocity
+				const estBaseline = Math.min(1.8, Math.max(0.5, dailyTargetTeu / (budgetMin / 60)));
+				const neededTeu = estBaseline * (elapsedTotalMin / 60) * 1.05;
+				const checksNeeded = Math.max(1, Math.ceil(neededTeu / 0.12));
+				const steps = Math.max(checksNeeded, Math.ceil(elapsedTotalMin / 8));
+				for (let s = 0; s < steps; s += 1) {
+					const offsetMin = Math.min(elapsedTotalMin, Math.round(((s + 1) / steps) * elapsedTotalMin));
+					if (s < checksNeeded) {
+						evs.push({ kind: "check_quiz", offsetMin, correct: true });
+					} else {
+						evs.push({ kind: "assistant", offsetMin, text: "ok" });
+					}
+				}
+			} else {
+				const activeSpan = Math.max(1, Math.min(elapsedTotalMin, Math.floor(rng() * Math.min(240, elapsedTotalMin))));
+				const quizCount = 1 + Math.floor(rng() * 35);
+				const steps = Math.min(60, Math.max(2, Math.ceil(activeSpan / 8)));
+				for (let s = 0; s < steps; s += 1) {
+					const offsetMin = Math.min(activeSpan, Math.round((s / steps) * activeSpan));
+					evs.push(s % 2 === 0 ? { kind: "user", offsetMin } : { kind: "assistant", offsetMin });
+				}
+				for (let q = 0; q < quizCount; q += 1) {
+					const offsetMin = Math.min(activeSpan, Math.floor((q / quizCount) * activeSpan));
+					evs.push({ kind: "check_quiz", offsetMin, correct: rng() > 0.25 });
+				}
+			}
+
+			const snap = computeMomentumSnapshot({
+				nowMs,
+				todayKey: TODAY,
+				sessions: [{ chatId: `fuzz-${i}`, kind: "teach", messages: makeTeachingMessages(firstMs, evs) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				persisted: { studyDay: TODAY, pauses, dailyMinutesBudget: budgetMin },
+			});
+
+			// Invariant 1: bounded finite paceMultiplier in [0, 3.0]
+			assert.equal(Number.isFinite(snap.paceMultiplier), true, `case ${i}: paceMultiplier finite`);
+			assert.ok(snap.paceMultiplier >= 0 && snap.paceMultiplier <= 3.0, `case ${i}: paceMultiplier in [0,3.0], got ${snap.paceMultiplier}`);
+			assert.equal(Number.isFinite(snap.studyPaceMultiplier), true, `case ${i}: studyPaceMultiplier finite`);
+
+			// Invariant 2: min(studyPace, schedulePace) when active exam & not warmup & not overcharged
+			if (snap.hasActiveExams && !snap.isWarmup && !snap.isOvercharged) {
+				assert.ok(typeof snap.schedulePaceMultiplier === "number", `case ${i}: schedulePaceMultiplier must be number`);
+				assert.ok(
+					snap.paceMultiplier <= snap.studyPaceMultiplier! + 1e-9,
+					`case ${i}: pace (${snap.paceMultiplier}) <= studyPace (${snap.studyPaceMultiplier})`,
+				);
+				assert.ok(
+					snap.paceMultiplier <= snap.schedulePaceMultiplier! + 1e-9,
+					`case ${i}: pace (${snap.paceMultiplier}) <= schedulePace (${snap.schedulePaceMultiplier})`,
+				);
+				if (snap.studyPaceMultiplier! - snap.paceMultiplier >= 0.03) {
+					constrainedCases += 1;
+				}
+			}
+
+			// Invariant 3: overcharged NEVER penalized by schedule
+			if (snap.isOvercharged) {
+				overchargedCases += 1;
+				assert.equal(
+					snap.paceMultiplier,
+					snap.studyPaceMultiplier,
+					`case ${i}: overcharged must equal studyPaceMultiplier`,
+				);
+			}
+
+			// Invariant 4: continuous >= 1.00x study from firstActivityMs with 0 idle (and target/baseline <= 10h) -> schedulePace >= 0.99
+			if (
+				isContinuousOnTrack &&
+				snap.hasActiveExams &&
+				!snap.isWarmup &&
+				snap.todayTargetTEU / Math.max(0.1, snap.baselineVelocity) <= 10
+			) {
+				nightOwlContinuousCases += 1;
+				assert.ok(
+					snap.schedulePaceMultiplier! >= 0.99,
+					`case ${i} (startOffset=${startOffsetMin}m, elapsed=${elapsedTotalMin}m): continuous >=1.0x must have schedulePace >= 0.99, got ${snap.schedulePaceMultiplier}`,
+				);
+			}
+
+			// Invariant 5: monotonicity — increasing unpausedElapsed monotonically non-increases schedulePace
+			const wMin = Math.max(60, 240 + Math.floor(rng() * 500));
+			const e1 = Math.floor(rng() * wMin);
+			const e2 = e1 + Math.floor(rng() * (wMin - e1 + 60));
+			const p1 = computeSchedulePace(snap.todayProgressTEU, snap.todayTargetTEU, e1, wMin).schedulePace;
+			const p2 = computeSchedulePace(snap.todayProgressTEU, snap.todayTargetTEU, e2, wMin).schedulePace;
+			assert.ok(p2 <= p1 + 1e-9, `case ${i}: schedulePace must be monotonically non-increasing (${e1}m->${p1}, ${e2}m->${p2})`);
+		}
+
+		assert.ok(constrainedCases >= 20, `expected >= 20 schedule-constrained cases, got ${constrainedCases}`);
+		assert.ok(overchargedCases >= 10, `expected >= 10 overcharged cases, got ${overchargedCases}`);
+		assert.ok(nightOwlContinuousCases >= 40, `expected >= 40 continuous night-owl/day cases, got ${nightOwlContinuousCases}`);
+	});
+
+	it("Compiled dist/backend.cjs E2E canary: 11:00-13:00 burst (~49%) stays Gyorsított ↑ at 14:00 and drops to Nagyon húzz bele! at 20:30", async () => {
+		const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+		const distBackendPath = path.join(projectRoot, "dist", "backend.cjs");
+		assert.equal(fs.existsSync(distBackendPath), true, "dist/backend.cjs missing — run npm run build first");
+
+		const require = createRequire(import.meta.url);
+		delete require.cache[distBackendPath];
+		const distMod = require(distBackendPath) as { activate?: (ctx: PluginBackendContext) => () => void };
+		assert.equal(typeof distMod.activate, "function");
+
+		const lhRoot = makeTempDir("ep-dist-dual-speedo-");
+		const dataDir = path.join(lhRoot, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+
+		const createdIso = "2026-06-01T08:00:00.000Z";
+		// 46 unstarted topics due in 10 study days -> ~4.6 TEU/day required!
+		const topics: ExamPlannerState["topics"] = Array.from({ length: 46 }, (_, idx) => ({
+			id: `t-${idx + 1}`,
+			courseId: "course-phys",
+			order: idx,
+			title: `Fizika tétel ${idx + 1}`,
+			status: "not_started" as const,
+			confidence: 1 as const,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: [],
+			linkedNodeIds: [],
+			createdAt: createdIso,
+			updatedAt: createdIso,
+		}));
+
+		const initialState: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [
+				{
+					id: "course-phys",
+					name: "Fizika",
+					color: "#3b82f6",
+					examDate: "2026-06-25", // 10 days after 2026-06-15, bufferDays=0 -> 10 study days
+					bufferDays: 0,
+					dailyTarget: 0,
+					createdAt: createdIso,
+					updatedAt: createdIso,
+				},
+			],
+			topics,
+			momentum: {
+				studyDay: TODAY,
+				pauses: [],
+				dailyMinutesBudget: 240,
+			},
+		};
+		fs.writeFileSync(path.join(dataDir, "exam-planner.json"), JSON.stringify(initialState, null, 2), "utf8");
+
+		const start11 = localMs(2026, 6, 15, 11, 0);
+		const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		for (let i = 0; i < 8; i += 1) {
+			evs.push({ kind: "user", offsetMin: i * 14, text: `Fizika blokk ${i + 1}` });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 4, correct: true });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 9, correct: true });
+		}
+		evs.push({ kind: "assistant", offsetMin: 111, text: "Szép haladás!" });
+
+		const burstChatId = "chat-phys-morning";
+		const burstChat: ChatRecord = {
+			id: burstChatId,
+			title: "Fizika délelőtti blokk",
+			createdAt: new Date(start11).toISOString(),
+			updatedAt: new Date(start11 + 111 * 60_000).toISOString(),
+			kind: "teach",
+			messages: makeTeachingMessages(start11, evs),
+		} as unknown as ChatRecord;
+
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+			directory: path.join(lhRoot, "plugins", "exam-planner"),
+			dataDirectory: dataDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: lhRoot,
+				listSessions: () => [
+					{
+						id: burstChatId,
+						title: burstChat.title,
+						kind: "teach",
+						createdAt: burstChat.createdAt,
+						updatedAt: burstChat.updatedAt,
+						messageCount: burstChat.messages.length,
+						phase: "teach",
+						busy: false,
+						compacting: false,
+						pendingQuestion: false,
+						pendingProblem: false,
+					} as unknown as ChatListItem,
+				],
+				getSession: (id: string) => (id === burstChatId ? burstChat : null),
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const realDateNow = Date.now;
+		let fakeNow = localMs(2026, 6, 15, 14, 0);
+		Date.now = () => fakeNow;
+
+		const dispose = distMod.activate!(backendCtx);
+		try {
+			// At 14:00 (1h after morning burst): still Gyorsított ↑
+			const mom1400 = (await rpcHandlers.get("get-momentum")!({
+				activeChatId: burstChatId,
+				todayIso: TODAY,
+			})) as MomentumSnapshot;
+			assert.equal(mom1400.tier.fullLabel, "Gyorsított ↑");
+			assert.ok(mom1400.studyPaceMultiplier! >= 1.01, `expected studyPace >= 1.01, got ${String(mom1400.studyPaceMultiplier)}`);
+			assert.equal(mom1400.paceMultiplier, mom1400.studyPaceMultiplier);
+
+			// At 20:30 (slacked all afternoon): drops to Nagyon húzz bele! with scheduleElapsedPct ~83 and studyPace preserved
+			fakeNow = localMs(2026, 6, 15, 20, 30);
+			const mom2030 = (await rpcHandlers.get("get-momentum")!({
+				activeChatId: burstChatId,
+				todayIso: TODAY,
+			})) as MomentumSnapshot;
+			assert.equal(mom2030.tier.id, "very_behind");
+			assert.equal(mom2030.tier.fullLabel, "Nagyon húzz bele!");
+			assert.ok(
+				mom2030.scheduleElapsedPct !== null &&
+					mom2030.scheduleElapsedPct !== undefined &&
+					mom2030.scheduleElapsedPct >= 82 &&
+					mom2030.scheduleElapsedPct <= 84,
+				`expected scheduleElapsedPct ~83, got ${String(mom2030.scheduleElapsedPct)}`,
+			);
+			assert.ok(mom2030.studyPaceMultiplier! >= 1.0, `studyPace must stay >= 1.0, got ${String(mom2030.studyPaceMultiplier)}`);
+			assert.ok(mom2030.paceMultiplier < 0.6, `expected paceMultiplier < 0.60 at 20:30, got ${mom2030.paceMultiplier}`);
+		} finally {
+			Date.now = realDateNow;
 			dispose();
 			abort.abort();
 		}

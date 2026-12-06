@@ -849,15 +849,80 @@ export function computePacedVelocity(
 	return (safeProgress + priorTeu) / denomHours;
 }
 
+export interface SchedulePaceResult {
+	schedulePace: number;
+	dayElapsedFraction: number;
+	todayDoneRatio: number;
+	scheduleElapsedPct: number;
+	scheduleDonePct: number;
+}
+
+export function computeSchedulePace(
+	todayProgressTEU: number,
+	todayTargetTEU: number,
+	unpausedElapsedMinutes: number,
+	usableWindowMinutes: number,
+): SchedulePaceResult {
+	const safeTarget = Math.max(0.5, finiteOr(todayTargetTEU, 0.5));
+	const safeDone = Math.max(0, finiteOr(todayProgressTEU, 0));
+	const safeWindow = Math.max(1, finiteOr(usableWindowMinutes, 240));
+	const safeElapsed = Math.max(0, finiteOr(unpausedElapsedMinutes, 0));
+	const todayDoneRatio = clamp(safeDone / safeTarget, 0, 1);
+	const dayElapsedFraction = clamp(safeElapsed / safeWindow, 0, 1);
+	const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - safeElapsed / MOMENTUM_PRIOR_FADE_MINUTES);
+	const priorFrac = priorMin / safeWindow;
+	const schedulePace = round2(clamp((todayDoneRatio + priorFrac) / (dayElapsedFraction + priorFrac), 0, 3.0));
+	return {
+		schedulePace,
+		dayElapsedFraction,
+		todayDoneRatio,
+		scheduleElapsedPct: clamp(Math.round(dayElapsedFraction * 100), 0, 100),
+		scheduleDonePct: clamp(Math.round(todayDoneRatio * 100), 0, 100),
+	};
+}
+
+export function computeScheduleWindowMs(
+	firstActivityMs: number,
+	todayKey: string,
+	dayStartHour: number,
+	todayTargetTEU: number,
+	baselineVelocity: number,
+): { usableWindowMs: number; usableWindowMinutes: number; dayEndMs: number } {
+	const safeHour = sanitizeDayStartHour(dayStartHour);
+	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(todayKey, safeHour);
+	const parsed = parseCalendarDate(todayKey) ?? parseCalendarDate(studyDay(Date.now(), safeHour))!;
+	const safeTarget = Math.max(0.5, finiteOr(todayTargetTEU, 0.5));
+	const safeBaseline = Math.max(0.1, finiteOr(baselineVelocity, 1.33));
+	const minWindowHours = Math.max(4, Math.min(10, safeTarget / safeBaseline));
+	const minWindowMs = minWindowHours * 3_600_000;
+	let bedtimeMs = new Date(parsed.year, parsed.month - 1, parsed.day, 22, 30, 0, 0).getTime();
+	if (bedtimeMs <= dayStartMs) {
+		bedtimeMs = new Date(parsed.year, parsed.month - 1, parsed.day + 1, 22, 30, 0, 0).getTime();
+	}
+	const safeFirst = finiteOr(firstActivityMs, dayStartMs);
+	// Do NOT clamp targetEndMs to dayEndMs (preserves >= minWindowHours for night owls past midnight).
+	const targetEndMs = Math.max(bedtimeMs, safeFirst + minWindowMs);
+	const usableWindowMs = Math.max(60_000, targetEndMs - safeFirst);
+	return {
+		usableWindowMs,
+		usableWindowMinutes: round2(usableWindowMs / 60_000),
+		dayEndMs,
+	};
+}
+
 export interface ProjectLiveMomentumOptions {
 	isAiThinking?: boolean;
 	isActive?: boolean;
+	isNeutralRoute?: boolean;
 }
 
 /**
  * Pure frontend live projection between backend events (0 RPCs, 0 disk I/O).
- * Caps passive elapsed time at 10m (MOMENTUM_IDLE_GAP_MS), freezes when paused/warmup/AI-thinking/away,
- * keeps todayProgressPct/todayRingPct/isOvercharged anchored to snapshot, and preserves 0 <= cur <= best <= activeMinutes.
+ * Dual-clock split:
+ * - Clock 1 (Active clock): caps passive elapsed time at 10m (MOMENTUM_IDLE_GAP_MS), freezes when AI-thinking/away.
+ * - Clock 2 (Schedule clock): advances elapsed day schedule even when away/AI-thinking (uncapped by 10m, clamped at dayEndMs),
+ *   and freezes when paused/warmup/overcharged/neutral card route.
+ * Keeps todayProgressPct/todayRingPct/isOvercharged anchored to snapshot, and preserves 0 <= cur <= best <= activeMinutes.
  */
 export function projectLiveMomentum(
 	snapshot: MomentumSnapshot,
@@ -867,38 +932,109 @@ export function projectLiveMomentum(
 	if (
 		snapshot.paused ||
 		snapshot.isWarmup ||
-		options.isAiThinking === true ||
-		options.isActive === false ||
 		!Number.isFinite(nowMs) ||
 		nowMs <= snapshot.computedAtMs
 	) {
 		return snapshot;
 	}
 
-	const elapsedMin = clamp(nowMs - snapshot.computedAtMs, 0, MOMENTUM_IDLE_GAP_MS) / 60_000;
-	const nextActive = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
-	const added = Math.max(0, nextActive - snapshot.activeMinutes);
-	const nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
-	const nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+	const activeClockRunning = options.isAiThinking !== true && options.isActive !== false;
+	const hasValidDayEnd =
+		typeof snapshot.scheduleDayEndMs === "number" && Number.isFinite(snapshot.scheduleDayEndMs);
+	const effectiveScheduleNowMs = hasValidDayEnd ? Math.min(nowMs, snapshot.scheduleDayEndMs!) : nowMs;
+	const scheduleClockRunning =
+		snapshot.hasActiveExams &&
+		!snapshot.isOvercharged &&
+		typeof snapshot.scheduleWindowMinutes === "number" &&
+		Number.isFinite(snapshot.scheduleWindowMinutes) &&
+		snapshot.scheduleWindowMinutes > 0 &&
+		typeof snapshot.scheduleElapsedMinutes === "number" &&
+		Number.isFinite(snapshot.scheduleElapsedMinutes) &&
+		effectiveScheduleNowMs > snapshot.computedAtMs &&
+		options.isNeutralRoute !== true;
 
-	const paceTeu =
-		typeof snapshot.paceProgressTEU === "number" && Number.isFinite(snapshot.paceProgressTEU)
-			? snapshot.paceProgressTEU
-			: snapshot.todayProgressTEU;
-	const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
-	const activeVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-	const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
-	const paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+	if (!activeClockRunning && !scheduleClockRunning) {
+		return snapshot;
+	}
+
+	let nextActive = snapshot.activeMinutes;
+	let nextCur = snapshot.focus.currentFocusBlockMinutes;
+	let nextBest = snapshot.focus.longestFocusBlockMinutes;
+	let nextActiveVelocity = snapshot.activeVelocity;
+	let studyPace =
+		typeof snapshot.studyPaceMultiplier === "number" && Number.isFinite(snapshot.studyPaceMultiplier)
+			? snapshot.studyPaceMultiplier
+			: snapshot.paceMultiplier;
+	let vsPersonalPct = snapshot.vsPersonalPct;
+
+	if (activeClockRunning) {
+		const elapsedMin = clamp(nowMs - snapshot.computedAtMs, 0, MOMENTUM_IDLE_GAP_MS) / 60_000;
+		nextActive = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
+		const added = Math.max(0, nextActive - snapshot.activeMinutes);
+		nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
+		nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+
+		const paceTeu =
+			typeof snapshot.paceProgressTEU === "number" && Number.isFinite(snapshot.paceProgressTEU)
+				? snapshot.paceProgressTEU
+				: snapshot.todayProgressTEU;
+		const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
+		const rawActiveVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+		nextActiveVelocity = round2(rawActiveVelocity);
+		const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
+		studyPace = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+		vsPersonalPct =
+			snapshot.historicalVelocity > 0 ? Math.round((rawActiveVelocity / snapshot.historicalVelocity - 1) * 100) : null;
+	}
+
+	let schedulePaceMultiplier = snapshot.schedulePaceMultiplier;
+	let scheduleElapsedPct = snapshot.scheduleElapsedPct;
+	let scheduleDonePct = snapshot.scheduleDonePct;
+	let scheduleElapsedMinutes = snapshot.scheduleElapsedMinutes;
+	let paceMultiplier: number;
+
+	if (scheduleClockRunning) {
+		const deltaScheduleMin = Math.max(0, effectiveScheduleNowMs - snapshot.computedAtMs) / 60_000;
+		const nextScheduleElapsedMin = round2(snapshot.scheduleElapsedMinutes! + deltaScheduleMin);
+		const sched = computeSchedulePace(
+			snapshot.todayProgressTEU,
+			snapshot.todayTargetTEU,
+			nextScheduleElapsedMin,
+			snapshot.scheduleWindowMinutes!,
+		);
+		schedulePaceMultiplier = sched.schedulePace;
+		scheduleElapsedPct = sched.scheduleElapsedPct;
+		scheduleDonePct = sched.scheduleDonePct;
+		scheduleElapsedMinutes = nextScheduleElapsedMin;
+		paceMultiplier = round2(Math.min(studyPace, sched.schedulePace));
+	} else if (
+		snapshot.hasActiveExams &&
+		!snapshot.isOvercharged &&
+		typeof snapshot.schedulePaceMultiplier === "number" &&
+		Number.isFinite(snapshot.schedulePaceMultiplier)
+	) {
+		paceMultiplier = round2(Math.min(studyPace, snapshot.schedulePaceMultiplier));
+	} else {
+		paceMultiplier = studyPace;
+	}
+
 	const pacePct = Math.round(paceMultiplier * 100);
 	const tier = classifyMomentumTier(pacePct);
 	const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
-	const vsPersonalPct =
-		snapshot.historicalVelocity > 0 ? Math.round((activeVelocity / snapshot.historicalVelocity - 1) * 100) : null;
 
 	return {
 		...snapshot,
 		activeMinutes: nextActive,
-		activeVelocity: round2(activeVelocity),
+		activeVelocity: nextActiveVelocity,
+		studyPaceMultiplier: studyPace,
+		...(scheduleClockRunning
+			? {
+					schedulePaceMultiplier,
+					scheduleElapsedPct,
+					scheduleDonePct,
+					scheduleElapsedMinutes,
+				}
+			: {}),
 		paceMultiplier,
 		pacePct,
 		tier,
@@ -1154,6 +1290,18 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	);
 
 	// 1. Scan all sessions on todayKey
+	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(todayKey, safeHour);
+	const firstActivityMinBound = Math.max(dayStartMs, activeResetAtMs ?? 0);
+	const firstActivityMaxBound = Math.min(safeNow, dayEndMs);
+	let firstActivityMs: number | null = null;
+	const recordFirstActivity = (ts: number | null | undefined): void => {
+		if (typeof ts !== "number" || !Number.isFinite(ts)) return;
+		if (ts < firstActivityMinBound || ts > firstActivityMaxBound) return;
+		if (firstActivityMs === null || ts < firstActivityMs) {
+			firstActivityMs = ts;
+		}
+	};
+
 	let totalActiveMs = 0;
 	const allEligibleSpans: NormalizedPauseInterval[] = [];
 	let passedChecks = 0;
@@ -1172,6 +1320,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		let sessionActiveMs = 0;
 		for (const span of sessionSpans) {
 			allEligibleSpans.push(span);
+			recordFirstActivity(span.startMs);
 			const rawDelta = span.endMs - span.startMs;
 			sessionActiveMs += Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
 		}
@@ -1192,6 +1341,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 					latestConcludeTs = d.timestamp;
 				}
 				if (d.studyDay !== todayKey) continue;
+				recordFirstActivity(d.timestamp);
 				todayPracticeDigestsCount += 1;
 				totalChecks += 1;
 				chatsWithTodayEvents.add(session.chatId);
@@ -1226,6 +1376,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 					(raw.role === "custom" && typeof raw.customType === "string" && HUMAN_CUSTOM_TYPES.has(raw.customType)) ||
 					hasSubstantiveUserContent(raw);
 				if (isPracticeSubstantive && !exchangeCredited) {
+					recordFirstActivity(ts);
 					sessionUnconcludedTurns += 1;
 					exchangeCredited = true;
 					chatsWithTodayEvents.add(session.chatId);
@@ -1257,6 +1408,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 			if (raw.role === "user") {
 				if (hasSubstantiveUserContent(raw)) {
+					recordFirstActivity(ts);
 					sessionSubstantiveTurns += 1;
 					postProbeSubstantiveTurns += 1;
 					chatsWithTodayEvents.add(session.chatId);
@@ -1280,6 +1432,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				if (qType === "predict" || qType === "probe") {
 					continue;
 				}
+				recordFirstActivity(ts);
 				totalChecks += 1;
 				chatsWithTodayEvents.add(session.chatId);
 				if (details.correct === true) {
@@ -1298,6 +1451,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
 				if (qType === "predict" || qType === "probe") continue;
 				if (details?.dismissed === true) continue;
+				recordFirstActivity(ts);
 				sessionSubstantiveTurns += 1;
 				postProbeSubstantiveTurns += 1;
 				chatsWithTodayEvents.add(session.chatId);
@@ -1399,33 +1553,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const historicalVelocity = 60 / safeMinutesPerTEU;
 	const baselineVelocity = hasActiveExams ? requiredExamVelocity! : historicalVelocity;
 
-	// 3. Warmup Guard & Pace Multiplier (finite-horizon decaying prior; activeVelocity & vsPersonalPct stay raw!)
-	const isWarmup =
-		postProbeSubstantiveTurns === 0 &&
-		totalChecks === 0 &&
-		todayPracticeDigestsCount === 0 &&
-		unconcludedPracticeTurns === 0;
-	let activeVelocity: number;
-	let paceMultiplier: number;
-	let pacePct: number;
-	let vsPersonalPct: number | null;
-
-	if (isWarmup) {
-		activeVelocity = 0;
-		paceMultiplier = 1.0;
-		pacePct = 100;
-		vsPersonalPct = null;
-	} else {
-		activeVelocity = paceProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-		const pacedVelocity = computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity);
-		paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
-		pacePct = Math.round(paceMultiplier * 100);
-		vsPersonalPct = historicalVelocity > 0 ? Math.round((activeVelocity / historicalVelocity - 1) * 100) : null;
-	}
-
-	const tier = classifyMomentumTier(pacePct);
-
-	// 4. Today Targets, Overcharge & Exam Readiness
+	// 3. Today Targets & Overcharge (computed before Dual Physical Speedometer so isOvercharged gates schedulePace)
 	const todayTargetMinutes = hasActiveExams ? Math.round(effectiveStudyHours * 60) : budgetMin;
 	const todayTargetTEU = hasActiveExams
 		? Math.max(0.5, requiredDailyTEU)
@@ -1439,6 +1567,57 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const todayProgressPct = clamp(Math.round(Number.isFinite(rawTodayPct) ? rawTodayPct : 0), 0, 300);
 	const todayRingPct = clamp(todayProgressPct, 0, 100);
 	const isOvercharged = todayProgressPct >= 100;
+
+	// 4. Warmup Guard & Dual Physical Speedometer: min(studyPace, schedulePace)
+	const isWarmup =
+		postProbeSubstantiveTurns === 0 &&
+		totalChecks === 0 &&
+		todayPracticeDigestsCount === 0 &&
+		unconcludedPracticeTurns === 0;
+	let activeVelocity: number;
+	let studyPaceMultiplier: number;
+	let vsPersonalPct: number | null;
+
+	if (isWarmup) {
+		activeVelocity = 0;
+		studyPaceMultiplier = 1.0;
+		vsPersonalPct = null;
+	} else {
+		activeVelocity = paceProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+		const pacedVelocity = computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity);
+		studyPaceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
+		vsPersonalPct = historicalVelocity > 0 ? Math.round((activeVelocity / historicalVelocity - 1) * 100) : null;
+	}
+
+	let schedulePaceMultiplier: number | null = null;
+	let scheduleElapsedPct: number | null = null;
+	let scheduleDonePct: number | null = null;
+	let scheduleWindowMinutes: number | null = null;
+	let scheduleElapsedMinutes: number | null = null;
+	let scheduleDayEndMs: number | null = null;
+	let paceMultiplier: number;
+
+	if (hasActiveExams && !isWarmup && firstActivityMs !== null) {
+		const clampedNowMs = clamp(safeNow, firstActivityMs, dayEndMs);
+		const pausedBeforeNowMs = intervalOverlapMs(mergedPauses, firstActivityMs, clampedNowMs);
+		const unpausedElapsedMs = Math.max(0, clampedNowMs - firstActivityMs - pausedBeforeNowMs);
+		scheduleElapsedMinutes = round2(unpausedElapsedMs / 60_000);
+		const win = computeScheduleWindowMs(firstActivityMs, todayKey, safeHour, todayTargetTEU, baselineVelocity);
+		const sched = computeSchedulePace(todayProgressTEU, todayTargetTEU, scheduleElapsedMinutes, win.usableWindowMinutes);
+		schedulePaceMultiplier = sched.schedulePace;
+		scheduleElapsedPct = sched.scheduleElapsedPct;
+		scheduleDonePct = sched.scheduleDonePct;
+		scheduleWindowMinutes = win.usableWindowMinutes;
+		scheduleDayEndMs = win.dayEndMs;
+		paceMultiplier = !isOvercharged
+			? round2(Math.min(studyPaceMultiplier, schedulePaceMultiplier))
+			: studyPaceMultiplier;
+	} else {
+		paceMultiplier = studyPaceMultiplier;
+	}
+
+	const pacePct = Math.round(paceMultiplier * 100);
+	const tier = classifyMomentumTier(pacePct);
 
 	let examReadinessPct: number | null = null;
 	let todayDeltaPct: number | null = null;
@@ -1493,6 +1672,13 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		passedChecks: round2(passedChecks),
 		totalChecks,
 		cleanStreak,
+		studyPaceMultiplier,
+		schedulePaceMultiplier,
+		scheduleElapsedPct,
+		scheduleDonePct,
+		scheduleWindowMinutes,
+		scheduleElapsedMinutes,
+		scheduleDayEndMs,
 		paceMultiplier,
 		pacePct,
 		tier,

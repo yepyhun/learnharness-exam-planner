@@ -273,6 +273,13 @@ export interface MomentumSnapshot {
 	passedChecks: number;
 	totalChecks: number;
 	cleanStreak: number;
+	studyPaceMultiplier?: number;
+	schedulePaceMultiplier?: number | null;
+	scheduleElapsedPct?: number | null;
+	scheduleDonePct?: number | null;
+	scheduleWindowMinutes?: number | null;
+	scheduleElapsedMinutes?: number | null;
+	scheduleDayEndMs?: number | null;
 	paceMultiplier: number;
 	pacePct: number;
 	tier: MomentumTierDescriptor;

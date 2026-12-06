@@ -26,7 +26,9 @@ import {
 } from "../src/momentum.ts";
 import {
 	MOMENTUM_SOUND_COOLDOWN_MS,
+	createFocusTelemetryTracker,
 	formatFocusClockHuman,
+	formatScheduleConstraintLine,
 	formatTodayRealityLine,
 	playMomentumChime,
 	playMomentumCue,
@@ -2327,5 +2329,318 @@ describe("6. Bug 2: Live-drift recovery sound cue + 120s per-cue cooldown", () =
 			globalThis.setInterval = realSetInterval;
 			globalThis.clearInterval = realClearInterval;
 		}
+	});
+});
+
+describe("7. Dual Speedometer UI: formatScheduleConstraintLine, popover explainability, neutral route & away live-tick sound", () => {
+	it("1. formatScheduleConstraintLine returns exact Hungarian explainability line only when schedule constrains studyPace", () => {
+		const constrained = makeSnap({
+			studyPaceMultiplier: 1.05,
+			schedulePaceMultiplier: 0.59,
+			paceMultiplier: 0.59,
+			pacePct: 59,
+			tierId: "very_behind",
+			scheduleElapsedPct: 83,
+			scheduleDonePct: 49,
+			isWarmup: false,
+			paused: false,
+			isOvercharged: false,
+			hasActiveExams: true,
+		});
+		assert.equal(
+			formatScheduleConstraintLine(constrained),
+			"Nap 83%-a eltelt, 49% kész · aktív tempód: 1.05x",
+		);
+
+		// On-track (diff < 0.03): returns null
+		assert.equal(
+			formatScheduleConstraintLine(makeSnap({
+				...constrained,
+				paceMultiplier: 1.03,
+				schedulePaceMultiplier: 1.03,
+			})),
+			null,
+		);
+		// Overcharged: returns null
+		assert.equal(formatScheduleConstraintLine({ ...constrained, isOvercharged: true }), null);
+		// Paused: returns null
+		assert.equal(formatScheduleConstraintLine({ ...constrained, paused: true }), null);
+		// Warmup: returns null
+		assert.equal(formatScheduleConstraintLine({ ...constrained, isWarmup: true }), null);
+		// No active exams: returns null
+		assert.equal(formatScheduleConstraintLine({ ...constrained, hasActiveExams: false }), null);
+	});
+
+	it("2. FocusTelemetryTracker.getIsNeutralActive tracks /plugins/flashcards & /plugins/image-occlusion focus state", () => {
+		let currentPath = "/chat/c1";
+		let hasFocus = true;
+		let visState = "visible";
+		const winListeners = new Map<string, Array<() => void>>();
+		const docListeners = new Map<string, Array<() => void>>();
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			onFlush: async () => true,
+			onFlushTelemetry: async () => true,
+			routePollMs: 0,
+			safetyFlushMs: 0,
+			windowTarget: {
+				addEventListener: (type, fn) => {
+					const list = winListeners.get(type) ?? [];
+					list.push(fn);
+					winListeners.set(type, list);
+				},
+			},
+			documentTarget: {
+				get visibilityState() {
+					return visState;
+				},
+				hasFocus: () => hasFocus,
+				addEventListener: (type, fn) => {
+					const list = docListeners.get(type) ?? [];
+					list.push(fn);
+					docListeners.set(type, list);
+				},
+			},
+		});
+
+		try {
+			assert.equal(tracker.getIsNeutralActive(), false, "chat route is not neutral");
+			assert.equal(tracker.getIsActive(), true);
+
+			currentPath = "/plugins/flashcards";
+			tracker.checkRouteNow();
+			assert.equal(tracker.getIsNeutralActive(), true, "focused /plugins/flashcards must be neutral active");
+			assert.equal(tracker.getIsActive(), false);
+
+			currentPath = "/plugins/image-occlusion/deck-1";
+			tracker.checkRouteNow();
+			assert.equal(tracker.getIsNeutralActive(), true, "focused /plugins/image-occlusion/* must be neutral active");
+
+			// Blur window -> no longer neutral active
+			hasFocus = false;
+			for (const fn of winListeners.get("blur") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), false, "blurred window must stop neutral active");
+
+			// Re-focus window -> neutral active resumes
+			hasFocus = true;
+			for (const fn of winListeners.get("focus") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), true);
+
+			// Switch tab / minimize while on /plugins/flashcards -> visibilitychange hidden stops neutral active
+			currentPath = "/plugins/flashcards";
+			tracker.checkRouteNow();
+			assert.equal(tracker.getIsNeutralActive(), true);
+			visState = "hidden";
+			for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), false, "hidden tab on /plugins/flashcards must stop neutral active");
+
+			// Restore tab visibility -> neutral active resumes
+			visState = "visible";
+			for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+			assert.equal(tracker.getIsNeutralActive(), true, "visible tab on /plugins/flashcards must resume neutral active");
+
+			// Back to chat -> neutral false, active true
+			currentPath = "/chat/c1";
+			tracker.checkRouteNow();
+			assert.equal(tracker.getIsNeutralActive(), false);
+			assert.equal(tracker.getIsActive(), true);
+		} finally {
+			tracker.dispose();
+		}
+	});
+
+	it("3. Open popover renders schedule constraint note beneath reality line & live tick while away drops pill/popover to very_behind silently, then backend confirmation fires very_behind ONCE", async () => {
+		await withStubDocument(async () => {
+			const prevAudio = (globalThis as { Audio?: unknown }).Audio;
+			const playedCues: string[] = [];
+			class StubAudio {
+				src: string;
+				volume = 1;
+				constructor(src = "") {
+					this.src = src;
+				}
+				play() {
+					const b64 = this.src.split(",")[1] ?? "";
+					playedCues.push(Buffer.from(b64, "base64").toString("utf8"));
+					return Promise.resolve();
+				}
+			}
+			(globalThis as { Audio?: unknown }).Audio = StubAudio;
+
+			let fakeNow = localMs(2026, 6, 15, 14, 0);
+			let hasFocus = true;
+			const winListeners = new Map<string, Array<() => void>>();
+			const notifListeners: Array<(e: PluginNotification) => void> = [];
+			const registeredActions: PluginAction[] = [];
+			const dialogEl = new StubElement("div");
+			const abort = new AbortController();
+
+			const base1400 = makeSnap({
+				computedAtMs: fakeNow,
+				activeMinutes: 111,
+				todayTargetMinutes: 240,
+				todayProgressTEU: 2.24,
+				paceProgressTEU: 2.24,
+				todayTargetTEU: 4.6,
+				todayProgressPct: 49,
+				todayRingPct: 49,
+				isOvercharged: false,
+				activeVelocity: 1.21,
+				baselineVelocity: 1.15,
+				studyPaceMultiplier: 1.05,
+				schedulePaceMultiplier: 1.87,
+				scheduleElapsedPct: 26,
+				scheduleDonePct: 49,
+				scheduleWindowMinutes: 690,
+				scheduleElapsedMinutes: 180,
+				scheduleDayEndMs: localMs(2026, 6, 16, 4, 0),
+				paceMultiplier: 1.05,
+				pacePct: 105,
+				tierId: "accelerated",
+				soundEnabled: true,
+			});
+
+			let hydrateSnap = base1400;
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (a: PluginAction) => {
+					registeredActions.push(a);
+					return () => undefined;
+				},
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async (name: string, input: unknown) => {
+					if (name === "read-momentum-sound") {
+						const cue = String((input as { cue?: string })?.cue ?? "");
+						return { mime: "audio/mpeg", base64: Buffer.from(cue, "utf8").toString("base64") };
+					}
+					return hydrateSnap;
+				},
+				onNotification: (l: (e: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: { pathname: () => "/chat/c1", openSession: () => undefined, openHome: () => undefined, openView: () => undefined, openSettings: () => undefined },
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						if (typeof props.content === "function") {
+							props.content(dialogEl as unknown as HTMLElement, abort.signal);
+						}
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 15,
+				clockTickMs: 0,
+				awayDebounceMs: 60_000,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				now: () => fakeNow,
+				windowTarget: {
+					addEventListener: (type, fn) => {
+						const list = winListeners.get(type) ?? [];
+						list.push(fn);
+						winListeners.set(type, list);
+					},
+				},
+				documentTarget: {
+					visibilityState: "visible",
+					hasFocus: () => hasFocus,
+					addEventListener: () => undefined,
+				},
+			});
+
+			try {
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(ctrl.getLatestSnapshot().tier.id, "accelerated");
+
+				// Open popover at 14:00 (unconstrained -> no schedule note rendered)
+				registeredActions[0]!.run({ surface: "session", sessionId: "c1" } as PluginActionContext);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-schedule-note") === "true"), null);
+
+				// User blurs away (isActive === false) and stays away until 20:30 (+6.5h, well past 10m cap)
+				hasFocus = false;
+				for (const fn of winListeners.get("blur") ?? []) fn();
+				fakeNow = localMs(2026, 6, 15, 20, 30);
+				await new Promise((r) => setTimeout(r, 45));
+
+				const projected = ctrl.getLatestSnapshot();
+				assert.equal(projected.tier.id, "very_behind", "away live tick must drop displaySnapshot into very_behind");
+				assert.equal(projected.paceMultiplier, 0.59);
+				assert.equal(projected.activeMinutes, 111, "activeMinutes must NOT inflate while away");
+				assert.equal(registeredActions[0]!.name, projected.pillLabel);
+				assert.deepEqual(playedCues, [], "live projection MUST NOT fire audio while away");
+
+				// Popover must display schedule constraint note directly beneath reality line
+				const realityEl = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-reality") === "true");
+				const scheduleNoteEl = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-schedule-note") === "true");
+				assert.ok(realityEl !== null, "reality line must be present");
+				assert.ok(scheduleNoteEl !== null, "schedule constraint note must render when constrained");
+				assert.equal(
+					scheduleNoteEl!.textContent,
+					"Nap 83%-a eltelt, 49% kész · aktív tempód: 1.05x",
+				);
+				const barBlockChildren = realityEl!.parentNode!.children;
+				assert.equal(
+					barBlockChildren.indexOf(scheduleNoteEl!),
+					barBlockChildren.indexOf(realityEl!) + 1,
+					"schedule note must render directly beneath reality line",
+				);
+
+				// Live tick updates scheduleElapsedPct (20:30 -> 21:00 = 87%) while popover stays open
+				fakeNow = localMs(2026, 6, 15, 21, 0);
+				await new Promise((r) => setTimeout(r, 45));
+				const updatedNoteEl = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-schedule-note") === "true");
+				assert.equal(
+					updatedNoteEl?.textContent,
+					"Nap 87%-a eltelt, 49% kész · aktív tempód: 1.05x",
+				);
+				assert.deepEqual(playedCues, [], "still 0 sounds during live projection");
+
+				// User returns and backend confirms very_behind -> plays "very_behind" ONCE!
+				const backendConfirmed = makeSnap({
+					...base1400,
+					computedAtMs: fakeNow,
+					schedulePaceMultiplier: 0.56,
+					scheduleElapsedPct: 87,
+					scheduleDonePct: 49,
+					scheduleElapsedMinutes: 600,
+					paceMultiplier: 0.56,
+					pacePct: 56,
+					tier: classifyMomentumTier(56),
+				});
+				hydrateSnap = backendConfirmed;
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: backendConfirmed });
+				}
+				await new Promise((r) => setTimeout(r, 25));
+				assert.deepEqual(playedCues, ["very_behind"], "backend confirmation on return must fire very_behind ONCE");
+
+				// Subsequent identical backend confirmation does NOT double-fire
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: backendConfirmed });
+				}
+				await new Promise((r) => setTimeout(r, 25));
+				assert.deepEqual(playedCues, ["very_behind"]);
+			} finally {
+				ctrl.dispose();
+				abort.abort();
+				if (prevAudio === undefined) delete (globalThis as { Audio?: unknown }).Audio;
+				else (globalThis as { Audio?: unknown }).Audio = prevAudio;
+			}
+		});
 	});
 });
