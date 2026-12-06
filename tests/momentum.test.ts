@@ -1420,7 +1420,10 @@ describe("S6: Real C-03 E2E Integration Smoke (Backend -> Debounced Event -> Mai
 				const dialogEl = getDialogContainer();
 				assert.ok(dialogEl, "popover dialog mounted");
 				const dialogText = dialogEl.textContent;
-				assert.ok(dialogText.includes("Vizsgakészültség:"), `expected exam readiness in popover, got: ${dialogText}`);
+				const readinessCard = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-readiness") === "true");
+				assert.ok(readinessCard, `expected exam readiness card in popover, got: ${dialogText}`);
+				assert.ok(readinessCard.textContent.includes("Teljes vizsga"), `expected Teljes vizsga label in readiness card, got: ${readinessCard.textContent}`);
+				assert.equal(dialogText.includes("Saját átlagodhoz képest"), false, "popover must omit contradictory vsPersonalPct line");
 				assert.ok(dialogText.includes("Mellékszál: 13 p"), `expected helper friction in popover, got: ${dialogText}`);
 				assert.ok(dialogText.includes("tiszta sorozat"), `expected clean streak badge in popover, got: ${dialogText}`);
 
@@ -2576,7 +2579,7 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				await new Promise((r) => setTimeout(r, 60));
 				assert.ok(controller.getLatestSnapshot().focus.interruptionCount >= 1);
 
-				// 4. Open popover -> check live 1s MM:SS clock updates textContent ONLY (same node!), freezes on turn-started
+				// 4. Open popover -> check live 1s human focus clock updates textContent ONLY (same node!), freezes on turn-started
 				fakeNow = Date.now();
 				pillAction.run({ placement: "top-bar", surface: "session", sessionId: chatId, kind: "teaching" } as unknown as PluginActionContext);
 				await new Promise((r) => setTimeout(r, 35));
@@ -2586,8 +2589,9 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				const dotNode = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-live-dot") === "true");
 				assert.ok(clockNode && dotNode);
 				const t0Text = clockNode.textContent;
-				assert.match(t0Text, /^\d{2,}:\d{2}$/);
-				assert.ok(dialogEl.textContent.includes("ablakváltás"));
+				assert.match(t0Text, /^(\d+ mp|\d+ p \d{2} mp|\d+ ó \d{2} p)$/);
+				assert.ok(dialogEl.textContent.includes("Fókusz: "));
+				assert.ok(dialogEl.textContent.includes("váltás"));
 
 				// Advance clock by +1.2s -> text node updates in-place (exact same StubElement reference!)
 				fakeNow += 1_200;

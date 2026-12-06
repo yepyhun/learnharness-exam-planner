@@ -24,6 +24,7 @@ import {
 	type MomentumSessionInput,
 } from "../src/momentum.ts";
 import {
+	formatFocusClockHuman,
 	formatTodayRealityLine,
 	playMomentumChime,
 	playMomentumCue,
@@ -1360,5 +1361,192 @@ describe("4. Tier-Up Sound Cues, Quake very_behind Drop Cue & Custom Sound Pack 
 			if (prevAudio === undefined) delete (globalThis as { Audio?: unknown }).Audio;
 			else (globalThis as { Audio?: unknown }).Audio = prevAudio;
 		}
+	});
+});
+
+describe("5. Momentum Popover UX Polish (Readiness Card, Check %, Human Focus Clock, No vsPersonalPct)", () => {
+	it("formatFocusClockHuman formats seconds, minutes+seconds, hours+minutes, and guards invalid input", () => {
+		assert.equal(formatFocusClockHuman(0), "0 mp");
+		assert.equal(formatFocusClockHuman(20), "20 mp");
+		assert.equal(formatFocusClockHuman(59), "59 mp");
+		assert.equal(formatFocusClockHuman(60), "1 p 00 mp");
+		assert.equal(formatFocusClockHuman(245), "4 p 05 mp");
+		assert.equal(formatFocusClockHuman(3599), "59 p 59 mp");
+		assert.equal(formatFocusClockHuman(3600), "1 ó 00 p");
+		assert.equal(formatFocusClockHuman(3900), "1 ó 05 p");
+		assert.equal(formatFocusClockHuman(-5), "0 mp");
+		assert.equal(formatFocusClockHuman(Number.NaN), "0 mp");
+	});
+
+	it("renders dedicated Teljes vizsga readiness card, omits vsPersonalPct, formats check %, and live-ticks human focus clock", async () => {
+		await withStubDocument(async () => {
+			const t0 = localMs(2026, 6, 15, 11, 0);
+			let fakeNow = t0;
+			let currentSnap = makeSnap({
+				computedAtMs: t0,
+				examReadinessPct: 17,
+				todayDeltaPct: 8.9,
+				vsPersonalPct: 119,
+				passedChecks: 3.6,
+				totalChecks: 6,
+				focus: {
+					currentFocusBlockMinutes: 20 / 60,
+					longestFocusBlockMinutes: 59,
+					interruptionCount: 2,
+					awayMinutes: 1,
+				},
+			});
+
+			let dialogContainer: StubElement | null = null;
+			const actions = new Map<string, PluginAction>();
+			const notifListeners: Array<(e: PluginNotification) => void> = [];
+			const abort = new AbortController();
+
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (a: PluginAction) => {
+					actions.set(a.id, a);
+					return () => actions.delete(a.id);
+				},
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async () => currentSnap,
+				onNotification: (l: (e: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/c1",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: (host: HTMLElement, props: { label: string; onClick?: () => void }) => {
+						const b = new StubElement("button");
+						b.textContent = props.label;
+						if (props.onClick) b.addEventListener("click", props.onClick);
+						(host as unknown as StubElement).replaceChildren(b);
+						return { update: () => undefined, dispose: () => undefined };
+					},
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						const dAbort = new AbortController();
+						dialogContainer = new StubElement("div");
+						if (typeof props.content === "function") {
+							props.content(dialogContainer as unknown as HTMLElement, dAbort.signal);
+						}
+						return { update: () => undefined, dispose: () => dAbort.abort() };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 0,
+				clockTickMs: 15,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				now: () => fakeNow,
+				windowTarget: null,
+				documentTarget: null,
+			});
+
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				actions.get("exam-planner-momentum")!.run({
+					placement: "top-bar",
+					surface: "session",
+					sessionId: "c1",
+					kind: "teaching",
+				} as unknown as PluginActionContext);
+				await new Promise((r) => setTimeout(r, 20));
+
+				assert.ok(dialogContainer, "popover dialog must mount");
+				const dialogEl = dialogContainer as StubElement;
+
+				// 1. Dedicated Teljes vizsga readiness card
+				const readinessCard = dialogEl.findOne(
+					(el) => el.getAttribute("data-ep-momentum-readiness") === "true",
+				);
+				assert.ok(readinessCard, "readiness card must render with data-ep-momentum-readiness=true");
+				assert.ok(readinessCard.className.includes("ep-mom-readiness-card"));
+				assert.ok(readinessCard.textContent.includes("Teljes vizsga"));
+
+				const pctEl = readinessCard.findOne((el) => el.getAttribute("data-ep-momentum-readiness-pct") === "true");
+				assert.equal(pctEl?.textContent, "17%");
+
+				const deltaEl = readinessCard.findOne((el) => el.getAttribute("data-ep-momentum-readiness-delta") === "true");
+				assert.ok(deltaEl, "green delta badge must render when todayDeltaPct > 0.05");
+				assert.ok(deltaEl.className.includes("ep-mom-readiness-delta"));
+				assert.equal(deltaEl.textContent, "+8,9% ma");
+
+				const fillEl = readinessCard.findOne((el) => el.getAttribute("data-ep-momentum-readiness-fill") === "true");
+				assert.equal(fillEl?.style.width, "17%");
+
+				// 2. Contradictory vsPersonalPct line removed from popover
+				assert.equal(
+					dialogEl.textContent.includes("Saját átlagodhoz képest"),
+					false,
+					"Saját átlagodhoz képest must NOT appear in popover",
+				);
+
+				// 3. Crisp percentage + count for checks (zero decimal fractions)
+				const checksEl = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-checks") === "true");
+				assert.equal(checksEl?.textContent, "Ellenőrzések ma: 6 db · 60%");
+				assert.equal(dialogEl.textContent.includes("3,6/6"), false);
+
+				// 4. Unambiguous Hungarian focus clock + live 1s tick in-place
+				const focusLine = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-line") === "true");
+				assert.equal(focusLine?.textContent, "Fókusz: 20 mp · Legjobb ma: 59 p · 2 váltás");
+
+				const clockEl = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!;
+				assert.equal(clockEl.textContent, "20 mp");
+
+				fakeNow = t0 + 45_000; // 20s + 45s = 65s -> "1 p 05 mp"
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(
+					dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true"),
+					clockEl,
+					"live tick must update clock textContent in-place without rebuilding DOM",
+				);
+				assert.equal(clockEl.textContent, "1 p 05 mp");
+
+				// 5. Edge case: todayDeltaPct <= 0.05 omits delta badge while preserving readiness card
+				currentSnap = makeSnap({
+					computedAtMs: fakeNow,
+					examReadinessPct: 42,
+					todayDeltaPct: 0.05,
+				});
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: currentSnap });
+				}
+				const cardNoDelta = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-readiness") === "true")!;
+				assert.equal(cardNoDelta.findOne((el) => el.getAttribute("data-ep-momentum-readiness-pct") === "true")?.textContent, "42%");
+				assert.equal(cardNoDelta.findOne((el) => el.getAttribute("data-ep-momentum-readiness-delta") === "true"), null);
+				assert.equal(cardNoDelta.findOne((el) => el.getAttribute("data-ep-momentum-readiness-fill") === "true")?.style.width, "42%");
+
+				// 6. Edge case: examReadinessPct === null omits readiness card completely
+				currentSnap = makeSnap({
+					computedAtMs: fakeNow,
+					examReadinessPct: null,
+					todayDeltaPct: null,
+				});
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: currentSnap });
+				}
+				assert.equal(dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-readiness") === "true"), null);
+			} finally {
+				ctrl.dispose();
+				abort.abort();
+			}
+		});
 	});
 });

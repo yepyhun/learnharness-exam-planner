@@ -364,17 +364,26 @@ function formatHuDecimal1(value: number): string {
 	return (Number.isFinite(value) ? value : 0).toFixed(1).replace(".", ",");
 }
 
-function formatHuCheckCount(value: number): string {
-	const rounded = Math.round(value * 100) / 100;
-	if (Number.isInteger(rounded)) return String(rounded);
-	return rounded.toFixed(1).replace(".", ",");
-}
-
 export function formatFocusClockMMSS(totalSeconds: number): string {
 	const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
 	const mins = Math.floor(safe / 60);
 	const secs = safe % 60;
 	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatFocusClockHuman(totalSeconds: number): string {
+	const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+	if (safe < 60) {
+		return `${safe} mp`;
+	}
+	if (safe < 3600) {
+		const mins = Math.floor(safe / 60);
+		const remSecs = safe % 60;
+		return `${mins} p ${String(remSecs).padStart(2, "0")} mp`;
+	}
+	const hours = Math.floor(safe / 3600);
+	const remMins = Math.floor((safe % 3600) / 60);
+	return `${hours} ó ${String(remMins).padStart(2, "0")} p`;
 }
 
 /**
@@ -1135,7 +1144,6 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.cleanStreak,
 		snap.examReadinessPct,
 		snap.todayDeltaPct,
-		snap.vsPersonalPct,
 		snap.passedChecks,
 		snap.totalChecks,
 		snap.helperFriction.active,
@@ -1332,7 +1340,7 @@ export function registerMomentumTopBar(
 			isAiThinking: isCurrentChatAiThinking(),
 			isActive: telemetry.getIsActive(),
 		});
-		openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+		openClockEl.textContent = formatFocusClockHuman(clockState.totalSeconds);
 		if (openLiveDotEl) {
 			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
 		}
@@ -1796,7 +1804,68 @@ export function registerMomentumTopBar(
 		hero.appendChild(barBlock);
 		root.appendChild(hero);
 
-		// 2. Subordinated Secondary Metrics (flat hairline layout, zero card-in-card soup)
+		// 1b. Dedicated Overall Exam Readiness Card (clearly separate from Today's ring/bar)
+		if (snap.examReadinessPct !== null) {
+			const readinessClamped = Math.max(
+				0,
+				Math.min(100, Number.isFinite(snap.examReadinessPct) ? snap.examReadinessPct : 0),
+			);
+			const readinessCard = createEl("div", {
+				className: "ep-mom-readiness-card",
+				attrs: { "data-ep-momentum-readiness": "true" },
+			});
+			const readinessHead = createEl("div", { className: "ep-mom-readiness-head" });
+			readinessHead.appendChild(
+				createEl("span", {
+					className: "ep-mom-readiness-label",
+					text: "Teljes vizsga",
+				}),
+			);
+			const readinessValues = createEl("span", { className: "ep-mom-readiness-values ep-tabular" });
+			readinessValues.appendChild(
+				createEl("span", {
+					className: "ep-mom-readiness-pct",
+					text: `${snap.examReadinessPct}%`,
+					attrs: { "data-ep-momentum-readiness-pct": "true" },
+				}),
+			);
+			if (
+				snap.todayDeltaPct !== null &&
+				Number.isFinite(snap.todayDeltaPct) &&
+				snap.todayDeltaPct > 0.05
+			) {
+				readinessValues.appendChild(
+					createEl("span", {
+						className: "ep-mom-readiness-delta ep-tabular",
+						text: `+${formatHuDecimal1(snap.todayDeltaPct)}% ma`,
+						attrs: { "data-ep-momentum-readiness-delta": "true" },
+					}),
+				);
+			}
+			readinessHead.appendChild(readinessValues);
+
+			const readinessTrack = createEl("div", {
+				className: "ep-mom-readiness-track",
+				attrs: {
+					role: "progressbar",
+					"aria-valuemin": "0",
+					"aria-valuemax": "100",
+					"aria-valuenow": String(Math.round(readinessClamped)),
+					"aria-label": `Teljes vizsga felkészültség: ${snap.examReadinessPct}%`,
+				},
+			});
+			const readinessFill = createEl("div", {
+				className: "ep-mom-readiness-fill",
+				attrs: { "data-ep-momentum-readiness-fill": "true" },
+			});
+			readinessFill.style.width = `${readinessClamped}%`;
+			readinessTrack.appendChild(readinessFill);
+
+			readinessCard.append(readinessHead, readinessTrack);
+			root.appendChild(readinessCard);
+		}
+
+		// 2. Subordinated Secondary Metrics (compact hairline layout)
 		const metaLines: HTMLElement[] = [];
 
 		// Live 1s focus-block line (updated in-place without DOM rebuilds)
@@ -1813,44 +1882,30 @@ export function registerMomentumTopBar(
 			attrs: { "aria-hidden": "true", "data-ep-momentum-live-dot": "true" },
 		});
 		const clockEl = createEl("span", {
-			text: formatFocusClockMMSS(clockState.totalSeconds),
+			className: "ep-mom-focus-clock",
+			text: formatFocusClockHuman(clockState.totalSeconds),
 			attrs: { "data-ep-momentum-focus-clock": "true" },
 		});
 		const bestMin = Math.round(focus.longestFocusBlockMinutes);
-		focusLine.append(
-			liveDot,
-			createEl("span", { text: "Fókuszblokk: " }),
+		const focusText = createEl("span", { className: "ep-mom-focus-text" });
+		focusText.append(
+			createEl("span", { text: "Fókusz: " }),
 			clockEl,
-			createEl("span", { text: ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} ablakváltás` }),
+			createEl("span", { text: ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} váltás` }),
 		);
+		focusLine.append(liveDot, focusText);
 		openClockEl = clockEl;
 		openLiveDotEl = liveDot;
 		metaLines.push(focusLine);
 
-		const readinessLine = formatExamReadinessLine(snap);
-		if (readinessLine) {
-			metaLines.push(
-				createEl("div", {
-					className: "ep-mom-meta-line ep-tabular",
-					text: readinessLine,
-					attrs: { "data-ep-momentum-readiness": "true" },
-				}),
-			);
-		}
-		if (snap.vsPersonalPct !== null && !snap.isWarmup) {
-			const sign = snap.vsPersonalPct >= 0 ? "+" : "";
-			metaLines.push(
-				createEl("div", {
-					className: "ep-mom-meta-line ep-muted ep-tabular",
-					text: `Saját átlagodhoz képest: ${sign}${snap.vsPersonalPct}%`,
-				}),
-			);
-		}
 		if (snap.totalChecks > 0) {
+			const rawPct = Number.isFinite(snap.passedChecks) ? (snap.passedChecks / snap.totalChecks) * 100 : 0;
+			const pct = Math.round(Math.max(0, Math.min(100, rawPct)));
 			metaLines.push(
 				createEl("div", {
 					className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
-					text: `Ellenőrzések ma: ${formatHuCheckCount(snap.passedChecks)}/${snap.totalChecks}`,
+					text: `Ellenőrzések ma: ${snap.totalChecks} db · ${pct}%`,
+					attrs: { "data-ep-momentum-checks": "true" },
 				}),
 			);
 		}
