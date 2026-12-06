@@ -13,12 +13,23 @@ import type {
 	PluginDialogProps,
 	PluginFrontendContext,
 	PluginNotification,
+	PluginView,
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
 import { activate as activateFrontend } from "../src/main.ts";
 import {
+	MOMENTUM_CARD_DAILY_CAP_TEU,
+	MOMENTUM_CARD_REVIEW_TEU,
 	MOMENTUM_IDLE_GAP_MS,
 	MOMENTUM_MAX_PILL_CHARS,
+	MOMENTUM_PAUSED_LABEL,
+	MOMENTUM_PRACTICE_HINTS_TEU,
+	MOMENTUM_PRACTICE_OTHER_TEU,
+	MOMENTUM_PRACTICE_SOLVED_TEU,
+	MOMENTUM_PRACTICE_THINKING_TURN_TEU,
+	MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU,
+	MOMENTUM_PRIOR_FADE_MINUTES,
+	MOMENTUM_PRIOR_MINUTES,
 	buildDailyRollup,
 	buildFocusReport,
 	classifyMomentumTier,
@@ -27,6 +38,7 @@ import {
 	computeHelperFriction,
 	computeMomentumActiveMs,
 	computeMomentumSnapshot,
+	computePacedVelocity,
 	computeRolling7d,
 	countValidMicroGlances,
 	formatPillLabel,
@@ -46,6 +58,7 @@ import {
 	computeLiveFocusClockSeconds,
 	createFocusTelemetryTracker,
 	formatFocusClockMMSS,
+	isNeutralCardRoute,
 	parseChatIdFromPathname,
 	playMomentumChime,
 	registerMomentumTopBar,
@@ -373,11 +386,24 @@ class StubTextNode extends StubNode {
 	}
 }
 
+class StubStyle {
+	[key: string]: unknown;
+	private props = new Map<string, string>();
+	setProperty(name: string, value: string): void {
+		this.props.set(name, String(value));
+		this[name] = String(value);
+	}
+	getPropertyValue(name: string): string {
+		return this.props.get(name) ?? (typeof this[name] === "string" ? (this[name] as string) : "");
+	}
+}
+
 class StubElement extends StubNode {
 	tagName: string;
 	className = "";
 	title = "";
-	style: Record<string, string> = {};
+	disabled = false;
+	style: StubStyle = new StubStyle();
 	attrs = new Map<string, string>();
 	listeners = new Map<string, Array<() => void>>();
 
@@ -1014,7 +1040,7 @@ describe("S5: Backward Compat, Zero-Write Reads & 04:00 Rollover", () => {
 	it("loads legacy exam-planner.json without momentum, omits momentum in withStatePreserved, and clamps overnight pauses in memory", () => {
 		const dir = makeTempDir();
 		const legacyState: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 3,
 			courses: [],
 			topics: [],
@@ -2156,7 +2182,7 @@ describe("lh-7u1 S4: Backward Compat, Validation, Day Rollover & Non-Blocking re
 		const dir = makeTempDir("ep-compat-");
 		const store = new ExamPlannerStore(dir);
 		const legacy: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [],
 			topics: [],
@@ -2563,8 +2589,8 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				assert.match(t0Text, /^\d{2,}:\d{2}$/);
 				assert.ok(dialogEl.textContent.includes("ablakváltás"));
 
-				// Advance clock by +2s -> text node updates in-place (exact same StubElement reference!)
-				fakeNow += 2_000;
+				// Advance clock by +1.2s -> text node updates in-place (exact same StubElement reference!)
+				fakeNow += 1_200;
 				await new Promise((r) => setTimeout(r, 35));
 				const sameClockNode = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true");
 				assert.equal(sameClockNode, clockNode, "1s clock must update textContent without rebuilding DOM");
@@ -3440,7 +3466,7 @@ describe("lh-7bc S4: Semantic Dirty-Check, Atomic Write Failure Resilience & Sto
 	it("skips unchanged focus-report writes (mtime unchanged), retries after write error without breaking RPCs, and validates/omits persisted fields", async () => {
 		// 1. Store validation & withStatePreserved omission
 		const preserved = withStatePreserved(
-			{ version: 1, revision: 1, courses: [], topics: [] },
+			{ version: 2, revision: 1, courses: [], topics: [] },
 			{
 				momentum: {
 					studyDay: "2026-06-15",
@@ -3912,6 +3938,1151 @@ describe("lh-7bc S5: Real C-03 E2E On-Disk focus-report.json Pipeline", () => {
 			assert.equal(reportAfterBackwardsPref.today.awayIntervals.length, 1);
 		} finally {
 			disposeBackend();
+			abort.abort();
+		}
+	});
+});
+
+describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth, Re-Mount Continuity & Stock Fallback", () => {
+	it("S3: registers sidebar widget (0 top-bar actions, 0 refreshActions), renders sibling buttons (0 nested interactives), updates ring/bar/text/friction/cards in-place, and ticks/freezes 1s clock", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s3-");
+			const nowMs = Date.now();
+			const chatId = "chat-lhit1-s3";
+			const sessionBaseMs = nowMs - 12 * 60_000;
+			const chatRecord: ChatRecord = {
+				id: chatId,
+				title: "Mikroökonómia",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 1 },
+					{ kind: "check_quiz", offsetMin: 4, correct: true },
+					{ kind: "user", offsetMin: 8 },
+					{ kind: "check_quiz", offsetMin: 11, correct: true },
+				]),
+			} as unknown as ChatRecord;
+
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const notifListeners: Array<(ev: PluginNotification) => void> = [];
+			const appEventListeners: Array<(ev: { type: string; chatId?: string }) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: chatRecord.title,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === chatId ? chatRecord : null),
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic: string, data?: unknown) => {
+						for (const l of [...notifListeners]) l({ pluginId: "exam-planner", topic, data });
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let registeredActions = 0;
+			let placedActions = 0;
+			let refreshCalls = 0;
+			let openDialogCount = 0;
+			let registeredWidget: PluginView | null = null;
+			let unregisteredWidgetCount = 0;
+
+			const win = new StubEventTarget();
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+
+			let clock = nowMs;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => {
+					registeredActions += 1;
+					return () => undefined;
+				},
+				placeAction: () => {
+					placedActions += 1;
+					return () => undefined;
+				},
+				refreshActions: () => {
+					refreshCalls += 1;
+				},
+				registerSidebarWidget: (widget: PluginView) => {
+					registeredWidget = widget;
+					return () => {
+						unregisteredWidgetCount += 1;
+					};
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> =>
+					(await rpcHandlers.get(op)!(input)) as T,
+				onNotification: (l: (ev: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: (l: (ev: { type: string; chatId?: string }) => void) => {
+					appEventListeners.push(l);
+					return () => undefined;
+				},
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${chatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (_props: PluginDialogProps) => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 25,
+				awayDebounceMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => clock,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			const mountAbort = new AbortController();
+			const container = new StubElement("div");
+
+			try {
+				assert.equal(registeredActions, 0, "sidebar mode must skip top-bar registerAction");
+				assert.equal(placedActions, 0, "sidebar mode must skip top-bar placeAction");
+				assert.ok(registeredWidget !== null, "sidebar widget must be registered");
+				assert.equal((registeredWidget as PluginView).id, "exam-planner-momentum-sidebar");
+				assert.equal((registeredWidget as PluginView).name, "Tanulási tempó");
+
+				// Wait for initial hydrate
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(refreshCalls, 0, "sidebar mode must never call refreshActions");
+
+				(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+
+				const card = container.findOne((el) => el.className.includes("ep-mom-sb-card"));
+				const triggerBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true");
+				const hideBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true");
+				assert.ok(card && triggerBtn && hideBtn, "expanded sidebar card + sibling trigger & hide buttons must mount");
+				assert.equal(card.tagName, "DIV");
+				assert.equal(triggerBtn.tagName, "BUTTON");
+				assert.equal(hideBtn.tagName, "BUTTON");
+				assert.equal(triggerBtn.parentNode, card, "trigger button must be direct child of card");
+				assert.equal(hideBtn.parentNode, card, "hide button must be sibling child of card (not nested inside trigger)");
+				assert.equal(
+					triggerBtn.findAll((el) => el !== triggerBtn && (el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT")).length,
+					0,
+					"0 nested interactive controls inside trigger button",
+				);
+				assert.equal(container.findAll((el) => el.tagName === "SVG").length, 0, "pure CSS ring uses 0 SVG elements");
+
+				const ring = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
+				const frictionDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
+				const multEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const tierBadge = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
+				const pctEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pct") === "true")!;
+				const barTrack = container.findOne((el) => el.getAttribute("role") === "progressbar")!;
+				const barFill = container.findOne((el) => el.className.includes("ep-mom-bar-fill"))!;
+				const liveDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!;
+				const clockEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const cardsEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
+
+				assert.equal(frictionDot.style.display, "none");
+				assert.equal(cardsEl.style.display, "none");
+				assert.ok(ring.style.getPropertyValue("--ep-ring-deg").endsWith("deg"));
+
+				// Clicking trigger opens popover (let its hydrate settle before synthetic snapshot assertions)
+				triggerBtn.click();
+				assert.equal(openDialogCount, 1);
+				await new Promise((r) => setTimeout(r, 30));
+
+				// In-place update: emit snapshot with overcharge (112%), friction dot, external cards -> exact same DOM nodes!
+				const baseSnap = ctrl.getLatestSnapshot();
+				const updatedSnap: MomentumSnapshot = {
+					...baseSnap,
+					computedAtMs: clock,
+					isWarmup: false,
+					paused: false,
+					todayProgressPct: 112,
+					todayRingPct: 100,
+					isOvercharged: true,
+					paceMultiplier: 1.45,
+					pacePct: 145,
+					tier: classifyMomentumTier(145),
+					helperFriction: { active: true, minutes: 6, message: "Rövid ismétlés javasolt" },
+					externalCardsToday: { reviewedCount: 4, dueCount: 2, relearningCount: 1, againCount: 0 },
+					focus: { currentFocusBlockMinutes: 10, longestFocusBlockMinutes: 15, interruptionCount: 2, awayMinutes: 1 },
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: updatedSnap });
+
+				assert.equal(container.findOne((el) => el.className.includes("ep-mom-sb-card")), card, "card updated in-place without DOM rebuild");
+				assert.equal(container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
+				assert.equal(container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
+				assert.equal(ring.style.getPropertyValue("--ep-ring-deg"), "360deg");
+				assert.equal(ring.style.getPropertyValue("--ep-ring-color"), "#ca8a04");
+				assert.equal(multEl.textContent, "1.45x");
+				assert.equal(tierBadge.textContent, "GODLIKE tempó ↑");
+				assert.equal(pctEl.textContent, "112% · Bónusz");
+				assert.equal(barTrack.getAttribute("aria-valuenow"), "100");
+				assert.equal(barFill.style.width, "100%");
+				assert.equal(frictionDot.style.display, "");
+				assert.equal(cardsEl.style.display, "");
+				assert.equal(cardsEl.textContent, "Kártyák ma: 4 átismételve · 2 esedékes · 1 újratanulás");
+				assert.equal(clockEl.textContent, "10:00");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false);
+
+				// Live 1s clock ticks in-place
+				clock += 3_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(clockEl.textContent, "10:03");
+
+				// Instant freeze on AI turn-started -> unfreeze on turn-settled
+				for (const l of appEventListeners) l({ type: "turn-started", chatId });
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "turn-started must freeze sidebar dot immediately");
+				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "turn-settled must unfreeze sidebar dot immediately");
+
+				// Instant freeze on window blur -> unfreeze on focus (telemetry.onActiveChange)
+				win.dispatch("blur");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "blur must freeze sidebar dot immediately");
+				win.dispatch("focus");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "focus must unfreeze sidebar dot immediately");
+
+				// Paused state + clearing friction & external cards in-place
+				const pausedSnap: MomentumSnapshot = {
+					...updatedSnap,
+					paused: true,
+					helperFriction: { active: false, minutes: 0, message: null },
+					externalCardsToday: undefined,
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: pausedSnap });
+				assert.equal(multEl.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(tierBadge.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(frictionDot.style.display, "none");
+				assert.equal(cardsEl.style.display, "none");
+				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(refreshCalls, 0, "sidebar mode must NEVER call ctx.refreshActions");
+			} finally {
+				mountAbort.abort();
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+				assert.equal(unregisteredWidgetCount, 1);
+			}
+		});
+	});
+
+	it("S4: 1-click sibling Hide -> 36x36 stealth square (0 text, clock stopped, telemetry active, busy synced) -> 1-click restore, unmount/re-mount continuity & stale abort guard", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s4-");
+			const nowMs = Date.now();
+			const chatId = "chat-lhit1-s4";
+			const sessionBaseMs = nowMs - 10 * 60_000;
+			const chatRecord: ChatRecord = {
+				id: chatId,
+				title: "Makroökonómia",
+				createdAt: new Date(sessionBaseMs).toISOString(),
+				updatedAt: new Date(nowMs).toISOString(),
+				kind: "teach",
+				messages: makeTeachingMessages(sessionBaseMs, [
+					{ kind: "probe_skip", offsetMin: 0 },
+					{ kind: "user", offsetMin: 1 },
+					{ kind: "check_quiz", offsetMin: 5, correct: true },
+					{ kind: "user", offsetMin: 10 },
+				]),
+			} as unknown as ChatRecord;
+
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const notifListeners: Array<(ev: PluginNotification) => void> = [];
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: (): ChatListItem[] => [
+						{
+							id: chatId,
+							title: chatRecord.title,
+							kind: "teach",
+							createdAt: chatRecord.createdAt,
+							updatedAt: chatRecord.updatedAt,
+							messageCount: chatRecord.messages.length,
+							phase: "teach",
+							busy: false,
+							compacting: false,
+							pendingQuestion: false,
+							pendingProblem: false,
+						} as unknown as ChatListItem,
+					],
+					getSession: (id: string) => (id === chatId ? chatRecord : null),
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: {
+					on: () => () => undefined,
+					emit: (topic: string, data?: unknown) => {
+						for (const l of [...notifListeners]) l({ pluginId: "exam-planner", topic, data });
+					},
+				},
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let openDialogCount = 0;
+			let registeredWidget: PluginView | null = null;
+			const getWidget = (): PluginView => {
+				assert.ok(registeredWidget !== null, "sidebar widget must be registered");
+				return registeredWidget;
+			};
+			let gateResolve: (() => void) | null = null;
+			let gateNextUpdate = false;
+
+			const win = new StubEventTarget();
+			const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+			doc.visibilityState = "visible";
+			doc.hasFocus = () => true;
+			let clock = nowMs - 45_000;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSidebarWidget: (widget: PluginView) => {
+					registeredWidget = widget;
+					return () => undefined;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+					if (op === "update-momentum-state" && gateNextUpdate) {
+						gateNextUpdate = false;
+						await new Promise<void>((resolve) => {
+							gateResolve = resolve;
+						});
+					}
+					return (await rpcHandlers.get(op)!(input)) as T;
+				},
+				onNotification: (l: (ev: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => `/chat/${chatId}`,
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 20,
+				awayDebounceMs: 20,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => clock,
+				windowTarget: win,
+				documentTarget: doc,
+			});
+
+			const mount1Abort = new AbortController();
+			const mount2Abort = new AbortController();
+			const mount3Abort = new AbortController();
+
+			try {
+				await new Promise((r) => setTimeout(r, 30));
+				const container1 = new StubElement("div");
+				getWidget().mount(container1 as unknown as HTMLElement, mount1Abort.signal);
+
+				const triggerBtn = container1.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
+				const hideBtn = container1.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!;
+
+				// Gate RPC to verify actionBusy disabled sync on sidebar controls
+				gateNextUpdate = true;
+				hideBtn.click();
+				assert.equal(openDialogCount, 0, "sibling Hide button must NEVER open popover");
+				assert.equal(hideBtn.disabled, true, "Hide button disabled while actionBusy");
+				assert.equal(triggerBtn.disabled, true, "Trigger button disabled while actionBusy");
+
+				gateResolve!();
+				await new Promise((r) => setTimeout(r, 30));
+
+				const stealthBtn1 = container1.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true");
+				assert.ok(stealthBtn1, "container must switch to 36x36 stealth button");
+				assert.equal(stealthBtn1.tagName, "BUTTON");
+				assert.equal(stealthBtn1.title, "Tanulási tempó megjelenítése");
+				assert.equal(stealthBtn1.textContent, "", "stealth button must have 0 digits and 0 text");
+				assert.equal(stealthBtn1.disabled, false, "stealth button re-enabled after actionBusy");
+				assert.equal(container1.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true"), null);
+				assert.equal(openDialogCount, 0, "popover still never opened");
+
+				const persistedHidden = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
+				assert.equal(persistedHidden.momentum?.pillHidden, true);
+
+				// Telemetry MUST stay active while hidden (record >=15s away)
+				win.dispatch("blur");
+				clock += 20_000;
+				win.dispatch("focus");
+				await new Promise((r) => setTimeout(r, 60));
+				assert.equal(ctrl.getLatestSnapshot().focus.interruptionCount, 1, "background telemetry keeps tracking while stealth");
+
+				// Unmount #1 -> Re-mount #2 preserves telemetry & immediately renders latest stealth state!
+				mount1Abort.abort();
+				const container2 = new StubElement("div");
+				getWidget().mount(container2 as unknown as HTMLElement, mount2Abort.signal);
+				const stealthBtn2 = container2.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true");
+				assert.ok(stealthBtn2, "re-mount while hidden must render stealth immediately");
+				assert.equal(stealthBtn2.textContent, "");
+
+				// 1-click stealth restore (with busy sync)
+				gateNextUpdate = true;
+				stealthBtn2.click();
+				assert.equal(stealthBtn2.disabled, true, "stealth button disabled while restoring");
+				gateResolve!();
+				await new Promise((r) => setTimeout(r, 30));
+
+				const restoredCard2 = container2.findOne((el) => el.className.includes("ep-mom-sb-card"));
+				const interrupts2 = container2.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true");
+				assert.ok(restoredCard2, "1-click stealth click must restore expanded card");
+				assert.ok(interrupts2?.textContent.includes("1 ablakváltás"), "away recorded during stealth appears on restore");
+
+				// Stale abort race: Mount #3 BEFORE aborting Mount #2 -> aborting Mount #2 must NEVER clobber Mount #3!
+				const container3 = new StubElement("div");
+				getWidget().mount(container3 as unknown as HTMLElement, mount3Abort.signal);
+				mount2Abort.abort();
+
+				const clock3 = container3.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const mult3 = container3.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const snapForMount3: MomentumSnapshot = {
+					...ctrl.getLatestSnapshot(),
+					computedAtMs: clock,
+					isWarmup: false,
+					paused: false,
+					paceMultiplier: 1.25,
+					pacePct: 125,
+					tier: classifyMomentumTier(125),
+					focus: { currentFocusBlockMinutes: 5, longestFocusBlockMinutes: 10, interruptionCount: 1, awayMinutes: 0.3 },
+				};
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: snapForMount3 });
+				assert.equal(mult3.textContent, "1.25x", "mount #3 must keep receiving updates after stale mount #2 abort");
+				assert.equal(clock3.textContent, "05:00");
+				clock += 2_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(clock3.textContent, "05:02", "mount #3 1s clock must keep ticking after stale mount #2 abort");
+			} finally {
+				mount1Abort.abort();
+				mount2Abort.abort();
+				mount3Abort.abort();
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
+	});
+
+	it("S5: stock-host fallback (no registerSidebarWidget) keeps legacy top-bar action, placement & refreshActions untouched", async () => {
+		await withStubDocument(async () => {
+			const dataDir = makeTempDir("ep-lhit1-s5-");
+			const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+			const backendAbort = new AbortController();
+			const frontendAbort = new AbortController();
+
+			const backendCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+				directory: dataDir,
+				dataDirectory: dataDir,
+				signal: backendAbort.signal,
+				cleanup: () => undefined,
+				learning: {
+					directory: dataDir,
+					listSessions: () => [],
+					getSession: () => null,
+					graph: () => ({ nodes: [], propositions: [], edges: [], logicalEdges: [], impLinks: [], chains: [], sessions: {}, fileSources: {}, nodeSessions: {}, clusters: [] }),
+				},
+				inference: {
+					catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+					stream: async function* () {
+						throw new Error("unused");
+					},
+					complete: async () => {
+						throw new Error("unused");
+					},
+				},
+				registerInstructions: () => () => undefined,
+				registerTools: () => () => undefined,
+				handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+					rpcHandlers.set(name, fn);
+					return () => rpcHandlers.delete(name);
+				},
+				events: { on: () => () => undefined, emit: () => undefined },
+			} as unknown as PluginBackendContext;
+
+			const disposeBackend = activateBackend(backendCtx);
+
+			let registeredAction: PluginAction | null = null;
+			let registeredPlacement: PluginActionPlacement | null = null;
+			let refreshCalls = 0;
+			let openDialogCount = 0;
+
+			const frontendCtx = {
+				manifest: backendCtx.manifest,
+				signal: frontendAbort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: (action: PluginAction) => {
+					registeredAction = action;
+					return () => undefined;
+				},
+				placeAction: (placement: PluginActionPlacement) => {
+					registeredPlacement = placement;
+					return () => undefined;
+				},
+				refreshActions: () => {
+					refreshCalls += 1;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async <T = unknown>(op: string, input?: unknown): Promise<T> =>
+					(await rpcHandlers.get(op)!(input)) as T,
+				onNotification: () => () => undefined,
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/stock-1",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => {
+						openDialogCount += 1;
+						return { update: () => undefined, dispose: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(frontendCtx, {
+				liveTickMs: 0,
+				clockTickMs: 0,
+				awayDebounceMs: 0,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+			});
+
+			try {
+				await new Promise((r) => setTimeout(r, 30));
+				assert.ok(registeredAction !== null, "stock host must register legacy top-bar action");
+				assert.equal((registeredAction as PluginAction).id, "exam-planner-momentum");
+				assert.ok(registeredPlacement !== null, "stock host must place legacy top-bar action");
+				const placement = registeredPlacement as PluginActionPlacement;
+				assert.equal(placement.location, "top-bar");
+				if (placement.location === "top-bar") {
+					assert.deepEqual(placement.sessions, ["teaching", "practice"]);
+				}
+				assert.ok(refreshCalls >= 1, "stock host must refreshActions on hydrate");
+				assert.ok(String((registeredAction as PluginAction).icon).includes("<svg"));
+
+				(registeredAction as PluginAction).run({ surface: "session", sessionId: "stock-1" } as unknown as PluginActionContext);
+				assert.equal(openDialogCount, 1, "clicking stock top-bar pill opens popover");
+			} finally {
+				ctrl.dispose();
+				frontendAbort.abort();
+				disposeBackend();
+				backendAbort.abort();
+			}
+		});
+	});
+});
+
+describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card Review", () => {
+	it("finite-horizon decaying prior: 2026-12-06 live scenario (11m, 1 solvedWithHints, winnable crunch baseline=1.8) gives ~0.80x amber, 30s live tick has 0 jump, raw activeVelocity/vsPersonalPct preserved, 35m+ slacking gives <0.10x red", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 10, 0);
+		// Exam requiring winnable crunch cap baselineVelocity = 1.8 TEU/h (10 TEU/day / 5.0h -> capped at 1.8)
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			minutesPerTEU: 45, // historicalVelocity = 1.333 TEU/h
+			exams: [{ daysUntilExam: 2, bufferDays: 0, totalWorkTEU: 30, remainingWorkTEU: 20 }],
+		});
+
+		const session11m: MomentumSessionInput = {
+			chatId: "prac-live-11m",
+			kind: "practice",
+			messages: [
+				{ id: "m1", role: "user", content: "Kezdjük", timestamp: base },
+				{ id: "m2", role: "assistant", content: "Feladat 1", timestamp: base + 5 * 60_000 },
+				{ id: "m3", role: "custom", customType: "practice-thinking", content: "Próbálom", timestamp: base + 9 * 60_000 },
+				{
+					id: "m4a",
+					role: "assistant",
+					timestamp: base + 11 * 60_000 - 1000,
+					content: [{ type: "toolCall", id: "c-live-1", name: "conclude", arguments: { outcome: "solvedWithHints" } }],
+				},
+				{
+					id: "m4r",
+					role: "toolResult",
+					toolCallId: "c-live-1",
+					toolName: "conclude",
+					isError: false,
+					timestamp: base + 11 * 60_000,
+				},
+			],
+		};
+
+		const snap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "prac-live-11m",
+			sessions: [session11m],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		assert.equal(snap.isWarmup, false);
+		assert.equal(snap.activeMinutes, 11);
+		assert.equal(snap.baselineVelocity, 1.8);
+		assert.equal(snap.todayTargetMinutes, 300);
+		assert.equal(snap.todayProgressTEU, 0.22);
+		// Raw activeVelocity = 0.22 / (11/60) = 1.20 TEU/h (NOT vPaced!)
+		assert.equal(snap.activeVelocity, 1.2);
+		// vsPersonalPct computed from raw activeVelocity (1.20 / 1.3333 - 1 = -10%), NOT vPaced!
+		assert.ok(snap.vsPersonalPct !== null && snap.vsPersonalPct <= 0, `expected raw negative vsPersonalPct, got ${String(snap.vsPersonalPct)}`);
+		// Decaying prior paceMultiplier ~0.80x -> amber ("behind"), NOT 0.13x red!
+		assert.ok(snap.paceMultiplier >= 0.75 && snap.paceMultiplier <= 0.84, `expected ~0.80x amber, got ${snap.paceMultiplier}x`);
+		assert.equal(snap.tier.id, "behind");
+
+		// 30s live tick must match computePacedVelocity smoothly without jumping
+		const live30s = projectLiveMomentum(snap, snap.computedAtMs + 30_000, { isActive: true, isAiThinking: false });
+		assert.ok(
+			Math.abs(live30s.paceMultiplier - snap.paceMultiplier) <= 0.03,
+			`30s live tick jumped from ${snap.paceMultiplier}x to ${live30s.paceMultiplier}x`,
+		);
+
+		// Genuine slacking at 35m+ with 0.08 TEU -> prior completely faded (0m), pace < 0.10x red!
+		assert.equal(MOMENTUM_PRIOR_MINUTES, 20);
+		assert.equal(MOMENTUM_PRIOR_FADE_MINUTES, 35);
+		assert.equal(MOMENTUM_PRACTICE_SOLVED_TEU, 0.30);
+		assert.equal(MOMENTUM_PRACTICE_HINTS_TEU, 0.22);
+		assert.equal(MOMENTUM_PRACTICE_OTHER_TEU, 0.06);
+		assert.equal(MOMENTUM_PRACTICE_THINKING_TURN_TEU, 0.03);
+		assert.equal(MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU, 0.12);
+		assert.equal(MOMENTUM_CARD_REVIEW_TEU, 0.01);
+		assert.equal(MOMENTUM_CARD_DAILY_CAP_TEU, 0.45);
+		const vSlack = computePacedVelocity(0.08, 35, 1.8);
+		const slackMult = Number((vSlack / 1.8).toFixed(2));
+		assert.ok(slackMult < 0.10, `expected genuine 35m slacking < 0.10x red, got ${slackMult}x`);
+		assert.equal(classifyMomentumTier(Math.round(slackMult * 100)).id, "very_behind");
+	});
+
+	it("Practice escrow: unconcluded turns credit up to 0.12 TEU (max 1/exchange), exit warmup, subsume cleanly on solved (0.30) and roll back on surrendered (0.06)", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 1, totalWorkTEU: 15, remainingWorkTEU: 8 }],
+		});
+
+		// 1) Consecutive spam without assistant response counts max 1 (+0.03), exits warmup
+		const spamSession: MomentumSessionInput = {
+			chatId: "prac-escrow",
+			kind: "practice",
+			messages: [
+				{ id: "a0", role: "assistant", content: "Feladat 1", timestamp: base },
+				{ id: "u1", role: "custom", customType: "practice-thinking", content: "1", timestamp: base + 60_000 },
+				{ id: "u2", role: "user", content: "2", timestamp: base + 120_000 },
+				{ id: "u3", role: "custom", customType: "plugin-problem-submission", content: "3", timestamp: base + 180_000 },
+			],
+		};
+		const spamSnap = computeMomentumSnapshot({
+			nowMs: base + 180_000,
+			todayKey,
+			sessions: [spamSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(spamSnap.isWarmup, false, "unconcluded Practice turn must exit warmup");
+		assert.equal(spamSnap.todayProgressTEU, 0.03, "multiple turns in one exchange count max 1 (0.03 TEU)");
+
+		// 2) 5 exchanges with unconcluded turns hit cap 0.12 TEU
+		const fiveExchangeMsgs: unknown[] = [];
+		for (let i = 0; i < 5; i += 1) {
+			fiveExchangeMsgs.push({ id: `a-${i}`, role: "assistant", content: `Prompt ${i}`, timestamp: base + i * 2 * 60_000 });
+			fiveExchangeMsgs.push({
+				id: `t-${i}`,
+				role: i % 2 === 0 ? "custom" : "user",
+				...(i % 2 === 0 ? { customType: "practice-thinking" } : {}),
+				content: `Attempt ${i}`,
+				timestamp: base + (i * 2 + 1) * 60_000,
+			});
+		}
+		const cappedSnap = computeMomentumSnapshot({
+			nowMs: base + 10 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: fiveExchangeMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(cappedSnap.todayProgressTEU, 0.12, "unconcluded turns capped at 0.12 TEU");
+
+		// 3) Conclude "solved" subsumes escrow cleanly -> exact 0.30 TEU (0 double-counting!)
+		const solvedMsgs = [
+			...fiveExchangeMsgs,
+			{
+				id: "ca",
+				role: "assistant",
+				timestamp: base + 11 * 60_000 - 1000,
+				content: [{ type: "toolCall", id: "c-sol", name: "conclude", arguments: { outcome: "solved" } }],
+			},
+			{
+				id: "cr",
+				role: "toolResult",
+				toolCallId: "c-sol",
+				toolName: "conclude",
+				isError: false,
+				timestamp: base + 11 * 60_000,
+			},
+		];
+		const solvedSnap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: solvedMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(solvedSnap.todayProgressTEU, 0.30, "solved must subsume escrow cleanly to exact 0.30 TEU");
+
+		// 4) Conclude "surrendered" rolls back 0.12 -> 0.06 TEU honestly!
+		const surrenderedMsgs = [
+			...fiveExchangeMsgs,
+			{
+				id: "sa",
+				role: "assistant",
+				timestamp: base + 11 * 60_000 - 1000,
+				content: [{ type: "toolCall", id: "c-sur", name: "conclude", arguments: { outcome: "surrendered" } }],
+			},
+			{
+				id: "sr",
+				role: "toolResult",
+				toolCallId: "c-sur",
+				toolName: "conclude",
+				isError: false,
+				timestamp: base + 11 * 60_000,
+			},
+		];
+		const surrenderedSnap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: surrenderedMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(surrenderedSnap.todayProgressTEU, 0.06, "surrendered must roll back 0.12 escrow to 0.06 TEU");
+	});
+
+	it("Flashcards / Image Occlusion: 50 Again -> 0 TEU; 45 passed -> +0.45 daily-goal TEU (capped) while paceMultiplier & live projection stay 100% immune", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 12, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 1, totalWorkTEU: 15, remainingWorkTEU: 9 }],
+		});
+		const teachSession: MomentumSessionInput = {
+			chatId: "teach-cards",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+				{ kind: "user", offsetMin: 15 },
+			]),
+		};
+
+		const baseSnap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		const makeCardLoad = (reviewedTodayCount: number, againTodayCount: number) => ({
+			imageOcclusion: {
+				status: "ok" as const,
+				dueReviewCount: 0,
+				dueNewCount: 0,
+				totalDueToday: 0,
+				totalCards: 0,
+				warnings: [],
+				reviewedTodayCount: 0,
+				againTodayCount: 0,
+				relearningCount: 0,
+				lapsedCardCount: 0,
+				strongCount: 0,
+				totalActiveCards: 0,
+			},
+			flashcards: {
+				status: "ok" as const,
+				dueReviewCount: 10,
+				dueNewCount: 0,
+				totalDueToday: 10,
+				totalCards: 120,
+				warnings: [],
+				reviewedTodayCount,
+				againTodayCount,
+				relearningCount: 0,
+				lapsedCardCount: 0,
+				strongCount: 80,
+				totalActiveCards: 120,
+			},
+			totalDueToday: 10,
+		});
+
+		// 50 Again clicks -> 0 card TEU
+		const againSpamSnap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(50, 50),
+		});
+		assert.equal(againSpamSnap.todayProgressTEU, baseSnap.todayProgressTEU, "50 Again clicks must yield 0 TEU");
+		assert.equal(againSpamSnap.paceMultiplier, baseSnap.paceMultiplier);
+
+		// 45 passed cards (50 reviewed, 5 again) -> +0.45 daily-goal TEU, paceMultiplier UNCHANGED!
+		const passed45Snap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(50, 5),
+		});
+		assert.equal(
+			Number((passed45Snap.todayProgressTEU - baseSnap.todayProgressTEU).toFixed(2)),
+			0.45,
+			"45 non-Again cards must add +0.45 daily-goal TEU",
+		);
+		assert.ok(passed45Snap.todayProgressPct > baseSnap.todayProgressPct, "card credit must advance daily-goal progress ring");
+		assert.equal(passed45Snap.paceMultiplier, baseSnap.paceMultiplier, "card credit must NEVER inflate paceMultiplier");
+		assert.equal(passed45Snap.activeVelocity, baseSnap.activeVelocity, "card credit must NEVER inflate activeVelocity");
+
+		// Live tick on passed45Snap must ALSO keep paceMultiplier decoupled from cardProgressTEU!
+		const baseLive = projectLiveMomentum(baseSnap, baseSnap.computedAtMs + 60_000, { isActive: true });
+		const cardLive = projectLiveMomentum(passed45Snap, passed45Snap.computedAtMs + 60_000, { isActive: true });
+		assert.equal(cardLive.paceMultiplier, baseLive.paceMultiplier, "live projection must NOT leak card TEU into paceMultiplier");
+
+		// 120 passed cards still capped at +0.45 TEU
+		const passed120Snap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(120, 0),
+		});
+		assert.equal(passed120Snap.todayProgressTEU, passed45Snap.todayProgressTEU, "card daily TEU must cap at 0.45");
+	});
+
+	it("Neutral card routes (/plugins/flashcards & /plugins/image-occlusion) freeze live pace without logging away, keep /plugins/exam-planner active, and still log blur away", async () => {
+		assert.equal(isNeutralCardRoute("/plugins/flashcards"), true);
+		assert.equal(isNeutralCardRoute("/plugins/flashcards/review"), true);
+		assert.equal(isNeutralCardRoute("/plugins/image-occlusion"), true);
+		assert.equal(isNeutralCardRoute("/plugins/image-occlusion/decks"), true);
+		assert.equal(isNeutralCardRoute("/plugins/exam-planner"), false);
+		assert.equal(isNeutralCardRoute("/plugins/exam-planner/planner"), false);
+
+		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+		const nav = new StubEventTarget();
+		win.navigation = nav;
+		const doc = new StubEventTarget() as StubEventTarget & {
+			visibilityState: string;
+			hasFocus: () => boolean;
+		};
+		let focused = true;
+		let visible = true;
+		Object.defineProperty(doc, "visibilityState", { get: () => (visible ? "visible" : "hidden") });
+		doc.hasFocus = () => focused;
+
+		let currentPath = "/chat/chat-1";
+		let clock = localMs(2026, 12, 6, 14, 0);
+		const flushedAway: Array<Array<{ startMs: number; endMs: number }>> = [];
+		const flushedTelemetry: FocusTelemetryBatch[] = [];
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			now: () => clock,
+			windowTarget: win,
+			documentTarget: doc,
+			debounceMs: 10,
+			safetyFlushMs: 0,
+			routePollMs: 0,
+			onFlush: async (batch) => {
+				flushedAway.push(batch);
+				return true;
+			},
+			onFlushTelemetry: async (batch) => {
+				flushedTelemetry.push(batch);
+				return true;
+			},
+		});
+
+		try {
+			assert.equal(tracker.getEngaged(), true);
+			assert.equal(tracker.getIsActive(), true);
+
+			// /plugins/exam-planner stays active
+			currentPath = "/plugins/exam-planner/planner";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+
+			// /plugins/flashcards freezes live pace (isActive=false) WITHOUT recording away!
+			const neutralStart = clock;
+			currentPath = "/plugins/flashcards";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), false, "/plugins/flashcards must freeze live pace");
+			clock += 90_000;
+
+			// /plugins/image-occlusion also freezes live pace WITHOUT recording away!
+			currentPath = "/plugins/image-occlusion/review";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), false, "/plugins/image-occlusion must freeze live pace");
+			clock += 60_000;
+
+			// Return to chat -> 0 away intervals recorded, 150s neutral pause flushed via telemetry!
+			currentPath = "/chat/chat-1";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(flushedAway.length, 0, "card-review routes must NEVER record away distractions");
+			const neutralBatches = flushedTelemetry.filter((b) => Array.isArray(b.neutralPauses) && b.neutralPauses.length > 0);
+			assert.equal(neutralBatches.length, 1, "leaving neutral card route must flush neutralPauses telemetry");
+			assert.deepEqual(neutralBatches[0]!.neutralPauses, [{ startMs: neutralStart, endMs: neutralStart + 150_000 }]);
+
+			// Blur while on /plugins/flashcards DOES record genuine away!
+			currentPath = "/plugins/flashcards";
+			nav.dispatch("navigatesuccess");
+			const blurStart = clock;
+			focused = false;
+			win.dispatch("blur");
+			clock += 25_000;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(flushedAway.length, 1, "blurring window on card route must still log genuine away");
+			assert.deepEqual(flushedAway[0], [{ startMs: blurStart, endMs: blurStart + 25_000 }]);
+		} finally {
+			tracker.dispose();
+		}
+	});
+
+	it("Backend record-telemetry neutralPauses excludes <10m flashcard detour from chat activeMinutes without setting paused or away", async () => {
+		const dir = makeTempDir("ep-neutral-pause-");
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 15, 0);
+		const chatId = "chat-neutral-detour";
+		const chatRecord: ChatRecord = {
+			id: chatId,
+			title: "Detour teszt",
+			createdAt: new Date(base).toISOString(),
+			updatedAt: new Date(base + 8 * 60_000).toISOString(),
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0 },
+				// 8m gap (<10m idle), with a 5m flashcard detour from +1m to +6m
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+			]),
+		} as unknown as ChatRecord;
+
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+			directory: dir,
+			dataDirectory: dir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [
+					{
+						id: chatId,
+						title: chatRecord.title,
+						kind: "teach",
+						createdAt: chatRecord.createdAt,
+						updatedAt: chatRecord.updatedAt,
+						messageCount: chatRecord.messages.length,
+						phase: "teach",
+						busy: false,
+						compacting: false,
+						pendingQuestion: false,
+						pendingProblem: false,
+					} as unknown as ChatListItem,
+				],
+				getSession: (id: string) => (id === chatId ? chatRecord : null),
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(backendCtx);
+		try {
+			const before = (await rpcHandlers.get("get-momentum")!({ activeChatId: chatId, todayIso: todayKey })) as MomentumSnapshot;
+			assert.equal(before.activeMinutes, 8);
+			assert.equal(before.paused, false);
+			assert.equal(before.focus.interruptionCount, 0);
+
+			const after = (await rpcHandlers.get("update-momentum-state")!({
+				action: "record-telemetry",
+				batchId: "batch-neutral-1",
+				neutralPauses: [{ startMs: base + 1 * 60_000, endMs: base + 6 * 60_000 }],
+				activeChatId: chatId,
+				todayIso: todayKey,
+			})) as MomentumSnapshot;
+			assert.equal(after.activeMinutes, 3, "5m flashcard detour must be subtracted from 8m chat span -> 3m");
+			assert.equal(after.paused, false, "closed neutral pause must NEVER set paused=true");
+			assert.equal(after.focus.interruptionCount, 0, "neutral card detour must NOT increment awayCount");
+			assert.equal(after.focus.awayMinutes, 0, "neutral card detour must NOT increment awayMinutes");
+		} finally {
+			dispose();
 			abort.abort();
 		}
 	});

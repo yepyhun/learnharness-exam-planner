@@ -2,6 +2,7 @@ import type {
 	PluginAction,
 	PluginActionContext,
 	PluginFrontendContext,
+	PluginView,
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
@@ -21,6 +22,9 @@ import {
 	type MomentumAwayInterval,
 	type MomentumFocusMetrics,
 	type MomentumSnapshot,
+	type MomentumSoundCue,
+	type MomentumTierId,
+	type ReadMomentumSoundResult,
 } from "./types.ts";
 import { createEl } from "./ui-helpers.ts";
 
@@ -152,10 +156,56 @@ export function prefersReducedMotion(): boolean {
 	}
 }
 
+const MOMENTUM_TIER_RANK: Readonly<Record<MomentumTierId, number>> = {
+	very_behind: 0,
+	behind: 1,
+	normal: 2,
+	accelerated: 3,
+	ultra: 4,
+	godlike: 5,
+};
+
+const CHIME_NOTES_BY_CUE: Readonly<Record<MomentumSoundCue, readonly number[]>> = {
+	very_behind: [330, 246.94],
+	normal: [523.25, 659.25],
+	accelerated: [587.33, 783.99],
+	ultra: [659.25, 880, 1174.66],
+	godlike: [783.99, 1046.5, 1318.51, 1567.98],
+	overcharge: [784, 1046.5, 1318.5],
+};
+
+export function selectMomentumSoundCue(
+	prev: MomentumSnapshot,
+	next: MomentumSnapshot,
+): MomentumSoundCue | null {
+	if (!next.soundEnabled || next.paused || prev.isWarmup || next.isWarmup) {
+		return null;
+	}
+	if (!prev.isOvercharged && next.isOvercharged) {
+		return "overcharge";
+	}
+	const prevRank = MOMENTUM_TIER_RANK[prev.tier.id];
+	const nextRank = MOMENTUM_TIER_RANK[next.tier.id];
+	if (nextRank > prevRank) {
+		if (
+			next.tier.id === "normal" ||
+			next.tier.id === "accelerated" ||
+			next.tier.id === "ultra" ||
+			next.tier.id === "godlike"
+		) {
+			return next.tier.id;
+		}
+	}
+	if (prev.tier.id !== "very_behind" && next.tier.id === "very_behind") {
+		return "very_behind";
+	}
+	return null;
+}
+
 /**
- * Opt-in ~220ms synthesized WebAudio 2-note chime (0 audio files, fail-silent when AudioContext missing).
+ * Opt-in synthesized WebAudio cue chime (0 audio files, fail-silent when AudioContext missing).
  */
-export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge"): boolean {
+export function playMomentumChime(kind: MomentumSoundCue = "overcharge"): boolean {
 	try {
 		const g = globalThis as unknown as {
 			AudioContext?: new () => AudioContext;
@@ -165,13 +215,16 @@ export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge")
 		if (typeof AudioCtor !== "function") return false;
 		const audioCtx = new AudioCtor();
 		const now = audioCtx.currentTime;
-		const notes = kind === "godlike" ? [880, 1318.5] : [784, 1046.5];
+		const notes = CHIME_NOTES_BY_CUE[kind] ?? CHIME_NOTES_BY_CUE.overcharge;
+
+		const stepSec = notes.length > 2 ? 0.055 : 0.085;
+		const noteDurSec = notes.length > 2 ? 0.105 : 0.135;
 
 		for (let i = 0; i < notes.length; i += 1) {
 			const osc = audioCtx.createOscillator();
 			const gain = audioCtx.createGain();
-			const start = now + i * 0.085;
-			const end = start + 0.135;
+			const start = now + i * stepSec;
+			const end = start + noteDurSec;
 			osc.type = "triangle";
 			osc.frequency.setValueAtTime(notes[i]!, start);
 			gain.gain.setValueAtTime(0.0001, start);
@@ -183,18 +236,83 @@ export function playMomentumChime(kind: "godlike" | "overcharge" = "overcharge")
 			osc.stop(end + 0.01);
 		}
 
+		const closeAfterMs = Math.ceil(((notes.length - 1) * stepSec + noteDurSec) * 1000) + 80;
 		const closeTimer = setTimeout(() => {
 			try {
 				void Promise.resolve(audioCtx.close?.()).catch(() => undefined);
 			} catch {
 				// fail-silent
 			}
-		}, 320);
+		}, closeAfterMs);
 		(closeTimer as { unref?: () => void }).unref?.();
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+const soundCacheByLoader = new WeakMap<
+	(cue: MomentumSoundCue) => Promise<ReadMomentumSoundResult>,
+	Map<MomentumSoundCue, Promise<ReadMomentumSoundResult>>
+>();
+
+function isValidSoundPayload(val: unknown): val is { mime: string; base64: string } {
+	if (!val || typeof val !== "object") return false;
+	const v = val as Record<string, unknown>;
+	return (
+		typeof v.mime === "string" &&
+		v.mime.startsWith("audio/") &&
+		typeof v.base64 === "string" &&
+		v.base64.length > 0
+	);
+}
+
+/**
+ * Plays a local custom sound pack cue via HTMLAudioElement (volume 0.85, cached per cue including null misses)
+ * and falls back cleanly to the synthesized WebAudio chime when missing, unavailable, or rejected.
+ */
+export async function playMomentumCue(
+	cue: MomentumSoundCue,
+	loadSound?: (cue: MomentumSoundCue) => Promise<ReadMomentumSoundResult>,
+): Promise<boolean> {
+	const g = globalThis as unknown as {
+		Audio?: new (src?: string) => { volume: number; play: () => Promise<void> | void };
+	};
+	const AudioCtor = g.Audio;
+	if (typeof AudioCtor !== "function" || typeof loadSound !== "function") {
+		return playMomentumChime(cue);
+	}
+
+	let cache = soundCacheByLoader.get(loadSound);
+	if (!cache) {
+		cache = new Map<MomentumSoundCue, Promise<ReadMomentumSoundResult>>();
+		soundCacheByLoader.set(loadSound, cache);
+	}
+
+	let pending = cache.get(cue);
+	if (!pending) {
+		pending = Promise.resolve()
+			.then(() => loadSound(cue))
+			.then((raw) => (isValidSoundPayload(raw) ? { mime: raw.mime, base64: raw.base64 } : null))
+			.catch(() => null);
+		cache.set(cue, pending);
+	}
+
+	const payload = await pending;
+	if (payload) {
+		try {
+			const audio = new AudioCtor(`data:${payload.mime};base64,${payload.base64}`);
+			audio.volume = 0.85;
+			const playRes = audio.play();
+			if (playRes && typeof (playRes as Promise<void>).then === "function") {
+				await playRes;
+			}
+			return true;
+		} catch {
+			// Fall back to synthesized chime on playback error/autoplay rejection
+		}
+	}
+	return playMomentumChime(cue);
 }
 
 function animateMultiplierOdometer(
@@ -290,6 +408,39 @@ export function computeLiveFocusClockSeconds(
 export function formatExamReadinessLine(snap: Pick<MomentumSnapshot, "examReadinessPct" | "todayDeltaPct">): string | null {
 	if (snap.examReadinessPct === null || snap.todayDeltaPct === null) return null;
 	return `Vizsgakészültség: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
+}
+
+export function formatTodayRealityLine(
+	snap: Pick<MomentumSnapshot, "todayProgressTEU" | "todayTargetTEU" | "activeVelocity" | "baselineVelocity">,
+): string | null {
+	if (!Number.isFinite(snap.todayTargetTEU) || snap.todayTargetTEU <= 0) return null;
+	const progress = Math.max(0, Number.isFinite(snap.todayProgressTEU) ? snap.todayProgressTEU : 0);
+	const target = snap.todayTargetTEU;
+	const base = `Ma: ${formatHuDecimal1(progress)} / ${formatHuDecimal1(target)} tétel`;
+	const remainingTeu = target - progress;
+	if (remainingTeu <= 0.05) {
+		return base;
+	}
+	const effectiveRate =
+		Number.isFinite(snap.activeVelocity) && snap.activeVelocity >= 0.25
+			? snap.activeVelocity
+			: Math.max(0.5, Number.isFinite(snap.baselineVelocity) ? snap.baselineVelocity : 0.5);
+	const estHours = remainingTeu / effectiveRate;
+	const etaText = estHours > 12 ? ">12 óra" : `~${formatHuDecimal1(estHours)} óra`;
+	return `${base} · ${etaText} ezen a tempón`;
+}
+
+export function formatMomentumExternalCardsLine(
+	ext: MomentumSnapshot["externalCardsToday"],
+): string | null {
+	if (!ext) return null;
+	if (ext.reviewedCount <= 0 && ext.dueCount <= 0 && ext.relearningCount <= 0) return null;
+	const parts: string[] = [];
+	if (ext.reviewedCount > 0) parts.push(`${ext.reviewedCount} átismételve`);
+	if (ext.dueCount > 0) parts.push(`${ext.dueCount} esedékes`);
+	if (ext.relearningCount > 0) parts.push(`${ext.relearningCount} újratanulás`);
+	if (ext.againCount > 0) parts.push(`${ext.againCount} újra`);
+	return `Kártyák ma: ${parts.join(" · ")}`;
 }
 
 function createStreakBadge(cleanStreak: number): HTMLElement | null {
@@ -406,8 +557,18 @@ export interface FocusTelemetryDocumentLike {
 	addEventListener?: (type: string, listener: () => void, options?: { signal?: AbortSignal }) => void;
 }
 
+export function isNeutralCardRoute(pathname: string): boolean {
+	return (
+		pathname === "/plugins/flashcards" ||
+		pathname.startsWith("/plugins/flashcards/") ||
+		pathname === "/plugins/image-occlusion" ||
+		pathname.startsWith("/plugins/image-occlusion/")
+	);
+}
+
 export interface FocusTelemetryBatch {
 	microGlances?: MomentumAwayInterval[];
+	neutralPauses?: MomentumAwayInterval[];
 	appOpenDelta?: number;
 	lessonOpenDelta?: number;
 	bootId?: string;
@@ -488,8 +649,10 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 	let engagedInLesson = currentChatId !== null && isWindowFocused && isDocVisible;
 	let isActive = engagedInLesson;
 	let awayStartMs: number | null = null;
+	let neutralStartMs: number | null = null;
 	let pendingBuffer: MomentumAwayInterval[] = [];
 	let pendingMicroGlances: MomentumAwayInterval[] = [];
+	let pendingNeutralPauses: MomentumAwayInterval[] = [];
 	let pendingAppOpenDelta = options.onFlushTelemetry && options.bootId ? 1 : 0;
 	let pendingLessonOpens = options.onFlushTelemetry && currentChatId !== null ? 1 : 0;
 	let pendingRetryBatch: FocusTelemetryBatch | null = null;
@@ -508,7 +671,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			}
 			return false;
 		}
-		const onActiveRoute = chatId !== null || path.startsWith("/plugins/");
+		const onActiveRoute = chatId !== null || (path.startsWith("/plugins/") && !isNeutralCardRoute(path));
 		return onActiveRoute && isWindowFocused && isDocVisible;
 	}
 
@@ -530,10 +693,20 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 		}
 	}
 
+	function enqueueNeutralPause(interval: MomentumAwayInterval): void {
+		if (interval.endMs - interval.startMs < MOMENTUM_AWAY_MIN_MS) return;
+		if (!options.onFlushTelemetry) return;
+		pendingNeutralPauses.push(interval);
+		if (pendingNeutralPauses.length > MAX_MOMENTUM_AWAY_BATCH) {
+			pendingNeutralPauses.splice(0, pendingNeutralPauses.length - MAX_MOMENTUM_AWAY_BATCH);
+		}
+	}
+
 	function getPendingTelemetryCount(): number {
 		return (
 			(pendingRetryBatch ? 1 : 0) +
 			pendingMicroGlances.length +
+			pendingNeutralPauses.length +
 			pendingAppOpenDelta +
 			pendingLessonOpens
 		);
@@ -602,6 +775,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			pendingRetryBatch = null;
 		} else {
 			const micro = pendingMicroGlances.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+			const neutral = pendingNeutralPauses.splice(0, MAX_MOMENTUM_AWAY_BATCH);
 			const appDelta = Math.min(10, pendingAppOpenDelta);
 			const lessonDelta = Math.min(MAX_MOMENTUM_AWAY_BATCH, pendingLessonOpens);
 			pendingAppOpenDelta -= appDelta;
@@ -609,6 +783,7 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 			batch = {
 				batchId: generateOpaqueId().slice(0, 64),
 				...(micro.length > 0 ? { microGlances: micro } : {}),
+				...(neutral.length > 0 ? { neutralPauses: neutral } : {}),
 				...(appDelta > 0 ? { appOpenDelta: appDelta, ...(options.bootId ? { bootId: options.bootId } : {}) } : {}),
 				...(lessonDelta > 0 ? { lessonOpenDelta: lessonDelta } : {}),
 			};
@@ -649,22 +824,37 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 		isActive = nextActive;
 
 		if (engagedInLesson) {
-			if (prevActive && !nextActive) {
+			const onNeutralFocused = isNeutralCardRoute(path) && isWindowFocused && isDocVisible;
+			const isDistractedAway = !nextActive && !onNeutralFocused;
+
+			if (isDistractedAway) {
 				if (awayStartMs === null) {
 					awayStartMs = nowFn();
 				}
-			} else if (!prevActive && nextActive) {
-				if (awayStartMs !== null) {
-					const startMs = awayStartMs;
-					const endMs = nowFn();
-					awayStartMs = null;
-					const dur = endMs - startMs;
-					if (dur >= MOMENTUM_AWAY_MIN_MS) {
-						enqueueInterval({ startMs, endMs });
-						scheduleDebouncedFlush();
-					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
-						enqueueMicroGlance({ startMs, endMs });
-					}
+			} else if (awayStartMs !== null) {
+				const startMs = awayStartMs;
+				const endMs = nowFn();
+				awayStartMs = null;
+				const dur = endMs - startMs;
+				if (dur >= MOMENTUM_AWAY_MIN_MS) {
+					enqueueInterval({ startMs, endMs });
+					scheduleDebouncedFlush();
+				} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+					enqueueMicroGlance({ startMs, endMs });
+				}
+			}
+
+			if (onNeutralFocused) {
+				if (neutralStartMs === null) {
+					neutralStartMs = nowFn();
+				}
+			} else if (neutralStartMs !== null) {
+				const startMs = neutralStartMs;
+				const endMs = nowFn();
+				neutralStartMs = null;
+				if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+					enqueueNeutralPause({ startMs, endMs });
+					void flushTelemetryNow();
 				}
 			}
 		}
@@ -705,6 +895,14 @@ export function createFocusTelemetryTracker(options: FocusTelemetryOptions): Foc
 						enqueueInterval({ startMs, endMs });
 					} else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
 						enqueueMicroGlance({ startMs, endMs });
+					}
+				}
+				if (neutralStartMs !== null) {
+					const startMs = neutralStartMs;
+					const endMs = nowFn();
+					neutralStartMs = null;
+					if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+						enqueueNeutralPause({ startMs, endMs });
 					}
 				}
 				if (pendingBuffer.length > 0) {
@@ -892,6 +1090,7 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 		activeMinutes: 0,
 		todayTargetMinutes: 90,
 		todayProgressTEU: 0,
+		paceProgressTEU: 0,
 		todayTargetTEU: 1.5,
 		todayProgressPct: 0,
 		todayRingPct: 0,
@@ -918,6 +1117,7 @@ function createInitialPlaceholderSnapshot(): MomentumSnapshot {
 
 function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string {
 	const f = snap.focus ?? EMPTY_FOCUS;
+	const ext = snap.externalCardsToday;
 	return JSON.stringify([
 		snap.paused,
 		snap.soundEnabled,
@@ -931,6 +1131,7 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.isOvercharged,
 		Math.round(snap.activeMinutes),
 		snap.todayTargetMinutes,
+		formatTodayRealityLine(snap),
 		snap.cleanStreak,
 		snap.examReadinessPct,
 		snap.todayDeltaPct,
@@ -942,6 +1143,10 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.helperFriction.message,
 		Math.round(f.longestFocusBlockMinutes),
 		f.interruptionCount,
+		ext?.reviewedCount ?? 0,
+		ext?.dueCount ?? 0,
+		ext?.relearningCount ?? 0,
+		ext?.againCount ?? 0,
 		busy,
 	]);
 }
@@ -961,6 +1166,38 @@ export interface MomentumTopBarOptions {
 	documentTarget?: FocusTelemetryDocumentLike | null;
 }
 
+function setCssVar(el: HTMLElement, name: string, value: string): void {
+	if (typeof el.style?.setProperty === "function") {
+		el.style.setProperty(name, value);
+	} else if (el.style) {
+		(el.style as unknown as Record<string, string>)[name] = value;
+	}
+}
+
+type SidebarWidgetRegistrar = (widget: PluginView) => () => void;
+
+type FrontendContextWithSidebarWidget = PluginFrontendContext & {
+	registerSidebarWidget?: SidebarWidgetRegistrar;
+};
+
+interface SidebarExpandedRefs {
+	card: HTMLDivElement;
+	triggerBtn: HTMLButtonElement;
+	hideBtn: HTMLButtonElement;
+	ring: HTMLDivElement;
+	frictionDot: HTMLSpanElement;
+	multEl: HTMLSpanElement;
+	tierBadge: HTMLSpanElement;
+	pctEl: HTMLSpanElement;
+	minutesEl: HTMLSpanElement;
+	barTrack: HTMLDivElement;
+	barFill: HTMLDivElement;
+	liveDot: HTMLSpanElement;
+	clockEl: HTMLSpanElement;
+	interruptsEl: HTMLSpanElement;
+	cardsEl: HTMLDivElement;
+}
+
 export interface MomentumTopBarController {
 	dispose: () => void;
 	getLatestSnapshot: () => MomentumSnapshot;
@@ -975,6 +1212,9 @@ export function registerMomentumTopBar(
 	const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
 	const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
 
+	const registerSidebarWidget = (ctx as FrontendContextWithSidebarWidget).registerSidebarWidget;
+	const useSidebarWidget = typeof registerSidebarWidget === "function";
+
 	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
 	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
@@ -986,12 +1226,28 @@ export function registerMomentumTopBar(
 	let openClockEl: HTMLElement | null = null;
 	let openLiveDotEl: HTMLElement | null = null;
 	let openClockTimer: ReturnType<typeof setInterval> | null = null;
+	let sidebarMountToken = 0;
+	let sidebarContainer: HTMLElement | null = null;
+	let sidebarSignal: AbortSignal | null = null;
+	let sidebarRenderedMode: "expanded" | "stealth" | null = null;
+	let sidebarClockTimer: ReturnType<typeof setInterval> | null = null;
+	let sidebarRefs: SidebarExpandedRefs | null = null;
+	let sidebarStealthBtn: HTMLButtonElement | null = null;
 	let lastRenderedPopoverSig = "";
 	let actionBusy = false;
 	let pendingWaveHighlight = false;
 	let pendingOdometerFrom: number | null = null;
 	let stateChangeHydrateTimer: ReturnType<typeof setTimeout> | null = null;
 	const thinkingChatIds = new Set<string>();
+
+	const loadMomentumSound = async (cue: MomentumSoundCue): Promise<ReadMomentumSoundResult> => {
+		if (ctx.signal.aborted) return null;
+		try {
+			return await ctx.call<ReadMomentumSoundResult>("read-momentum-sound", { cue });
+		} catch {
+			return null;
+		}
+	};
 
 	const safeGetPathname = (): string => {
 		try {
@@ -1008,30 +1264,34 @@ export function registerMomentumTopBar(
 		return activeId !== null && thinkingChatIds.has(activeId);
 	}
 
-	const pillAction: PluginAction = {
-		id: "exam-planner-momentum",
-		name: displaySnapshot.pillLabel,
-		icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
-		run: (actionCtx) => {
-			if (baseSnapshot.pillHidden) {
-				void runMomentumUpdate({
-					action: "toggle-hidden",
-					pillHidden: false,
-					activeChatId: resolveActiveChatId(ctx, actionCtx),
-				});
-				return;
-			}
-			openPopover(actionCtx);
-		},
-	};
-
-	const unregisterAction = ctx.registerAction(pillAction);
-	const unregisterPlacement = ctx.placeAction({
-		id: "exam-planner-momentum-top-bar",
-		actionId: "exam-planner-momentum",
-		location: "top-bar",
-		sessions: ["teaching", "practice"],
-	});
+	let pillAction: PluginAction | null = null;
+	let unregisterAction: () => void = () => undefined;
+	let unregisterPlacement: () => void = () => undefined;
+	if (!useSidebarWidget) {
+		pillAction = {
+			id: "exam-planner-momentum",
+			name: displaySnapshot.pillLabel,
+			icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
+			run: (actionCtx) => {
+				if (baseSnapshot.pillHidden) {
+					void runMomentumUpdate({
+						action: "toggle-hidden",
+						pillHidden: false,
+						activeChatId: resolveActiveChatId(ctx, actionCtx),
+					});
+					return;
+				}
+				openPopover(actionCtx);
+			},
+		};
+		unregisterAction = ctx.registerAction(pillAction);
+		unregisterPlacement = ctx.placeAction({
+			id: "exam-planner-momentum-top-bar",
+			actionId: "exam-planner-momentum",
+			location: "top-bar",
+			sessions: ["teaching", "practice"],
+		});
+	}
 
 	function clearOpenClockTimer(): void {
 		if (openClockTimer !== null) {
@@ -1040,6 +1300,23 @@ export function registerMomentumTopBar(
 		}
 		openClockEl = null;
 		openLiveDotEl = null;
+	}
+
+	function stopSidebarClockTimer(): void {
+		if (sidebarClockTimer !== null) {
+			clearInterval(sidebarClockTimer);
+			sidebarClockTimer = null;
+		}
+	}
+
+	function clearSidebarMount(expectedToken?: number): void {
+		if (expectedToken !== undefined && expectedToken !== sidebarMountToken) return;
+		stopSidebarClockTimer();
+		sidebarContainer = null;
+		sidebarSignal = null;
+		sidebarRenderedMode = null;
+		sidebarRefs = null;
+		sidebarStealthBtn = null;
 	}
 
 	function cancelStateChangeHydrate(): void {
@@ -1058,6 +1335,34 @@ export function registerMomentumTopBar(
 		openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
 		if (openLiveDotEl) {
 			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+		}
+	}
+
+	function updateSidebarClockDom(): void {
+		if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
+		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+			isAiThinking: isCurrentChatAiThinking(),
+			isActive: telemetry.getIsActive(),
+		});
+		sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+		sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+	}
+
+	function ensureSidebarClockTimer(): void {
+		if (sidebarClockTimer !== null || clockTickMs <= 0) return;
+		if (!sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+		if (displaySnapshot.pillHidden) return;
+		sidebarClockTimer = setInterval(updateSidebarClockDom, clockTickMs);
+		(sidebarClockTimer as { unref?: () => void }).unref?.();
+	}
+
+	function syncSidebarBusyState(): void {
+		if (sidebarRefs) {
+			sidebarRefs.triggerBtn.disabled = actionBusy;
+			sidebarRefs.hideBtn.disabled = actionBusy;
+		}
+		if (sidebarStealthBtn) {
+			sidebarStealthBtn.disabled = actionBusy;
 		}
 	}
 
@@ -1113,10 +1418,12 @@ export function registerMomentumTopBar(
 			}
 			activeRouteChatId = nextChatId;
 			updateOpenClockDom();
+			updateSidebarClockDom();
 		},
 	});
 
 	function updatePillChrome(snap: MomentumSnapshot): void {
+		if (!pillAction) return;
 		if (snap.pillHidden) {
 			pillAction.name = "";
 			pillAction.icon = buildStealthRingSvg();
@@ -1130,6 +1437,266 @@ export function registerMomentumTopBar(
 			});
 		}
 		ctx.refreshActions();
+	}
+
+	function createSidebarExpandedRefs(signal: AbortSignal): SidebarExpandedRefs {
+		const card = createEl("div", { className: "ep-mom-sb-card" });
+
+		const triggerBtn = createEl("button", {
+			className: "ep-mom-sb-trigger",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-sidebar": "true",
+				"aria-label": "Napi tempó és haladás megnyitása",
+			},
+		});
+		triggerBtn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				openPopover();
+			},
+			{ signal },
+		);
+
+		const head = createEl("div", { className: "ep-mom-sb-head" });
+		const ring = createEl("div", {
+			className: "ep-mom-sb-ring",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" },
+		});
+		const ringHole = createEl("span", {
+			className: "ep-mom-sb-ring-hole",
+			attrs: { "aria-hidden": "true" },
+		});
+		const frictionDot = createEl("span", {
+			className: "ep-mom-sb-friction-dot",
+			attrs: {
+				"aria-hidden": "true",
+				"data-ep-momentum-sidebar-friction": "true",
+				"data-active": "false",
+			},
+		});
+		frictionDot.style.display = "none";
+		ring.append(ringHole, frictionDot);
+
+		const idCol = createEl("div", { className: "ep-mom-sb-id" });
+		const multEl = createEl("span", {
+			className: "ep-mom-sb-mult ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-mult": "true" },
+		});
+		const tierBadge = createEl("span", {
+			className: "ep-mom-tier-badge ep-mom-sb-tier",
+			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
+		});
+		idCol.append(multEl, tierBadge);
+		head.append(ring, idCol);
+
+		const progress = createEl("div", { className: "ep-mom-sb-progress" });
+		const stat = createEl("div", { className: "ep-mom-sb-stat ep-tabular" });
+		const pctEl = createEl("span", { attrs: { "data-ep-momentum-sidebar-pct": "true" } });
+		const minutesEl = createEl("span", {
+			className: "ep-muted",
+			attrs: { "data-ep-momentum-sidebar-minutes": "true" },
+		});
+		stat.append(pctEl, minutesEl);
+
+		const barTrack = createEl("div", {
+			className: "ep-mom-bar-track ep-mom-bar-track-compact",
+			attrs: {
+				role: "progressbar",
+				"aria-valuemin": "0",
+				"aria-valuemax": "100",
+				"aria-valuenow": "0",
+				"aria-label": "Mai cél haladás: 0%",
+			},
+		});
+		const barFill = createEl("div", { className: "ep-mom-bar-fill" });
+		barTrack.appendChild(barFill);
+		progress.append(stat, barTrack);
+
+		const focusRow = createEl("div", {
+			className: "ep-mom-sb-focus ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-focus": "true" },
+		});
+		const liveDot = createEl("span", {
+			className: "ep-mom-live-dot",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-live-dot": "true" },
+		});
+		const clockEl = createEl("span", {
+			text: "00:00",
+			attrs: { "data-ep-momentum-sidebar-clock": "true" },
+		});
+		const interruptsEl = createEl("span", {
+			className: "ep-muted ep-mom-sb-interrupts",
+			attrs: { "data-ep-momentum-sidebar-interrupts": "true" },
+		});
+		focusRow.append(liveDot, clockEl, interruptsEl);
+
+		const cardsEl = createEl("div", {
+			className: "ep-mom-sb-cards ep-muted ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-cards": "true" },
+		});
+		cardsEl.style.display = "none";
+
+		triggerBtn.append(head, progress, focusRow, cardsEl);
+
+		const hideBtn = createEl("button", {
+			className: "ep-mom-sb-hide",
+			title: "Elrejtés",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-hide": "true",
+				"aria-label": "Elrejtés",
+			},
+		});
+		hideBtn.appendChild(
+			createEl("span", {
+				className: "ep-mom-sb-hide-icon",
+				attrs: { "aria-hidden": "true" },
+			}),
+		);
+		hideBtn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				void runMomentumUpdate({
+					action: "toggle-hidden",
+					pillHidden: true,
+					activeChatId: resolveActiveChatId(ctx),
+				});
+			},
+			{ signal },
+		);
+
+		card.append(triggerBtn, hideBtn);
+
+		return {
+			card,
+			triggerBtn,
+			hideBtn,
+			ring,
+			frictionDot,
+			multEl,
+			tierBadge,
+			pctEl,
+			minutesEl,
+			barTrack,
+			barFill,
+			liveDot,
+			clockEl,
+			interruptsEl,
+			cardsEl,
+		};
+	}
+
+	function createSidebarStealthButton(signal: AbortSignal): HTMLButtonElement {
+		const btn = createEl("button", {
+			className: "ep-mom-sb-stealth",
+			title: "Tanulási tempó megjelenítése",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-stealth": "true",
+				"aria-label": "Tanulási tempó megjelenítése",
+			},
+		});
+		const ring = createEl("span", {
+			className: "ep-mom-sb-stealth-ring",
+			attrs: { "aria-hidden": "true" },
+		});
+		ring.appendChild(createEl("span", { className: "ep-mom-sb-stealth-dot" }));
+		btn.appendChild(ring);
+		btn.addEventListener(
+			"click",
+			() => {
+				if (actionBusy) return;
+				void runMomentumUpdate({
+					action: "toggle-hidden",
+					pillHidden: false,
+					activeChatId: resolveActiveChatId(ctx),
+				});
+			},
+			{ signal },
+		);
+		return btn;
+	}
+
+	function syncSidebarWidget(snap: MomentumSnapshot): void {
+		if (!useSidebarWidget || !sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+
+		if (snap.pillHidden) {
+			stopSidebarClockTimer();
+			if (sidebarRenderedMode !== "stealth" || !sidebarStealthBtn) {
+				const stealthBtn = createSidebarStealthButton(sidebarSignal);
+				sidebarRefs = null;
+				sidebarStealthBtn = stealthBtn;
+				sidebarRenderedMode = "stealth";
+				sidebarContainer.replaceChildren(stealthBtn);
+			}
+			sidebarStealthBtn.disabled = actionBusy;
+			return;
+		}
+
+		if (sidebarRenderedMode !== "expanded" || !sidebarRefs) {
+			const refs = createSidebarExpandedRefs(sidebarSignal);
+			sidebarStealthBtn = null;
+			sidebarRefs = refs;
+			sidebarRenderedMode = "expanded";
+			sidebarContainer.replaceChildren(refs.card);
+		}
+
+		const refs = sidebarRefs;
+		const isGodlike = !snap.paused && snap.tier.id === "godlike";
+		const clampedRingPct = Math.min(
+			100,
+			Math.max(0, Number.isFinite(snap.todayRingPct) ? Math.round(snap.todayRingPct) : 0),
+		);
+		const ringColor = snap.paused
+			? "var(--muted-foreground)"
+			: isGodlike || snap.isOvercharged
+				? GOLD_ACCENT
+				: snap.tier.accent;
+		const ringDeg = `${Number((clampedRingPct * 3.6).toFixed(1))}deg`;
+
+		refs.card.className = `ep-mom-sb-card${isGodlike ? " ep-mom-sb-card-godlike" : ""}${snap.isOvercharged ? " ep-mom-sb-card-overcharge" : ""}${snap.paused ? " ep-mom-sb-card-paused" : ""}`;
+		setCssVar(refs.ring, "--ep-ring-deg", ringDeg);
+		setCssVar(refs.ring, "--ep-ring-color", ringColor);
+
+		refs.frictionDot.style.display = snap.helperFriction.active ? "" : "none";
+		refs.frictionDot.setAttribute("data-active", snap.helperFriction.active ? "true" : "false");
+
+		refs.multEl.className = `ep-mom-sb-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`;
+		refs.multEl.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier);
+		refs.multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+
+		refs.tierBadge.className = `ep-mom-tier-badge ep-mom-sb-tier${isGodlike ? " ep-mom-tier-godlike" : ""}`;
+		refs.tierBadge.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel;
+		refs.tierBadge.setAttribute("data-ep-momentum-sidebar-tier", snap.tier.id);
+		refs.tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+		refs.tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+
+		refs.pctEl.className = snap.isOvercharged ? "ep-mom-bonus-text" : "";
+		refs.pctEl.textContent = snap.isOvercharged ? `${snap.todayProgressPct}% · Bónusz` : `${snap.todayProgressPct}%`;
+		refs.minutesEl.textContent = ` · ${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`;
+
+		refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
+		refs.barTrack.setAttribute("aria-valuenow", String(clampedRingPct));
+		refs.barTrack.setAttribute("aria-label", `Mai cél haladás: ${snap.todayProgressPct}%`);
+		refs.barFill.className = `ep-mom-bar-fill${isGodlike ? " ep-mom-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
+		refs.barFill.style.width = `${clampedRingPct}%`;
+		refs.barFill.style.backgroundColor = ringColor;
+
+		const focus = snap.focus ?? EMPTY_FOCUS;
+		refs.interruptsEl.textContent = ` · ${focus.interruptionCount} ablakváltás`;
+
+		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+		refs.cardsEl.textContent = externalCardsLine ?? "";
+		refs.cardsEl.style.display = externalCardsLine ? "" : "none";
+
+		refs.triggerBtn.disabled = actionBusy;
+		refs.hideBtn.disabled = actionBusy;
+
+		updateSidebarClockDom();
+		ensureSidebarClockTimer();
 	}
 
 	function renderPopoverContent(animateHero: boolean): void {
@@ -1207,6 +1774,17 @@ export function registerMomentumTopBar(
 		barBlock.append(barHead, buildTodayBarElement(snap, { waveHighlight: pendingWaveHighlight }));
 		pendingWaveHighlight = false;
 
+		const realityLine = formatTodayRealityLine(snap);
+		if (realityLine) {
+			barBlock.appendChild(
+				createEl("div", {
+					className: "ep-mom-reality-line ep-muted ep-small ep-tabular",
+					text: realityLine,
+					attrs: { "data-ep-momentum-reality": "true" },
+				}),
+			);
+		}
+
 		if (snap.isWarmup) {
 			barBlock.appendChild(
 				createEl("div", {
@@ -1276,6 +1854,16 @@ export function registerMomentumTopBar(
 				}),
 			);
 		}
+		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+		if (externalCardsLine) {
+			metaLines.push(
+				createEl("div", {
+					className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
+					text: externalCardsLine,
+					attrs: { "data-ep-momentum-external-cards": "true" },
+				}),
+			);
+		}
 		if (snap.helperFriction.active && snap.helperFriction.message) {
 			metaLines.push(
 				createEl("div", {
@@ -1298,9 +1886,10 @@ export function registerMomentumTopBar(
 		const actions = createEl("div", { className: "ep-mom-actions" });
 		const pauseSlot = createEl("span");
 		const soundSlot = createEl("span");
+		const resetSlot = createEl("span");
 		const hideSlot = createEl("span");
 		const plannerSlot = createEl("span");
-		actions.append(pauseSlot, soundSlot, hideSlot, plannerSlot);
+		actions.append(pauseSlot, soundSlot, resetSlot, hideSlot, plannerSlot);
 
 		ctx.ui.mountButton(
 			pauseSlot,
@@ -1326,11 +1915,33 @@ export function registerMomentumTopBar(
 				variant: "outline",
 				size: "sm",
 				disabled: actionBusy,
-				title: "Rövid hangjelzés napi 100% vagy GODLIKE elérésekor",
+				title: "Hangjelzés szintváltáskor és napi 100% elérésekor",
 				onClick: () => {
+					const nextSound = !snap.soundEnabled;
+					if (nextSound) {
+						void playMomentumCue("normal", loadMomentumSound);
+					}
 					void runMomentumUpdate({
 						action: "set-sound",
-						soundEnabled: !snap.soundEnabled,
+						soundEnabled: nextSound,
+						activeChatId: activeDialogChatId ?? snap.activeChatId,
+					});
+				},
+			},
+			{ signal: renderSignal },
+		);
+
+		ctx.ui.mountButton(
+			resetSlot,
+			{
+				label: "Mai mérés nullázása",
+				variant: "ghost",
+				size: "sm",
+				disabled: actionBusy,
+				title: "Mai aktív idő és tempó nullázása ettől a pillanattól",
+				onClick: () => {
+					void runMomentumUpdate({
+						action: "reset-today",
 						activeChatId: activeDialogChatId ?? snap.activeChatId,
 					});
 				},
@@ -1345,7 +1956,9 @@ export function registerMomentumTopBar(
 				variant: "ghost",
 				size: "sm",
 				disabled: actionBusy,
-				title: "Felső tempó jelvény elrejtése (háttérmérés tovább fut)",
+				title: useSidebarWidget
+					? "Oldalsáv tempó kártya elrejtése (háttérmérés tovább fut)"
+					: "Felső tempó jelvény elrejtése (háttérmérés tovább fut)",
 				onClick: () => {
 					const targetChatId = activeDialogChatId ?? snap.activeChatId;
 					closePopover();
@@ -1393,22 +2006,19 @@ export function registerMomentumTopBar(
 
 	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
 		const isLiveProjection = opts.isLiveProjection === true;
-		const prev = displaySnapshot;
 		if (hasHydrated && !isLiveProjection) {
+			const prev = baseSnapshot;
 			const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
 			const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
 			if (crossedGodlike) {
-				pendingOdometerFrom = prev.paceMultiplier;
+				pendingOdometerFrom = displaySnapshot.paceMultiplier;
 			}
 			if (crossedOvercharge) {
 				pendingWaveHighlight = true;
 			}
-			if (next.soundEnabled) {
-				if (crossedGodlike) {
-					playMomentumChime("godlike");
-				} else if (crossedOvercharge) {
-					playMomentumChime("overcharge");
-				}
+			const soundCue = selectMomentumSoundCue(prev, next);
+			if (soundCue !== null) {
+				void playMomentumCue(soundCue, loadMomentumSound);
 			}
 		}
 		if (!isLiveProjection) {
@@ -1417,6 +2027,7 @@ export function registerMomentumTopBar(
 		}
 		displaySnapshot = next;
 		updatePillChrome(next);
+		syncSidebarWidget(next);
 		if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
 			const nextSig = popoverDisplaySignature(next, actionBusy);
 			if (
@@ -1448,6 +2059,7 @@ export function registerMomentumTopBar(
 	async function runMomentumUpdate(payload: Record<string, unknown>): Promise<void> {
 		if (actionBusy || ctx.signal.aborted) return;
 		actionBusy = true;
+		syncSidebarBusyState();
 		if (openDialogContainer) renderPopoverContent(false);
 		try {
 			const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", payload);
@@ -1459,6 +2071,7 @@ export function registerMomentumTopBar(
 			// Ignore transient RPC error; next resync will recover
 		} finally {
 			actionBusy = false;
+			syncSidebarBusyState();
 			if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
 				renderPopoverContent(false);
 			}
@@ -1528,6 +2141,35 @@ export function registerMomentumTopBar(
 		}
 	}
 
+	const unregisterSidebarWidget: () => void = useSidebarWidget
+		? registerSidebarWidget.call(ctx, {
+				id: "exam-planner-momentum-sidebar",
+				name: "Tanulási tempó",
+				mount: (container, signal) => {
+					if (ctx.signal.aborted || signal.aborted) return;
+					sidebarMountToken += 1;
+					const myToken = sidebarMountToken;
+					stopSidebarClockTimer();
+					sidebarRenderedMode = null;
+					sidebarRefs = null;
+					sidebarStealthBtn = null;
+					sidebarContainer = container;
+					sidebarSignal = signal;
+					signal.addEventListener(
+						"abort",
+						() => {
+							clearSidebarMount(myToken);
+						},
+						{ once: true },
+					);
+					syncSidebarWidget(displaySnapshot);
+					return () => {
+						clearSidebarMount(myToken);
+					};
+				},
+			})
+		: () => undefined;
+
 	const unsubNotif = ctx.onNotification((event) => {
 		if (ctx.signal.aborted) return;
 		if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
@@ -1552,6 +2194,7 @@ export function registerMomentumTopBar(
 					if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
 						thinkingChatIds.add(event.chatId);
 						updateOpenClockDom();
+						updateSidebarClockDom();
 					} else if (
 						(event.type === "turn-settled" || event.type === "record-changed") &&
 						typeof event.chatId === "string" &&
@@ -1559,12 +2202,15 @@ export function registerMomentumTopBar(
 					) {
 						thinkingChatIds.delete(event.chatId);
 						updateOpenClockDom();
+						updateSidebarClockDom();
 					}
 				})
 			: () => undefined;
 
 	const unsubResync = ctx.onResync(() => {
 		thinkingChatIds.clear();
+		updateOpenClockDom();
+		updateSidebarClockDom();
 		void hydrate();
 	});
 
@@ -1600,11 +2246,13 @@ export function registerMomentumTopBar(
 			liveTickTimer = null;
 		}
 		cancelStateChangeHydrate();
+		clearSidebarMount();
 		telemetry.dispose();
 		closePopover();
 		unsubAppEvent();
 		unsubResync();
 		unsubNotif();
+		unregisterSidebarWidget();
 		unregisterPlacement();
 		unregisterAction();
 	};

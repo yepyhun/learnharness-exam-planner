@@ -1,5 +1,6 @@
 export type TopicStatus = "not_started" | "in_progress" | "understood" | "needs_review";
-export type ConfidenceLevel = 1 | 2 | 3 | 4 | 5;
+export type ConfidenceLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+export type LegacyConfidenceLevel = 1 | 2 | 3 | 4 | 5;
 export type PaceStatus = "empty" | "done" | "expired" | "urgent" | "behind" | "on_track";
 
 export const TOPIC_STATUSES: readonly TopicStatus[] = [
@@ -9,7 +10,13 @@ export const TOPIC_STATUSES: readonly TopicStatus[] = [
 	"needs_review",
 ] as const;
 
-export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5] as const;
+export const CONFIDENCE_LEVELS: readonly ConfidenceLevel[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+export const LEGACY_CONFIDENCE_LEVELS: readonly LegacyConfidenceLevel[] = [1, 2, 3, 4, 5] as const;
+export const CONFIDENCE_SCALE_MAX = 10 as const;
+export const LEGACY_CONFIDENCE_SCALE_MAX = 5 as const;
+export const TEACH_ONLY_CONFIDENCE_CAP = 6 as const;
+export const HIGH_SELF_CONFIDENCE_THRESHOLD = 7 as const;
+export const EXAM_PLANNER_STATE_VERSION = 2 as const;
 
 export const MAX_COURSES = 100;
 export const MAX_TOPICS = 5000;
@@ -21,6 +28,19 @@ export const MAX_COURSE_NOTES_LEN = 12_000;
 export const LAUNCH_TOPIC_NOTES_BUDGET = 8_000;
 export const LAUNCH_COURSE_NOTES_BUDGET = 4_000;
 export const CONTEXT_MULTI_TOPIC_NOTE_SNIPPET = 600;
+export const MAX_MISTAKE_CONCEPT_CHARS = 100;
+export const MAX_MISTAKE_WHY_CHARS = 160;
+export const MAX_MISTAKE_AVOID_CHARS = 160;
+export const MAX_MISTAKE_CAUSE_CHARS = 40;
+export const MAX_MISTAKE_SUBJECT_CHARS = 60;
+export const SINGLE_TOPIC_MISTAKES_MAX_ENTRIES = 5;
+export const SINGLE_TOPIC_MISTAKES_MAX_CHARS = 1_200;
+export const COURSE_MOCK_MISTAKES_MAX_ENTRIES = 8;
+export const COURSE_MOCK_MISTAKES_MAX_CHARS = 1_600;
+export const PRE_EXAM_MISTAKE_WINDOW_DAYS = 14;
+export const MAX_COURSE_MOCK_SESSIONS = 200;
+export const COURSE_MOCK_COURSE_NOTES_BUDGET = 2_000;
+export const COURSE_MOCK_TOPICS_BUDGET = 2_400;
 export const MAX_BUFFER_DAYS = 365;
 export const MAX_DAILY_TARGET = 100;
 export const DEFAULT_BUFFER_DAYS = 3;
@@ -128,6 +148,13 @@ export interface FocusReportAwayItem {
 	durSec: number;
 }
 
+export interface ExternalCardsTodaySummary {
+	reviewedCount: number;
+	dueCount: number;
+	relearningCount: number;
+	againCount: number;
+}
+
 export interface FocusReportToday {
 	activeMin: number;
 	currentFocusMin: number;
@@ -145,6 +172,7 @@ export interface FocusReportToday {
 	tier: MomentumTierId;
 	paused: boolean;
 	pillHidden: boolean;
+	externalCardsToday?: ExternalCardsTodaySummary;
 	awayIntervals: FocusReportAwayItem[];
 }
 
@@ -169,6 +197,7 @@ export interface FocusReport {
 
 export interface MomentumPersistedState {
 	studyDay: string;
+	resetAtMs?: number;
 	pauses: MomentumPauseInterval[];
 	awayIntervals?: MomentumAwayInterval[];
 	microGlanceCount?: number;
@@ -181,6 +210,19 @@ export interface MomentumPersistedState {
 	pillHidden?: boolean;
 	dailyMinutesBudget?: number;
 }
+
+export type MomentumSoundCue =
+	| "very_behind"
+	| "normal"
+	| "accelerated"
+	| "ultra"
+	| "godlike"
+	| "overcharge";
+
+export type ReadMomentumSoundResult = {
+	mime: string;
+	base64: string;
+} | null;
 
 export type MomentumTierId =
 	| "very_behind"
@@ -216,6 +258,7 @@ export interface MomentumSnapshot {
 	activeMinutes: number;
 	todayTargetMinutes: number;
 	todayProgressTEU: number;
+	paceProgressTEU?: number;
 	todayTargetTEU: number;
 	todayProgressPct: number;
 	todayRingPct: number;
@@ -237,6 +280,7 @@ export interface MomentumSnapshot {
 	todayDeltaPct: number | null;
 	helperFriction: MomentumHelperFriction;
 	focus: MomentumFocusMetrics;
+	externalCardsToday?: ExternalCardsTodaySummary;
 }
 
 export interface GetMomentumInput {
@@ -252,13 +296,15 @@ export interface UpdateMomentumStateInput {
 		| "set-budget"
 		| "toggle-hidden"
 		| "record-away"
-		| "record-telemetry";
+		| "record-telemetry"
+		| "reset-today";
 	paused?: boolean;
 	soundEnabled?: boolean;
 	pillHidden?: boolean;
 	dailyMinutesBudget?: number;
 	awayIntervals?: MomentumAwayInterval[];
 	microGlances?: MomentumAwayInterval[];
+	neutralPauses?: MomentumAwayInterval[];
 	appOpenDelta?: number;
 	lessonOpenDelta?: number;
 	bootId?: string;
@@ -431,8 +477,93 @@ export interface RoadmapOverlayState {
 	dismissedTriggerKey?: string;
 }
 
+export type CourseMockPreset = "weak_and_mistakes" | "all_studied" | "all_course";
+export type CourseMockMode = "learner" | "strict";
+export type CourseMockQuestionCount = 5 | 8 | 12;
+export type CourseMockMistakeWindow = "active_14d" | "active_only" | "off";
+
+export interface CourseMockSessionLink {
+	chatId: string;
+	courseId: string;
+	topicIds: string[];
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	createdAt: string;
+}
+
+export interface SavedMistakeInput {
+	id?: string;
+	concept: string;
+	cause: string;
+	whyHappened?: string;
+	howToAvoid?: string;
+	subject?: string;
+	createdAt?: string;
+	/** true (alapértelmezett) = aktív; false = tiszta gyakorlással csillapított, de 14 napos elővizsga-ablakban megőrzött */
+	active?: boolean;
+	windowTag?: "recent_window";
+}
+
+export interface FormatSavedMistakesOptions {
+	maxEntries: number;
+	maxChars: number;
+	fallbackConcept?: string;
+}
+
+export interface CompactMistakeContextItem {
+	concept: string;
+	cause: string;
+	whyHappened?: string;
+	howToAvoid?: string;
+	subject?: string;
+	createdAt?: string;
+	active: boolean;
+	windowTag?: "recent_window";
+}
+
+export interface CourseMockTopicMeta {
+	topicId: string;
+	targetKey: string;
+	title: string;
+	order: number;
+	status: TopicStatus;
+	confidence: ConfidenceLevel;
+	rExamSkip: number | null;
+	rToday: number | null;
+	activeMistakeCount: number;
+	recentWindowMistakeCount: number;
+	openRetestCount: number;
+	questionCount: number;
+	examYieldBoost: number;
+	weaknessScore: number;
+	hasStudyActivity: boolean;
+	isWeak: boolean;
+}
+
+export interface CourseMockMistakeIndexItem {
+	id: string;
+	active: boolean;
+	inWindow14d: boolean;
+	topicIds: string[];
+	courseWide: boolean;
+}
+
+export interface CourseMockMetadataResult {
+	courseId: string;
+	courseName: string;
+	examDate: string;
+	daysUntilExam: number;
+	topics: CourseMockTopicMeta[];
+	mistakeIndex: CourseMockMistakeIndexItem[];
+	courseUnlinkedQuestionCount: number;
+	hasStyleProfile: boolean;
+	recommendedPreset: CourseMockPreset;
+	recommendedMode: CourseMockMode;
+}
+
 export interface ExamPlannerState {
-	version: 1;
+	version: typeof EXAM_PLANNER_STATE_VERSION;
 	revision: number;
 	courses: Course[];
 	topics: Topic[];
@@ -443,6 +574,7 @@ export interface ExamPlannerState {
 	practiceSettings?: PracticeFsrsSettings;
 	roadmapOverlay?: RoadmapOverlayState;
 	momentum?: MomentumPersistedState;
+	courseMockSessions?: Record<string, CourseMockSessionLink>;
 }
 
 export interface CourseMetrics {
@@ -492,6 +624,26 @@ export interface ResolvedNodeRef {
 	missing: boolean;
 }
 
+export interface TopicCardHealth {
+	totalCards: number;
+	dueCount: number;
+	strongCount: number;
+	relearningCount: number;
+	lapsedCount: number;
+	reviewedTodayCount: number;
+}
+
+export interface CourseCardHealth {
+	totalCards: number;
+	dueCount: number;
+	strongCount: number;
+	relearningCount: number;
+	lapsedCount: number;
+	reviewedTodayCount: number;
+	flashcardsDue: number;
+	imageOcclusionDue: number;
+}
+
 export interface TopicLiveSignals {
 	linkedSessionCount: number;
 	teachSessionCount: number;
@@ -505,6 +657,7 @@ export interface TopicLiveSignals {
 	totalUniquePropositionCount: number;
 	pendingProposalCount: number;
 	needsPracticeHint: boolean;
+	cardHealth?: TopicCardHealth;
 }
 
 export interface CourseLiveSummary {
@@ -516,6 +669,7 @@ export interface CourseLiveSummary {
 	pendingProposalCount: number;
 	activeBusyCount: number;
 	lastActivityAt: string | null;
+	cardHealth?: CourseCardHealth;
 }
 
 export interface TopicEnrichment {
@@ -567,7 +721,7 @@ export interface PlannerSnapshot {
 
 export interface ExamPlannerBackupPayload {
 	format: typeof BACKUP_FORMAT;
-	version: 1;
+	version: typeof EXAM_PLANNER_STATE_VERSION;
 	exportedAt: string;
 	courses: Course[];
 	topics: Topic[];
@@ -894,12 +1048,24 @@ export interface PluginCardLoadCount {
 	totalDueToday: number;
 	totalCards: number;
 	warnings: string[];
+	reviewedTodayCount?: number;
+	againTodayCount?: number;
+	relearningCount?: number;
+	lapsedCardCount?: number;
+	strongCount?: number;
+	totalActiveCards?: number;
 }
 
 export interface ExternalCardLoadSummary {
 	imageOcclusion: PluginCardLoadCount;
 	flashcards: PluginCardLoadCount;
 	totalDueToday: number;
+	reviewedTodayCount?: number;
+	againTodayCount?: number;
+	relearningCount?: number;
+	lapsedCardCount?: number;
+	strongCount?: number;
+	totalActiveCards?: number;
 }
 
 export interface AvailableLearningPathOption {
@@ -954,6 +1120,41 @@ export interface PrepareSmartPracticeLaunchResult {
 	title: string;
 	prompt: string;
 	propositions: GraphContextPick[];
+}
+
+export interface PrepareCourseMockLaunchInput {
+	courseId: string;
+	topicIds?: string[];
+	questionCount?: CourseMockQuestionCount;
+	mode?: CourseMockMode;
+	mistakeWindow?: CourseMockMistakeWindow;
+	recordUsage?: boolean;
+	todayIso?: string;
+}
+
+export interface PrepareCourseMockLaunchResult {
+	courseId: string;
+	courseName: string;
+	sessionKind: "practice";
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	title: string;
+	prompt: string;
+	propositions: GraphContextPick[];
+	selectedTopicIds: string[];
+	includedMistakeCount: number;
+	includedQuestionSampleCount: number;
+}
+
+export interface LinkCourseMockSessionInput {
+	courseId: string;
+	chatId: string;
+	topicIds: string[];
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	todayIso?: string;
 }
 
 export interface LinkPathNodeSessionInput {

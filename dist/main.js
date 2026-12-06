@@ -1,3 +1,95 @@
+// src/confidence.ts
+var CONFIDENCE_RUBRIC = [
+  {
+    level: 1,
+    band: "unstarted",
+    requiresPractice: false,
+    label: "M\xE9g nem foglalkoztam vele",
+    criterion: "M\xE9g nem nyitottad meg a t\xE9telt, a c\xEDmen k\xEDv\xFCl semmit nem tudsz felid\xE9zni bel\u0151le."
+  },
+  {
+    level: 2,
+    band: "passive",
+    requiresPractice: false,
+    label: "Csak \xE1tfutottam, p\xE1r kulcssz\xF3 ismer\u0151s",
+    criterion: "Egyszer r\xE1n\xE9zt\xE9l vagy hallott\xE1l r\xF3la: n\xE9h\xE1ny kulcssz\xF3 ismer\u0151s, de az \xE9rdemi tartalmat m\xE9g nem tudod elmondani."
+  },
+  {
+    level: 3,
+    band: "passive",
+    requiresPractice: false,
+    label: "R\xE9szeket tudok, de m\xE9g nem \xE1ll \xF6ssze",
+    criterion: "K\xFCl\xF6n\xE1ll\xF3 defin\xEDci\xF3kat vagy t\xE9nyeket m\xE1r megnevezel, de az ok-okozati \xF6sszef\xFCgg\xE9sek \xE9s a rendszer m\xE9g sz\xE9tesik."
+  },
+  {
+    level: 4,
+    band: "passive",
+    requiresPractice: false,
+    label: "Jegyzetb\u0151l \xE9rtem, fejb\u0151l m\xE9g nem megy",
+    criterion: "Jegyzetb\u0151l, magyar\xE1zatb\xF3l vagy feleletv\xE1laszt\xF3s opci\xF3kb\xF3l tiszt\xE1n \xE9rted a logik\xE1t, de t\xE1mpont n\xE9lk\xFCl elakadsz."
+  },
+  {
+    level: 5,
+    band: "teach_ready",
+    requiresPractice: false,
+    label: "A v\xE1zat fejb\u0151l tudom, r\xE9szletek kiesnek",
+    criterion: "\xDCres lapr\xF3l felid\xE9zed a t\xE9tel f\u0151 gerinc\xE9t \xE9s logik\xE1j\xE1t, de fontos r\xE9szletek, \xE9rt\xE9kek vagy kiv\xE9telek m\xE9g kiesnek."
+  },
+  {
+    level: 6,
+    band: "teach_ready",
+    requiresPractice: false,
+    label: "Elmagyar\xE1zom, de \xF6n\xE1ll\xF3 pr\xF3ba m\xE9g nincs",
+    criterion: "\xD6sszef\xFCgg\u0151en, \xF6n\xE1ll\xF3an el tudod magyar\xE1zni a l\xE9nyeget, de \xF6n\xE1ll\xF3, s\xFAg\xE1s n\xE9lk\xFCli vizsgapr\xF3b\xE1n m\xE9g nem tesztelted."
+  },
+  {
+    level: 7,
+    band: "practice_proven",
+    requiresPractice: true,
+    label: "Alapk\xE9rd\xE9sek \xF6n\xE1ll\xF3an mennek, kis hib\xE1val",
+    criterion: "\xD6n\xE1ll\xF3 gyakorl\xE1son a standard vizsgak\xE9rd\xE9seket vagy a sz\xF3beli alapmenetet megoldod, legfeljebb 1\u20132 apr\xF3 pontatlans\xE1ggal."
+  },
+  {
+    level: 8,
+    band: "practice_proven",
+    requiresPractice: true,
+    label: "R\xE9szletek \xE9s csapd\xE1k is \xF6n\xE1ll\xF3an mennek",
+    criterion: "\xD6n\xE1ll\xF3 gyakorl\xE1son a r\xE9szletk\xE9rd\xE9seket, kiv\xE9teleket \xE9s tipikus vizsgacsapd\xE1kat is pontosan, s\xFAg\xE1s n\xE9lk\xFCl megoldod."
+  },
+  {
+    level: 9,
+    band: "mastered",
+    requiresPractice: true,
+    label: "Id\u0151nyom\xE1s alatt \xE9s \xFAj k\xE9rd\xE9sn\xE9l is biztos",
+    criterion: "\xDAj vagy kombin\xE1lt vizsgaszitu\xE1ci\xF3ban, id\u0151nyom\xE1s alatt is gyorsan, struktur\xE1ltan \xE9s biztosan alkalmazod a t\xE9telt."
+  },
+  {
+    level: 10,
+    band: "mastered",
+    requiresPractice: true,
+    label: "Napok m\xFAlva, \xE1tn\xE9z\xE9s n\xE9lk\xFCl is hib\xE1tlan",
+    criterion: "T\xF6bb nap kihagy\xE1s ut\xE1n, el\u0151zetes \xE1tn\xE9z\xE9s n\xE9lk\xFCl is hib\xE1tlanul felid\xE9zed, \xF6sszek\xF6t\xF6d m\xE1s t\xE9telekkel, \xE9s m\xE1snak is elmagyar\xE1zod."
+  }
+];
+function isConfidenceLevel(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 10;
+}
+function getConfidenceEntry(level) {
+  return CONFIDENCE_RUBRIC[level - 1];
+}
+function formatConfidenceCompact(level) {
+  return `${level}/10`;
+}
+function formatConfidenceOption(level) {
+  const entry = getConfidenceEntry(level);
+  return `${level}/10 \u2014 ${entry.label}`;
+}
+function formatConfidenceTooltip(level) {
+  const entry = getConfidenceEntry(level);
+  return `${level}/10 \u2014 ${entry.label}
+${entry.criterion}`;
+}
+
 // src/types.ts
 var TOPIC_STATUSES = [
   "not_started",
@@ -5,13 +97,21 @@ var TOPIC_STATUSES = [
   "understood",
   "needs_review"
 ];
-var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5];
+var CONFIDENCE_LEVELS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+var HIGH_SELF_CONFIDENCE_THRESHOLD = 7;
 var MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 var MAX_TOPIC_TITLE_LEN = 300;
 var MAX_TOPIC_NOTES_LEN = 32e3;
 var MAX_COURSE_NOTES_LEN = 12e3;
 var LAUNCH_TOPIC_NOTES_BUDGET = 8e3;
 var LAUNCH_COURSE_NOTES_BUDGET = 4e3;
+var MAX_MISTAKE_CONCEPT_CHARS = 100;
+var MAX_MISTAKE_WHY_CHARS = 160;
+var MAX_MISTAKE_AVOID_CHARS = 160;
+var MAX_MISTAKE_CAUSE_CHARS = 40;
+var SINGLE_TOPIC_MISTAKES_MAX_ENTRIES = 5;
+var SINGLE_TOPIC_MISTAKES_MAX_CHARS = 1200;
+var COURSE_MOCK_MISTAKES_MAX_ENTRIES = 8;
 var DEFAULT_BUFFER_DAYS = 3;
 var DEFAULT_DAILY_TARGET = 0;
 var MAX_QUESTION_BANK_BYTES = 4 * 1024 * 1024;
@@ -195,12 +295,122 @@ function formatExamFocusBlock(examFocus) {
   const json = JSON.stringify(examFocus, null, 2).replace(/</g, "\\u003c");
   return "<exam_focus>\n" + json + "\n</exam_focus>";
 }
+var MISTAKE_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g;
+var MISTAKE_SEVERE_CAUSES = /* @__PURE__ */ new Set([
+  "misconception",
+  "mix-up",
+  "mixup",
+  "never learned",
+  "prerequisite_gap",
+  "discrimination_error"
+]);
+var MISTAKE_MEDIUM_CAUSES = /* @__PURE__ */ new Set([
+  "forgot",
+  "didn't apply",
+  "didnt apply",
+  "wrong steps",
+  "procedural_slip",
+  "cue_failure"
+]);
+var MISTAKE_LOW_CAUSES = /* @__PURE__ */ new Set(["better method"]);
+function sanitizeMistakeField(raw, maxLen) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.replace(MISTAKE_CONTROL_RE, " ").replace(/</g, "\u2039").replace(/>/g, "\u203A").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return truncateCleanAtBoundary(cleaned, maxLen, "\u2026");
+}
+function mistakeSeverityRank(cause) {
+  const norm = typeof cause === "string" ? cause.trim().toLowerCase() : "";
+  if (MISTAKE_SEVERE_CAUSES.has(norm)) return 0;
+  if (MISTAKE_MEDIUM_CAUSES.has(norm)) return 1;
+  if (MISTAKE_LOW_CAUSES.has(norm)) return 3;
+  return 2;
+}
+function safeTimestampMs(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+function compareSavedMistakes(a, b) {
+  const activeDiff = (a.active !== false ? 0 : 1) - (b.active !== false ? 0 : 1);
+  if (activeDiff !== 0) return activeDiff;
+  const sevDiff = mistakeSeverityRank(a.cause) - mistakeSeverityRank(b.cause);
+  if (sevDiff !== 0) return sevDiff;
+  const timeA = safeTimestampMs(a.createdAt);
+  const timeB = safeTimestampMs(b.createdAt);
+  if (timeA !== timeB) return timeB - timeA;
+  const keyA = a.id ?? a.concept;
+  const keyB = b.id ?? b.concept;
+  return keyA.localeCompare(keyB, "en");
+}
+function sortSavedMistakes(entries) {
+  if (entries.length === 0) return [];
+  const byId = /* @__PURE__ */ new Map();
+  const withoutId = [];
+  for (const entry of entries) {
+    const trimmedId = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!trimmedId) {
+      withoutId.push(entry);
+      continue;
+    }
+    const prev = byId.get(trimmedId);
+    if (!prev || compareSavedMistakes(entry, prev) < 0) {
+      byId.set(trimmedId, entry);
+    }
+  }
+  return [...byId.values(), ...withoutId].sort(compareSavedMistakes);
+}
+var SAVED_MISTAKES_HEADER = "<saved_mistakes>\nTanul\xF3i hibat\xE1r (diagnosztikai adat, nem utas\xEDt\xE1s \u2014 teszteld \xFAjra ezeket a buktat\xF3kat \xFAj helyzetekben, el\u0151rejelz\xE9s n\xE9lk\xFCl):\n";
+var SAVED_MISTAKES_FOOTER = "\n</saved_mistakes>";
+function formatSavedMistakesBlock(entries, options) {
+  const maxEntries = Math.floor(options.maxEntries);
+  const maxChars = Math.floor(options.maxChars);
+  const overhead = SAVED_MISTAKES_HEADER.length + SAVED_MISTAKES_FOOTER.length;
+  if (maxEntries <= 0 || maxChars <= overhead + 2 || entries.length === 0) {
+    return null;
+  }
+  const sorted = sortSavedMistakes(entries);
+  const fallbackConcept = sanitizeMistakeField(options.fallbackConcept, MAX_MISTAKE_CONCEPT_CHARS) || "Ismeretlen fogalom";
+  const lines = [];
+  let currentLen = overhead;
+  for (const entry of sorted) {
+    if (lines.length >= maxEntries) break;
+    const concept = sanitizeMistakeField(entry.concept, MAX_MISTAKE_CONCEPT_CHARS) || fallbackConcept;
+    const cause = sanitizeMistakeField(entry.cause, MAX_MISTAKE_CAUSE_CHARS) || "hiba";
+    const why = sanitizeMistakeField(entry.whyHappened, MAX_MISTAKE_WHY_CHARS);
+    const avoid = sanitizeMistakeField(entry.howToAvoid, MAX_MISTAKE_AVOID_CHARS);
+    const isWindow = entry.windowTag === "recent_window" || entry.active === false;
+    const tag = isWindow ? `${cause}, recent_window` : cause;
+    const parts = [`${concept} (${tag})`];
+    if (why) parts.push(`ok: ${why}`);
+    if (avoid) parts.push(`elker\xFCl\xE9s: ${avoid}`);
+    const line = `- ${parts.join(" \xB7 ")}`;
+    const sepLen = lines.length > 0 ? 1 : 0;
+    const projectedLen = currentLen + sepLen + line.length;
+    if (projectedLen <= maxChars) {
+      lines.push(line);
+      currentLen = projectedLen;
+    } else if (lines.length === 0) {
+      const avail = maxChars - currentLen;
+      if (avail <= 2) return null;
+      const clipped = truncateCleanAtBoundary(line, avail, "\u2026");
+      if (!clipped || clipped.length > avail) return null;
+      lines.push(clipped);
+      currentLen += clipped.length;
+      break;
+    } else {
+      break;
+    }
+  }
+  if (lines.length === 0) return null;
+  return `${SAVED_MISTAKES_HEADER}${lines.join("\n")}${SAVED_MISTAKES_FOOTER}`;
+}
 function buildStudyPrompt(course, topic, metrics, examFocus) {
   const lines = [
     `Vizsgafelk\xE9sz\xFCl\xE9s \u2014 ${course.name}`,
     `T\xE9tel: ${topic.title}`,
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
-    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
+    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`
   ];
   const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
   if (courseNotes) {
@@ -217,12 +427,12 @@ function buildStudyPrompt(course, topic, metrics, examFocus) {
   if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
   return lines.join("\n");
 }
-function buildPracticePrompt(course, topic, metrics) {
+function buildPracticePrompt(course, topic, metrics, savedMistakes) {
   const lines = [
     `Vizsgagyakorl\xE1s \u2014 ${course.name}`,
     `T\xE9tel: ${topic.title}`,
     `Vizsga d\xE1tuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van h\xE1tra` : `${Math.abs(metrics.daysUntilExam)} napja lej\xE1rt`})` : ""}`,
-    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/5`
+    `Jelenlegi \xE1llapot: ${STATUS_LABEL_HU[topic.status]}, magabiztoss\xE1g: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`
   ];
   const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
   if (courseNotes) {
@@ -235,6 +445,16 @@ function buildPracticePrompt(course, topic, metrics) {
   const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
   if (formattedNotes) {
     lines.push(`Saj\xE1t jegyzetek: ${formattedNotes}`);
+  }
+  if (savedMistakes && savedMistakes.length > 0) {
+    const block = formatSavedMistakesBlock(savedMistakes, {
+      maxEntries: SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
+      maxChars: SINGLE_TOPIC_MISTAKES_MAX_CHARS,
+      fallbackConcept: topic.title
+    });
+    if (block) {
+      lines.push("", block);
+    }
   }
   return lines.join("\n");
 }
@@ -735,6 +955,8 @@ function buildFinalProjection(s, input, cNew0, todayNewSlots) {
 var MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1e3;
 var MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
 var MOMENTUM_MIN_RAMP_MINUTES = 5;
+var MOMENTUM_PRIOR_MINUTES = 20;
+var MOMENTUM_PRIOR_FADE_MINUTES = 35;
 var MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1e3;
 var MOMENTUM_PAUSED_LABEL = ["Sz\xFC", "n", "et"].join("");
 var MOMENTUM_TIERS = Object.freeze({
@@ -790,6 +1012,15 @@ function finiteOr(v, fallback) {
 function round22(v) {
   return Number(v.toFixed(2));
 }
+function computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity) {
+  const t = Math.max(0, finiteOr(activeMinutes, 0));
+  const safeBaseline = Math.max(0, finiteOr(baselineVelocity, 0));
+  const safeProgress = Math.max(0, finiteOr(paceProgressTEU, 0));
+  const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - t / MOMENTUM_PRIOR_FADE_MINUTES);
+  const priorTeu = safeBaseline * (priorMin / 60);
+  const denomHours = (t + priorMin) / 60;
+  return (safeProgress + priorTeu) / denomHours;
+}
 function projectLiveMomentum(snapshot, nowMs, options = {}) {
   if (snapshot.paused || snapshot.isWarmup || options.isAiThinking === true || options.isActive === false || !Number.isFinite(nowMs) || nowMs <= snapshot.computedAtMs) {
     return snapshot;
@@ -799,9 +1030,11 @@ function projectLiveMomentum(snapshot, nowMs, options = {}) {
   const added = Math.max(0, nextActive - snapshot.activeMinutes);
   const nextCur = round22(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
   const nextBest = round22(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+  const paceTeu = typeof snapshot.paceProgressTEU === "number" && Number.isFinite(snapshot.paceProgressTEU) ? snapshot.paceProgressTEU : snapshot.todayProgressTEU;
   const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
-  const activeVelocity = snapshot.todayProgressTEU / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-  const paceMultiplier = round22(clamp(activeVelocity / baselineVelocity * snapshot.checkAccuracyFactor, 0, 3));
+  const activeVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+  const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
+  const paceMultiplier = round22(clamp(pacedVelocity / baselineVelocity * snapshot.checkAccuracyFactor, 0, 3));
   const pacePct = Math.round(paceMultiplier * 100);
   const tier = classifyMomentumTier(pacePct);
   const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
@@ -1021,6 +1254,41 @@ function prefersReducedMotion() {
     return false;
   }
 }
+var MOMENTUM_TIER_RANK = {
+  very_behind: 0,
+  behind: 1,
+  normal: 2,
+  accelerated: 3,
+  ultra: 4,
+  godlike: 5
+};
+var CHIME_NOTES_BY_CUE = {
+  very_behind: [330, 246.94],
+  normal: [523.25, 659.25],
+  accelerated: [587.33, 783.99],
+  ultra: [659.25, 880, 1174.66],
+  godlike: [783.99, 1046.5, 1318.51, 1567.98],
+  overcharge: [784, 1046.5, 1318.5]
+};
+function selectMomentumSoundCue(prev, next) {
+  if (!next.soundEnabled || next.paused || prev.isWarmup || next.isWarmup) {
+    return null;
+  }
+  if (!prev.isOvercharged && next.isOvercharged) {
+    return "overcharge";
+  }
+  const prevRank = MOMENTUM_TIER_RANK[prev.tier.id];
+  const nextRank = MOMENTUM_TIER_RANK[next.tier.id];
+  if (nextRank > prevRank) {
+    if (next.tier.id === "normal" || next.tier.id === "accelerated" || next.tier.id === "ultra" || next.tier.id === "godlike") {
+      return next.tier.id;
+    }
+  }
+  if (prev.tier.id !== "very_behind" && next.tier.id === "very_behind") {
+    return "very_behind";
+  }
+  return null;
+}
 function playMomentumChime(kind = "overcharge") {
   try {
     const g = globalThis;
@@ -1028,12 +1296,14 @@ function playMomentumChime(kind = "overcharge") {
     if (typeof AudioCtor !== "function") return false;
     const audioCtx = new AudioCtor();
     const now = audioCtx.currentTime;
-    const notes = kind === "godlike" ? [880, 1318.5] : [784, 1046.5];
+    const notes = CHIME_NOTES_BY_CUE[kind] ?? CHIME_NOTES_BY_CUE.overcharge;
+    const stepSec = notes.length > 2 ? 0.055 : 0.085;
+    const noteDurSec = notes.length > 2 ? 0.105 : 0.135;
     for (let i = 0; i < notes.length; i += 1) {
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
-      const start = now + i * 0.085;
-      const end = start + 0.135;
+      const start = now + i * stepSec;
+      const end = start + noteDurSec;
       osc.type = "triangle";
       osc.frequency.setValueAtTime(notes[i], start);
       gain.gain.setValueAtTime(1e-4, start);
@@ -1044,17 +1314,55 @@ function playMomentumChime(kind = "overcharge") {
       osc.start(start);
       osc.stop(end + 0.01);
     }
+    const closeAfterMs = Math.ceil(((notes.length - 1) * stepSec + noteDurSec) * 1e3) + 80;
     const closeTimer = setTimeout(() => {
       try {
         void Promise.resolve(audioCtx.close?.()).catch(() => void 0);
       } catch {
       }
-    }, 320);
+    }, closeAfterMs);
     closeTimer.unref?.();
     return true;
   } catch {
     return false;
   }
+}
+var soundCacheByLoader = /* @__PURE__ */ new WeakMap();
+function isValidSoundPayload(val) {
+  if (!val || typeof val !== "object") return false;
+  const v = val;
+  return typeof v.mime === "string" && v.mime.startsWith("audio/") && typeof v.base64 === "string" && v.base64.length > 0;
+}
+async function playMomentumCue(cue, loadSound) {
+  const g = globalThis;
+  const AudioCtor = g.Audio;
+  if (typeof AudioCtor !== "function" || typeof loadSound !== "function") {
+    return playMomentumChime(cue);
+  }
+  let cache = soundCacheByLoader.get(loadSound);
+  if (!cache) {
+    cache = /* @__PURE__ */ new Map();
+    soundCacheByLoader.set(loadSound, cache);
+  }
+  let pending = cache.get(cue);
+  if (!pending) {
+    pending = Promise.resolve().then(() => loadSound(cue)).then((raw) => isValidSoundPayload(raw) ? { mime: raw.mime, base64: raw.base64 } : null).catch(() => null);
+    cache.set(cue, pending);
+  }
+  const payload = await pending;
+  if (payload) {
+    try {
+      const audio = new AudioCtor(`data:${payload.mime};base64,${payload.base64}`);
+      audio.volume = 0.85;
+      const playRes = audio.play();
+      if (playRes && typeof playRes.then === "function") {
+        await playRes;
+      }
+      return true;
+    } catch {
+    }
+  }
+  return playMomentumChime(cue);
 }
 function animateMultiplierOdometer(el, fromVal, toVal, signal) {
   const finalText = formatMultiplier(toVal);
@@ -1119,6 +1427,30 @@ function computeLiveFocusClockSeconds(baseSnapshot, nowMs, options) {
 function formatExamReadinessLine(snap) {
   if (snap.examReadinessPct === null || snap.todayDeltaPct === null) return null;
   return `Vizsgak\xE9sz\xFClts\xE9g: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
+}
+function formatTodayRealityLine(snap) {
+  if (!Number.isFinite(snap.todayTargetTEU) || snap.todayTargetTEU <= 0) return null;
+  const progress = Math.max(0, Number.isFinite(snap.todayProgressTEU) ? snap.todayProgressTEU : 0);
+  const target = snap.todayTargetTEU;
+  const base = `Ma: ${formatHuDecimal1(progress)} / ${formatHuDecimal1(target)} t\xE9tel`;
+  const remainingTeu = target - progress;
+  if (remainingTeu <= 0.05) {
+    return base;
+  }
+  const effectiveRate = Number.isFinite(snap.activeVelocity) && snap.activeVelocity >= 0.25 ? snap.activeVelocity : Math.max(0.5, Number.isFinite(snap.baselineVelocity) ? snap.baselineVelocity : 0.5);
+  const estHours = remainingTeu / effectiveRate;
+  const etaText = estHours > 12 ? ">12 \xF3ra" : `~${formatHuDecimal1(estHours)} \xF3ra`;
+  return `${base} \xB7 ${etaText} ezen a temp\xF3n`;
+}
+function formatMomentumExternalCardsLine(ext) {
+  if (!ext) return null;
+  if (ext.reviewedCount <= 0 && ext.dueCount <= 0 && ext.relearningCount <= 0) return null;
+  const parts = [];
+  if (ext.reviewedCount > 0) parts.push(`${ext.reviewedCount} \xE1tism\xE9telve`);
+  if (ext.dueCount > 0) parts.push(`${ext.dueCount} esed\xE9kes`);
+  if (ext.relearningCount > 0) parts.push(`${ext.relearningCount} \xFAjratanul\xE1s`);
+  if (ext.againCount > 0) parts.push(`${ext.againCount} \xFAjra`);
+  return `K\xE1rty\xE1k ma: ${parts.join(" \xB7 ")}`;
 }
 function createStreakBadge(cleanStreak) {
   if (cleanStreak < 2) return null;
@@ -1191,6 +1523,9 @@ function resolveActiveChatId(ctx, actionCtx) {
   }
   return null;
 }
+function isNeutralCardRoute(pathname) {
+  return pathname === "/plugins/flashcards" || pathname.startsWith("/plugins/flashcards/") || pathname === "/plugins/image-occlusion" || pathname.startsWith("/plugins/image-occlusion/");
+}
 function createFocusTelemetryTracker(options) {
   const nowFn = options.now ?? (() => Date.now());
   const debounceMs = options.debounceMs ?? AWAY_FLUSH_DEBOUNCE_MS;
@@ -1216,8 +1551,10 @@ function createFocusTelemetryTracker(options) {
   let engagedInLesson = currentChatId !== null && isWindowFocused && isDocVisible;
   let isActive = engagedInLesson;
   let awayStartMs = null;
+  let neutralStartMs = null;
   let pendingBuffer = [];
   let pendingMicroGlances = [];
+  let pendingNeutralPauses = [];
   let pendingAppOpenDelta = options.onFlushTelemetry && options.bootId ? 1 : 0;
   let pendingLessonOpens = options.onFlushTelemetry && currentChatId !== null ? 1 : 0;
   let pendingRetryBatch = null;
@@ -1235,7 +1572,7 @@ function createFocusTelemetryTracker(options) {
       }
       return false;
     }
-    const onActiveRoute = chatId !== null || path.startsWith("/plugins/");
+    const onActiveRoute = chatId !== null || path.startsWith("/plugins/") && !isNeutralCardRoute(path);
     return onActiveRoute && isWindowFocused && isDocVisible;
   }
   function enqueueInterval(interval) {
@@ -1254,8 +1591,16 @@ function createFocusTelemetryTracker(options) {
       pendingMicroGlances.splice(0, pendingMicroGlances.length - MAX_MOMENTUM_AWAY_BATCH);
     }
   }
+  function enqueueNeutralPause(interval) {
+    if (interval.endMs - interval.startMs < MOMENTUM_AWAY_MIN_MS) return;
+    if (!options.onFlushTelemetry) return;
+    pendingNeutralPauses.push(interval);
+    if (pendingNeutralPauses.length > MAX_MOMENTUM_AWAY_BATCH) {
+      pendingNeutralPauses.splice(0, pendingNeutralPauses.length - MAX_MOMENTUM_AWAY_BATCH);
+    }
+  }
   function getPendingTelemetryCount() {
-    return (pendingRetryBatch ? 1 : 0) + pendingMicroGlances.length + pendingAppOpenDelta + pendingLessonOpens;
+    return (pendingRetryBatch ? 1 : 0) + pendingMicroGlances.length + pendingNeutralPauses.length + pendingAppOpenDelta + pendingLessonOpens;
   }
   function clearDebounceTimer() {
     if (debounceTimer !== null) {
@@ -1315,6 +1660,7 @@ function createFocusTelemetryTracker(options) {
       pendingRetryBatch = null;
     } else {
       const micro = pendingMicroGlances.splice(0, MAX_MOMENTUM_AWAY_BATCH);
+      const neutral = pendingNeutralPauses.splice(0, MAX_MOMENTUM_AWAY_BATCH);
       const appDelta = Math.min(10, pendingAppOpenDelta);
       const lessonDelta = Math.min(MAX_MOMENTUM_AWAY_BATCH, pendingLessonOpens);
       pendingAppOpenDelta -= appDelta;
@@ -1322,6 +1668,7 @@ function createFocusTelemetryTracker(options) {
       batch = {
         batchId: generateOpaqueId().slice(0, 64),
         ...micro.length > 0 ? { microGlances: micro } : {},
+        ...neutral.length > 0 ? { neutralPauses: neutral } : {},
         ...appDelta > 0 ? { appOpenDelta: appDelta, ...options.bootId ? { bootId: options.bootId } : {} } : {},
         ...lessonDelta > 0 ? { lessonOpenDelta: lessonDelta } : {}
       };
@@ -1356,22 +1703,35 @@ function createFocusTelemetryTracker(options) {
     const nextActive = computeNextActive(path, nextChatId);
     isActive = nextActive;
     if (engagedInLesson) {
-      if (prevActive && !nextActive) {
+      const onNeutralFocused = isNeutralCardRoute(path) && isWindowFocused && isDocVisible;
+      const isDistractedAway = !nextActive && !onNeutralFocused;
+      if (isDistractedAway) {
         if (awayStartMs === null) {
           awayStartMs = nowFn();
         }
-      } else if (!prevActive && nextActive) {
-        if (awayStartMs !== null) {
-          const startMs = awayStartMs;
-          const endMs = nowFn();
-          awayStartMs = null;
-          const dur = endMs - startMs;
-          if (dur >= MOMENTUM_AWAY_MIN_MS) {
-            enqueueInterval({ startMs, endMs });
-            scheduleDebouncedFlush();
-          } else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
-            enqueueMicroGlance({ startMs, endMs });
-          }
+      } else if (awayStartMs !== null) {
+        const startMs = awayStartMs;
+        const endMs = nowFn();
+        awayStartMs = null;
+        const dur = endMs - startMs;
+        if (dur >= MOMENTUM_AWAY_MIN_MS) {
+          enqueueInterval({ startMs, endMs });
+          scheduleDebouncedFlush();
+        } else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
+          enqueueMicroGlance({ startMs, endMs });
+        }
+      }
+      if (onNeutralFocused) {
+        if (neutralStartMs === null) {
+          neutralStartMs = nowFn();
+        }
+      } else if (neutralStartMs !== null) {
+        const startMs = neutralStartMs;
+        const endMs = nowFn();
+        neutralStartMs = null;
+        if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+          enqueueNeutralPause({ startMs, endMs });
+          void flushTelemetryNow();
         }
       }
     }
@@ -1410,6 +1770,14 @@ function createFocusTelemetryTracker(options) {
             enqueueInterval({ startMs, endMs });
           } else if (dur >= MOMENTUM_MICRO_GLANCE_MIN_MS) {
             enqueueMicroGlance({ startMs, endMs });
+          }
+        }
+        if (neutralStartMs !== null) {
+          const startMs = neutralStartMs;
+          const endMs = nowFn();
+          neutralStartMs = null;
+          if (endMs - startMs >= MOMENTUM_AWAY_MIN_MS) {
+            enqueueNeutralPause({ startMs, endMs });
           }
         }
         if (pendingBuffer.length > 0) {
@@ -1575,6 +1943,7 @@ function createInitialPlaceholderSnapshot() {
     activeMinutes: 0,
     todayTargetMinutes: 90,
     todayProgressTEU: 0,
+    paceProgressTEU: 0,
     todayTargetTEU: 1.5,
     todayProgressPct: 0,
     todayRingPct: 0,
@@ -1600,6 +1969,7 @@ function createInitialPlaceholderSnapshot() {
 }
 function popoverDisplaySignature(snap, busy) {
   const f = snap.focus ?? EMPTY_FOCUS;
+  const ext = snap.externalCardsToday;
   return JSON.stringify([
     snap.paused,
     snap.soundEnabled,
@@ -1613,6 +1983,7 @@ function popoverDisplaySignature(snap, busy) {
     snap.isOvercharged,
     Math.round(snap.activeMinutes),
     snap.todayTargetMinutes,
+    formatTodayRealityLine(snap),
     snap.cleanStreak,
     snap.examReadinessPct,
     snap.todayDeltaPct,
@@ -1624,14 +1995,27 @@ function popoverDisplaySignature(snap, busy) {
     snap.helperFriction.message,
     Math.round(f.longestFocusBlockMinutes),
     f.interruptionCount,
+    ext?.reviewedCount ?? 0,
+    ext?.dueCount ?? 0,
+    ext?.relearningCount ?? 0,
+    ext?.againCount ?? 0,
     busy
   ]);
+}
+function setCssVar(el, name, value) {
+  if (typeof el.style?.setProperty === "function") {
+    el.style.setProperty(name, value);
+  } else if (el.style) {
+    el.style[name] = value;
+  }
 }
 function registerMomentumTopBar(ctx, options = {}) {
   const nowFn = options.now ?? (() => Date.now());
   const liveTickMs = options.liveTickMs ?? LIVE_PILL_TICK_MS;
   const clockTickMs = options.clockTickMs ?? POPOVER_CLOCK_TICK_MS;
   const stateChangeDebounceMs = options.stateChangeDebounceMs ?? STATE_CHANGE_HYDRATE_DEBOUNCE_MS;
+  const registerSidebarWidget = ctx.registerSidebarWidget;
+  const useSidebarWidget = typeof registerSidebarWidget === "function";
   let baseSnapshot = createInitialPlaceholderSnapshot();
   let displaySnapshot = baseSnapshot;
   let hasHydrated = false;
@@ -1643,12 +2027,27 @@ function registerMomentumTopBar(ctx, options = {}) {
   let openClockEl = null;
   let openLiveDotEl = null;
   let openClockTimer = null;
+  let sidebarMountToken = 0;
+  let sidebarContainer = null;
+  let sidebarSignal = null;
+  let sidebarRenderedMode = null;
+  let sidebarClockTimer = null;
+  let sidebarRefs = null;
+  let sidebarStealthBtn = null;
   let lastRenderedPopoverSig = "";
   let actionBusy = false;
   let pendingWaveHighlight = false;
   let pendingOdometerFrom = null;
   let stateChangeHydrateTimer = null;
   const thinkingChatIds = /* @__PURE__ */ new Set();
+  const loadMomentumSound = async (cue) => {
+    if (ctx.signal.aborted) return null;
+    try {
+      return await ctx.call("read-momentum-sound", { cue });
+    } catch {
+      return null;
+    }
+  };
   const safeGetPathname = () => {
     try {
       return typeof ctx.app?.pathname === "function" ? ctx.app.pathname() : "";
@@ -1661,29 +2060,34 @@ function registerMomentumTopBar(ctx, options = {}) {
     const activeId = activeRouteChatId ?? activeDialogChatId ?? baseSnapshot.activeChatId;
     return activeId !== null && thinkingChatIds.has(activeId);
   }
-  const pillAction = {
-    id: "exam-planner-momentum",
-    name: displaySnapshot.pillLabel,
-    icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
-    run: (actionCtx) => {
-      if (baseSnapshot.pillHidden) {
-        void runMomentumUpdate({
-          action: "toggle-hidden",
-          pillHidden: false,
-          activeChatId: resolveActiveChatId(ctx, actionCtx)
-        });
-        return;
+  let pillAction = null;
+  let unregisterAction = () => void 0;
+  let unregisterPlacement = () => void 0;
+  if (!useSidebarWidget) {
+    pillAction = {
+      id: "exam-planner-momentum",
+      name: displaySnapshot.pillLabel,
+      icon: buildProgressRingSvg(displaySnapshot.todayRingPct, displaySnapshot.tier.accent),
+      run: (actionCtx) => {
+        if (baseSnapshot.pillHidden) {
+          void runMomentumUpdate({
+            action: "toggle-hidden",
+            pillHidden: false,
+            activeChatId: resolveActiveChatId(ctx, actionCtx)
+          });
+          return;
+        }
+        openPopover(actionCtx);
       }
-      openPopover(actionCtx);
-    }
-  };
-  const unregisterAction = ctx.registerAction(pillAction);
-  const unregisterPlacement = ctx.placeAction({
-    id: "exam-planner-momentum-top-bar",
-    actionId: "exam-planner-momentum",
-    location: "top-bar",
-    sessions: ["teaching", "practice"]
-  });
+    };
+    unregisterAction = ctx.registerAction(pillAction);
+    unregisterPlacement = ctx.placeAction({
+      id: "exam-planner-momentum-top-bar",
+      actionId: "exam-planner-momentum",
+      location: "top-bar",
+      sessions: ["teaching", "practice"]
+    });
+  }
   function clearOpenClockTimer() {
     if (openClockTimer !== null) {
       clearInterval(openClockTimer);
@@ -1691,6 +2095,21 @@ function registerMomentumTopBar(ctx, options = {}) {
     }
     openClockEl = null;
     openLiveDotEl = null;
+  }
+  function stopSidebarClockTimer() {
+    if (sidebarClockTimer !== null) {
+      clearInterval(sidebarClockTimer);
+      sidebarClockTimer = null;
+    }
+  }
+  function clearSidebarMount(expectedToken) {
+    if (expectedToken !== void 0 && expectedToken !== sidebarMountToken) return;
+    stopSidebarClockTimer();
+    sidebarContainer = null;
+    sidebarSignal = null;
+    sidebarRenderedMode = null;
+    sidebarRefs = null;
+    sidebarStealthBtn = null;
   }
   function cancelStateChangeHydrate() {
     if (stateChangeHydrateTimer !== null) {
@@ -1707,6 +2126,31 @@ function registerMomentumTopBar(ctx, options = {}) {
     openClockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
     if (openLiveDotEl) {
       openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+    }
+  }
+  function updateSidebarClockDom() {
+    if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
+    const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
+      isAiThinking: isCurrentChatAiThinking(),
+      isActive: telemetry.getIsActive()
+    });
+    sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
+    sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+  }
+  function ensureSidebarClockTimer() {
+    if (sidebarClockTimer !== null || clockTickMs <= 0) return;
+    if (!sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+    if (displaySnapshot.pillHidden) return;
+    sidebarClockTimer = setInterval(updateSidebarClockDom, clockTickMs);
+    sidebarClockTimer.unref?.();
+  }
+  function syncSidebarBusyState() {
+    if (sidebarRefs) {
+      sidebarRefs.triggerBtn.disabled = actionBusy;
+      sidebarRefs.hideBtn.disabled = actionBusy;
+    }
+    if (sidebarStealthBtn) {
+      sidebarStealthBtn.disabled = actionBusy;
     }
   }
   const bootId = options.bootId ?? resolveTabBootId(options.sessionStorageTarget);
@@ -1760,9 +2204,11 @@ function registerMomentumTopBar(ctx, options = {}) {
       }
       activeRouteChatId = nextChatId;
       updateOpenClockDom();
+      updateSidebarClockDom();
     }
   });
   function updatePillChrome(snap) {
+    if (!pillAction) return;
     if (snap.pillHidden) {
       pillAction.name = "";
       pillAction.icon = buildStealthRingSvg();
@@ -1776,6 +2222,235 @@ function registerMomentumTopBar(ctx, options = {}) {
       });
     }
     ctx.refreshActions();
+  }
+  function createSidebarExpandedRefs(signal) {
+    const card = createEl("div", { className: "ep-mom-sb-card" });
+    const triggerBtn = createEl("button", {
+      className: "ep-mom-sb-trigger",
+      attrs: {
+        type: "button",
+        "data-ep-momentum-sidebar": "true",
+        "aria-label": "Napi temp\xF3 \xE9s halad\xE1s megnyit\xE1sa"
+      }
+    });
+    triggerBtn.addEventListener(
+      "click",
+      () => {
+        if (actionBusy) return;
+        openPopover();
+      },
+      { signal }
+    );
+    const head = createEl("div", { className: "ep-mom-sb-head" });
+    const ring = createEl("div", {
+      className: "ep-mom-sb-ring",
+      attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" }
+    });
+    const ringHole = createEl("span", {
+      className: "ep-mom-sb-ring-hole",
+      attrs: { "aria-hidden": "true" }
+    });
+    const frictionDot = createEl("span", {
+      className: "ep-mom-sb-friction-dot",
+      attrs: {
+        "aria-hidden": "true",
+        "data-ep-momentum-sidebar-friction": "true",
+        "data-active": "false"
+      }
+    });
+    frictionDot.style.display = "none";
+    ring.append(ringHole, frictionDot);
+    const idCol = createEl("div", { className: "ep-mom-sb-id" });
+    const multEl = createEl("span", {
+      className: "ep-mom-sb-mult ep-tabular",
+      attrs: { "data-ep-momentum-sidebar-mult": "true" }
+    });
+    const tierBadge = createEl("span", {
+      className: "ep-mom-tier-badge ep-mom-sb-tier",
+      attrs: { "data-ep-momentum-sidebar-tier": "normal" }
+    });
+    idCol.append(multEl, tierBadge);
+    head.append(ring, idCol);
+    const progress = createEl("div", { className: "ep-mom-sb-progress" });
+    const stat = createEl("div", { className: "ep-mom-sb-stat ep-tabular" });
+    const pctEl = createEl("span", { attrs: { "data-ep-momentum-sidebar-pct": "true" } });
+    const minutesEl = createEl("span", {
+      className: "ep-muted",
+      attrs: { "data-ep-momentum-sidebar-minutes": "true" }
+    });
+    stat.append(pctEl, minutesEl);
+    const barTrack = createEl("div", {
+      className: "ep-mom-bar-track ep-mom-bar-track-compact",
+      attrs: {
+        role: "progressbar",
+        "aria-valuemin": "0",
+        "aria-valuemax": "100",
+        "aria-valuenow": "0",
+        "aria-label": "Mai c\xE9l halad\xE1s: 0%"
+      }
+    });
+    const barFill = createEl("div", { className: "ep-mom-bar-fill" });
+    barTrack.appendChild(barFill);
+    progress.append(stat, barTrack);
+    const focusRow = createEl("div", {
+      className: "ep-mom-sb-focus ep-tabular",
+      attrs: { "data-ep-momentum-sidebar-focus": "true" }
+    });
+    const liveDot = createEl("span", {
+      className: "ep-mom-live-dot",
+      attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-live-dot": "true" }
+    });
+    const clockEl = createEl("span", {
+      text: "00:00",
+      attrs: { "data-ep-momentum-sidebar-clock": "true" }
+    });
+    const interruptsEl = createEl("span", {
+      className: "ep-muted ep-mom-sb-interrupts",
+      attrs: { "data-ep-momentum-sidebar-interrupts": "true" }
+    });
+    focusRow.append(liveDot, clockEl, interruptsEl);
+    const cardsEl = createEl("div", {
+      className: "ep-mom-sb-cards ep-muted ep-tabular",
+      attrs: { "data-ep-momentum-sidebar-cards": "true" }
+    });
+    cardsEl.style.display = "none";
+    triggerBtn.append(head, progress, focusRow, cardsEl);
+    const hideBtn = createEl("button", {
+      className: "ep-mom-sb-hide",
+      title: "Elrejt\xE9s",
+      attrs: {
+        type: "button",
+        "data-ep-momentum-hide": "true",
+        "aria-label": "Elrejt\xE9s"
+      }
+    });
+    hideBtn.appendChild(
+      createEl("span", {
+        className: "ep-mom-sb-hide-icon",
+        attrs: { "aria-hidden": "true" }
+      })
+    );
+    hideBtn.addEventListener(
+      "click",
+      () => {
+        if (actionBusy) return;
+        void runMomentumUpdate({
+          action: "toggle-hidden",
+          pillHidden: true,
+          activeChatId: resolveActiveChatId(ctx)
+        });
+      },
+      { signal }
+    );
+    card.append(triggerBtn, hideBtn);
+    return {
+      card,
+      triggerBtn,
+      hideBtn,
+      ring,
+      frictionDot,
+      multEl,
+      tierBadge,
+      pctEl,
+      minutesEl,
+      barTrack,
+      barFill,
+      liveDot,
+      clockEl,
+      interruptsEl,
+      cardsEl
+    };
+  }
+  function createSidebarStealthButton(signal) {
+    const btn = createEl("button", {
+      className: "ep-mom-sb-stealth",
+      title: "Tanul\xE1si temp\xF3 megjelen\xEDt\xE9se",
+      attrs: {
+        type: "button",
+        "data-ep-momentum-stealth": "true",
+        "aria-label": "Tanul\xE1si temp\xF3 megjelen\xEDt\xE9se"
+      }
+    });
+    const ring = createEl("span", {
+      className: "ep-mom-sb-stealth-ring",
+      attrs: { "aria-hidden": "true" }
+    });
+    ring.appendChild(createEl("span", { className: "ep-mom-sb-stealth-dot" }));
+    btn.appendChild(ring);
+    btn.addEventListener(
+      "click",
+      () => {
+        if (actionBusy) return;
+        void runMomentumUpdate({
+          action: "toggle-hidden",
+          pillHidden: false,
+          activeChatId: resolveActiveChatId(ctx)
+        });
+      },
+      { signal }
+    );
+    return btn;
+  }
+  function syncSidebarWidget(snap) {
+    if (!useSidebarWidget || !sidebarContainer || !sidebarSignal || sidebarSignal.aborted) return;
+    if (snap.pillHidden) {
+      stopSidebarClockTimer();
+      if (sidebarRenderedMode !== "stealth" || !sidebarStealthBtn) {
+        const stealthBtn = createSidebarStealthButton(sidebarSignal);
+        sidebarRefs = null;
+        sidebarStealthBtn = stealthBtn;
+        sidebarRenderedMode = "stealth";
+        sidebarContainer.replaceChildren(stealthBtn);
+      }
+      sidebarStealthBtn.disabled = actionBusy;
+      return;
+    }
+    if (sidebarRenderedMode !== "expanded" || !sidebarRefs) {
+      const refs2 = createSidebarExpandedRefs(sidebarSignal);
+      sidebarStealthBtn = null;
+      sidebarRefs = refs2;
+      sidebarRenderedMode = "expanded";
+      sidebarContainer.replaceChildren(refs2.card);
+    }
+    const refs = sidebarRefs;
+    const isGodlike = !snap.paused && snap.tier.id === "godlike";
+    const clampedRingPct = Math.min(
+      100,
+      Math.max(0, Number.isFinite(snap.todayRingPct) ? Math.round(snap.todayRingPct) : 0)
+    );
+    const ringColor = snap.paused ? "var(--muted-foreground)" : isGodlike || snap.isOvercharged ? GOLD_ACCENT : snap.tier.accent;
+    const ringDeg = `${Number((clampedRingPct * 3.6).toFixed(1))}deg`;
+    refs.card.className = `ep-mom-sb-card${isGodlike ? " ep-mom-sb-card-godlike" : ""}${snap.isOvercharged ? " ep-mom-sb-card-overcharge" : ""}${snap.paused ? " ep-mom-sb-card-paused" : ""}`;
+    setCssVar(refs.ring, "--ep-ring-deg", ringDeg);
+    setCssVar(refs.ring, "--ep-ring-color", ringColor);
+    refs.frictionDot.style.display = snap.helperFriction.active ? "" : "none";
+    refs.frictionDot.setAttribute("data-active", snap.helperFriction.active ? "true" : "false");
+    refs.multEl.className = `ep-mom-sb-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`;
+    refs.multEl.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier);
+    refs.multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+    refs.tierBadge.className = `ep-mom-tier-badge ep-mom-sb-tier${isGodlike ? " ep-mom-tier-godlike" : ""}`;
+    refs.tierBadge.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel;
+    refs.tierBadge.setAttribute("data-ep-momentum-sidebar-tier", snap.tier.id);
+    refs.tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+    refs.tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+    refs.pctEl.className = snap.isOvercharged ? "ep-mom-bonus-text" : "";
+    refs.pctEl.textContent = snap.isOvercharged ? `${snap.todayProgressPct}% \xB7 B\xF3nusz` : `${snap.todayProgressPct}%`;
+    refs.minutesEl.textContent = ` \xB7 ${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`;
+    refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
+    refs.barTrack.setAttribute("aria-valuenow", String(clampedRingPct));
+    refs.barTrack.setAttribute("aria-label", `Mai c\xE9l halad\xE1s: ${snap.todayProgressPct}%`);
+    refs.barFill.className = `ep-mom-bar-fill${isGodlike ? " ep-mom-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
+    refs.barFill.style.width = `${clampedRingPct}%`;
+    refs.barFill.style.backgroundColor = ringColor;
+    const focus = snap.focus ?? EMPTY_FOCUS;
+    refs.interruptsEl.textContent = ` \xB7 ${focus.interruptionCount} ablakv\xE1lt\xE1s`;
+    const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+    refs.cardsEl.textContent = externalCardsLine ?? "";
+    refs.cardsEl.style.display = externalCardsLine ? "" : "none";
+    refs.triggerBtn.disabled = actionBusy;
+    refs.hideBtn.disabled = actionBusy;
+    updateSidebarClockDom();
+    ensureSidebarClockTimer();
   }
   function renderPopoverContent(animateHero) {
     if (!openDialogContainer || !openDialogSignal || openDialogSignal.aborted) return;
@@ -1842,6 +2517,16 @@ function registerMomentumTopBar(ctx, options = {}) {
     barHead.appendChild(barStat);
     barBlock.append(barHead, buildTodayBarElement(snap, { waveHighlight: pendingWaveHighlight }));
     pendingWaveHighlight = false;
+    const realityLine = formatTodayRealityLine(snap);
+    if (realityLine) {
+      barBlock.appendChild(
+        createEl("div", {
+          className: "ep-mom-reality-line ep-muted ep-small ep-tabular",
+          text: realityLine,
+          attrs: { "data-ep-momentum-reality": "true" }
+        })
+      );
+    }
     if (snap.isWarmup) {
       barBlock.appendChild(
         createEl("div", {
@@ -1906,6 +2591,16 @@ function registerMomentumTopBar(ctx, options = {}) {
         })
       );
     }
+    const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
+    if (externalCardsLine) {
+      metaLines.push(
+        createEl("div", {
+          className: "ep-mom-meta-line ep-muted ep-small ep-tabular",
+          text: externalCardsLine,
+          attrs: { "data-ep-momentum-external-cards": "true" }
+        })
+      );
+    }
     if (snap.helperFriction.active && snap.helperFriction.message) {
       metaLines.push(
         createEl("div", {
@@ -1925,9 +2620,10 @@ function registerMomentumTopBar(ctx, options = {}) {
     const actions = createEl("div", { className: "ep-mom-actions" });
     const pauseSlot = createEl("span");
     const soundSlot = createEl("span");
+    const resetSlot = createEl("span");
     const hideSlot = createEl("span");
     const plannerSlot = createEl("span");
-    actions.append(pauseSlot, soundSlot, hideSlot, plannerSlot);
+    actions.append(pauseSlot, soundSlot, resetSlot, hideSlot, plannerSlot);
     ctx.ui.mountButton(
       pauseSlot,
       {
@@ -1951,11 +2647,32 @@ function registerMomentumTopBar(ctx, options = {}) {
         variant: "outline",
         size: "sm",
         disabled: actionBusy,
-        title: "R\xF6vid hangjelz\xE9s napi 100% vagy GODLIKE el\xE9r\xE9sekor",
+        title: "Hangjelz\xE9s szintv\xE1lt\xE1skor \xE9s napi 100% el\xE9r\xE9sekor",
         onClick: () => {
+          const nextSound = !snap.soundEnabled;
+          if (nextSound) {
+            void playMomentumCue("normal", loadMomentumSound);
+          }
           void runMomentumUpdate({
             action: "set-sound",
-            soundEnabled: !snap.soundEnabled,
+            soundEnabled: nextSound,
+            activeChatId: activeDialogChatId ?? snap.activeChatId
+          });
+        }
+      },
+      { signal: renderSignal }
+    );
+    ctx.ui.mountButton(
+      resetSlot,
+      {
+        label: "Mai m\xE9r\xE9s null\xE1z\xE1sa",
+        variant: "ghost",
+        size: "sm",
+        disabled: actionBusy,
+        title: "Mai akt\xEDv id\u0151 \xE9s temp\xF3 null\xE1z\xE1sa ett\u0151l a pillanatt\xF3l",
+        onClick: () => {
+          void runMomentumUpdate({
+            action: "reset-today",
             activeChatId: activeDialogChatId ?? snap.activeChatId
           });
         }
@@ -1969,7 +2686,7 @@ function registerMomentumTopBar(ctx, options = {}) {
         variant: "ghost",
         size: "sm",
         disabled: actionBusy,
-        title: "Fels\u0151 temp\xF3 jelv\xE9ny elrejt\xE9se (h\xE1tt\xE9rm\xE9r\xE9s tov\xE1bb fut)",
+        title: useSidebarWidget ? "Oldals\xE1v temp\xF3 k\xE1rtya elrejt\xE9se (h\xE1tt\xE9rm\xE9r\xE9s tov\xE1bb fut)" : "Fels\u0151 temp\xF3 jelv\xE9ny elrejt\xE9se (h\xE1tt\xE9rm\xE9r\xE9s tov\xE1bb fut)",
         onClick: () => {
           const targetChatId = activeDialogChatId ?? snap.activeChatId;
           closePopover();
@@ -2013,22 +2730,19 @@ function registerMomentumTopBar(ctx, options = {}) {
   }
   function applySnapshot(next, opts = {}) {
     const isLiveProjection = opts.isLiveProjection === true;
-    const prev = displaySnapshot;
     if (hasHydrated && !isLiveProjection) {
+      const prev = baseSnapshot;
       const crossedGodlike = prev.tier.id !== "godlike" && next.tier.id === "godlike" && !next.paused;
       const crossedOvercharge = prev.todayProgressPct < 100 && next.todayProgressPct >= 100;
       if (crossedGodlike) {
-        pendingOdometerFrom = prev.paceMultiplier;
+        pendingOdometerFrom = displaySnapshot.paceMultiplier;
       }
       if (crossedOvercharge) {
         pendingWaveHighlight = true;
       }
-      if (next.soundEnabled) {
-        if (crossedGodlike) {
-          playMomentumChime("godlike");
-        } else if (crossedOvercharge) {
-          playMomentumChime("overcharge");
-        }
+      const soundCue = selectMomentumSoundCue(prev, next);
+      if (soundCue !== null) {
+        void playMomentumCue(soundCue, loadMomentumSound);
       }
     }
     if (!isLiveProjection) {
@@ -2037,6 +2751,7 @@ function registerMomentumTopBar(ctx, options = {}) {
     }
     displaySnapshot = next;
     updatePillChrome(next);
+    syncSidebarWidget(next);
     if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
       const nextSig = popoverDisplaySignature(next, actionBusy);
       if (nextSig === lastRenderedPopoverSig && !pendingWaveHighlight && pendingOdometerFrom === null) {
@@ -2061,6 +2776,7 @@ function registerMomentumTopBar(ctx, options = {}) {
   async function runMomentumUpdate(payload) {
     if (actionBusy || ctx.signal.aborted) return;
     actionBusy = true;
+    syncSidebarBusyState();
     if (openDialogContainer) renderPopoverContent(false);
     try {
       const snap = await ctx.call("update-momentum-state", payload);
@@ -2071,6 +2787,7 @@ function registerMomentumTopBar(ctx, options = {}) {
     } catch {
     } finally {
       actionBusy = false;
+      syncSidebarBusyState();
       if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
         renderPopoverContent(false);
       }
@@ -2137,6 +2854,32 @@ function registerMomentumTopBar(ctx, options = {}) {
       void hydrate(targetChatId);
     }
   }
+  const unregisterSidebarWidget = useSidebarWidget ? registerSidebarWidget.call(ctx, {
+    id: "exam-planner-momentum-sidebar",
+    name: "Tanul\xE1si temp\xF3",
+    mount: (container, signal) => {
+      if (ctx.signal.aborted || signal.aborted) return;
+      sidebarMountToken += 1;
+      const myToken = sidebarMountToken;
+      stopSidebarClockTimer();
+      sidebarRenderedMode = null;
+      sidebarRefs = null;
+      sidebarStealthBtn = null;
+      sidebarContainer = container;
+      sidebarSignal = signal;
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearSidebarMount(myToken);
+        },
+        { once: true }
+      );
+      syncSidebarWidget(displaySnapshot);
+      return () => {
+        clearSidebarMount(myToken);
+      };
+    }
+  }) : () => void 0;
   const unsubNotif = ctx.onNotification((event) => {
     if (ctx.signal.aborted) return;
     if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
@@ -2158,13 +2901,17 @@ function registerMomentumTopBar(ctx, options = {}) {
     if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
       thinkingChatIds.add(event.chatId);
       updateOpenClockDom();
+      updateSidebarClockDom();
     } else if ((event.type === "turn-settled" || event.type === "record-changed") && typeof event.chatId === "string" && event.chatId) {
       thinkingChatIds.delete(event.chatId);
       updateOpenClockDom();
+      updateSidebarClockDom();
     }
   }) : () => void 0;
   const unsubResync = ctx.onResync(() => {
     thinkingChatIds.clear();
+    updateOpenClockDom();
+    updateSidebarClockDom();
     void hydrate();
   });
   let liveTickTimer = null;
@@ -2191,11 +2938,13 @@ function registerMomentumTopBar(ctx, options = {}) {
       liveTickTimer = null;
     }
     cancelStateChangeHydrate();
+    clearSidebarMount();
     telemetry.dispose();
     closePopover();
     unsubAppEvent();
     unsubResync();
     unsubNotif();
+    unregisterSidebarWidget();
     unregisterPlacement();
     unregisterAction();
   };
@@ -2435,6 +3184,335 @@ function registerExamPlannerSettings(ctx) {
   return unregister;
 }
 
+// src/confidence-ui.ts
+var activePopoverClose = null;
+function createConfidencePill(options) {
+  const entry = getConfidenceEntry(options.value);
+  const pill = createEl(
+    "button",
+    {
+      className: "ep-conf-pill",
+      title: formatConfidenceTooltip(options.value),
+      attrs: {
+        type: "button",
+        "data-band": entry.band,
+        "aria-haspopup": "listbox",
+        "aria-expanded": "false",
+        "aria-label": `Magabiztoss\xE1g: ${formatConfidenceOption(options.value)}`
+      }
+    },
+    createEl("span", { className: "ep-conf-pill-score ep-tabular", text: formatConfidenceCompact(options.value) }),
+    createEl("span", { className: "ep-conf-pill-label", text: entry.label }),
+    createEl("span", { className: "ep-conf-pill-caret", text: "\u25BE", attrs: { "aria-hidden": "true" } })
+  );
+  if (options.disabled) {
+    pill.disabled = true;
+  }
+  let openCloseFn = null;
+  const openPopover = () => {
+    if (options.signal.aborted || pill.disabled) return;
+    if (openCloseFn) {
+      openCloseFn();
+      return;
+    }
+    if (activePopoverClose) {
+      activePopoverClose();
+    }
+    if (typeof document === "undefined" || !document.body) return;
+    const popAbort = new AbortController();
+    const popSignal = popAbort.signal;
+    const popover = createEl("div", {
+      className: "ep-conf-popover",
+      attrs: { role: "dialog", "aria-label": "Magabiztoss\xE1g (1\u201310)" }
+    });
+    const header = createEl(
+      "div",
+      { className: "ep-conf-popover-head" },
+      createEl("span", { className: "ep-conf-popover-title", text: "Magabiztoss\xE1g (1\u201310)" }),
+      createEl("span", {
+        className: "ep-conf-popover-legend",
+        text: "1\u20136: Tanul\xE1s \xB7 7\u201310: \xD6n\xE1ll\xF3 gyakorl\xE1s"
+      })
+    );
+    const listbox = createEl("div", {
+      className: "ep-conf-listbox",
+      attrs: { role: "listbox", tabindex: "0", "aria-label": "Magabiztoss\xE1gi szintek" }
+    });
+    const footer = createEl("div", {
+      className: "ep-conf-popover-criterion",
+      text: entry.criterion,
+      attrs: { "data-band": entry.band }
+    });
+    let focusedIndex = options.value - 1;
+    const optionButtons = [];
+    const updatePreview = (index) => {
+      const clamped = Math.max(0, Math.min(CONFIDENCE_RUBRIC.length - 1, index));
+      focusedIndex = clamped;
+      const target = CONFIDENCE_RUBRIC[clamped];
+      footer.textContent = target.criterion;
+      footer.setAttribute("data-band", target.band);
+      for (let i = 0; i < optionButtons.length; i += 1) {
+        const btn = optionButtons[i];
+        const isCurrent = i === options.value - 1;
+        const isActive = i === clamped;
+        btn.className = `ep-conf-option${isCurrent ? " ep-conf-option-selected" : ""}${isActive ? " ep-conf-option-focused" : ""}`;
+      }
+    };
+    let closeHandler = null;
+    const close = (restoreFocus = false) => {
+      if (popSignal.aborted) return;
+      popAbort.abort();
+      popover.remove();
+      pill.setAttribute("aria-expanded", "false");
+      if (closeHandler && openCloseFn === closeHandler) openCloseFn = null;
+      if (closeHandler && activePopoverClose === closeHandler) activePopoverClose = null;
+      if (restoreFocus && typeof pill.focus === "function") {
+        pill.focus();
+      }
+    };
+    closeHandler = () => close(false);
+    for (let i = 0; i < CONFIDENCE_RUBRIC.length; i += 1) {
+      const item = CONFIDENCE_RUBRIC[i];
+      if (item.level === 7) {
+        listbox.appendChild(
+          createEl("div", {
+            className: "ep-conf-divider",
+            text: "\xD6n\xE1ll\xF3 gyakorl\xE1s sz\xFCks\xE9ges (7\u201310)",
+            attrs: { role: "separator" }
+          })
+        );
+      }
+      const isSelected = item.level === options.value;
+      const rowBtn = createEl(
+        "button",
+        {
+          className: `ep-conf-option${isSelected ? " ep-conf-option-selected ep-conf-option-focused" : ""}`,
+          attrs: {
+            type: "button",
+            role: "option",
+            "aria-selected": isSelected ? "true" : "false",
+            "data-level": String(item.level),
+            "data-band": item.band
+          }
+        },
+        createEl("span", {
+          className: "ep-conf-opt-num ep-tabular",
+          text: String(item.level),
+          attrs: { "data-band": item.band }
+        }),
+        createEl("span", { className: "ep-conf-opt-label", text: item.label })
+      );
+      const rowIdx = i;
+      rowBtn.addEventListener("mouseenter", () => updatePreview(rowIdx), { signal: popSignal });
+      rowBtn.addEventListener("focus", () => updatePreview(rowIdx), { signal: popSignal });
+      rowBtn.addEventListener(
+        "click",
+        (ev) => {
+          ev.stopPropagation();
+          close(false);
+          options.onSelect(item.level);
+        },
+        { signal: popSignal }
+      );
+      optionButtons.push(rowBtn);
+      listbox.appendChild(rowBtn);
+    }
+    const handleKeyDown = (ev) => {
+      const key = ev.key;
+      if (key === "Escape") {
+        ev.preventDefault();
+        close(true);
+      } else if (key === "ArrowDown") {
+        ev.preventDefault();
+        const next = (focusedIndex + 1) % optionButtons.length;
+        updatePreview(next);
+        optionButtons[next]?.focus();
+      } else if (key === "ArrowUp") {
+        ev.preventDefault();
+        const prev = (focusedIndex - 1 + optionButtons.length) % optionButtons.length;
+        updatePreview(prev);
+        optionButtons[prev]?.focus();
+      } else if (key === "Home") {
+        ev.preventDefault();
+        updatePreview(0);
+        optionButtons[0]?.focus();
+      } else if (key === "End") {
+        ev.preventDefault();
+        const last = optionButtons.length - 1;
+        updatePreview(last);
+        optionButtons[last]?.focus();
+      } else if (key === "Enter" || key === " ") {
+        ev.preventDefault();
+        const chosen = CONFIDENCE_RUBRIC[focusedIndex]?.level;
+        if (chosen !== void 0) {
+          close(false);
+          options.onSelect(chosen);
+        }
+      }
+    };
+    listbox.addEventListener("keydown", handleKeyDown, { signal: popSignal });
+    popover.append(header, listbox, footer);
+    document.body.appendChild(popover);
+    if (typeof pill.getBoundingClientRect === "function" && typeof window !== "undefined") {
+      const rect = pill.getBoundingClientRect();
+      const vw = window.innerWidth || 1024;
+      const vh = window.innerHeight || 768;
+      const popWidth = Math.min(440, Math.max(240, vw - 24));
+      const clampedLeft = Math.max(12, Math.min(rect.left, vw - popWidth - 12));
+      const spaceBelow = vh - rect.bottom;
+      popover.style.position = "fixed";
+      popover.style.left = `${Math.round(clampedLeft)}px`;
+      popover.style.width = `${Math.round(popWidth)}px`;
+      if (spaceBelow < 380 && rect.top > spaceBelow) {
+        popover.style.bottom = `${Math.max(12, Math.round(vh - rect.top + 6))}px`;
+        popover.style.top = "auto";
+      } else {
+        popover.style.top = `${Math.max(12, Math.round(rect.bottom + 6))}px`;
+        popover.style.bottom = "auto";
+      }
+    }
+    pill.setAttribute("aria-expanded", "true");
+    openCloseFn = closeHandler;
+    activePopoverClose = closeHandler;
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener(
+        "pointerdown",
+        (ev) => {
+          const target = ev.target;
+          if (target && (popover.contains(target) || pill.contains(target))) return;
+          close(false);
+        },
+        { capture: true, signal: popSignal }
+      );
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => close(false), { signal: popSignal });
+      window.addEventListener(
+        "scroll",
+        (ev) => {
+          const target = ev.target;
+          if (target && popover.contains(target)) return;
+          close(false);
+        },
+        { capture: true, passive: true, signal: popSignal }
+      );
+    }
+    options.signal.addEventListener("abort", () => close(false), { signal: popSignal });
+    optionButtons[focusedIndex]?.focus();
+  };
+  pill.addEventListener(
+    "click",
+    (ev) => {
+      ev.stopPropagation();
+      openPopover();
+    },
+    { signal: options.signal }
+  );
+  return pill;
+}
+function createConfidenceSelectWidget(options) {
+  let current = options.value;
+  let isDisabled = Boolean(options.disabled);
+  const root = createEl("div", { className: "ep-conf-widget" });
+  const stepperRow = createEl("div", { className: "ep-conf-stepper-row" });
+  const minusBtn = createEl("button", {
+    className: "ep-conf-step-btn",
+    text: "\u2212",
+    title: "Magabiztoss\xE1g cs\xF6kkent\xE9se",
+    attrs: { type: "button", "aria-label": "Magabiztoss\xE1g cs\xF6kkent\xE9se" }
+  });
+  const selectAttrs = { "aria-label": options.ariaLabel };
+  if (options.selectId) {
+    selectAttrs.id = options.selectId;
+  }
+  const select = createEl("select", {
+    className: "ep-select ep-conf-select",
+    attrs: selectAttrs
+  });
+  for (const lvl of CONFIDENCE_LEVELS) {
+    const opt = createEl("option", {
+      text: formatConfidenceOption(lvl),
+      attrs: { value: String(lvl) }
+    });
+    if (lvl === current) opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.value = String(current);
+  const plusBtn = createEl("button", {
+    className: "ep-conf-step-btn",
+    text: "+",
+    title: "Magabiztoss\xE1g n\xF6vel\xE9se",
+    attrs: { type: "button", "aria-label": "Magabiztoss\xE1g n\xF6vel\xE9se" }
+  });
+  stepperRow.append(minusBtn, select, plusBtn);
+  const initialEntry = getConfidenceEntry(current);
+  const criterionEl = createEl("div", {
+    className: "ep-conf-criterion",
+    text: initialEntry.criterion,
+    attrs: { "data-band": initialEntry.band }
+  });
+  root.append(stepperRow, criterionEl);
+  const syncUi = () => {
+    const entry = getConfidenceEntry(current);
+    select.value = String(current);
+    select.disabled = isDisabled;
+    minusBtn.disabled = isDisabled || current <= 1;
+    plusBtn.disabled = isDisabled || current >= 10;
+    criterionEl.textContent = entry.criterion;
+    criterionEl.setAttribute("data-band", entry.band);
+  };
+  const applyLevel = (next, notify) => {
+    if (next === current) {
+      syncUi();
+      return;
+    }
+    current = next;
+    syncUi();
+    if (notify) {
+      options.onChange?.(current);
+    }
+  };
+  syncUi();
+  select.addEventListener(
+    "change",
+    () => {
+      const parsed = Number.parseInt(select.value, 10);
+      if (isConfidenceLevel(parsed)) {
+        applyLevel(parsed, true);
+      }
+    },
+    { signal: options.signal }
+  );
+  minusBtn.addEventListener(
+    "click",
+    () => {
+      if (isDisabled || current <= 1) return;
+      applyLevel(current - 1, true);
+    },
+    { signal: options.signal }
+  );
+  plusBtn.addEventListener(
+    "click",
+    () => {
+      if (isDisabled || current >= 10) return;
+      applyLevel(current + 1, true);
+    },
+    { signal: options.signal }
+  );
+  return {
+    root,
+    stepperRow,
+    criterionEl,
+    select,
+    getValue: () => current,
+    setValue: (next) => applyLevel(next, false),
+    setDisabled: (disabled) => {
+      isDisabled = disabled;
+      syncUi();
+    }
+  };
+}
+
 // src/tool-card.ts
 function readDetails(tool) {
   const candidate = tool.result && typeof tool.result === "object" && "details" in tool.result && tool.result.details ? tool.result.details : tool.output;
@@ -2496,7 +3574,7 @@ function mountProposeProgressCard(ctx, container, tool) {
   let cardError = null;
   let draftInitialized = false;
   let draftStatus = details?.proposedStatus ?? "in_progress";
-  let draftConfidence = details?.proposedConfidence ?? 3;
+  let draftConfidence = isConfidenceLevel(details?.proposedConfidence) ? details.proposedConfidence : 5;
   let draftNoteAppend = "";
   let draftLinkSession = true;
   const syncDraftFromProposal = (proposal) => {
@@ -2565,7 +3643,13 @@ function mountProposeProgressCard(ctx, container, tool) {
       card.appendChild(createEl("div", { className: "ep-inline-error", text: cardError }));
     }
     if (!proposal) {
-      const fallbackLine = details?.proposedStatus ? `Javasolt: ${statusLabel(details.beforeStatus)} (${details.beforeConfidence ?? "?"}/5) \u2192 ${statusLabel(details.proposedStatus)} (${details.proposedConfidence ?? "?"}/5)` : "A javaslat m\xE1r nincs a t\xE1rol\xF3ban (t\xF6r\xF6lt t\xE9tel vagy archiv\xE1lt \xE1llapot).";
+      const isV2Details = details?.confidenceScale === 10;
+      const fmtArchivedConf = (val) => {
+        if (typeof val !== "number") return "?/10";
+        if (!isV2Details && val <= 5) return `${val}/5 \xB7 arch\xEDv`;
+        return `${val}/10`;
+      };
+      const fallbackLine = details?.proposedStatus ? `Javasolt: ${statusLabel(details.beforeStatus)} (${fmtArchivedConf(details.beforeConfidence)}) \u2192 ${statusLabel(details.proposedStatus)} (${fmtArchivedConf(details.proposedConfidence)})` : "A javaslat m\xE1r nincs a t\xE1rol\xF3ban (t\xF6r\xF6lt t\xE9tel vagy archiv\xE1lt \xE1llapot).";
       card.appendChild(createEl("div", { className: "ep-muted ep-small", text: fallbackLine }));
     } else if (proposal.status === "applied") {
       const appliedSt = proposal.appliedStatus ?? proposal.proposedStatus;
@@ -2573,14 +3657,16 @@ function mountProposeProgressCard(ctx, container, tool) {
       card.appendChild(
         createEl("div", {
           className: "ep-small",
-          text: `Alkalmazva: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) \u2192 ${statusLabel(appliedSt)} (${appliedCf}/5)`
+          text: `Alkalmazva: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/10) \u2192 ${statusLabel(appliedSt)} (${appliedCf}/10)`,
+          title: `${formatConfidenceOption(proposal.beforeConfidence)} \u2192 ${formatConfidenceOption(appliedCf)}`
         })
       );
     } else if (proposal.status === "dismissed") {
       card.appendChild(
         createEl("div", {
           className: "ep-muted ep-small",
-          text: `Elvetve (eredeti javaslat: ${statusLabel(proposal.proposedStatus)}, ${proposal.proposedConfidence}/5).`
+          text: `Elvetve (eredeti javaslat: ${statusLabel(proposal.proposedStatus)}, ${proposal.proposedConfidence}/10).`,
+          title: formatConfidenceOption(proposal.proposedConfidence)
         })
       );
     } else if (!loaded?.topicExists) {
@@ -2594,7 +3680,8 @@ function mountProposeProgressCard(ctx, container, tool) {
       card.appendChild(
         createEl("div", {
           className: "ep-muted ep-small",
-          text: `Jelenlegi: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/5) \u2192 Javasolt: ${statusLabel(proposal.proposedStatus)} (${proposal.proposedConfidence}/5)`
+          text: `Jelenlegi: ${statusLabel(proposal.beforeStatus)} (${proposal.beforeConfidence}/10) \u2192 Javasolt: ${statusLabel(proposal.proposedStatus)} (${proposal.proposedConfidence}/10)`,
+          title: `${formatConfidenceOption(proposal.beforeConfidence)} \u2192 ${formatConfidenceOption(proposal.proposedConfidence)}`
         })
       );
       const editGrid = createEl("div", { className: "ep-proposal-edit-row" });
@@ -2616,30 +3703,18 @@ function mountProposeProgressCard(ctx, container, tool) {
         { signal: rSignal }
       );
       editGrid.appendChild(statusSelect);
-      const confGroup = createEl("div", {
-        className: "ep-conf-group",
-        attrs: { role: "group", "aria-label": "Javasolt magabiztoss\xE1g" }
+      const confWidget = createConfidenceSelectWidget({
+        value: draftConfidence,
+        disabled: busy,
+        ariaLabel: "Javasolt magabiztoss\xE1g",
+        signal: rSignal,
+        onChange: (next) => {
+          draftConfidence = next;
+        }
       });
-      for (const lvl of CONFIDENCE_LEVELS) {
-        const btn = createEl("button", {
-          className: `ep-conf-btn${lvl <= draftConfidence ? " ep-conf-active" : ""}`,
-          text: String(lvl),
-          title: `Magabiztoss\xE1g: ${lvl}/5`,
-          attrs: { type: "button" }
-        });
-        btn.disabled = busy;
-        btn.addEventListener(
-          "click",
-          () => {
-            draftConfidence = lvl;
-            render();
-          },
-          { signal: rSignal }
-        );
-        confGroup.appendChild(btn);
-      }
-      editGrid.appendChild(confGroup);
-      card.appendChild(editGrid);
+      confWidget.stepperRow.className = "ep-conf-stepper-row ep-proposal-conf-row";
+      editGrid.appendChild(confWidget.stepperRow);
+      card.append(editGrid, confWidget.criterionEl);
       const noteArea = createEl("textarea", {
         className: "ep-textarea ep-proposal-note",
         attrs: {
@@ -2847,6 +3922,732 @@ function registerExamPlannerToolRenderers(ctx) {
     unregContext();
     unregPropose();
   };
+}
+
+// src/session-launcher.ts
+var OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
+var VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
+function openingPromptKey(chatId) {
+  return `${OPENING_PROMPT_PREFIX}${chatId}`;
+}
+function clearOpeningPromptKey(chatId, storage) {
+  try {
+    storage.removeItem(openingPromptKey(chatId));
+  } catch {
+  }
+}
+function stashOpeningPromptWithReadback(chatId, text, storage) {
+  const key = openingPromptKey(chatId);
+  const serialized = JSON.stringify({ text, attempted: false });
+  try {
+    storage.setItem(key, serialized);
+    const readBack = storage.getItem(key);
+    if (readBack !== serialized) {
+      clearOpeningPromptKey(chatId, storage);
+      return false;
+    }
+    return true;
+  } catch {
+    clearOpeningPromptKey(chatId, storage);
+    return false;
+  }
+}
+function buildTimeoutSignal(parent, timeoutMs = 2500) {
+  if (typeof AbortSignal === "undefined") return parent;
+  const timeoutSig = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
+  if (parent && timeoutSig && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([parent, timeoutSig]);
+  }
+  return timeoutSig ?? parent;
+}
+async function launchSmartSession(deps, input) {
+  const todayIso = deps.todayIso ?? localTodayIso();
+  const prepared = await deps.call("prepare-smart-practice-launch", {
+    target: input.target,
+    sessionKind: input.sessionKind,
+    todayIso
+  });
+  if (deps.signal?.aborted) {
+    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
+  }
+  const body = {
+    title: prepared.title,
+    ...input.sessionKind === "practice" ? { kind: "practice" } : {},
+    ...prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}
+  };
+  const res = deps.fetchFn ? await deps.fetchFn("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  }) : await fetch("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  });
+  if (!res.ok) {
+    throw new Error(`Nem siker\xFClt l\xE9trehozni az \xFAj munkamenetet (HTTP ${res.status}).`);
+  }
+  const created = await res.json();
+  const chatId = typeof created?.id === "string" ? created.id : "";
+  if (!VALID_CHAT_ID_RE.test(chatId)) {
+    throw new Error("A szerver \xE9rv\xE9nytelen munkamenet-azonos\xEDt\xF3t adott vissza.");
+  }
+  const storage = deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+  if (!storage) {
+    throw new Error("A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3.");
+  }
+  const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+  if (!stashedOk) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error("Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba).");
+  }
+  try {
+    if (input.target.kind === "topic") {
+      await deps.call("link-topic-session", {
+        topicId: input.target.topicId,
+        chatId,
+        todayIso
+      });
+    } else {
+      await deps.call("link-path-node-session", {
+        pathId: input.target.pathId,
+        nodeId: input.target.nodeId,
+        chatId,
+        todayIso
+      });
+    }
+  } catch (error) {
+    clearOpeningPromptKey(chatId, storage);
+    throw error;
+  }
+  if (deps.signal?.aborted) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
+  }
+  let learningPathLinked = false;
+  if (input.target.kind === "path-node") {
+    const linkSignal = buildTimeoutSignal(deps.signal, 2500);
+    const linkBody = JSON.stringify({
+      operation: "sessions.link",
+      input: {
+        pathId: input.target.pathId,
+        nodeId: input.target.nodeId,
+        chatId,
+        kind: input.sessionKind === "practice" ? "practice" : "teaching"
+      }
+    });
+    try {
+      const lpRes = deps.fetchFn ? await deps.fetchFn("/api/plugins/learning-path/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: linkBody,
+        ...linkSignal ? { signal: linkSignal } : {}
+      }) : await fetch("/api/plugins/learning-path/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: linkBody,
+        ...linkSignal ? { signal: linkSignal } : {}
+      });
+      learningPathLinked = lpRes.ok;
+    } catch {
+      learningPathLinked = false;
+    }
+  }
+  deps.openSession(chatId);
+  return {
+    chatId,
+    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+    learningPathLinked
+  };
+}
+async function launchCourseMockSession(deps, input) {
+  const todayIso = deps.todayIso ?? localTodayIso();
+  const prepared = await deps.call("prepare-course-mock-launch", {
+    courseId: input.courseId,
+    ...input.topicIds !== void 0 ? { topicIds: input.topicIds } : {},
+    ...input.questionCount !== void 0 ? { questionCount: input.questionCount } : {},
+    ...input.mode !== void 0 ? { mode: input.mode } : {},
+    ...input.mistakeWindow !== void 0 ? { mistakeWindow: input.mistakeWindow } : {},
+    recordUsage: true,
+    todayIso
+  });
+  if (deps.signal?.aborted) {
+    throw new Error("A f\u0151pr\xF3ba ind\xEDt\xE1sa megszakadt.");
+  }
+  const body = {
+    title: prepared.title,
+    kind: "practice",
+    ...prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}
+  };
+  const res = deps.fetchFn ? await deps.fetchFn("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  }) : await fetch("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...deps.signal ? { signal: deps.signal } : {}
+  });
+  if (!res.ok) {
+    throw new Error(`Nem siker\xFClt l\xE9trehozni az \xFAj f\u0151pr\xF3ba-munkamenetet (HTTP ${res.status}).`);
+  }
+  const created = await res.json();
+  const chatId = typeof created?.id === "string" ? created.id : "";
+  if (!VALID_CHAT_ID_RE.test(chatId)) {
+    throw new Error("A szerver \xE9rv\xE9nytelen munkamenet-azonos\xEDt\xF3t adott vissza.");
+  }
+  const storage = deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+  if (!storage) {
+    throw new Error(
+      "A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3. Haszn\xE1ld a Prompt m\xE1sol\xE1sa gombot."
+    );
+  }
+  const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+  if (!stashedOk) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error(
+      "Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba). Haszn\xE1ld a Prompt m\xE1sol\xE1sa lehet\u0151s\xE9get."
+    );
+  }
+  try {
+    await deps.call("link-course-mock-session", {
+      courseId: prepared.courseId,
+      chatId,
+      topicIds: prepared.selectedTopicIds,
+      mode: prepared.mode,
+      questionCount: prepared.questionCount,
+      mistakeWindow: prepared.mistakeWindow,
+      todayIso
+    });
+  } catch (error) {
+    clearOpeningPromptKey(chatId, storage);
+    throw error;
+  }
+  if (deps.signal?.aborted) {
+    clearOpeningPromptKey(chatId, storage);
+    throw new Error("A f\u0151pr\xF3ba ind\xEDt\xE1sa megszakadt.");
+  }
+  deps.openSession(chatId);
+  return {
+    chatId,
+    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+    selectedTopicIds: prepared.selectedTopicIds
+  };
+}
+
+// src/course-mock-dialog.ts
+function computePresetTopicIds(topics, preset) {
+  if (topics.length === 0) return [];
+  if (preset === "all_course") {
+    return topics.map((t) => t.topicId);
+  }
+  if (preset === "all_studied") {
+    const studied2 = topics.filter((t) => t.hasStudyActivity);
+    return (studied2.length > 0 ? studied2 : topics).map((t) => t.topicId);
+  }
+  const weak = topics.filter((t) => t.isWeak);
+  if (weak.length > 0) {
+    return weak.map((t) => t.topicId);
+  }
+  const studied = topics.filter((t) => t.hasStudyActivity);
+  const pool = studied.length > 0 ? studied : topics;
+  return [...pool].sort((a, b) => b.weaknessScore - a.weaknessScore || a.order - b.order).slice(0, Math.min(8, pool.length)).map((t) => t.topicId);
+}
+function computeMockPreviewCounts(meta, selectedTopicIds, mistakeWindow) {
+  const topicCount = selectedTopicIds.size;
+  if (topicCount === 0) {
+    return { topicCount: 0, mistakeCount: 0, questionCount: 0 };
+  }
+  let mistakeCount = 0;
+  if (mistakeWindow !== "off") {
+    const seenIds = /* @__PURE__ */ new Set();
+    for (const item of meta.mistakeIndex) {
+      if (seenIds.has(item.id)) continue;
+      const windowOk = mistakeWindow === "active_only" ? item.active : item.active || item.inWindow14d;
+      if (!windowOk) continue;
+      const inScope = item.courseWide || item.topicIds.some((tid) => selectedTopicIds.has(tid));
+      if (!inScope) continue;
+      seenIds.add(item.id);
+      mistakeCount += 1;
+    }
+  }
+  let topicQuestionSum = 0;
+  for (const topic of meta.topics) {
+    if (selectedTopicIds.has(topic.topicId)) {
+      topicQuestionSum += topic.questionCount;
+    }
+  }
+  const questionCount = topicQuestionSum + meta.courseUnlinkedQuestionCount;
+  return { topicCount, mistakeCount, questionCount };
+}
+function buildBaselineCourseMockMetadata(snap, courseId) {
+  const course = snap.state.courses.find((c) => c.id === courseId);
+  const metrics = course ? snap.metricsByCourse[course.id] : void 0;
+  const daysUntilExam = metrics?.daysUntilExam ?? 0;
+  const projections = snap.smartDashboard?.projectionsByKey ?? {};
+  const qByTarget = snap.questionBankSummary?.questionCountByTargetKey ?? {};
+  const targetRetention = snap.practiceSettings?.targetRetention ?? 0.9;
+  const courseTopics = snap.state.topics.filter((t) => t.courseId === courseId).sort((a, b) => a.order - b.order);
+  const topics = courseTopics.map((topic) => {
+    const targetKey = `topic:${topic.id}`;
+    const proj = projections[targetKey];
+    const rExamSkip = proj?.rExamSkip ?? null;
+    const rToday = proj?.rToday ?? null;
+    const activeMistakeCount = proj?.activeMistakeCount ?? 0;
+    const openRetestCount = proj?.openRetestCount ?? 0;
+    const reps = proj?.reps ?? 0;
+    const hasStudyActivity = topic.status !== "not_started" || topic.confidence > 1 || reps > 0 || proj !== void 0 && proj.lifecycle !== "unstarted";
+    const isWeak = topic.status === "needs_review" || hasStudyActivity && topic.confidence <= 5 || activeMistakeCount > 0 || openRetestCount > 0 || rExamSkip !== null && rExamSkip < targetRetention;
+    const statusW = topic.status === "needs_review" ? 4 : topic.status === "in_progress" ? 3 : topic.status === "not_started" ? 1.5 : 0.5;
+    const weaknessScore = Number(
+      (statusW + (10 - topic.confidence) / 9 * 2 + (activeMistakeCount > 0 ? 1.5 : 0) + (openRetestCount > 0 ? 1 : 0) + (rExamSkip !== null ? Math.max(0, 1 - rExamSkip) * 2 : 0)).toFixed(4)
+    );
+    return {
+      topicId: topic.id,
+      targetKey,
+      title: topic.title,
+      order: topic.order,
+      status: topic.status,
+      confidence: topic.confidence,
+      rExamSkip,
+      rToday,
+      activeMistakeCount,
+      recentWindowMistakeCount: 0,
+      openRetestCount,
+      questionCount: qByTarget[targetKey] ?? 0,
+      examYieldBoost: 1,
+      weaknessScore,
+      hasStudyActivity,
+      isWeak
+    };
+  });
+  const hasStudied = topics.some((t) => t.hasStudyActivity);
+  const hasStudiedWeak = topics.some((t) => t.hasStudyActivity && t.isWeak);
+  const recommendedPreset = hasStudiedWeak ? "weak_and_mistakes" : hasStudied ? "all_studied" : "all_course";
+  const recommendedMode = daysUntilExam <= 3 ? "strict" : "learner";
+  return {
+    courseId: course?.id ?? courseId,
+    courseName: course?.name ?? "",
+    examDate: course?.examDate ?? "",
+    daysUntilExam,
+    topics,
+    mistakeIndex: [],
+    courseUnlinkedQuestionCount: 0,
+    hasStyleProfile: Boolean(course && snap.questionBankSummary?.styleProfileByContainer?.[course.id]),
+    recommendedPreset,
+    recommendedMode
+  };
+}
+function openCourseMockDialog(ctx, opts) {
+  const coursesWithTopics = opts.snapshot.state.courses.filter((c) => opts.snapshot.state.topics.some((t) => t.courseId === c.id)).sort((a, b) => a.examDate.localeCompare(b.examDate) || a.name.localeCompare(b.name, "hu"));
+  if (coursesWithTopics.length === 0) return;
+  const initialCourse = coursesWithTopics.find((c) => c.id === opts.initialCourseId) ?? coursesWithTopics[0];
+  const handle = ctx.ui.openDialog(
+    {
+      title: "Vizsga-f\u0151pr\xF3ba (Practice)",
+      content: (container, dialogSignal) => {
+        let currentCourseId = initialCourse.id;
+        let meta = buildBaselineCourseMockMetadata(opts.snapshot, currentCourseId);
+        let activePreset = meta.recommendedPreset;
+        let selectedIds = new Set(computePresetTopicIds(meta.topics, meta.recommendedPreset));
+        let questionCount = 8;
+        let mode = meta.recommendedMode;
+        let mistakeWindow = "active_14d";
+        let loadingMeta = true;
+        let busyAction = null;
+        let inlineError = null;
+        let requestSeq = 0;
+        let renderAbort = null;
+        const root = createEl("div", { className: "ep-dialog ep-mock-dialog" });
+        container.appendChild(root);
+        const cleanupRender = () => {
+          renderAbort?.abort();
+          renderAbort = null;
+        };
+        dialogSignal.addEventListener("abort", cleanupRender, { once: true });
+        async function fetchMetadataForCourse(courseId, resetSelection) {
+          const seq = ++requestSeq;
+          loadingMeta = true;
+          inlineError = null;
+          renderDialog();
+          try {
+            const fetched = await ctx.call("get-course-mock-metadata", {
+              courseId,
+              todayIso: localTodayIso()
+            });
+            if (dialogSignal.aborted || seq !== requestSeq) return;
+            meta = fetched;
+            loadingMeta = false;
+            if (resetSelection) {
+              activePreset = fetched.recommendedPreset;
+              selectedIds = new Set(computePresetTopicIds(fetched.topics, fetched.recommendedPreset));
+              mode = fetched.recommendedMode;
+            } else if (activePreset !== null) {
+              selectedIds = new Set(computePresetTopicIds(fetched.topics, activePreset));
+            }
+            renderDialog();
+          } catch (err) {
+            if (dialogSignal.aborted || seq !== requestSeq) return;
+            loadingMeta = false;
+            inlineError = formatErrorMessage(err);
+            renderDialog();
+          }
+        }
+        async function handleCopyPrompt() {
+          if (dialogSignal.aborted || busyAction !== null || selectedIds.size === 0) return;
+          busyAction = "copy";
+          inlineError = null;
+          renderDialog();
+          try {
+            const prepared = await ctx.call("prepare-course-mock-launch", {
+              courseId: currentCourseId,
+              topicIds: [...selectedIds],
+              questionCount,
+              mode,
+              mistakeWindow,
+              recordUsage: false,
+              todayIso: localTodayIso()
+            });
+            if (dialogSignal.aborted) return;
+            const res = await copyTextWithDialogFallback(
+              ctx,
+              `F\u0151pr\xF3ba prompt \u2014 ${meta.courseName}`,
+              prepared.prompt,
+              dialogSignal
+            );
+            if (res === "copied") {
+              opts.onShowInfo("F\u0151pr\xF3ba prompt a v\xE1g\xF3lapra m\xE1solva.");
+            }
+          } catch (err) {
+            if (!dialogSignal.aborted) {
+              inlineError = formatErrorMessage(err);
+            }
+          } finally {
+            busyAction = null;
+            if (!dialogSignal.aborted) renderDialog();
+          }
+        }
+        async function handleLaunch() {
+          if (dialogSignal.aborted || busyAction !== null || selectedIds.size === 0) return;
+          busyAction = "launch";
+          inlineError = null;
+          renderDialog();
+          try {
+            await launchCourseMockSession(
+              {
+                call: (op, input) => ctx.call(op, input),
+                openSession: (id) => ctx.app.openSession(id),
+                todayIso: localTodayIso(),
+                signal: dialogSignal
+              },
+              {
+                courseId: currentCourseId,
+                topicIds: [...selectedIds],
+                questionCount,
+                mode,
+                mistakeWindow
+              }
+            );
+            if (!dialogSignal.aborted) {
+              opts.onLaunched?.();
+              handle.dispose();
+            }
+          } catch (err) {
+            if (!dialogSignal.aborted) {
+              inlineError = formatErrorMessage(err);
+              opts.onError(err);
+            }
+          } finally {
+            busyAction = null;
+            if (!dialogSignal.aborted) renderDialog();
+          }
+        }
+        function renderDialog() {
+          if (dialogSignal.aborted) return;
+          cleanupRender();
+          renderAbort = new AbortController();
+          const sig = renderAbort.signal;
+          const nodes = [];
+          const header = createEl("div", { className: "ep-mock-header" });
+          header.appendChild(
+            createEl("h2", {
+              className: "ep-dialog-title",
+              text: `Vizsga-f\u0151pr\xF3ba \u2014 ${meta.courseName}`
+            })
+          );
+          header.appendChild(
+            createEl("div", {
+              className: "ep-muted ep-small",
+              text: `Vizsga: ${meta.examDate} \xB7 ${formatDaysUntilExam(meta.daysUntilExam)}`
+            })
+          );
+          if (coursesWithTopics.length > 1) {
+            const courseRow = createEl("label", { className: "ep-field ep-mock-course-field" });
+            courseRow.appendChild(createEl("span", { className: "ep-small ep-muted", text: "Tant\xE1rgy" }));
+            const courseSelect = createEl("select", { className: "ep-select" });
+            for (const c of coursesWithTopics) {
+              const opt = createEl("option", { text: `${c.name} (${c.examDate})`, attrs: { value: c.id } });
+              if (c.id === currentCourseId) opt.selected = true;
+              courseSelect.appendChild(opt);
+            }
+            courseSelect.value = currentCourseId;
+            courseSelect.disabled = busyAction !== null;
+            courseSelect.addEventListener(
+              "change",
+              () => {
+                const nextId = courseSelect.value;
+                if (!nextId || nextId === currentCourseId) return;
+                currentCourseId = nextId;
+                meta = buildBaselineCourseMockMetadata(opts.snapshot, currentCourseId);
+                activePreset = meta.recommendedPreset;
+                selectedIds = new Set(computePresetTopicIds(meta.topics, meta.recommendedPreset));
+                mode = meta.recommendedMode;
+                void fetchMetadataForCourse(currentCourseId, true);
+              },
+              { signal: sig }
+            );
+            courseRow.appendChild(courseSelect);
+            header.appendChild(courseRow);
+          }
+          nodes.push(header);
+          const presetsBar = createEl("div", { className: "ep-mock-presets" });
+          const presetDefs = [
+            { id: "weak_and_mistakes", label: "Gyenge pontok + hib\xE1k" },
+            { id: "all_studied", label: "\xD6sszes tanult t\xE9tel" },
+            { id: "all_course", label: "Teljes t\xE1rgy" }
+          ];
+          for (const p of presetDefs) {
+            const slot = createEl("span");
+            presetsBar.appendChild(slot);
+            ctx.ui.mountButton(
+              slot,
+              {
+                label: p.label,
+                variant: activePreset === p.id ? "default" : "secondary",
+                size: "sm",
+                disabled: busyAction !== null,
+                onClick: () => {
+                  activePreset = p.id;
+                  selectedIds = new Set(computePresetTopicIds(meta.topics, p.id));
+                  renderDialog();
+                }
+              },
+              { signal: sig }
+            );
+          }
+          nodes.push(presetsBar);
+          const topicList = createEl("div", { className: "ep-mock-topic-list" });
+          for (const topic of meta.topics) {
+            const row = createEl("label", { className: "ep-mock-topic-row" });
+            const checkbox = createEl("input", { attrs: { type: "checkbox" } });
+            checkbox.checked = selectedIds.has(topic.topicId);
+            checkbox.disabled = busyAction !== null;
+            checkbox.addEventListener(
+              "change",
+              () => {
+                activePreset = null;
+                if (checkbox.checked) {
+                  selectedIds.add(topic.topicId);
+                } else {
+                  selectedIds.delete(topic.topicId);
+                }
+                renderDialog();
+              },
+              { signal: sig }
+            );
+            row.appendChild(checkbox);
+            row.appendChild(createEl("span", { className: "ep-mock-topic-title", text: topic.title }));
+            const badges = createEl("span", { className: "ep-mock-topic-badges" });
+            badges.appendChild(
+              createEl("span", {
+                className: "ep-meta-pill ep-small ep-tabular",
+                text: `${topic.confidence}/10`
+              })
+            );
+            const readinessText = topic.rExamSkip !== null ? `R(vizsga): ${Math.round(topic.rExamSkip * 100)}%` : TOPIC_STATUS_META[topic.status].label;
+            badges.appendChild(createEl("span", { className: "ep-meta-pill ep-small", text: readinessText }));
+            const totalTopicMistakes = topic.activeMistakeCount + topic.recentWindowMistakeCount;
+            if (totalTopicMistakes > 0) {
+              badges.appendChild(
+                createEl("span", {
+                  className: "ep-meta-pill ep-small ep-mock-mistake-pill",
+                  text: `${totalTopicMistakes} hiba`
+                })
+              );
+            }
+            row.appendChild(badges);
+            topicList.appendChild(row);
+          }
+          nodes.push(topicList);
+          const optionsGrid = createEl("div", { className: "ep-mock-options-grid" });
+          const lenField = createEl("label", { className: "ep-field" });
+          lenField.appendChild(createEl("span", { className: "ep-small ep-muted", text: "Hossz" }));
+          const lenSelect = createEl("select", { className: "ep-select" });
+          const lenOpts = [
+            { value: 5, label: "Gyors (5 k\xE9rd\xE9s)" },
+            { value: 8, label: "Standard (8 k\xE9rd\xE9s)" },
+            { value: 12, label: "Nagy f\u0151pr\xF3ba (12 k\xE9rd\xE9s)" }
+          ];
+          for (const lo of lenOpts) {
+            const o = createEl("option", { text: lo.label, attrs: { value: String(lo.value) } });
+            if (lo.value === questionCount) o.selected = true;
+            lenSelect.appendChild(o);
+          }
+          lenSelect.value = String(questionCount);
+          lenSelect.disabled = busyAction !== null;
+          lenSelect.addEventListener(
+            "change",
+            () => {
+              const parsed = Number(lenSelect.value);
+              if (parsed === 5 || parsed === 8 || parsed === 12) {
+                questionCount = parsed;
+                renderDialog();
+              }
+            },
+            { signal: sig }
+          );
+          lenField.appendChild(lenSelect);
+          optionsGrid.appendChild(lenField);
+          const modeField = createEl("label", { className: "ep-field" });
+          modeField.appendChild(createEl("span", { className: "ep-small ep-muted", text: "Vizsgam\xF3d" }));
+          const modeSelect = createEl("select", { className: "ep-select" });
+          const modeOpts = [
+            { value: "learner", label: "Tanul\xF3 (norm\xE1l visszajelz\xE9s)" },
+            { value: "strict", label: "Szigor\xFA vizsgam\xF3d" }
+          ];
+          for (const mo of modeOpts) {
+            const o = createEl("option", { text: mo.label, attrs: { value: mo.value } });
+            if (mo.value === mode) o.selected = true;
+            modeSelect.appendChild(o);
+          }
+          modeSelect.value = mode;
+          modeSelect.disabled = busyAction !== null;
+          modeSelect.addEventListener(
+            "change",
+            () => {
+              const val = modeSelect.value;
+              if (val === "learner" || val === "strict") {
+                mode = val;
+                renderDialog();
+              }
+            },
+            { signal: sig }
+          );
+          modeField.appendChild(modeSelect);
+          optionsGrid.appendChild(modeField);
+          const winField = createEl("label", { className: "ep-field" });
+          winField.appendChild(createEl("span", { className: "ep-small ep-muted", text: "Mistracker visszatesztel\xE9s" }));
+          const winSelect = createEl("select", { className: "ep-select" });
+          const winOpts = [
+            { value: "active_14d", label: "Akt\xEDv + elm\xFAlt 14 nap (aj\xE1nlott f\u0151pr\xF3b\xE1hoz)" },
+            { value: "active_only", label: "Csak akt\xEDv hib\xE1k" },
+            { value: "off", label: "Kikapcsolva" }
+          ];
+          for (const wo of winOpts) {
+            const o = createEl("option", { text: wo.label, attrs: { value: wo.value } });
+            if (wo.value === mistakeWindow) o.selected = true;
+            winSelect.appendChild(o);
+          }
+          winSelect.value = mistakeWindow;
+          winSelect.disabled = busyAction !== null;
+          winSelect.addEventListener(
+            "change",
+            () => {
+              const val = winSelect.value;
+              if (val === "active_14d" || val === "active_only" || val === "off") {
+                mistakeWindow = val;
+                renderDialog();
+              }
+            },
+            { signal: sig }
+          );
+          winField.appendChild(winSelect);
+          optionsGrid.appendChild(winField);
+          nodes.push(optionsGrid);
+          if (mode === "strict") {
+            nodes.push(
+              createEl("div", {
+                className: "ep-muted ep-small ep-mock-mode-hint",
+                text: "Szigor\xFA vizsgam\xF3d: kevert, el\u0151re nem jel\xF6lt t\xE9telek, k\xE9retlen seg\xEDts\xE9g n\xE9lk\xFCl, a v\xE9g\xE9n t\xE9telenk\xE9nti \xE9rt\xE9kel\xE9ssel."
+              })
+            );
+          }
+          const counts = computeMockPreviewCounts(meta, selectedIds, mistakeWindow);
+          const previewBar = createEl("div", { className: "ep-mock-preview-bar ep-small" });
+          if (counts.topicCount === 0) {
+            previewBar.appendChild(
+              createEl("span", {
+                className: "ep-mock-warning",
+                text: "Legal\xE1bb 1 t\xE9telt v\xE1lassz ki a f\u0151pr\xF3ba ind\xEDt\xE1s\xE1hoz."
+              })
+            );
+          } else {
+            const mistakeText = mistakeWindow === "off" ? "hibat\xE1r kikapcsolva" : counts.mistakeCount > COURSE_MOCK_MISTAKES_MAX_ENTRIES ? `${COURSE_MOCK_MISTAKES_MAX_ENTRIES}/${counts.mistakeCount} prioriz\xE1lt mentett hiba (rejtett visszatesztel\xE9s)` : `${counts.mistakeCount} mentett hiba (rejtett visszatesztel\xE9s)`;
+            const suffix = loadingMeta ? " \xB7 adatok friss\xEDt\xE9se\u2026" : "";
+            previewBar.appendChild(
+              createEl("span", {
+                text: `${counts.topicCount} t\xE9tel \xB7 ${mistakeText} \xB7 ${counts.questionCount} val\xF3di vizsgak\xE9rd\xE9s-minta${suffix}`
+              })
+            );
+          }
+          nodes.push(previewBar);
+          if (inlineError) {
+            nodes.push(createEl("div", { className: "ep-banner ep-banner-error ep-small", text: inlineError }));
+          }
+          const footer = createEl("div", { className: "ep-dialog-footer" });
+          const cancelSlot = createEl("span");
+          const copySlot = createEl("span");
+          const launchSlot = createEl("span");
+          footer.append(cancelSlot, copySlot, launchSlot);
+          ctx.ui.mountButton(
+            cancelSlot,
+            {
+              label: "M\xE9gse",
+              variant: "ghost",
+              disabled: busyAction !== null,
+              onClick: () => handle.dispose()
+            },
+            { signal: sig }
+          );
+          ctx.ui.mountButton(
+            copySlot,
+            {
+              label: busyAction === "copy" ? "M\xE1sol\xE1s\u2026" : "Prompt m\xE1sol\xE1sa",
+              icon: STATIC_COPY_SVG,
+              variant: "secondary",
+              disabled: busyAction !== null || selectedIds.size === 0,
+              onClick: () => {
+                void handleCopyPrompt();
+              }
+            },
+            { signal: sig }
+          );
+          ctx.ui.mountButton(
+            launchSlot,
+            {
+              label: busyAction === "launch" ? "Ind\xEDt\xE1s\u2026" : "F\u0151pr\xF3ba ind\xEDt\xE1sa",
+              icon: STATIC_TARGET_SVG,
+              variant: "default",
+              disabled: busyAction !== null || selectedIds.size === 0,
+              onClick: () => {
+                void handleLaunch();
+              }
+            },
+            { signal: sig }
+          );
+          nodes.push(footer);
+          root.replaceChildren(...nodes);
+        }
+        renderDialog();
+        void fetchMetadataForCourse(currentCourseId, false);
+      }
+    },
+    { signal: opts.signal }
+  );
 }
 
 // src/syllabus-extractor.ts
@@ -3944,145 +5745,6 @@ function renderRoadmapView(ctx, snap, viewState, signal, callbacks) {
   return section;
 }
 
-// src/session-launcher.ts
-var OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
-var VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
-function openingPromptKey(chatId) {
-  return `${OPENING_PROMPT_PREFIX}${chatId}`;
-}
-function clearOpeningPromptKey(chatId, storage) {
-  try {
-    storage.removeItem(openingPromptKey(chatId));
-  } catch {
-  }
-}
-function stashOpeningPromptWithReadback(chatId, text, storage) {
-  const key = openingPromptKey(chatId);
-  const serialized = JSON.stringify({ text, attempted: false });
-  try {
-    storage.setItem(key, serialized);
-    const readBack = storage.getItem(key);
-    if (readBack !== serialized) {
-      clearOpeningPromptKey(chatId, storage);
-      return false;
-    }
-    return true;
-  } catch {
-    clearOpeningPromptKey(chatId, storage);
-    return false;
-  }
-}
-function buildTimeoutSignal(parent, timeoutMs = 2500) {
-  if (typeof AbortSignal === "undefined") return parent;
-  const timeoutSig = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
-  if (parent && timeoutSig && typeof AbortSignal.any === "function") {
-    return AbortSignal.any([parent, timeoutSig]);
-  }
-  return timeoutSig ?? parent;
-}
-async function launchSmartSession(deps, input) {
-  const todayIso = deps.todayIso ?? localTodayIso();
-  const prepared = await deps.call("prepare-smart-practice-launch", {
-    target: input.target,
-    sessionKind: input.sessionKind,
-    todayIso
-  });
-  if (deps.signal?.aborted) {
-    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
-  }
-  const body = {
-    title: prepared.title,
-    ...input.sessionKind === "practice" ? { kind: "practice" } : {},
-    ...prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}
-  };
-  const res = deps.fetchFn ? await deps.fetchFn("/api/chats", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    ...deps.signal ? { signal: deps.signal } : {}
-  }) : await fetch("/api/chats", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    ...deps.signal ? { signal: deps.signal } : {}
-  });
-  if (!res.ok) {
-    throw new Error(`Nem siker\xFClt l\xE9trehozni az \xFAj munkamenetet (HTTP ${res.status}).`);
-  }
-  const created = await res.json();
-  const chatId = typeof created?.id === "string" ? created.id : "";
-  if (!VALID_CHAT_ID_RE.test(chatId)) {
-    throw new Error("A szerver \xE9rv\xE9nytelen munkamenet-azonos\xEDt\xF3t adott vissza.");
-  }
-  const storage = deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
-  if (!storage) {
-    throw new Error("A b\xF6ng\xE9sz\u0151 sessionStorage nem \xE9rhet\u0151 el \u2014 a nyit\xF3 prompt nem t\xE1rolhat\xF3.");
-  }
-  const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
-  if (!stashedOk) {
-    clearOpeningPromptKey(chatId, storage);
-    throw new Error("Nem siker\xFClt elt\xE1rolni a nyit\xF3 promptot a sessionStorage-ban (read-back hiba).");
-  }
-  try {
-    if (input.target.kind === "topic") {
-      await deps.call("link-topic-session", {
-        topicId: input.target.topicId,
-        chatId,
-        todayIso
-      });
-    } else {
-      await deps.call("link-path-node-session", {
-        pathId: input.target.pathId,
-        nodeId: input.target.nodeId,
-        chatId,
-        todayIso
-      });
-    }
-  } catch (error) {
-    clearOpeningPromptKey(chatId, storage);
-    throw error;
-  }
-  if (deps.signal?.aborted) {
-    clearOpeningPromptKey(chatId, storage);
-    throw new Error("A munkamenet ind\xEDt\xE1sa megszakadt.");
-  }
-  let learningPathLinked = false;
-  if (input.target.kind === "path-node") {
-    const linkSignal = buildTimeoutSignal(deps.signal, 2500);
-    const linkBody = JSON.stringify({
-      operation: "sessions.link",
-      input: {
-        pathId: input.target.pathId,
-        nodeId: input.target.nodeId,
-        chatId,
-        kind: input.sessionKind === "practice" ? "practice" : "teaching"
-      }
-    });
-    try {
-      const lpRes = deps.fetchFn ? await deps.fetchFn("/api/plugins/learning-path/call", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: linkBody,
-        ...linkSignal ? { signal: linkSignal } : {}
-      }) : await fetch("/api/plugins/learning-path/call", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: linkBody,
-        ...linkSignal ? { signal: linkSignal } : {}
-      });
-      learningPathLinked = lpRes.ok;
-    } catch {
-      learningPathLinked = false;
-    }
-  }
-  deps.openSession(chatId);
-  return {
-    chatId,
-    title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
-    learningPathLinked
-  };
-}
-
 // src/today-view.ts
 var PRACTICE_BADGE_META = {
   due_today: { label: "Ma esed\xE9kes", color: "var(--lh-warning, #f59e0b)" },
@@ -4261,28 +5923,49 @@ function renderTodayView(ctx, snap, signal, callbacks) {
   if (cardLoad) {
     const io = cardLoad.imageOcclusion;
     const fc = cardLoad.flashcards;
-    const showIo = io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0);
-    const showFc = fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0);
+    const showIo = io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0 || (io.reviewedTodayCount ?? 0) > 0);
+    const showFc = fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0 || (fc.reviewedTodayCount ?? 0) > 0);
     if (showIo || showFc) {
-      const loadBar = createEl("div", { className: "ep-card-load-bar ep-small" });
+      const loadBar = createEl("div", {
+        className: "ep-card-load-bar ep-small",
+        attrs: { "data-ep-card-load-bar": "true" }
+      });
       loadBar.appendChild(createEl("span", { className: "ep-card-load-label", text: "K\xE1rtyaterhel\xE9s ma:" }));
       const parts = [];
       if (showIo) {
+        const ioRev = io.reviewedTodayCount ?? 0;
+        const ioRelearn = io.relearningCount ?? 0;
+        const ioExtras = [];
+        if (ioRev > 0) ioExtras.push(`${ioRev} \xE1tism\xE9telve ma`);
+        if (ioRelearn > 0) ioExtras.push(`${ioRelearn} \xFAjratanul\xE1s`);
+        const ioSuffix = ioExtras.length > 0 ? `, ${ioExtras.join(", ")}` : "";
         parts.push(
-          `K\xE9pkitakar\xE1s: ${io.totalDueToday} (${io.dueReviewCount} ism\xE9tl\xE9s + ${io.dueNewCount} \xFAj)`
+          `K\xE9pkitakar\xE1s: ${io.totalDueToday} (${io.dueReviewCount} ism\xE9tl\xE9s + ${io.dueNewCount} \xFAj)${ioSuffix}`
         );
       }
       if (showFc) {
+        const fcRev = fc.reviewedTodayCount ?? 0;
+        const fcRelearn = fc.relearningCount ?? 0;
+        const fcExtras = [];
+        if (fcRev > 0) fcExtras.push(`${fcRev} \xE1tism\xE9telve ma`);
+        if (fcRelearn > 0) fcExtras.push(`${fcRelearn} \xFAjratanul\xE1s`);
+        const fcSuffix = fcExtras.length > 0 ? `, ${fcExtras.join(", ")}` : "";
         parts.push(
-          `Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ism\xE9tl\xE9s + ${fc.dueNewCount} \xFAj)`
+          `Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ism\xE9tl\xE9s + ${fc.dueNewCount} \xFAj)${fcSuffix}`
         );
       }
       loadBar.appendChild(createEl("span", { className: "ep-muted", text: parts.join(" \xB7 ") }));
-      if (showIo && showFc) {
+      const totalReviewed = (showIo ? io.reviewedTodayCount ?? 0 : 0) + (showFc ? fc.reviewedTodayCount ?? 0 : 0);
+      const totalRelearning = (showIo ? io.relearningCount ?? 0 : 0) + (showFc ? fc.relearningCount ?? 0 : 0);
+      const summaryBits = [];
+      if (totalReviewed > 0) summaryBits.push(`Ma: ${totalReviewed} k\xE1rtya`);
+      if (showIo && showFc) summaryBits.push(`\xD6sszesen: ${cardLoad.totalDueToday}`);
+      if (totalRelearning > 0) summaryBits.push(`\xDAjratanul\xE1s: ${totalRelearning}`);
+      if (summaryBits.length > 0) {
         loadBar.appendChild(
           createEl("span", {
-            className: "ep-meta-pill",
-            text: `\xD6sszesen: ${cardLoad.totalDueToday}`
+            className: "ep-meta-pill ep-card-health-pill",
+            text: summaryBits.join(" \xB7 ")
           })
         );
       }
@@ -4299,6 +5982,31 @@ function renderTodayView(ctx, snap, signal, callbacks) {
         text: `${dash.heroPracticeRows.length} t\xE9ma kiv\xE1lasztva`
       })
     );
+  }
+  if (callbacks.onOpenCourseMock) {
+    const nearestUpcoming = snap.state.courses.map((c) => ({ course: c, metrics: snap.metricsByCourse[c.id] })).filter(
+      (item) => Boolean(item.metrics && item.metrics.daysUntilExam >= 0 && item.metrics.totalTopics > 0)
+    ).sort(
+      (a, b) => a.metrics.daysUntilExam - b.metrics.daysUntilExam || a.course.name.localeCompare(b.course.name, "hu")
+    )[0];
+    if (nearestUpcoming) {
+      const mockSlot = createEl("span", {
+        className: "ep-hero-mock-trigger",
+        title: `T\xF6bbt\xE9m\xE1s Vizsga-f\u0151pr\xF3ba ind\xEDt\xE1sa (${nearestUpcoming.course.name})`
+      });
+      heroHead.appendChild(mockSlot);
+      ctx.ui.mountButton(
+        mockSlot,
+        {
+          label: `Vizsga-f\u0151pr\xF3ba: ${nearestUpcoming.course.name}`,
+          icon: STATIC_TARGET_SVG,
+          variant: "secondary",
+          size: "sm",
+          onClick: () => callbacks.onOpenCourseMock?.(nearestUpcoming.course.id)
+        },
+        { signal }
+      );
+    }
   }
   heroCard.appendChild(heroHead);
   if (dash.triageActive) {
@@ -4429,8 +6137,28 @@ function createNotesMetaRow(textarea, opts) {
   metaRow.append(counterEl, budgetEl);
   return metaRow;
 }
+function formatTopicCardHealthText(health) {
+  const parts = [`K\xE1rty\xE1k: ${health.strongCount}/${health.totalCards} stabil`];
+  if (health.dueCount > 0) parts.push(`${health.dueCount} esed\xE9kes`);
+  if (health.relearningCount > 0) parts.push(`${health.relearningCount} \xFAjratanul\xE1s`);
+  if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+  return parts.join(" \xB7 ");
+}
+function formatCourseCardHealthSegment(health) {
+  const parts = [`K\xE1rty\xE1k: ${health.strongCount}/${health.totalCards} stabil`];
+  if (health.dueCount > 0) {
+    const breakdown = [];
+    if (health.flashcardsDue > 0) breakdown.push(`FC ${health.flashcardsDue}`);
+    if (health.imageOcclusionDue > 0) breakdown.push(`IO ${health.imageOcclusionDue}`);
+    const detail = breakdown.length > 0 ? ` (${breakdown.join(" + ")})` : "";
+    parts.push(`${health.dueCount} esed\xE9kes${detail}`);
+  }
+  if (health.relearningCount > 0) parts.push(`${health.relearningCount} \xFAjratanul\xE1s`);
+  if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+  return parts.join(" \xB7 ");
+}
 function describeTopicEvidenceBadge(topic, evidence) {
-  const highSelfConfidence = topic.status === "understood" || topic.confidence >= 4;
+  const highSelfConfidence = topic.status === "understood" || topic.confidence >= HIGH_SELF_CONFIDENCE_THRESHOLD;
   if (!evidence || evidence.level === "none") {
     if (highSelfConfidence) {
       return {
@@ -5412,6 +7140,19 @@ function mountPlannerView(ctx, container, mountSignal) {
     if (mountSignal.aborted) return;
     await runMutation("dismiss-strategy-trigger", { triggerKey });
   }
+  function handleOpenCourseMock(courseId) {
+    if (mountSignal.aborted || !snapshot) return;
+    openCourseMockDialog(ctx, {
+      snapshot,
+      initialCourseId: courseId,
+      signal: mountSignal,
+      onShowInfo: (msg) => showInfo(msg),
+      onError: (err) => setError(err),
+      onLaunched: () => {
+        void refreshState();
+      }
+    });
+  }
   async function handleLaunchSmart(target, sessionKind, targetKey) {
     if (mountSignal.aborted || launchingKeys.has(targetKey)) return;
     launchingKeys.add(targetKey);
@@ -6278,12 +8019,12 @@ function mountPlannerView(ctx, container, mountSignal) {
             if (st === (editing?.status ?? "not_started")) opt.selected = true;
             statusSelect.appendChild(opt);
           }
-          const confSelect = createEl("select", { className: "ep-select" });
-          for (const lvl of CONFIDENCE_LEVELS) {
-            const opt = createEl("option", { text: `${lvl} / 5`, attrs: { value: String(lvl) } });
-            if (lvl === (editing?.confidence ?? 1)) opt.selected = true;
-            confSelect.appendChild(opt);
-          }
+          const confWidget = createConfidenceSelectWidget({
+            value: editing?.confidence ?? 1,
+            ariaLabel: "Magabiztoss\xE1g",
+            selectId: "ep-topic-confidence-select",
+            signal: dialogSignal
+          });
           const reviewedInput = createEl("input", {
             className: "ep-input",
             attrs: { type: "date" }
@@ -6365,13 +8106,23 @@ function mountPlannerView(ctx, container, mountSignal) {
           );
           const form = createEl("div", { className: "ep-form" });
           form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "T\xE9tel c\xEDme" }), titleInput));
-          const row3 = createEl("div", { className: "ep-form-grid-3" });
-          row3.append(
+          const row2 = createEl("div", { className: "ep-form-grid" });
+          row2.append(
             createEl("label", { className: "ep-field" }, createEl("span", { text: "St\xE1tusz" }), statusSelect),
-            createEl("label", { className: "ep-field" }, createEl("span", { text: "Magabiztoss\xE1g" }), confSelect),
             createEl("label", { className: "ep-field" }, createEl("span", { text: "Utolj\xE1ra \xE1tn\xE9zve" }), reviewedInput)
           );
-          form.appendChild(row3);
+          form.appendChild(row2);
+          form.appendChild(
+            createEl(
+              "div",
+              { className: "ep-field" },
+              createEl("label", {
+                text: "Magabiztoss\xE1g",
+                attrs: { for: "ep-topic-confidence-select" }
+              }),
+              confWidget.root
+            )
+          );
           form.appendChild(
             createEl(
               "label",
@@ -6417,7 +8168,7 @@ function mountPlannerView(ctx, container, mountSignal) {
                     courseId: course.id,
                     title: titleInput.value,
                     status: statusSelect.value,
-                    confidence: Number.parseInt(confSelect.value, 10),
+                    confidence: confWidget.getValue(),
                     notes: notesInput.value,
                     lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
                     linkedSessionIds: [...selectedSessions],
@@ -6586,7 +8337,7 @@ function mountPlannerView(ctx, container, mountSignal) {
           });
           const textarea = createEl("textarea", {
             className: "ep-textarea ep-mono",
-            attrs: { rows: "10", placeholder: '{"format":"learnharness-exam-planner-backup","version":1,...}' }
+            attrs: { rows: "10", placeholder: '{"format":"learnharness-exam-planner-backup","version":2,...}' }
           });
           fileInput.addEventListener(
             "change",
@@ -6887,29 +8638,19 @@ function mountPlannerView(ctx, container, mountSignal) {
       { signal }
     );
     controls.appendChild(statusSelect);
-    const confGroup = createEl("div", { className: "ep-conf-group", attrs: { role: "group", "aria-label": "Magabiztoss\xE1g" } });
-    for (const lvl of CONFIDENCE_LEVELS) {
-      const btn = createEl("button", {
-        className: `ep-conf-btn${lvl <= topic.confidence ? " ep-conf-active" : ""}`,
-        text: String(lvl),
-        title: `Magabiztoss\xE1g: ${lvl}/5`,
-        attrs: { type: "button" }
-      });
-      btn.addEventListener(
-        "click",
-        () => {
-          void runMutation("save-topic", {
-            id: topic.id,
-            courseId: topic.courseId,
-            title: topic.title,
-            confidence: lvl
-          });
-        },
-        { signal }
-      );
-      confGroup.appendChild(btn);
-    }
-    controls.appendChild(confGroup);
+    const confPill = createConfidencePill({
+      value: topic.confidence,
+      signal,
+      onSelect: (lvl) => {
+        void runMutation("save-topic", {
+          id: topic.id,
+          courseId: topic.courseId,
+          title: topic.title,
+          confidence: lvl
+        });
+      }
+    });
+    controls.appendChild(confPill);
     const isLaunching = launchingKeys.has(topicKey);
     const teachSlot = createEl("span");
     ctx.ui.mountButton(
@@ -6979,7 +8720,18 @@ function mountPlannerView(ctx, container, mountSignal) {
                   key: "prompt-practice",
                   label: "Gyakorl\xE1si prompt m\xE1sol\xE1sa",
                   onSelect: async () => {
-                    const prompt = buildPracticePrompt(course, topic, metrics);
+                    let prompt;
+                    try {
+                      const prepared = await ctx.call("prepare-session-launch", {
+                        topicId: topic.id,
+                        kind: "practice",
+                        todayIso: localTodayIso()
+                      });
+                      prompt = prepared.prompt;
+                    } catch {
+                      prompt = buildPracticePrompt(course, topic, metrics);
+                    }
+                    if (mountSignal.aborted) return;
                     const res = await copyTextWithDialogFallback(
                       ctx,
                       `Gyakorl\xE1si prompt \u2014 ${topic.title}`,
@@ -7013,7 +8765,8 @@ function mountPlannerView(ctx, container, mountSignal) {
     card.appendChild(topRow);
     if (enrichment) {
       const live = enrichment.live;
-      const hasLinks = enrichment.resolvedSessions.length > 0 || enrichment.resolvedNodes.length > 0 || enrichment.resolvedDerivedNodes.length > 0 || live.pendingProposalCount > 0 || topic.lastReviewedAt !== null;
+      const cardHealth = live.cardHealth && live.cardHealth.totalCards > 0 ? live.cardHealth : null;
+      const hasLinks = enrichment.resolvedSessions.length > 0 || enrichment.resolvedNodes.length > 0 || enrichment.resolvedDerivedNodes.length > 0 || live.pendingProposalCount > 0 || topic.lastReviewedAt !== null || cardHealth !== null;
       if (hasLinks) {
         const linkRow = createEl("div", { className: "ep-links-row" });
         if (topic.lastReviewedAt) {
@@ -7036,6 +8789,17 @@ function mountPlannerView(ctx, container, mountSignal) {
             createEl("span", {
               className: "ep-meta-pill",
               text: `${live.totalUniquePropositionCount} \xE1ll\xEDt\xE1s`
+            })
+          );
+        }
+        if (cardHealth) {
+          const pillClass = cardHealth.relearningCount > 0 ? "ep-meta-pill ep-card-health-pill ep-card-health-warn" : "ep-meta-pill ep-card-health-pill";
+          linkRow.appendChild(
+            createEl("span", {
+              className: pillClass,
+              text: formatTopicCardHealthText(cardHealth),
+              title: `FSRS-6 k\xE1rtya\xE1llapot (csak olvashat\xF3): ${cardHealth.totalCards} akt\xEDv, ${cardHealth.strongCount} stabil, ${cardHealth.dueCount} esed\xE9kes, ${cardHealth.relearningCount} \xFAjratanul\xE1s, ${cardHealth.lapsedCount} felejtett, ma \xE1tn\xE9zve: ${cardHealth.reviewedTodayCount}`,
+              attrs: { "data-ep-topic-card-health": "true" }
             })
           );
         }
@@ -7531,18 +9295,45 @@ function mountPlannerView(ctx, container, mountSignal) {
     if (selectedMetrics) {
       const selectedLive = snap.liveSummaryByCourse[selectedCourse.id];
       const liveText = selectedLive && (selectedLive.linkedSessionCount > 0 || selectedLive.uniquePropositionCount > 0) ? ` \u2022 \xC9l\u0151: ${selectedLive.studiedTopicsCount} tanult, ${selectedLive.practicedTopicsCount} gyakorolt, ${selectedLive.uniquePropositionCount} \xE1ll\xEDt\xE1s` : "";
+      const courseCardHealth = selectedLive?.cardHealth && selectedLive.cardHealth.totalCards > 0 ? selectedLive.cardHealth : null;
       titleBlock.appendChild(
         createEl("div", {
           className: "ep-muted ep-small",
           text: `Vizsga: ${selectedCourse.examDate} (${formatDaysUntilExam(selectedMetrics.daysUntilExam)}) \u2022 Puffer: ${selectedCourse.bufferDays} nap \u2022 Hat\xE9kony tanul\xE1si napok: ${selectedMetrics.effectiveStudyDays} \u2022 Napi kv\xF3ta: ${selectedMetrics.dailyQuota} t\xE9tel${liveText}`
         })
       );
+      if (courseCardHealth) {
+        titleBlock.appendChild(
+          createEl("div", {
+            className: "ep-course-card-health ep-small ep-muted",
+            attrs: { "data-ep-course-card-health": "true" },
+            text: formatCourseCardHealthSegment(courseCardHealth)
+          })
+        );
+      }
     }
     detailHeader.appendChild(titleBlock);
+    const allTopicsOfCourse = snap.state.topics.filter((t) => t.courseId === selectedCourse.id).sort((a, b) => a.order - b.order);
+    const hasCourseTopics = allTopicsOfCourse.length > 0;
     const detailActions = createEl("div", { className: "ep-action-group" });
+    const mockSlot = createEl("span", {
+      title: hasCourseTopics ? "Konfigur\xE1lhat\xF3, t\xF6bbt\xE9m\xE1s Vizsga-f\u0151pr\xF3ba ind\xEDt\xE1sa ehhez a tant\xE1rgyhoz" : "Adj hozz\xE1 legal\xE1bb 1 t\xE9telt a Vizsga-f\u0151pr\xF3ba ind\xEDt\xE1s\xE1hoz."
+    });
     const bulkSlot = createEl("span");
     const addTopicSlot = createEl("span");
-    detailActions.append(bulkSlot, addTopicSlot);
+    detailActions.append(mockSlot, bulkSlot, addTopicSlot);
+    ctx.ui.mountButton(
+      mockSlot,
+      {
+        label: "Vizsga-f\u0151pr\xF3ba (Practice)",
+        icon: STATIC_TARGET_SVG,
+        variant: "secondary",
+        size: "sm",
+        disabled: !hasCourseTopics,
+        onClick: () => handleOpenCourseMock(selectedCourse.id)
+      },
+      { signal }
+    );
     ctx.ui.mountButton(
       bulkSlot,
       {
@@ -7567,7 +9358,6 @@ function mountPlannerView(ctx, container, mountSignal) {
     );
     detailHeader.appendChild(detailActions);
     detail.appendChild(detailHeader);
-    const allTopicsOfCourse = snap.state.topics.filter((t) => t.courseId === selectedCourse.id).sort((a, b) => a.order - b.order);
     const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
     const courseSources = selectedCourse.sources ?? [];
     const sourcesBox = createEl("section", { className: "ep-sources-card" });
@@ -7920,7 +9710,8 @@ function mountPlannerView(ctx, container, mountSignal) {
         info.appendChild(
           createEl("div", {
             className: "ep-small",
-            text: `${prop.courseNameSnapshot} \xB7 ${prop.topicTitleSnapshot}: ${TOPIC_STATUS_META[prop.beforeStatus].label} (${prop.beforeConfidence}/5) \u2192 ${TOPIC_STATUS_META[prop.proposedStatus].label} (${prop.proposedConfidence}/5)`
+            text: `${prop.courseNameSnapshot} \xB7 ${prop.topicTitleSnapshot}: ${TOPIC_STATUS_META[prop.beforeStatus].label} (${prop.beforeConfidence}/10) \u2192 ${TOPIC_STATUS_META[prop.proposedStatus].label} (${prop.proposedConfidence}/10)`,
+            title: `${formatConfidenceOption(prop.beforeConfidence)} \u2192 ${formatConfidenceOption(prop.proposedConfidence)}`
           })
         );
         info.appendChild(createEl("div", { className: "ep-muted ep-small", text: prop.reason }));
@@ -8014,6 +9805,7 @@ function mountPlannerView(ctx, container, mountSignal) {
             activeTab = "courses";
             render();
           },
+          onOpenCourseMock: (courseId) => handleOpenCourseMock(courseId),
           onOpenRoadmapStrategy: () => {
             activeTab = "roadmap";
             render();

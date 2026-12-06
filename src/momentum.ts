@@ -16,6 +16,9 @@ import {
 	MOMENTUM_AWAY_MIN_MS,
 	MOMENTUM_MICRO_GLANCE_MIN_MS,
 	type AdaptiveRoadmapSnapshot,
+	type CourseMockSessionLink,
+	type ExternalCardLoadSummary,
+	type ExternalCardsTodaySummary,
 	type FocusReport,
 	type FocusReportAwayItem,
 	type FocusReportRolling7d,
@@ -35,14 +38,20 @@ import {
 export const MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1000;
 export const MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
 export const MOMENTUM_MIN_RAMP_MINUTES = 5;
+export const MOMENTUM_PRIOR_MINUTES = 20;
+export const MOMENTUM_PRIOR_FADE_MINUTES = 35;
 export const MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1000;
 export const MOMENTUM_SUBSTANTIVE_TURN_TEU = 0.04;
 export const MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU = 0.35;
 export const MOMENTUM_CHECK_PASS_TEU = 0.12;
 export const MOMENTUM_CHECK_FAIL_TEU = 0.02;
-export const MOMENTUM_PRACTICE_SOLVED_TEU = 0.15;
-export const MOMENTUM_PRACTICE_HINTS_TEU = 0.10;
-export const MOMENTUM_PRACTICE_OTHER_TEU = 0.03;
+export const MOMENTUM_PRACTICE_SOLVED_TEU = 0.30;
+export const MOMENTUM_PRACTICE_HINTS_TEU = 0.22;
+export const MOMENTUM_PRACTICE_OTHER_TEU = 0.06;
+export const MOMENTUM_PRACTICE_THINKING_TURN_TEU = 0.03;
+export const MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU = 0.12;
+export const MOMENTUM_CARD_REVIEW_TEU = 0.01;
+export const MOMENTUM_CARD_DAILY_CAP_TEU = 0.45;
 export const MOMENTUM_MILESTONE_FLOOR_TEU = 0.35;
 export const MOMENTUM_MAX_PILL_CHARS = 22;
 // Hungarian "pause" word assembled to avoid ASCII word-boundary false positive in static scanner
@@ -135,7 +144,9 @@ export interface ComputeMomentumInput {
 	dailyPracticeCap: number;
 	totalDueTodayCount: number;
 	topics?: readonly Pick<Topic, "id" | "status" | "lastReviewedAt" | "linkedSessionIds">[];
+	courseMockSessions?: Readonly<Record<string, Pick<CourseMockSessionLink, "chatId" | "topicIds">>>;
 	persisted?: MomentumPersistedState;
+	externalCardLoad?: ExternalCardLoadSummary;
 }
 
 const VALID_PRACTICE_OUTCOMES = new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
@@ -223,6 +234,7 @@ export function normalizePauseIntervals(
 		todayKey: string;
 		dayStartHour?: number;
 		persistedStudyDay?: string;
+		resetAtMs?: number | null;
 	},
 ): { intervals: NormalizedPauseInterval[]; isPausedNow: boolean } {
 	if (!Array.isArray(pauses) || pauses.length === 0) {
@@ -230,6 +242,10 @@ export function normalizePauseIntervals(
 	}
 	const safeNow = finiteOr(options.nowMs, Date.now());
 	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+	const effectiveStartMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? Math.max(dayStartMs, options.resetAtMs)
+			: dayStartMs;
 
 	if (options.persistedStudyDay && options.persistedStudyDay !== options.todayKey) {
 		return { intervals: [], isPausedNow: false };
@@ -255,12 +271,13 @@ export function normalizePauseIntervals(
 			}
 			e = clampedNow;
 		} else if (typeof entry.endMs === "number" && Number.isFinite(entry.endMs) && entry.endMs > s) {
+			if (entry.endMs <= effectiveStartMs) continue;
 			e = entry.endMs;
 		} else {
 			continue;
 		}
 
-		const cs = Math.max(s, dayStartMs);
+		const cs = Math.max(s, effectiveStartMs);
 		const ce = Math.min(e, dayEndMs);
 		if (ce > cs) {
 			rawValid.push({ startMs: cs, endMs: ce });
@@ -387,6 +404,7 @@ export function normalizeAwayIntervals(
 		dayStartHour?: number;
 		persistedStudyDay?: string;
 		mergedPauses?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	},
 ): NormalizedPauseInterval[] {
 	if (!Array.isArray(awayIntervals) || awayIntervals.length === 0) {
@@ -397,6 +415,10 @@ export function normalizeAwayIntervals(
 	}
 	const safeNow = finiteOr(options.nowMs, Date.now());
 	const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(options.todayKey, options.dayStartHour);
+	const effectiveStartMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? Math.max(dayStartMs, options.resetAtMs)
+			: dayStartMs;
 	const upperBound = Math.min(safeNow, dayEndMs);
 
 	const rawValid: NormalizedPauseInterval[] = [];
@@ -405,10 +427,11 @@ export function normalizeAwayIntervals(
 		const s = entry.startMs;
 		const e = entry.endMs;
 		if (typeof s !== "number" || !Number.isFinite(s) || s < dayStartMs) continue;
-		if (typeof e !== "number" || !Number.isFinite(e) || e <= s) continue;
+		if (typeof e !== "number" || !Number.isFinite(e) || e <= s || e <= effectiveStartMs) continue;
+		const cs = Math.max(s, effectiveStartMs);
 		const ce = Math.min(e, upperBound);
-		if (ce > s) {
-			rawValid.push({ startMs: s, endMs: ce });
+		if (ce > cs) {
+			rawValid.push({ startMs: cs, endMs: ce });
 		}
 	}
 
@@ -616,6 +639,7 @@ function collectSessionEligibleSpans(
 	todayKey: string,
 	safeHour: number,
 	mergedPauses: readonly NormalizedPauseInterval[],
+	resetAtMs: number | null = null,
 ): NormalizedPauseInterval[] {
 	const messages = session.messages;
 	if (!Array.isArray(messages) || messages.length === 0) return [];
@@ -640,6 +664,7 @@ function collectSessionEligibleSpans(
 		}
 		const ts = parseFiniteTimestamp(raw.timestamp);
 		if (ts === null) continue;
+		if (resetAtMs !== null && ts < resetAtMs) continue;
 		if (getStudyDayKey(ts, safeHour) !== todayKey) continue;
 
 		if (isHumanInteractiveMessage(raw)) {
@@ -676,12 +701,17 @@ export function computeMomentumActiveMs(
 		dayStartHour?: number;
 		mergedPauses?: readonly NormalizedPauseInterval[];
 		mergedAway?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	} = {},
 ): number {
 	const safeHour = sanitizeDayStartHour(options.dayStartHour);
 	const mergedPauses = options.mergedPauses ?? [];
 	const mergedAway = options.mergedAway ?? [];
-	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+	const resetAtMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? options.resetAtMs
+			: null;
+	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, resetAtMs);
 	if (spans.length === 0) return 0;
 
 	const mergedExcluded =
@@ -784,6 +814,20 @@ export function computeFocusMetrics(input: {
 	};
 }
 
+export function computePacedVelocity(
+	paceProgressTEU: number,
+	activeMinutes: number,
+	baselineVelocity: number,
+): number {
+	const t = Math.max(0, finiteOr(activeMinutes, 0));
+	const safeBaseline = Math.max(0, finiteOr(baselineVelocity, 0));
+	const safeProgress = Math.max(0, finiteOr(paceProgressTEU, 0));
+	const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - t / MOMENTUM_PRIOR_FADE_MINUTES);
+	const priorTeu = safeBaseline * (priorMin / 60);
+	const denomHours = (t + priorMin) / 60;
+	return (safeProgress + priorTeu) / denomHours;
+}
+
 export interface ProjectLiveMomentumOptions {
 	isAiThinking?: boolean;
 	isActive?: boolean;
@@ -816,9 +860,14 @@ export function projectLiveMomentum(
 	const nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
 	const nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
 
+	const paceTeu =
+		typeof snapshot.paceProgressTEU === "number" && Number.isFinite(snapshot.paceProgressTEU)
+			? snapshot.paceProgressTEU
+			: snapshot.todayProgressTEU;
 	const baselineVelocity = snapshot.baselineVelocity > 0 ? snapshot.baselineVelocity : 1.33;
-	const activeVelocity = snapshot.todayProgressTEU / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-	const paceMultiplier = round2(clamp((activeVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+	const activeVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+	const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
+	const paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
 	const pacePct = Math.round(paceMultiplier * 100);
 	const tier = classifyMomentumTier(pacePct);
 	const pillLabel = formatPillLabel(snapshot.todayProgressPct, paceMultiplier, pacePct, snapshot.paused);
@@ -898,6 +947,7 @@ export function computeHelperFriction(
 	options: {
 		dayStartHour?: number;
 		mergedPauses?: readonly NormalizedPauseInterval[];
+		resetAtMs?: number | null;
 	} = {},
 ): MomentumHelperFriction {
 	if (!activeSession) {
@@ -906,6 +956,10 @@ export function computeHelperFriction(
 
 	const safeHour = sanitizeDayStartHour(options.dayStartHour);
 	const mergedPauses = options.mergedPauses ?? [];
+	const cutoffMs =
+		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
+			? options.resetAtMs
+			: null;
 	const messages = Array.isArray(activeSession.messages) ? activeSession.messages : [];
 	const isPractice = activeSession.kind === "practice";
 	const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
@@ -917,7 +971,7 @@ export function computeHelperFriction(
 		const raw = messages[i];
 		if (!isRecord(raw) || raw.role !== "toolResult" || raw.isError === true) continue;
 		const ts = parseFiniteTimestamp(raw.timestamp);
-		if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+		if (ts === null || (cutoffMs !== null && ts < cutoffMs) || getStudyDayKey(ts, safeHour) !== todayKey) continue;
 		const callId = typeof raw.toolCallId === "string" ? raw.toolCallId : "";
 		const matched = callId ? toolCallsById.get(callId) : undefined;
 		const toolName = typeof raw.toolName === "string" ? raw.toolName : matched?.name ?? "";
@@ -938,7 +992,12 @@ export function computeHelperFriction(
 
 	if (isPractice && Array.isArray(activeSession.practiceDigests)) {
 		for (const d of activeSession.practiceDigests) {
-			if (d.studyDay === todayKey && Number.isFinite(d.timestamp) && d.timestamp > lastAnchorTs) {
+			if (
+				d.studyDay === todayKey &&
+				Number.isFinite(d.timestamp) &&
+				(cutoffMs === null || d.timestamp >= cutoffMs) &&
+				d.timestamp > lastAnchorTs
+			) {
 				lastAnchorTs = d.timestamp;
 			}
 		}
@@ -950,7 +1009,12 @@ export function computeHelperFriction(
 		if (!thread || !Array.isArray(thread.messages)) continue;
 		for (const msg of thread.messages) {
 			const ts = parseFiniteTimestamp(msg?.at);
-			if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+			if (
+				ts !== null &&
+				(cutoffMs === null || ts >= cutoffMs) &&
+				getStudyDayKey(ts, safeHour) === todayKey &&
+				ts > lastAnchorTs
+			) {
 				sidePoints.push(ts);
 			}
 		}
@@ -962,7 +1026,12 @@ export function computeHelperFriction(
 			if (!isRecord(raw) || raw.role !== "custom") continue;
 			if (raw.customType !== "side-question" && raw.customType !== "side-question-told") continue;
 			const ts = parseFiniteTimestamp(raw.timestamp);
-			if (ts !== null && getStudyDayKey(ts, safeHour) === todayKey && ts > lastAnchorTs) {
+			if (
+				ts !== null &&
+				(cutoffMs === null || ts >= cutoffMs) &&
+				getStudyDayKey(ts, safeHour) === todayKey &&
+				ts > lastAnchorTs
+			) {
 				sidePoints.push(ts);
 			}
 		}
@@ -997,6 +1066,29 @@ export function computeHelperFriction(
 	return { active: false, minutes, message: null };
 }
 
+function buildExternalCardsTodaySummary(
+	cardLoad?: ExternalCardLoadSummary,
+): ExternalCardsTodaySummary | undefined {
+	if (!cardLoad) return undefined;
+	const ioOk = cardLoad.imageOcclusion.status === "ok";
+	const fcOk = cardLoad.flashcards.status === "ok";
+	if (!ioOk && !fcOk) return undefined;
+	const reviewedCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.reviewedTodayCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.reviewedTodayCount, 0))) : 0);
+	const dueCount = Math.max(0, Math.floor(finiteOr(cardLoad.totalDueToday, 0)));
+	const relearningCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.relearningCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.relearningCount, 0))) : 0);
+	const againCount =
+		(ioOk ? Math.max(0, Math.floor(finiteOr(cardLoad.imageOcclusion.againTodayCount, 0))) : 0) +
+		(fcOk ? Math.max(0, Math.floor(finiteOr(cardLoad.flashcards.againTodayCount, 0))) : 0);
+	if (reviewedCount === 0 && dueCount === 0 && relearningCount === 0 && againCount === 0) {
+		return undefined;
+	}
+	return { reviewedCount, dueCount, relearningCount, againCount };
+}
+
 export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSnapshot {
 	const safeNow = finiteOr(input.nowMs, Date.now());
 	const safeHour = sanitizeDayStartHour(input.dayStartHour);
@@ -1006,11 +1098,19 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			: getStudyDayKey(safeNow, safeHour);
 
 	const persisted = input.persisted;
+	const activeResetAtMs =
+		persisted?.studyDay === todayKey &&
+		typeof persisted.resetAtMs === "number" &&
+		Number.isFinite(persisted.resetAtMs) &&
+		persisted.resetAtMs > 0
+			? persisted.resetAtMs
+			: null;
 	const { intervals: mergedPauses, isPausedNow } = normalizePauseIntervals(persisted?.pauses, {
 		nowMs: safeNow,
 		todayKey,
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
+		resetAtMs: activeResetAtMs,
 	});
 	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
 		nowMs: safeNow,
@@ -1018,11 +1118,14 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 	const mergedExcluded =
 		effectiveAway.length > 0 ? mergeIntervals([...mergedPauses, ...effectiveAway]) : mergedPauses;
 	const soundEnabled = persisted?.soundEnabled === true;
 	const pillHidden = persisted?.pillHidden === true;
+	const hasExplicitBudget =
+		typeof persisted?.dailyMinutesBudget === "number" && Number.isFinite(persisted.dailyMinutesBudget);
 	const budgetMin = clamp(
 		Math.round(finiteOr(persisted?.dailyMinutesBudget, DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES)),
 		MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
@@ -1036,14 +1139,15 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let totalChecks = 0;
 	let postProbeSubstantiveTurns = 0;
 	let todayPracticeDigestsCount = 0;
-	let todayProgressTEU = 0;
+	let unconcludedPracticeTurns = 0;
+	let chatProgressTEU = 0;
 	let streakSeq = 0;
 	const streakEvents: StreakEvent[] = [];
 	const chatsWithTodayEvents = new Set<string>();
 
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
-		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses);
+		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, activeResetAtMs);
 		let sessionActiveMs = 0;
 		for (const span of sessionSpans) {
 			allEligibleSpans.push(span);
@@ -1058,23 +1162,60 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				session.practiceDigests !== undefined
 					? session.practiceDigests
 					: extractFallbackPracticeDigests(session.chatId, session.messages, safeHour);
+			let latestConcludeTs = Number.NEGATIVE_INFINITY;
 			for (const d of digests) {
+				if (activeResetAtMs !== null && (!Number.isFinite(d.timestamp) || d.timestamp < activeResetAtMs)) {
+					continue;
+				}
+				if (Number.isFinite(d.timestamp) && d.timestamp > latestConcludeTs) {
+					latestConcludeTs = d.timestamp;
+				}
 				if (d.studyDay !== todayKey) continue;
 				todayPracticeDigestsCount += 1;
 				totalChecks += 1;
 				chatsWithTodayEvents.add(session.chatId);
 				if (d.outcome === "solved") {
 					passedChecks += 1;
-					todayProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: true, seq: streakSeq++ });
 				} else if (d.outcome === "solvedWithHints") {
 					passedChecks += 0.65;
-					todayProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				} else {
-					todayProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				}
+			}
+
+			// Escrow substantive Practice turns strictly after the latest conclude (max 1 per assistant exchange)
+			const practiceTurnCutoff =
+				activeResetAtMs !== null ? Math.max(latestConcludeTs, activeResetAtMs) : latestConcludeTs;
+			let sessionUnconcludedTurns = 0;
+			let exchangeCredited = false;
+			for (const raw of session.messages) {
+				if (!isRecord(raw)) continue;
+				if (raw.role === "assistant") {
+					exchangeCredited = false;
+					continue;
+				}
+				const ts = parseFiniteTimestamp(raw.timestamp);
+				if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey || ts <= practiceTurnCutoff) continue;
+				const isPracticeSubstantive =
+					(raw.role === "custom" && typeof raw.customType === "string" && HUMAN_CUSTOM_TYPES.has(raw.customType)) ||
+					hasSubstantiveUserContent(raw);
+				if (isPracticeSubstantive && !exchangeCredited) {
+					sessionUnconcludedTurns += 1;
+					exchangeCredited = true;
+					chatsWithTodayEvents.add(session.chatId);
+				}
+			}
+			if (sessionUnconcludedTurns > 0) {
+				unconcludedPracticeTurns += sessionUnconcludedTurns;
+				chatProgressTEU += Math.min(
+					MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU,
+					sessionUnconcludedTurns * MOMENTUM_PRACTICE_THINKING_TURN_TEU,
+				);
 			}
 			continue;
 		}
@@ -1089,7 +1230,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			const raw = session.messages[i];
 			if (!isRecord(raw)) continue;
 			const ts = parseFiniteTimestamp(raw.timestamp);
-			if (ts === null || getStudyDayKey(ts, safeHour) !== todayKey) continue;
+			if (ts === null || (activeResetAtMs !== null && ts < activeResetAtMs) || getStudyDayKey(ts, safeHour) !== todayKey) {
+				continue;
+			}
 
 			if (raw.role === "user") {
 				if (hasSubstantiveUserContent(raw)) {
@@ -1120,10 +1263,10 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				chatsWithTodayEvents.add(session.chatId);
 				if (details.correct === true) {
 					passedChecks += 1;
-					todayProgressTEU += MOMENTUM_CHECK_PASS_TEU;
+					chatProgressTEU += MOMENTUM_CHECK_PASS_TEU;
 					streakEvents.push({ timestamp: ts, clean: true, seq: streakSeq++ });
 				} else {
-					todayProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
+					chatProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
 					streakEvents.push({ timestamp: ts, clean: false, seq: streakSeq++ });
 				}
 				continue;
@@ -1141,7 +1284,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		}
 
 		if (sessionSubstantiveTurns > 0) {
-			todayProgressTEU += Math.min(
+			chatProgressTEU += Math.min(
 				MOMENTUM_SUBSTANTIVE_SESSION_CAP_TEU,
 				sessionSubstantiveTurns * MOMENTUM_SUBSTANTIVE_TURN_TEU,
 			);
@@ -1149,18 +1292,46 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	}
 
 	// Optional milestone floor gated strictly on topic.lastReviewedAt === todayKey && status === "understood"
-	// ONLY for topics with zero today chat events (editing notes on old topics never spikes todayProgressTEU).
-	if (Array.isArray(input.topics)) {
+	// ONLY for topics with zero today chat events (editing notes on old topics never spikes todayProgressTEU,
+	// and approving a Course Mock wrap-up proposal never double-credits on top of today's mock Practice TEU).
+	// Skipped when activeResetAtMs is set so timestamp-less pre-reset topics never ghost-boost post-reset TEU.
+	if (activeResetAtMs === null && Array.isArray(input.topics)) {
+		const mockChatIdsByTopicId = new Map<string, string[]>();
+		if (input.courseMockSessions) {
+			for (const link of Object.values(input.courseMockSessions)) {
+				if (!link || typeof link.chatId !== "string" || !Array.isArray(link.topicIds)) continue;
+				for (const tid of link.topicIds) {
+					const list = mockChatIdsByTopicId.get(tid);
+					if (list) {
+						list.push(link.chatId);
+					} else {
+						mockChatIdsByTopicId.set(tid, [link.chatId]);
+					}
+				}
+			}
+		}
 		for (const topic of input.topics) {
 			if (topic.lastReviewedAt !== todayKey || topic.status !== "understood") continue;
+			const mockChats = mockChatIdsByTopicId.get(topic.id);
 			const hasTodayChat =
-				Array.isArray(topic.linkedSessionIds) &&
-				topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid));
+				(Array.isArray(topic.linkedSessionIds) &&
+					topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid))) ||
+				(mockChats !== undefined && mockChats.some((sid) => chatsWithTodayEvents.has(sid)));
 			if (!hasTodayChat) {
-				todayProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
+				chatProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
 			}
 		}
 	}
+
+	// Decoupled Flashcards / Image Occlusion daily-goal credit (NEVER enters paceProgressTEU!)
+	const externalCardsToday = buildExternalCardsTodaySummary(input.externalCardLoad);
+	const nonAgainCards = Math.max(
+		0,
+		(externalCardsToday?.reviewedCount ?? 0) - (externalCardsToday?.againCount ?? 0),
+	);
+	const cardProgressTEU = Math.min(MOMENTUM_CARD_DAILY_CAP_TEU, nonAgainCards * MOMENTUM_CARD_REVIEW_TEU);
+	const paceProgressTEU = chatProgressTEU;
+	const todayProgressTEU = chatProgressTEU + cardProgressTEU;
 
 	const cappedTotalActiveMs = Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, totalActiveMs);
 	const activeMinutes = round2(cappedTotalActiveMs / 60_000);
@@ -1196,14 +1367,23 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	const examReviewOverheadTEU = Math.min(safeDailyCap, safeDueToday) * PRACTICE_UNIT_TEU;
 	const requiredDailyTEU = examNewDailyTEU + examReviewOverheadTEU;
-	const requiredExamVelocity = hasActiveExams ? clamp(requiredDailyTEU / (budgetMin / 60), 0.5, 4.0) : null;
+	const effectiveStudyHours = hasActiveExams
+		? hasExplicitBudget
+			? budgetMin / 60
+			: clamp(Math.max(budgetMin / 60, requiredDailyTEU / 1.5), 1.5, 5.0)
+		: budgetMin / 60;
+	const requiredExamVelocity = hasActiveExams ? clamp(requiredDailyTEU / effectiveStudyHours, 0.5, 1.8) : null;
 
 	const safeMinutesPerTEU = clamp(finiteOr(input.roadmap?.calibration?.minutesPerTEU, 45), 15, 180);
 	const historicalVelocity = 60 / safeMinutesPerTEU;
 	const baselineVelocity = hasActiveExams ? requiredExamVelocity! : historicalVelocity;
 
-	// 3. Warmup Guard & Pace Multiplier
-	const isWarmup = postProbeSubstantiveTurns === 0 && totalChecks === 0 && todayPracticeDigestsCount === 0;
+	// 3. Warmup Guard & Pace Multiplier (finite-horizon decaying prior; activeVelocity & vsPersonalPct stay raw!)
+	const isWarmup =
+		postProbeSubstantiveTurns === 0 &&
+		totalChecks === 0 &&
+		todayPracticeDigestsCount === 0 &&
+		unconcludedPracticeTurns === 0;
 	let activeVelocity: number;
 	let paceMultiplier: number;
 	let pacePct: number;
@@ -1215,8 +1395,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		pacePct = 100;
 		vsPersonalPct = null;
 	} else {
-		activeVelocity = todayProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
-		paceMultiplier = round2(clamp((activeVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
+		activeVelocity = paceProgressTEU / (Math.max(activeMinutes, MOMENTUM_MIN_RAMP_MINUTES) / 60);
+		const pacedVelocity = computePacedVelocity(paceProgressTEU, activeMinutes, baselineVelocity);
+		paceMultiplier = round2(clamp((pacedVelocity / baselineVelocity) * checkAccuracyFactor, 0, 3.0));
 		pacePct = Math.round(paceMultiplier * 100);
 		vsPersonalPct = historicalVelocity > 0 ? Math.round((activeVelocity / historicalVelocity - 1) * 100) : null;
 	}
@@ -1224,7 +1405,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const tier = classifyMomentumTier(pacePct);
 
 	// 4. Today Targets, Overcharge & Exam Readiness
-	const todayTargetMinutes = budgetMin;
+	const todayTargetMinutes = hasActiveExams ? Math.round(effectiveStudyHours * 60) : budgetMin;
 	const todayTargetTEU = hasActiveExams
 		? Math.max(0.5, requiredDailyTEU)
 		: Math.max(0.5, baselineVelocity * (todayTargetMinutes / 60));
@@ -1251,6 +1432,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const helperFriction = computeHelperFriction(activeSession, todayKey, {
 		dayStartHour: safeHour,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 
 	const pillLabel = formatPillLabel(todayProgressPct, paceMultiplier, pacePct, isPausedNow);
@@ -1267,6 +1449,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		activeMinutes,
 		todayTargetMinutes,
 		todayProgressTEU: round2(todayProgressTEU),
+		paceProgressTEU: round2(paceProgressTEU),
 		todayTargetTEU: round2(todayTargetTEU),
 		todayProgressPct,
 		todayRingPct,
@@ -1288,6 +1471,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		todayDeltaPct,
 		helperFriction,
 		focus,
+		...(externalCardsToday ? { externalCardsToday } : {}),
 	};
 }
 
@@ -1543,12 +1727,20 @@ export function buildFocusReport(input: {
 	const sameDay = persisted?.studyDay === snap.studyDay;
 	const safeHour = sanitizeDayStartHour(input.dayStartHour);
 	const safeNow = finiteOr(snap.computedAtMs, Date.now());
+	const activeResetAtMs =
+		sameDay &&
+		typeof persisted?.resetAtMs === "number" &&
+		Number.isFinite(persisted.resetAtMs) &&
+		persisted.resetAtMs > 0
+			? persisted.resetAtMs
+			: null;
 
 	const { intervals: mergedPauses } = normalizePauseIntervals(persisted?.pauses, {
 		nowMs: safeNow,
 		todayKey: snap.studyDay,
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
+		resetAtMs: activeResetAtMs,
 	});
 	const effectiveAway = normalizeAwayIntervals(persisted?.awayIntervals, {
 		nowMs: safeNow,
@@ -1556,6 +1748,7 @@ export function buildFocusReport(input: {
 		dayStartHour: safeHour,
 		persistedStudyDay: persisted?.studyDay,
 		mergedPauses,
+		resetAtMs: activeResetAtMs,
 	});
 
 	const awayItems: FocusReportAwayItem[] = effectiveAway
@@ -1584,6 +1777,18 @@ export function buildFocusReport(input: {
 	});
 	const rolling7d = computeRolling7d(snap.studyDay, todayRollup, dailyHistory);
 
+	const ext = snap.externalCardsToday;
+	const externalCardsToday: ExternalCardsTodaySummary | undefined =
+		ext &&
+		(ext.reviewedCount > 0 || ext.dueCount > 0 || ext.relearningCount > 0 || ext.againCount > 0)
+			? {
+					reviewedCount: Math.max(0, Math.floor(finiteOr(ext.reviewedCount, 0))),
+					dueCount: Math.max(0, Math.floor(finiteOr(ext.dueCount, 0))),
+					relearningCount: Math.max(0, Math.floor(finiteOr(ext.relearningCount, 0))),
+					againCount: Math.max(0, Math.floor(finiteOr(ext.againCount, 0))),
+				}
+			: undefined;
+
 	const today: FocusReportToday = {
 		activeMin: todayRollup.activeMin,
 		currentFocusMin: round2(Math.max(0, finiteOr(snap.focus.currentFocusBlockMinutes, 0))),
@@ -1601,6 +1806,7 @@ export function buildFocusReport(input: {
 		tier: todayRollup.tier,
 		paused: Boolean(snap.paused),
 		pillHidden: Boolean(snap.pillHidden),
+		...(externalCardsToday ? { externalCardsToday } : {}),
 		awayIntervals: awayItems,
 	};
 
@@ -1653,6 +1859,9 @@ function formatFocusReportJson(report: FocusReport, includeGeneratedAt: boolean)
 		`    "tier": ${JSON.stringify(t.tier)},`,
 		`    "paused": ${t.paused},`,
 		`    "pillHidden": ${t.pillHidden},`,
+		...(t.externalCardsToday
+			? [`    "externalCardsToday": ${JSON.stringify(t.externalCardsToday)},`]
+			: []),
 		`    "awayIntervals": ${awayLines}`,
 		`  },`,
 		`  "rolling7d": ${JSON.stringify(r7)},`,

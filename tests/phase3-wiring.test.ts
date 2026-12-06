@@ -214,10 +214,10 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 		});
 		assert.equal("sourceAnchors" in legacyTopic, false);
 
-		// Érvényes sources + sourceAnchors mentése és visszatöltése version: 1 alatt
+		// Érvényes sources + sourceAnchors mentése és visszatöltése version: 2 alatt
 		const validHash = "a".repeat(64);
 		store.save({
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [
 				{
@@ -247,7 +247,7 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 
 		const reloaded = store.load();
 		assert.equal(reloaded.recoveryWarning, null);
-		assert.equal(reloaded.state.version, 1);
+		assert.equal(reloaded.state.version, 2);
 		assert.equal(reloaded.state.courses[0]!.sources?.length, 1);
 		assert.equal(reloaded.state.topics[0]!.sourceAnchors?.[0]?.heading, "Bayes-tétel");
 

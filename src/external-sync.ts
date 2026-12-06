@@ -1,9 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { studyDay } from "./fsrs-practice.ts";
+import { diffCalendarDays } from "./planner.ts";
 import { assertNoForbiddenKeys, isPlainObject } from "./store.ts";
 import {
 	DEFAULT_DAY_START_HOUR,
+	PRE_EXAM_MISTAKE_WINDOW_DAYS,
+	type Course,
+	type CourseMockMistakeWindow,
+	type SavedMistakeInput,
 	type SyncedLearningPathError,
 	type SyncedLearningPathModule,
 	type SyncedLearningPathNode,
@@ -686,4 +691,147 @@ export function matchMistrackerEntries(
 	}
 
 	return { byTargetKey, unbound };
+}
+
+export function isWithinPreExamWindow(
+	createdAt: unknown,
+	todayIso: string,
+	windowDays = PRE_EXAM_MISTAKE_WINDOW_DAYS,
+	dayStartHour = DEFAULT_DAY_START_HOUR,
+): boolean {
+	if (typeof createdAt !== "string" || !createdAt.trim()) return false;
+	const parsedMs = Date.parse(createdAt);
+	if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) return false;
+	const entryDay = studyDay(parsedMs, dayStartHour);
+	const ageDays = diffCalendarDays(entryDay, todayIso);
+	return ageDays >= 0 && ageDays <= windowDays;
+}
+
+export interface MatchCourseMistrackerInput {
+	course: Pick<Course, "id" | "name" | "subjectAliases">;
+	linkedPathTitle?: string | null;
+	allCourseTargetKeys: readonly string[];
+	selectedTargetKeys: readonly string[];
+	courseMockChatIds: ReadonlySet<string>;
+	entries: readonly ParsedMistrackerEntry[];
+	matchedByTargetKey: ReadonlyMap<string, readonly ParsedMistrackerEntry[]>;
+	activeEntryIdsByTargetKey: ReadonlyMap<string, ReadonlySet<string>>;
+	selectedNodeErrors?: readonly SyncedLearningPathError[];
+	mistakeWindow: CourseMockMistakeWindow;
+	todayIso: string;
+	dayStartHour?: number;
+	windowDays?: number;
+}
+
+export function buildCourseMatchNorms(
+	course: Pick<Course, "name" | "subjectAliases">,
+	linkedPathTitle?: string | null,
+): string[] {
+	const norms: string[] = [];
+	const pushNorm = (raw: string | null | undefined) => {
+		if (!raw) return;
+		const norm = normalizeMatchText(raw);
+		if (norm && !norms.includes(norm)) norms.push(norm);
+	};
+	pushNorm(course.name);
+	for (const alias of course.subjectAliases ?? []) pushNorm(alias);
+	pushNorm(linkedPathTitle);
+	return norms;
+}
+
+/**
+ * Particionált kurzus-szintű Mistracker illesztés (0 ki nem jelölt tétel-szivárgás, 0 >14 napos csillapított feltámasztás):
+ * 1. Tételhez kötött (ezen kurzus bármely targetKey-éhez rendelt): CSAK ha >=1 kiválasztott targetKey-hez tartozik;
+ *    active = true ha bármely kiválasztott targetben aktív, különben csak active_14d && 14 napon belül -> recent_window.
+ * 2. Kurzus-szintű (nem tartozik ezen kurzus egyetlen tételéhez sem): courseMockChatIds VAGY subject/alias egyezés -> active: true.
+ * 3. Kiválasztott tételek örökölt Learning Path activeNodeErrors bejegyzései -> active: true.
+ */
+export function matchCourseMistrackerEntries(input: MatchCourseMistrackerInput): SavedMistakeInput[] {
+	if (input.mistakeWindow === "off") return [];
+	const dayStartHour = input.dayStartHour ?? DEFAULT_DAY_START_HOUR;
+	const windowDays = input.windowDays ?? PRE_EXAM_MISTAKE_WINDOW_DAYS;
+
+	const courseBoundEntryIds = new Set<string>();
+	for (const tKey of input.allCourseTargetKeys) {
+		const list = input.matchedByTargetKey.get(tKey);
+		if (!list) continue;
+		for (const entry of list) {
+			courseBoundEntryIds.add(entry.id);
+		}
+	}
+
+	const selectedBound = new Map<string, { entry: ParsedMistrackerEntry; active: boolean }>();
+	for (const tKey of input.selectedTargetKeys) {
+		const list = input.matchedByTargetKey.get(tKey);
+		if (!list) continue;
+		const activeIds = input.activeEntryIdsByTargetKey.get(tKey);
+		for (const entry of list) {
+			const isActiveHere = activeIds ? activeIds.has(entry.id) : true;
+			const prev = selectedBound.get(entry.id);
+			if (!prev) {
+				selectedBound.set(entry.id, { entry, active: isActiveHere });
+			} else if (isActiveHere && !prev.active) {
+				prev.active = true;
+			}
+		}
+	}
+
+	const out: SavedMistakeInput[] = [];
+	const emittedIds = new Set<string>();
+
+	const pushEntry = (entry: ParsedMistrackerEntry, active: boolean, windowTag?: "recent_window") => {
+		if (emittedIds.has(entry.id)) return;
+		emittedIds.add(entry.id);
+		out.push({
+			id: entry.id,
+			concept: entry.concept,
+			cause: entry.cause,
+			whyHappened: entry.whyHappened,
+			howToAvoid: entry.howToAvoid,
+			subject: entry.subject,
+			createdAt: entry.createdAt,
+			active,
+			...(windowTag ? { windowTag } : {}),
+		});
+	};
+
+	// 1. Partíció: tételhez kötött bejegyzések (kizárólag a kiválasztott tételekről)
+	for (const { entry, active } of selectedBound.values()) {
+		if (active) {
+			pushEntry(entry, true);
+		} else if (
+			input.mistakeWindow === "active_14d" &&
+			isWithinPreExamWindow(entry.createdAt, input.todayIso, windowDays, dayStartHour)
+		) {
+			pushEntry(entry, false, "recent_window");
+		}
+	}
+
+	// 2. Partíció: kurzus-szintű (nem tételhez kötött) bejegyzések
+	const courseNorms = buildCourseMatchNorms(input.course, input.linkedPathTitle);
+	for (const entry of input.entries) {
+		if (courseBoundEntryIds.has(entry.id) || emittedIds.has(entry.id)) continue;
+		const byMockChat = Boolean(entry.chatId && input.courseMockChatIds.has(entry.chatId));
+		const subjNorm = normalizeMatchText(entry.subject);
+		const bySubject = Boolean(subjNorm && courseNorms.some((cNorm) => textMatchesNormalized(subjNorm, cNorm)));
+		if (byMockChat || bySubject) {
+			pushEntry(entry, true);
+		}
+	}
+
+	// 3. Partíció: kiválasztott tételek örökölt LP activeNodeErrors bejegyzései
+	for (const err of input.selectedNodeErrors ?? []) {
+		const id = `lp-err:${err.concept}|${err.cause}|${err.description}`;
+		if (emittedIds.has(id)) continue;
+		emittedIds.add(id);
+		out.push({
+			id,
+			concept: err.concept,
+			cause: err.cause,
+			...(err.description ? { whyHappened: err.description } : {}),
+			active: true,
+		});
+	}
+
+	return out;
 }

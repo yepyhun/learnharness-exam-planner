@@ -11,13 +11,15 @@ import {
 } from "./adaptive-roadmap.ts";
 import {
 	EXAM_PLANNER_AGENT_KINDS,
-	EXAM_PLANNER_INSTRUCTIONS,
+	EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS,
+	EXAM_PLANNER_SHARED_INSTRUCTIONS,
+	EXAM_PLANNER_TEACHER_INSTRUCTIONS,
 	createExamPlannerTools,
 	type CreateProposalRequest,
 	type SearchSourceHitItem,
 } from "./agent-tools.ts";
 import { ExamBundleService } from "./bundle-service.ts";
-import { readExternalCardLoad } from "./card-load-sync.ts";
+import { ExternalCardSyncReader } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
 	buildDailyRollup,
@@ -73,8 +75,12 @@ import {
 	computeUserPaceCalibration,
 } from "./session-telemetry.ts";
 import {
+	buildCourseMockMetadata,
 	buildInternalDashboardContext,
+	collectCourseSavedMistakes,
+	collectTopicSavedMistakes,
 	getTargetExamFocus,
+	prepareCourseMockPracticeLaunch,
 	prepareSmartPracticeLaunch,
 	targetKeyOf,
 } from "./smart-practice.ts";
@@ -90,8 +96,11 @@ import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
 	assertNotSymlinkDirectory,
+	assertSafeChildFile,
 	isForbiddenKey,
 	isPlainObject,
+	pruneCourseMockSessions,
+	pruneCourseMockSessionsForValidRefs,
 	pruneProposals,
 	pruneRoadmapOverlay,
 	resolveAiSettings,
@@ -130,8 +139,10 @@ import {
 	BACKUP_FORMAT,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	EXAM_PLANNER_STATE_VERSION,
 	FOCUS_REPORT_FILENAME,
 	MAX_ASSET_BATCH_ITEMS,
+	MAX_COURSE_MOCK_SESSIONS,
 	MAX_COURSES,
 	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_EXTERNAL_LINK_KEYS,
@@ -165,6 +176,11 @@ import {
 	type Course,
 	type CourseLiveSummary,
 	type CourseMetrics,
+	type CourseMockMetadataResult,
+	type CourseMockMistakeWindow,
+	type CourseMockMode,
+	type CourseMockQuestionCount,
+	type CourseMockSessionLink,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExamPlannerAiSettings,
@@ -181,14 +197,17 @@ import {
 	type MomentumPauseInterval,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
+	type MomentumSoundCue,
 	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type PrepareCourseMockLaunchResult,
 	type PrepareSessionLaunchResult,
 	type PrepareSmartPracticeLaunchResult,
 	type QuestionBankState,
 	type ReadCourseAssetsBatchResult,
 	type ReadCourseSourceRawResult,
+	type ReadMomentumSoundResult,
 	type RecoveryWarning,
 	type ResolvedNodeRef,
 	type ResolvedSessionRef,
@@ -549,6 +568,7 @@ function buildSnapshot(
 	digestCache: PracticeDigestCache,
 	telemetryCache: SessionTelemetryCache,
 	externalSync: ExternalSyncReader,
+	externalCardSync: ExternalCardSyncReader,
 	momentumOptions?: {
 		activeChatId?: string | null;
 		nowMs?: number;
@@ -591,10 +611,14 @@ function buildSnapshot(
 		questions: qBankState.questions,
 	});
 
-	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás!)
+	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba aktív percek is kalibrálják a napi tanulási időt.)
+	const telemetryRelevantChatIds =
+		state.courseMockSessions && Object.keys(state.courseMockSessions).length > 0
+			? new Set([...dashInternal.relevantChatIds, ...Object.keys(state.courseMockSessions)])
+			: dashInternal.relevantChatIds;
 	const telemetrySnap = telemetryCache.getSnapshot(
 		sessions,
-		dashInternal.relevantChatIds,
+		telemetryRelevantChatIds,
 		(id) => ctx.learning.getSession(id),
 		todayIso,
 		practiceSettings.dayStartHour,
@@ -693,11 +717,6 @@ function buildSnapshot(
 	if (pulseText) {
 		smartDashboard.summary.gpsPulseText = pulseText;
 	}
-
-	// Fázis 4 (W3): Read-only napi FSRS-6 kártyaterhelés (image-occlusion + core flashcards, 0 keresztbe-írás!)
-	const cardLoadNow =
-		todayIso === localTodayIso() ? new Date() : new Date(`${todayIso}T12:00:00`);
-	smartDashboard.externalCardLoad = readExternalCardLoad(ctx.learning.directory, cardLoadNow);
 
 	const courseSessionIds = new Map<string, Set<string>>();
 	const courseBusySessionIds = new Map<string, Set<string>>();
@@ -880,6 +899,36 @@ function buildSnapshot(
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
 	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
+	// Read-only FSRS-6 kártyaterhelés + tétel/tantárgy kártyaegészség (image-occlusion + core flashcards, 0 írás!)
+	const cardLoadNow =
+		momentumOptions?.explicitTodayIso === true && todayIso !== localTodayIso()
+			? new Date(`${todayIso}T12:00:00`)
+			: new Date(momentumNowMs);
+	const cardProjection = externalCardSync.readSnapshotProjection({
+		now: cardLoadNow,
+		courses: state.courses,
+		topics: state.topics.map((topic) => ({
+			id: topic.id,
+			courseId: topic.courseId,
+			linkedNodeIds: topic.linkedNodeIds,
+			linkedSessionIds: topic.linkedSessionIds,
+			derivedNodeIds: enrichmentsByTopic[topic.id]?.derivedNodeIds ?? [],
+		})),
+	});
+	smartDashboard.externalCardLoad = cardProjection.summary;
+	for (const [topicId, health] of cardProjection.topicHealthByTopicId) {
+		const enrichment = enrichmentsByTopic[topicId];
+		if (enrichment) {
+			enrichment.live.cardHealth = health;
+		}
+	}
+	for (const [courseId, health] of cardProjection.courseHealthByCourseId) {
+		const summary = liveSummaryByCourse[courseId];
+		if (summary) {
+			summary.cardHealth = health;
+		}
+	}
+
 	const momentumTodayKey = momentumOptions?.explicitTodayIso
 		? todayIso
 		: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
@@ -901,7 +950,9 @@ function buildSnapshot(
 		dailyPracticeCap: practiceSettings.dailyPracticeCap,
 		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
 		topics: state.topics,
+		courseMockSessions: state.courseMockSessions,
 		persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
+		externalCardLoad: cardProjection.summary,
 	});
 
 	const snapshot: PlannerSnapshot = {
@@ -937,6 +988,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const store = new ExamPlannerStore(ctx.dataDirectory);
 	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
+	const externalCardSync = new ExternalCardSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
@@ -1008,6 +1060,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			digestCache,
 			telemetryCache,
 			externalSync,
+			externalCardSync,
 			momentumOptions ?? { activeChatId: lastActiveChatId },
 		);
 	const snapshotFor = (
@@ -1315,16 +1368,31 @@ export function activate(ctx: PluginBackendContext): () => void {
 						event.pluginId === "flashcards")
 				) {
 					ctx.events.emit("state-changed", { revision: state.revision });
+					if (event.pluginId === "image-occlusion" || event.pluginId === "flashcards") {
+						scheduleMomentumEmit();
+					}
 				}
 			}),
 		);
 	}
 
-	// Natív LearnHarness ágens-integráció (prober / teacher / practice) — B1: Path-only támogatással!
+	// Natív LearnHarness ágens-integráció (prober / teacher / practice) — B1 + lh-v82 ágens-szűrt szabályokkal
 	unregisters.push(
 		ctx.registerInstructions({
 			agents: EXAM_PLANNER_AGENT_KINDS,
-			text: EXAM_PLANNER_INSTRUCTIONS,
+			text: EXAM_PLANNER_SHARED_INSTRUCTIONS,
+		}),
+	);
+	unregisters.push(
+		ctx.registerInstructions({
+			agents: ["teacher"],
+			text: EXAM_PLANNER_TEACHER_INSTRUCTIONS,
+		}),
+	);
+	unregisters.push(
+		ctx.registerInstructions({
+			agents: ["practice"],
+			text: EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS,
 		}),
 	);
 	unregisters.push(
@@ -1406,6 +1474,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 										.filter((t) => t.linkedSessionIds.includes(req.chatId))
 										.map((t) => t.courseId),
 								);
+								const mockLink = state.courseMockSessions?.[req.chatId];
+								if (mockLink) linkedCourseIds.add(mockLink.courseId);
 								const targetCourses =
 									linkedCourseIds.size > 0
 										? state.courses.filter((c) => linkedCourseIds.has(c.id))
@@ -1532,6 +1602,22 @@ export function activate(ctx: PluginBackendContext): () => void {
 								getExamFocus: buildExamFocusLookup(state, qBankState, dashboard),
 								getTopicSessionIds: (topicId: string) => dashboard.contextsByKey.get("topic:" + topicId)?.projection.linkedSessionIds,
 								questionCountByContainer: snapshot.questionBankSummary.questionCountByContainer,
+								getTopicMistakes: (topicId: string) =>
+									collectTopicSavedMistakes(dashboard.contextsByKey.get("topic:" + topicId)),
+								getPathNodeMistakes: (pathId: string, nodeId: string) =>
+									collectTopicSavedMistakes(dashboard.contextsByKey.get("lp:" + pathId + ":" + nodeId)),
+								getCourseMistakes: (courseId: string, opts) => {
+									const course = state.courses.find((c) => c.id === courseId);
+									if (!course) return [];
+									return collectCourseSavedMistakes({
+										state,
+										course,
+										dashboard,
+										todayIso: snapshot.todayIso,
+										selectedTopicIds: opts?.selectedTopicIds,
+										mistakeWindow: opts?.mistakeWindow,
+									});
+								},
 							};
 						},
 					},
@@ -1550,6 +1636,55 @@ export function activate(ctx: PluginBackendContext): () => void {
 				activeChatId: lastActiveChatId,
 				explicitTodayIso: hasExplicitToday,
 			});
+		}),
+	);
+
+	const ALLOWED_MOMENTUM_SOUND_CUES = new Set<MomentumSoundCue>([
+		"very_behind",
+		"normal",
+		"accelerated",
+		"ultra",
+		"godlike",
+		"overcharge",
+	]);
+	const MOMENTUM_SOUND_EXTS: ReadonlyArray<{ ext: string; mime: string }> = [
+		{ ext: ".mp3", mime: "audio/mpeg" },
+		{ ext: ".wav", mime: "audio/wav" },
+		{ ext: ".ogg", mime: "audio/ogg" },
+	];
+	const MAX_MOMENTUM_SOUND_BYTES = 512 * 1024;
+
+	unregisters.push(
+		ctx.handle("read-momentum-sound", (rawInput): ReadMomentumSoundResult => {
+			try {
+				const input = asInputObject(rawInput);
+				const cue = typeof input.cue === "string" ? input.cue : "";
+				if (!ALLOWED_MOMENTUM_SOUND_CUES.has(cue as MomentumSoundCue)) {
+					return null;
+				}
+				assertNotSymlinkDirectory(ctx.dataDirectory);
+				const soundsDir = path.join(ctx.dataDirectory, "sounds");
+				if (!fs.existsSync(soundsDir)) {
+					return null;
+				}
+				assertNotSymlinkDirectory(soundsDir);
+				for (const { ext, mime } of MOMENTUM_SOUND_EXTS) {
+					const filePath = path.join(soundsDir, `${cue}${ext}`);
+					assertSafeChildFile(soundsDir, filePath);
+					const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+					if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > MAX_MOMENTUM_SOUND_BYTES) {
+						continue;
+					}
+					const buf = fs.readFileSync(filePath);
+					if (buf.byteLength <= 0 || buf.byteLength > MAX_MOMENTUM_SOUND_BYTES) {
+						continue;
+					}
+					return { mime, base64: buf.toString("base64") };
+				}
+				return null;
+			} catch {
+				return null;
+			}
 		}),
 	);
 
@@ -1584,7 +1719,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					action !== "set-budget" &&
 					action !== "toggle-hidden" &&
 					action !== "record-away" &&
-					action !== "record-telemetry"
+					action !== "record-telemetry" &&
+					action !== "reset-today"
 				) {
 					throw new Error("Érvénytelen momentum művelet.");
 				}
@@ -1618,6 +1754,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					}
 					const preserved: MomentumPersistedState = {
 						studyDay: prev.studyDay,
+						...(typeof prev.resetAtMs === "number" && prev.resetAtMs > 0 ? { resetAtMs: prev.resetAtMs } : {}),
 						pauses: prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
 						...(prev.awayIntervals && prev.awayIntervals.length > 0
 							? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1695,6 +1832,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 					? finalizeStaleMomentumDay(prev!, todayKey, practiceSettings.dayStartHour)
 					: {
 							studyDay: todayKey,
+							...(typeof prev?.resetAtMs === "number" && prev.resetAtMs > 0
+								? { resetAtMs: prev.resetAtMs }
+								: {}),
 							pauses: prev ? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })) : [],
 							...(prev?.awayIntervals && prev.awayIntervals.length > 0
 								? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
@@ -1854,8 +1994,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 						todayKey,
 						practiceSettings.dayStartHour,
 					);
+					const effectiveStartMs =
+						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
+							? Math.max(dayStartMs, nextMomentum.resetAtMs)
+							: dayStartMs;
 					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
-					const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+					const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
 					if (!changed && !didRollover) {
 						return computeCurrentMomentum({
 							activeChatId: resolvedChatId,
@@ -1872,6 +2016,15 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
 						snapNowMs = capped[capped.length - 1]!.endMs;
 					}
+				} else if (action === "reset-today") {
+					nextMomentum.studyDay = todayKey;
+					nextMomentum.resetAtMs = Math.floor(nowMs);
+					nextMomentum.pauses = [];
+					delete nextMomentum.awayIntervals;
+					delete nextMomentum.microGlanceCount;
+					delete nextMomentum.appOpenCount;
+					delete nextMomentum.lessonOpenCount;
+					delete nextMomentum.todayRollup;
 				} else if (action === "record-telemetry") {
 					let batchId: string | null = null;
 					if (input.batchId !== undefined) {
@@ -1915,6 +2068,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 						input.microGlances !== undefined
 							? validateIntervalBatch(input.microGlances, "microGlances", 0)
 							: [];
+					const rawNeutral =
+						input.neutralPauses !== undefined
+							? validateIntervalBatch(input.neutralPauses, "neutralPauses", 0)
+							: [];
 					const rawAway =
 						input.awayIntervals !== undefined
 							? validateIntervalBatch(input.awayIntervals, "awayIntervals", 0)
@@ -1923,6 +2080,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (
 						input.awayIntervals === undefined &&
 						input.microGlances === undefined &&
+						input.neutralPauses === undefined &&
 						input.appOpenDelta === undefined &&
 						input.lessonOpenDelta === undefined
 					) {
@@ -1943,12 +2101,55 @@ export function activate(ctx: PluginBackendContext): () => void {
 						todayKey,
 						practiceSettings.dayStartHour,
 					);
+					const effectiveStartMs =
+						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
+							? Math.max(dayStartMs, nextMomentum.resetAtMs)
+							: dayStartMs;
 					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
 					let telemetryChanged = false;
 
 					if (!isDuplicateBatch) {
+						if (rawNeutral.length > 0) {
+							const acceptedNeutral: MomentumAwayInterval[] = [];
+							for (const entry of rawNeutral) {
+								const cs = Math.max(entry.startMs, effectiveStartMs);
+								const ce = Math.min(entry.endMs, upperBound);
+								if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
+									acceptedNeutral.push({ startMs: cs, endMs: ce });
+								}
+							}
+							if (acceptedNeutral.length > 0) {
+								const openPauses = nextMomentum.pauses.filter((p) => p.endMs === null);
+								const closedExisting = nextMomentum.pauses.filter(
+									(p): p is { startMs: number; endMs: number } =>
+										typeof p.endMs === "number" && p.endMs > p.startMs,
+								);
+								const mergedClosed = mergeIntervals([...closedExisting, ...acceptedNeutral]);
+								const maxClosed = Math.max(0, MAX_MOMENTUM_PAUSES - openPauses.length);
+								const cappedClosed =
+									mergedClosed.length > maxClosed
+										? mergedClosed.slice(mergedClosed.length - maxClosed)
+										: mergedClosed;
+								const combinedPauses: MomentumPauseInterval[] = [
+									...cappedClosed.map((c) => ({ startMs: c.startMs, endMs: c.endMs })),
+									...openPauses.map((o) => ({ startMs: o.startMs, endMs: o.endMs })),
+								];
+								const samePauses =
+									combinedPauses.length === nextMomentum.pauses.length &&
+									combinedPauses.every(
+										(p, idx) =>
+											p.startMs === nextMomentum.pauses[idx]!.startMs &&
+											p.endMs === nextMomentum.pauses[idx]!.endMs,
+									);
+								if (!samePauses) {
+									nextMomentum.pauses = combinedPauses;
+									telemetryChanged = true;
+								}
+							}
+						}
+
 						if (rawAway.length > 0) {
-							const { changed, capped } = applyAwayBatch(rawAway, dayStartMs, upperBound);
+							const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
 							if (changed) {
 								nextMomentum.awayIntervals = capped;
 								telemetryChanged = true;
@@ -1964,9 +2165,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 								todayKey,
 								dayStartHour: practiceSettings.dayStartHour,
 								persistedStudyDay: todayKey,
+								resetAtMs: nextMomentum.resetAtMs,
 							});
 							const validMicro = countValidMicroGlances(rawMicro, {
-								dayStartMs,
+								dayStartMs: effectiveStartMs,
 								upperBoundMs: upperBound,
 								mergedPauses,
 							});
@@ -2167,10 +2369,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nextTopics = state.topics.filter((t) => t.courseId !== id);
 				const nextProposals =
 					state.proposals !== undefined ? state.proposals.filter((p) => p.courseId !== id) : undefined;
+				const validCourseIds = new Set(nextCourses.map((c) => c.id));
+				const validTopicIds = new Set(nextTopics.map((t) => t.id));
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 				const baseNext = withStatePreserved(state, {
 					courses: nextCourses,
 					topics: nextTopics,
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 				});
 				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
 				const nextState =
@@ -2454,9 +2663,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nextTopics = state.topics.filter((t) => t.id !== id);
 				const nextProposals =
 					state.proposals !== undefined ? state.proposals.filter((p) => p.topicId !== id) : undefined;
+				const validCourseIds = new Set(state.courses.map((c) => c.id));
+				const validTopicIds = new Set(nextTopics.map((t) => t.id));
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 				const baseNext = withStatePreserved(state, {
 					topics: nextTopics,
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 				});
 				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
 				const nextState =
@@ -2502,23 +2718,26 @@ export function activate(ctx: PluginBackendContext): () => void {
 			);
 			const title = buildSessionTitle(course.name, topic.title);
 			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const dashboard = buildInternalDashboardContext({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse: { [course.id]: metrics },
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+			});
 			let prompt: string;
 			if (kind === "teach") {
-				const dashboard = buildInternalDashboardContext({
-					state,
-					todayIso,
-					sessions,
-					sessionMap,
-					metricsByCourse: { [course.id]: metrics },
-					getSession: (id) => ctx.learning.getSession(id),
-					digestCache,
-					externalSync,
-					questions: qBankState.questions,
-				});
 				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKeyOf({ kind: "topic", topicId }), course.id);
 				prompt = buildStudyPrompt(course, topic, metrics, examFocus);
 			} else {
-				prompt = buildPracticePrompt(course, topic, metrics);
+				const topicMistakes = collectTopicSavedMistakes(
+					dashboard.contextsByKey.get(targetKeyOf({ kind: "topic", topicId })),
+				);
+				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes);
 			}
 			const propIds = new Set<string>();
 			for (const id of topic.linkedNodeIds) {
@@ -2760,8 +2979,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				// Túlcsordulásnál itt dob, 0 írás, a proposal marad pending!
 				validateTopicNotes(mergedNotes);
 
+				const isCourseMockChat = Boolean(state.courseMockSessions?.[proposal.chatId]);
 				const linkedSessionIds =
-					linkCurrentSession && !prevTopic.linkedSessionIds.includes(proposal.chatId)
+					linkCurrentSession && !isCourseMockChat && !prevTopic.linkedSessionIds.includes(proposal.chatId)
 						? [...prevTopic.linkedSessionIds, proposal.chatId]
 						: prevTopic.linkedSessionIds;
 
@@ -3046,11 +3266,208 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	unregisters.push(
+		ctx.handle("get-course-mock-metadata", (rawInput): CourseMockMetadataResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
+			const input = asInputObject(rawInput);
+			const todayIso = resolveTodayIso(input.todayIso);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			const { sessions, sessionMap } = buildGraphIndexes(ctx);
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const course of state.courses) {
+				metricsByCourse[course.id] = calculateCourseMetrics(
+					course,
+					state.topics.filter((t) => t.courseId === course.id),
+					todayIso,
+				);
+			}
+			const dashboard = buildInternalDashboardContext({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse,
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+			});
+			return buildCourseMockMetadata({
+				state,
+				courseId,
+				dashboard,
+				todayIso,
+				questions: qBankState.questions,
+				styleProfileByContainer: qBankState.styleProfileByContainer,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("prepare-course-mock-launch", (rawInput): PrepareCourseMockLaunchResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
+			const input = asInputObject(rawInput);
+			const todayIso = resolveTodayIso(input.todayIso);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			let topicIds: string[] | undefined;
+			if (input.topicIds !== undefined) {
+				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
+					throw new Error("A topicIds mező szöveges azonosítók tömbje kell legyen.");
+				}
+				topicIds = input.topicIds as string[];
+			}
+			let questionCount: CourseMockQuestionCount | undefined;
+			if (input.questionCount !== undefined) {
+				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
+					throw new Error("Érvénytelen kérdésszám (elvárt: 5, 8 vagy 12).");
+				}
+				questionCount = input.questionCount;
+			}
+			let mode: CourseMockMode | undefined;
+			if (input.mode !== undefined) {
+				if (input.mode !== "learner" && input.mode !== "strict") {
+					throw new Error('Érvénytelen főpróba mód (elvárt: "learner" vagy "strict").');
+				}
+				mode = input.mode;
+			}
+			let mistakeWindow: CourseMockMistakeWindow | undefined;
+			if (input.mistakeWindow !== undefined) {
+				if (
+					input.mistakeWindow !== "active_14d" &&
+					input.mistakeWindow !== "active_only" &&
+					input.mistakeWindow !== "off"
+				) {
+					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+				}
+				mistakeWindow = input.mistakeWindow;
+			}
+			const recordUsage = input.recordUsage !== false;
+
+			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const course of state.courses) {
+				metricsByCourse[course.id] = calculateCourseMetrics(
+					course,
+					state.topics.filter((t) => t.courseId === course.id),
+					todayIso,
+				);
+			}
+
+			return prepareCourseMockPracticeLaunch({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse,
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+				courseId,
+				topicIds,
+				questionCount,
+				mode,
+				mistakeWindow,
+				recordUsage,
+				propositionMap,
+				propIdsByChatId,
+				styleProfileByContainer: qBankState.styleProfileByContainer,
+				questionUsageMap: questionUsageStore.load().entries,
+				onServedQuestionIds: (ids) => {
+					if (recordUsage && ids.length > 0) {
+						questionUsageStore.recordServed(ids);
+					}
+				},
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("link-course-mock-session", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = input.courseId.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
+					throw new Error("Érvénytelen chatId.");
+				}
+				const chatId = input.chatId.trim();
+				if (isForbiddenKey(chatId)) {
+					throw new Error("Tiltott chatId kulcs.");
+				}
+				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
+					throw new Error("A topicIds mező szöveges tétel-azonosítók tömbje kell legyen.");
+				}
+				const validCourseTopicIds = new Set(
+					state.topics.filter((t) => t.courseId === courseId).map((t) => t.id),
+				);
+				const dedupedTopicIds: string[] = [];
+				const seenTopicIds = new Set<string>();
+				for (const rawTid of input.topicIds as string[]) {
+					const tid = rawTid.trim();
+					if (!tid || !validCourseTopicIds.has(tid)) {
+						throw new Error(`Érvénytelen vagy más tantárgyhoz tartozó tétel: "${rawTid}".`);
+					}
+					if (!seenTopicIds.has(tid)) {
+						seenTopicIds.add(tid);
+						dedupedTopicIds.push(tid);
+					}
+				}
+				if (dedupedTopicIds.length === 0) {
+					throw new Error("Legalább 1 érvényes tételt meg kell adni a topicIds listában.");
+				}
+				if (input.mode !== "learner" && input.mode !== "strict") {
+					throw new Error('Érvénytelen mode (elvárt: "learner" vagy "strict").');
+				}
+				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
+					throw new Error("Érvénytelen questionCount (elvárt: 5, 8 vagy 12).");
+				}
+				if (
+					input.mistakeWindow !== "active_14d" &&
+					input.mistakeWindow !== "active_only" &&
+					input.mistakeWindow !== "off"
+				) {
+					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+				}
+
+				const link: CourseMockSessionLink = {
+					chatId,
+					courseId,
+					topicIds: dedupedTopicIds,
+					mode: input.mode,
+					questionCount: input.questionCount,
+					mistakeWindow: input.mistakeWindow,
+					createdAt: new Date().toISOString(),
+				};
+				const merged: Record<string, CourseMockSessionLink> = {
+					...(state.courseMockSessions ?? {}),
+					[chatId]: link,
+				};
+				const pruned = pruneCourseMockSessions(merged, MAX_COURSE_MOCK_SESSIONS);
+				const nextState = withStatePreserved(state, { courseMockSessions: pruned ?? null });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
 		ctx.handle("export-backup", (): ExportBackupResult => {
 			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const backup: ExamPlannerBackupPayload = {
 				format: BACKUP_FORMAT,
-				version: 1,
+				version: EXAM_PLANNER_STATE_VERSION,
 				exportedAt: new Date().toISOString(),
 				courses: state.courses,
 				topics: state.topics,
@@ -3150,11 +3567,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 					state.proposals !== undefined
 						? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
 						: undefined;
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 
 				const baseNext = withStatePreserved(state, {
 					courses: nextCourses,
 					topics: nextTopics,
 					...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 					...(nextPathConfigs !== undefined ? { pathConfigs: nextPathConfigs } : {}),
 					...(nextExternalLinks !== undefined ? { externalSessionLinks: nextExternalLinks } : {}),
 					...(nextPracticeSettings !== undefined ? { practiceSettings: nextPracticeSettings } : {}),

@@ -238,7 +238,7 @@ describe("TopicEvidenceLevel — computeTopicEvidence unit tesztek", () => {
 });
 
 describe("describeTopicEvidenceBadge unit tesztek", () => {
-	it("understood vagy confidence >= 4 + reading_only / none -> warn", () => {
+	it("understood vagy confidence >= 7 + reading_only / none -> warn (és confidence 6 + reading_only -> muted)", () => {
 		const readingOnly: TopicEvidenceSummary = {
 			level: "reading_only",
 			independentCount: 0,
@@ -246,14 +246,19 @@ describe("describeTopicEvidenceBadge unit tesztek", () => {
 			hasOpenRetest: false,
 			hasSevereMistake: false,
 		};
-		const b1 = describeTopicEvidenceBadge({ status: "understood", confidence: 3 }, readingOnly);
+		const b1 = describeTopicEvidenceBadge({ status: "understood", confidence: 5 }, readingOnly);
 		assert.ok(b1);
 		assert.equal(b1.tone, "warn");
 		assert.equal(b1.label, "Csak olvasva · nincs próba");
 
-		const b2 = describeTopicEvidenceBadge({ status: "in_progress", confidence: 4 }, readingOnly);
+		const b2 = describeTopicEvidenceBadge({ status: "in_progress", confidence: 7 }, readingOnly);
 		assert.ok(b2);
 		assert.equal(b2.tone, "warn");
+
+		const b2PrePractice = describeTopicEvidenceBadge({ status: "in_progress", confidence: 6 }, readingOnly);
+		assert.ok(b2PrePractice);
+		assert.equal(b2PrePractice.tone, "muted");
+		assert.equal(b2PrePractice.label, "Csak olvasva");
 
 		const none: TopicEvidenceSummary = {
 			level: "none",
@@ -262,12 +267,12 @@ describe("describeTopicEvidenceBadge unit tesztek", () => {
 			hasOpenRetest: false,
 			hasSevereMistake: false,
 		};
-		const b3 = describeTopicEvidenceBadge({ status: "understood", confidence: 5 }, none);
+		const b3 = describeTopicEvidenceBadge({ status: "understood", confidence: 9 }, none);
 		assert.ok(b3);
 		assert.equal(b3.tone, "warn");
 		assert.equal(b3.label, "Még nincs gyakorlás");
 
-		const b4 = describeTopicEvidenceBadge({ status: "in_progress", confidence: 4 }, null);
+		const b4 = describeTopicEvidenceBadge({ status: "in_progress", confidence: 7 }, null);
 		assert.ok(b4);
 		assert.equal(b4.tone, "warn");
 		assert.equal(b4.label, "Még nincs gyakorlás");
@@ -448,7 +453,7 @@ describe("Valós buildSmartDashboard integráció + view DOM render smoke", () =
 		];
 
 		const state: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [course],
 			topics,
@@ -803,9 +808,9 @@ describe("Valós buildSmartDashboard integráció + view DOM render smoke", () =
 });
 
 describe("EXAM_PLANNER_INSTRUCTIONS — önálló gyakorlás előtti magabiztosság-korlát", () => {
-	it("figyelmezteti a teacher ügynököt, hogy önálló Practice nélkül ne javasoljon túlzó 4–5/5 magabiztosságot", () => {
+	it("figyelmezteti a teacher ügynököt, hogy önálló Practice nélkül max 6/10, 7–10/10 csak önálló gyakorlással adható", () => {
 		assert.match(EXAM_PLANNER_INSTRUCTIONS, /exam_planner_propose_progress/);
-		assert.match(EXAM_PLANNER_INSTRUCTIONS, /4–5\/5/);
+		assert.match(EXAM_PLANNER_INSTRUCTIONS, /6\/10|7–10\/10/);
 		assert.match(EXAM_PLANNER_INSTRUCTIONS, /önálló/i);
 	});
 });

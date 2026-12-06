@@ -34,6 +34,7 @@ export interface TodayViewCallbacks {
 	onLaunchSmart: (target: PracticeTarget, sessionKind: "practice" | "teach", targetKey: string) => void;
 	onOpenNewCourse: () => void;
 	onOpenCoursesTab: () => void;
+	onOpenCourseMock?: (courseId: string) => void;
 	onOpenRoadmapStrategy?: () => void;
 	onDismissStrategyTrigger?: (triggerKey: string) => void;
 }
@@ -243,28 +244,53 @@ export function renderTodayView(
 	if (cardLoad) {
 		const io = cardLoad.imageOcclusion;
 		const fc = cardLoad.flashcards;
-		const showIo = io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0);
-		const showFc = fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0);
+		const showIo =
+			io.status === "ok" &&
+			(io.totalDueToday > 0 || io.totalCards > 0 || (io.reviewedTodayCount ?? 0) > 0);
+		const showFc =
+			fc.status === "ok" &&
+			(fc.totalDueToday > 0 || fc.totalCards > 0 || (fc.reviewedTodayCount ?? 0) > 0);
 		if (showIo || showFc) {
-			const loadBar = createEl("div", { className: "ep-card-load-bar ep-small" });
+			const loadBar = createEl("div", {
+				className: "ep-card-load-bar ep-small",
+				attrs: { "data-ep-card-load-bar": "true" },
+			});
 			loadBar.appendChild(createEl("span", { className: "ep-card-load-label", text: "Kártyaterhelés ma:" }));
 			const parts: string[] = [];
 			if (showIo) {
+				const ioRev = io.reviewedTodayCount ?? 0;
+				const ioRelearn = io.relearningCount ?? 0;
+				const ioExtras: string[] = [];
+				if (ioRev > 0) ioExtras.push(`${ioRev} átismételve ma`);
+				if (ioRelearn > 0) ioExtras.push(`${ioRelearn} újratanulás`);
+				const ioSuffix = ioExtras.length > 0 ? `, ${ioExtras.join(", ")}` : "";
 				parts.push(
-					`Képkitakarás: ${io.totalDueToday} (${io.dueReviewCount} ismétlés + ${io.dueNewCount} új)`,
+					`Képkitakarás: ${io.totalDueToday} (${io.dueReviewCount} ismétlés + ${io.dueNewCount} új)${ioSuffix}`,
 				);
 			}
 			if (showFc) {
+				const fcRev = fc.reviewedTodayCount ?? 0;
+				const fcRelearn = fc.relearningCount ?? 0;
+				const fcExtras: string[] = [];
+				if (fcRev > 0) fcExtras.push(`${fcRev} átismételve ma`);
+				if (fcRelearn > 0) fcExtras.push(`${fcRelearn} újratanulás`);
+				const fcSuffix = fcExtras.length > 0 ? `, ${fcExtras.join(", ")}` : "";
 				parts.push(
-					`Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ismétlés + ${fc.dueNewCount} új)`,
+					`Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ismétlés + ${fc.dueNewCount} új)${fcSuffix}`,
 				);
 			}
 			loadBar.appendChild(createEl("span", { className: "ep-muted", text: parts.join(" · ") }));
-			if (showIo && showFc) {
+			const totalReviewed = (showIo ? io.reviewedTodayCount ?? 0 : 0) + (showFc ? fc.reviewedTodayCount ?? 0 : 0);
+			const totalRelearning = (showIo ? io.relearningCount ?? 0 : 0) + (showFc ? fc.relearningCount ?? 0 : 0);
+			const summaryBits: string[] = [];
+			if (totalReviewed > 0) summaryBits.push(`Ma: ${totalReviewed} kártya`);
+			if (showIo && showFc) summaryBits.push(`Összesen: ${cardLoad.totalDueToday}`);
+			if (totalRelearning > 0) summaryBits.push(`Újratanulás: ${totalRelearning}`);
+			if (summaryBits.length > 0) {
 				loadBar.appendChild(
 					createEl("span", {
-						className: "ep-meta-pill",
-						text: `Összesen: ${cardLoad.totalDueToday}`,
+						className: "ep-meta-pill ep-card-health-pill",
+						text: summaryBits.join(" · "),
 					}),
 				);
 			}
@@ -283,6 +309,37 @@ export function renderTodayView(
 				text: `${dash.heroPracticeRows.length} téma kiválasztva`,
 			}),
 		);
+	}
+	if (callbacks.onOpenCourseMock) {
+		const nearestUpcoming = snap.state.courses
+			.map((c) => ({ course: c, metrics: snap.metricsByCourse[c.id] }))
+			.filter(
+				(item): item is { course: (typeof snap.state.courses)[number]; metrics: NonNullable<(typeof item)["metrics"]> } =>
+					Boolean(item.metrics && item.metrics.daysUntilExam >= 0 && item.metrics.totalTopics > 0),
+			)
+			.sort(
+				(a, b) =>
+					a.metrics.daysUntilExam - b.metrics.daysUntilExam ||
+					a.course.name.localeCompare(b.course.name, "hu"),
+			)[0];
+		if (nearestUpcoming) {
+			const mockSlot = createEl("span", {
+				className: "ep-hero-mock-trigger",
+				title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
+			});
+			heroHead.appendChild(mockSlot);
+			ctx.ui.mountButton(
+				mockSlot,
+				{
+					label: `Vizsga-főpróba: ${nearestUpcoming.course.name}`,
+					icon: STATIC_TARGET_SVG,
+					variant: "secondary",
+					size: "sm",
+					onClick: () => callbacks.onOpenCourseMock?.(nearestUpcoming.course.id),
+				},
+				{ signal },
+			);
+		}
 	}
 	heroCard.appendChild(heroHead);
 

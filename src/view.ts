@@ -1,4 +1,7 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { formatConfidenceOption } from "./confidence.ts";
+import { createConfidencePill, createConfidenceSelectWidget } from "./confidence-ui.ts";
+import { openCourseMockDialog } from "./course-mock-dialog.ts";
 import { isMomentumSnapshot } from "./momentum-ui.ts";
 import {
 	bindAdaptiveBufferDaysInputs,
@@ -13,10 +16,10 @@ import { launchSmartSession } from "./session-launcher.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
 import { PRACTICE_BADGE_META, PRACTICE_REASON_LABELS, renderTodayView } from "./today-view.ts";
 import {
-	CONFIDENCE_LEVELS,
 	COURSE_COLOR_PALETTE,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
+	HIGH_SELF_CONFIDENCE_THRESHOLD,
 	LAUNCH_COURSE_NOTES_BUDGET,
 	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_ASSET_BATCH_ITEMS,
@@ -30,6 +33,7 @@ import {
 	type BundleImportCommitResult,
 	type ConfidenceLevel,
 	type Course,
+	type CourseCardHealth,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
@@ -37,11 +41,13 @@ import {
 	type ImageOcclusionHandoffResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type PrepareSessionLaunchResult,
 	type ReadCourseAssetsBatchResult,
 	type ReadCourseSourceRawResult,
 	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
+	type TopicCardHealth,
 	type TopicEvidenceSummary,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -95,6 +101,28 @@ function createNotesMetaRow(
 	return metaRow;
 }
 
+export function formatTopicCardHealthText(health: TopicCardHealth): string {
+	const parts: string[] = [`Kártyák: ${health.strongCount}/${health.totalCards} stabil`];
+	if (health.dueCount > 0) parts.push(`${health.dueCount} esedékes`);
+	if (health.relearningCount > 0) parts.push(`${health.relearningCount} újratanulás`);
+	if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+	return parts.join(" · ");
+}
+
+export function formatCourseCardHealthSegment(health: CourseCardHealth): string {
+	const parts: string[] = [`Kártyák: ${health.strongCount}/${health.totalCards} stabil`];
+	if (health.dueCount > 0) {
+		const breakdown: string[] = [];
+		if (health.flashcardsDue > 0) breakdown.push(`FC ${health.flashcardsDue}`);
+		if (health.imageOcclusionDue > 0) breakdown.push(`IO ${health.imageOcclusionDue}`);
+		const detail = breakdown.length > 0 ? ` (${breakdown.join(" + ")})` : "";
+		parts.push(`${health.dueCount} esedékes${detail}`);
+	}
+	if (health.relearningCount > 0) parts.push(`${health.relearningCount} újratanulás`);
+	if (health.reviewedTodayCount > 0) parts.push(`ma ${health.reviewedTodayCount}`);
+	return parts.join(" · ");
+}
+
 export interface TopicEvidenceBadgeDescriptor {
 	label: string;
 	tone: "muted" | "warn" | "info" | "ok";
@@ -105,7 +133,7 @@ export function describeTopicEvidenceBadge(
 	topic: Pick<Topic, "status" | "confidence">,
 	evidence: TopicEvidenceSummary | null | undefined,
 ): TopicEvidenceBadgeDescriptor | null {
-	const highSelfConfidence = topic.status === "understood" || topic.confidence >= 4;
+	const highSelfConfidence = topic.status === "understood" || topic.confidence >= HIGH_SELF_CONFIDENCE_THRESHOLD;
 	if (!evidence || evidence.level === "none") {
 		if (highSelfConfidence) {
 			return {
@@ -1231,6 +1259,20 @@ export function mountPlannerView(
 		await runMutation("dismiss-strategy-trigger", { triggerKey });
 	}
 
+	function handleOpenCourseMock(courseId: string): void {
+		if (mountSignal.aborted || !snapshot) return;
+		openCourseMockDialog(ctx, {
+			snapshot,
+			initialCourseId: courseId,
+			signal: mountSignal,
+			onShowInfo: (msg) => showInfo(msg),
+			onError: (err) => setError(err),
+			onLaunched: () => {
+				void refreshState();
+			},
+		});
+	}
+
 	async function handleLaunchSmart(
 		target: PracticeTarget,
 		sessionKind: "practice" | "teach",
@@ -2179,12 +2221,12 @@ export function mountPlannerView(
 						statusSelect.appendChild(opt);
 					}
 
-					const confSelect = createEl("select", { className: "ep-select" });
-					for (const lvl of CONFIDENCE_LEVELS) {
-						const opt = createEl("option", { text: `${lvl} / 5`, attrs: { value: String(lvl) } });
-						if (lvl === (editing?.confidence ?? 1)) opt.selected = true;
-						confSelect.appendChild(opt);
-					}
+					const confWidget = createConfidenceSelectWidget({
+						value: editing?.confidence ?? 1,
+						ariaLabel: "Magabiztosság",
+						selectId: "ep-topic-confidence-select",
+						signal: dialogSignal,
+					});
 
 					const reviewedInput = createEl("input", {
 						className: "ep-input",
@@ -2273,13 +2315,23 @@ export function mountPlannerView(
 
 					const form = createEl("div", { className: "ep-form" });
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tétel címe" }), titleInput));
-					const row3 = createEl("div", { className: "ep-form-grid-3" });
-					row3.append(
+					const row2 = createEl("div", { className: "ep-form-grid" });
+					row2.append(
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Státusz" }), statusSelect),
-						createEl("label", { className: "ep-field" }, createEl("span", { text: "Magabiztosság" }), confSelect),
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Utoljára átnézve" }), reviewedInput),
 					);
-					form.appendChild(row3);
+					form.appendChild(row2);
+					form.appendChild(
+						createEl(
+							"div",
+							{ className: "ep-field" },
+							createEl("label", {
+								text: "Magabiztosság",
+								attrs: { for: "ep-topic-confidence-select" },
+							}),
+							confWidget.root,
+						),
+					);
 					form.appendChild(
 						createEl(
 							"label",
@@ -2328,7 +2380,7 @@ export function mountPlannerView(
 										courseId: course.id,
 										title: titleInput.value,
 										status: statusSelect.value as TopicStatus,
-										confidence: Number.parseInt(confSelect.value, 10) as ConfidenceLevel,
+										confidence: confWidget.getValue(),
 										notes: notesInput.value,
 										lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
 										linkedSessionIds: [...selectedSessions],
@@ -2512,7 +2564,7 @@ export function mountPlannerView(
 					});
 					const textarea = createEl("textarea", {
 						className: "ep-textarea ep-mono",
-						attrs: { rows: "10", placeholder: '{"format":"learnharness-exam-planner-backup","version":1,...}' },
+						attrs: { rows: "10", placeholder: '{"format":"learnharness-exam-planner-backup","version":2,...}' },
 					});
 
 					fileInput.addEventListener(
@@ -2844,29 +2896,19 @@ export function mountPlannerView(
 		);
 		controls.appendChild(statusSelect);
 
-		const confGroup = createEl("div", { className: "ep-conf-group", attrs: { role: "group", "aria-label": "Magabiztosság" } });
-		for (const lvl of CONFIDENCE_LEVELS) {
-			const btn = createEl("button", {
-				className: `ep-conf-btn${lvl <= topic.confidence ? " ep-conf-active" : ""}`,
-				text: String(lvl),
-				title: `Magabiztosság: ${lvl}/5`,
-				attrs: { type: "button" },
-			});
-			btn.addEventListener(
-				"click",
-				() => {
-					void runMutation("save-topic", {
-						id: topic.id,
-						courseId: topic.courseId,
-						title: topic.title,
-						confidence: lvl,
-					});
-				},
-				{ signal },
-			);
-			confGroup.appendChild(btn);
-		}
-		controls.appendChild(confGroup);
+		const confPill = createConfidencePill({
+			value: topic.confidence,
+			signal,
+			onSelect: (lvl) => {
+				void runMutation("save-topic", {
+					id: topic.id,
+					courseId: topic.courseId,
+					title: topic.title,
+					confidence: lvl,
+				});
+			},
+		});
+		controls.appendChild(confPill);
 
 		const isLaunching = launchingKeys.has(topicKey);
 
@@ -2940,7 +2982,18 @@ export function mountPlannerView(
 									key: "prompt-practice",
 									label: "Gyakorlási prompt másolása",
 									onSelect: async () => {
-										const prompt = buildPracticePrompt(course, topic, metrics);
+										let prompt: string;
+										try {
+											const prepared = await ctx.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+												topicId: topic.id,
+												kind: "practice",
+												todayIso: localTodayIso(),
+											});
+											prompt = prepared.prompt;
+										} catch {
+											prompt = buildPracticePrompt(course, topic, metrics);
+										}
+										if (mountSignal.aborted) return;
 										const res = await copyTextWithDialogFallback(
 											ctx,
 											`Gyakorlási prompt — ${topic.title}`,
@@ -2978,12 +3031,14 @@ export function mountPlannerView(
 		// Kapcsolt sessionök, élő haladás-jelek, manuális és derivált (propositions-only) fogalmak
 		if (enrichment) {
 			const live = enrichment.live;
+			const cardHealth = live.cardHealth && live.cardHealth.totalCards > 0 ? live.cardHealth : null;
 			const hasLinks =
 				enrichment.resolvedSessions.length > 0 ||
 				enrichment.resolvedNodes.length > 0 ||
 				enrichment.resolvedDerivedNodes.length > 0 ||
 				live.pendingProposalCount > 0 ||
-				topic.lastReviewedAt !== null;
+				topic.lastReviewedAt !== null ||
+				cardHealth !== null;
 
 			if (hasLinks) {
 				const linkRow = createEl("div", { className: "ep-links-row" });
@@ -3009,6 +3064,20 @@ export function mountPlannerView(
 						createEl("span", {
 							className: "ep-meta-pill",
 							text: `${live.totalUniquePropositionCount} állítás`,
+						}),
+					);
+				}
+				if (cardHealth) {
+					const pillClass =
+						cardHealth.relearningCount > 0
+							? "ep-meta-pill ep-card-health-pill ep-card-health-warn"
+							: "ep-meta-pill ep-card-health-pill";
+					linkRow.appendChild(
+						createEl("span", {
+							className: pillClass,
+							text: formatTopicCardHealthText(cardHealth),
+							title: `FSRS-6 kártyaállapot (csak olvasható): ${cardHealth.totalCards} aktív, ${cardHealth.strongCount} stabil, ${cardHealth.dueCount} esedékes, ${cardHealth.relearningCount} újratanulás, ${cardHealth.lapsedCount} felejtett, ma átnézve: ${cardHealth.reviewedTodayCount}`,
+							attrs: { "data-ep-topic-card-health": "true" },
 						}),
 					);
 				}
@@ -3579,19 +3648,52 @@ export function mountPlannerView(
 				selectedLive && (selectedLive.linkedSessionCount > 0 || selectedLive.uniquePropositionCount > 0)
 					? ` • Élő: ${selectedLive.studiedTopicsCount} tanult, ${selectedLive.practicedTopicsCount} gyakorolt, ${selectedLive.uniquePropositionCount} állítás`
 					: "";
+			const courseCardHealth =
+				selectedLive?.cardHealth && selectedLive.cardHealth.totalCards > 0 ? selectedLive.cardHealth : null;
 			titleBlock.appendChild(
 				createEl("div", {
 					className: "ep-muted ep-small",
 					text: `Vizsga: ${selectedCourse.examDate} (${formatDaysUntilExam(selectedMetrics.daysUntilExam)}) • Puffer: ${selectedCourse.bufferDays} nap • Hatékony tanulási napok: ${selectedMetrics.effectiveStudyDays} • Napi kvóta: ${selectedMetrics.dailyQuota} tétel${liveText}`,
 				}),
 			);
+			if (courseCardHealth) {
+				titleBlock.appendChild(
+					createEl("div", {
+						className: "ep-course-card-health ep-small ep-muted",
+						attrs: { "data-ep-course-card-health": "true" },
+						text: formatCourseCardHealthSegment(courseCardHealth),
+					}),
+				);
+			}
 		}
 		detailHeader.appendChild(titleBlock);
 
+		const allTopicsOfCourse = snap.state.topics
+			.filter((t) => t.courseId === selectedCourse.id)
+			.sort((a, b) => a.order - b.order);
+		const hasCourseTopics = allTopicsOfCourse.length > 0;
+
 		const detailActions = createEl("div", { className: "ep-action-group" });
+		const mockSlot = createEl("span", {
+			title: hasCourseTopics
+				? "Konfigurálható, többtémás Vizsga-főpróba indítása ehhez a tantárgyhoz"
+				: "Adj hozzá legalább 1 tételt a Vizsga-főpróba indításához.",
+		});
 		const bulkSlot = createEl("span");
 		const addTopicSlot = createEl("span");
-		detailActions.append(bulkSlot, addTopicSlot);
+		detailActions.append(mockSlot, bulkSlot, addTopicSlot);
+		ctx.ui.mountButton(
+			mockSlot,
+			{
+				label: "Vizsga-főpróba (Practice)",
+				icon: STATIC_TARGET_SVG,
+				variant: "secondary",
+				size: "sm",
+				disabled: !hasCourseTopics,
+				onClick: () => handleOpenCourseMock(selectedCourse.id),
+			},
+			{ signal },
+		);
 		ctx.ui.mountButton(
 			bulkSlot,
 			{
@@ -3617,9 +3719,6 @@ export function mountPlannerView(
 		detailHeader.appendChild(detailActions);
 		detail.appendChild(detailHeader);
 
-		const allTopicsOfCourse = snap.state.topics
-			.filter((t) => t.courseId === selectedCourse.id)
-			.sort((a, b) => a.order - b.order);
 		const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
 
 		// Kompakt Kanonikus Források szekció (.md / .pdf csatolás, PDF indexelés, törlés)
@@ -4013,7 +4112,8 @@ export function mountPlannerView(
 				info.appendChild(
 					createEl("div", {
 						className: "ep-small",
-						text: `${prop.courseNameSnapshot} · ${prop.topicTitleSnapshot}: ${TOPIC_STATUS_META[prop.beforeStatus].label} (${prop.beforeConfidence}/5) → ${TOPIC_STATUS_META[prop.proposedStatus].label} (${prop.proposedConfidence}/5)`,
+						text: `${prop.courseNameSnapshot} · ${prop.topicTitleSnapshot}: ${TOPIC_STATUS_META[prop.beforeStatus].label} (${prop.beforeConfidence}/10) → ${TOPIC_STATUS_META[prop.proposedStatus].label} (${prop.proposedConfidence}/10)`,
+						title: `${formatConfidenceOption(prop.beforeConfidence)} → ${formatConfidenceOption(prop.proposedConfidence)}`,
 					}),
 				);
 				info.appendChild(createEl("div", { className: "ep-muted ep-small", text: prop.reason }));
@@ -4116,6 +4216,7 @@ export function mountPlannerView(
 						activeTab = "courses";
 						render();
 					},
+					onOpenCourseMock: (courseId) => handleOpenCourseMock(courseId),
 					onOpenRoadmapStrategy: () => {
 						activeTab = "roadmap";
 						render();

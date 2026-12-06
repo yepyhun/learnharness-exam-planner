@@ -367,7 +367,7 @@ describe("lh-vd7 S1: Decoupled storage caps & non-destructive load/save/.bak", (
 		const oversizedTopicNotes = "N".repeat(35_000);
 		const oversizedCourseNotes = "G".repeat(15_000);
 		const rawState: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 5,
 			courses: [makeSampleCourse({ courseNotes: oversizedCourseNotes })],
 			topics: [makeSampleTopic({ notes: oversizedTopicNotes })],
@@ -430,14 +430,14 @@ describe("lh-vd7 S1: Decoupled storage caps & non-destructive load/save/.bak", (
 		assert.equal(recovered.state.courses[0]!.courseNotes?.length, 15_000);
 		assert.ok(recovered.recoveryWarning?.corruptBackupFile.includes(".corrupt-"));
 
-		// version > 1 still throws fail-closed with 0 writes and 0 rename
-		const dirV2 = makeTempDir();
-		const v2Path = path.join(dirV2, "exam-planner.json");
-		const v2Raw = JSON.stringify({ version: 2, revision: 1, courses: [], topics: [] });
-		fs.writeFileSync(v2Path, v2Raw, "utf8");
-		assert.throws(() => new ExamPlannerStore(dirV2).load(), /újabb verziójú/i);
-		assert.equal(fs.readFileSync(v2Path, "utf8"), v2Raw);
-		assert.equal(fs.readdirSync(dirV2).filter((f) => f.includes(".corrupt-")).length, 0);
+		// version > 2 still throws fail-closed with 0 writes and 0 rename
+		const dirV3 = makeTempDir();
+		const v3Path = path.join(dirV3, "exam-planner.json");
+		const v3Raw = JSON.stringify({ version: 3, revision: 1, courses: [], topics: [] });
+		fs.writeFileSync(v3Path, v3Raw, "utf8");
+		assert.throws(() => new ExamPlannerStore(dirV3).load(), /újabb verziójú/i);
+		assert.equal(fs.readFileSync(v3Path, "utf8"), v3Raw);
+		assert.equal(fs.readdirSync(dirV3).filter((f) => f.includes(".corrupt-")).length, 0);
 	});
 });
 
@@ -791,7 +791,7 @@ describe("lh-vd7 S4: Course.courseNotes lifecycle across save-course, backup (<=
 			});
 		};
 
-		const emptyState: ExamPlannerState = { version: 1, revision: 0, courses: [], topics: [] };
+		const emptyState: ExamPlannerState = { version: 2, revision: 0, courses: [], topics: [] };
 		const importedWithNotes = importZip(zipBuf, "replace", emptyState);
 		assert.equal(importedWithNotes.nextState.courses[0]!.courseNotes, "Exportált tantárgyi irányelv.");
 
@@ -1072,7 +1072,7 @@ describe("lh-vd7 S5: External-edit protection (real C-03 E2E, sha256, question-b
 
 			// External valid reload with normal notes
 			const validExternal: ExamPlannerState = {
-				version: 1,
+				version: 2,
 				revision: 2,
 				courses: [makeSampleCourse()],
 				topics: [makeSampleTopic({ notes: "Normál jegyzet." })],
@@ -1195,7 +1195,7 @@ describe("lh-vd7 S6: Seeded property tests (250 cases) — UTF-16 surrogate safe
 		const dir = makeTempDir();
 		const store = new ExamPlannerStore(dir);
 		const baseState: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [makeSampleCourse()],
 			topics: [makeSampleTopic({ notes: "A".repeat(200) })],

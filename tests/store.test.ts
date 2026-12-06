@@ -33,12 +33,12 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 		const dir = makeTempDir();
 		const store = new ExamPlannerStore(dir);
 		const initial = store.load();
-		assert.equal(initial.state.version, 1);
+		assert.equal(initial.state.version, 2);
 		assert.equal(initial.state.revision, 0);
 		assert.equal(initial.recoveryWarning, null);
 
 		const next: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 1,
 			courses: [
 				{
@@ -67,7 +67,7 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 		const dir = makeTempDir();
 		const store = new ExamPlannerStore(dir);
 		const goodState: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 3,
 			courses: [
 				{
@@ -142,17 +142,17 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 
 		const store = new ExamPlannerStore(linkDir);
 		assert.throws(() => store.load(), /symlink/i);
-		assert.throws(() => store.save({ version: 1, revision: 1, courses: [], topics: [] }), /symlink/i);
+		assert.throws(() => store.save({ version: 2, revision: 1, courses: [], topics: [] }), /symlink/i);
 	});
 
-	it("korrupt JSON esetén (.bak nélkül) .corrupt-*.json mentést készít, friss v1-et ad és recoveryWarning-ot állít", () => {
+	it("korrupt JSON esetén (.bak nélkül) .corrupt-*.json mentést készít, friss v2-t ad és recoveryWarning-ot állít", () => {
 		const dir = makeTempDir();
 		const statePath = path.join(dir, "exam-planner.json");
 		fs.writeFileSync(statePath, "{broken-json", "utf8");
 
 		const store = new ExamPlannerStore(dir);
 		const loaded = store.load();
-		assert.equal(loaded.state.version, 1);
+		assert.equal(loaded.state.version, 2);
 		assert.equal(loaded.state.revision, 0);
 		assert.deepEqual(loaded.state.courses, []);
 		assert.ok(loaded.recoveryWarning);
@@ -162,10 +162,10 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 		assert.equal(backupContent, "{broken-json");
 	});
 
-	it("version > 1 esetén fail-closed hibát dob, 0 írás és 0 átnevezés történik", () => {
+	it("version > 2 esetén fail-closed hibát dob, 0 írás és 0 átnevezés történik", () => {
 		const dir = makeTempDir();
 		const statePath = path.join(dir, "exam-planner.json");
-		const futureRaw = JSON.stringify({ version: 2, revision: 9, courses: [], topics: [] });
+		const futureRaw = JSON.stringify({ version: 3, revision: 9, courses: [], topics: [] });
 		fs.writeFileSync(statePath, futureRaw, "utf8");
 
 		const store = new ExamPlannerStore(dir);
@@ -210,8 +210,10 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 			topics: [validTopic],
 		});
 		const validated = validateBackupPayload(okJson);
+		assert.equal(validated.version, 2);
 		assert.equal(validated.courses.length, 1);
 		assert.equal(validated.topics.length, 1);
+		assert.equal(validated.topics[0]!.confidence, 3);
 
 		const huge = "x".repeat(MAX_BACKUP_BYTES + 10);
 		assert.throws(() => validateBackupPayload(huge), /10 MiB|méret|nagy/i);
@@ -301,7 +303,7 @@ describe("EARS-2 & EARS-5: Store atomi perzisztencia, .bak recovery, Windows ret
 		assert.throws(() => validateDailyTarget(101));
 
 		const baseValid: ExamPlannerState = {
-			version: 1,
+			version: 2,
 			revision: 2,
 			courses: [
 				{

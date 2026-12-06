@@ -24,10 +24,11 @@ import {
 	assertNotSymlinkDirectory,
 	isForbiddenKey,
 	isPlainObject,
+	pruneCourseMockSessionsForValidRefs,
 	pruneRoadmapOverlay,
 	renameWithRetrySync,
+	resolveConfidenceForScale,
 	validateBufferDays,
-	validateConfidence,
 	validateCourseName,
 	validateCourseNotes,
 	validateDailyTarget,
@@ -303,6 +304,14 @@ export class ExamBundleService {
 		if (manifest.schemaVersion !== BUNDLE_SCHEMA_VERSION) {
 			throw new Error(`Nem támogatott ExamBundle schemaVersion: ${String(manifest.schemaVersion)} (elvárt: 1).`);
 		}
+		let bundleConfidenceScale: 5 | 10;
+		if (manifest.confidenceScale === undefined || manifest.confidenceScale === 5) {
+			bundleConfidenceScale = 5;
+		} else if (manifest.confidenceScale === 10) {
+			bundleConfidenceScale = 10;
+		} else {
+			throw new Error("Érvénytelen manifest.confidenceScale (elvárt: 5 vagy 10).");
+		}
 		if (
 			typeof manifest.bundleId !== "string" ||
 			!manifest.bundleId.trim() ||
@@ -393,7 +402,8 @@ export class ExamBundleService {
 						})();
 			const notes = raw.notes === undefined ? "" : validateTopicNotes(raw.notes);
 			const status = raw.status === undefined ? undefined : validateTopicStatus(raw.status);
-			const confidence = raw.confidence === undefined ? undefined : validateConfidence(raw.confidence);
+			const confidence =
+				raw.confidence === undefined ? undefined : resolveConfidenceForScale(raw.confidence, bundleConfidenceScale);
 			const sourceAnchors =
 				raw.sourceAnchors === undefined ? undefined : validateTopicSourceAnchors(raw.sourceAnchors);
 
@@ -714,11 +724,16 @@ export class ExamBundleService {
 			state.proposals !== undefined
 				? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
 				: undefined;
+		const prunedMocks =
+			state.courseMockSessions !== undefined
+				? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+				: undefined;
 
 		const baseNext = withStatePreserved(state, {
 			courses: nextCourses,
 			topics: nextTopics,
 			...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+			...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 		});
 		const prunedOverlay =
 			mode === "replace" && baseNext.roadmapOverlay
@@ -878,6 +893,7 @@ export class ExamBundleService {
 		const bundleId = `bundle_${randomUUID()}`;
 		const manifestObj = {
 			schemaVersion: BUNDLE_SCHEMA_VERSION,
+			confidenceScale: 10 as const,
 			bundleId,
 			exportedAt: new Date().toISOString(),
 			course: {

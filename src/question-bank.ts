@@ -288,6 +288,91 @@ export function selectRotatedReferenceSamples(
 	return selected;
 }
 
+export interface SelectMultiTopicSamplesOptions {
+	questions: readonly ExamQuestionItem[];
+	containerIds: ReadonlySet<string>;
+	selectedTopicTargetKeyGroups: readonly (readonly string[])[];
+	usageMap: Readonly<Record<string, QuestionUsageEntry>>;
+	limit?: number;
+}
+
+/**
+ * Többtémás főpróba mintakérdés-választó:
+ * - Szűrés `containerIds` (kurzus + linkedPathId) halmazra.
+ * - 1. menet: kerek-asztal (round-robin) legfeljebb 1 LRU minta minden kiválasztott tételcsoportból ([topicKey, ...inheritedKeys]).
+ * - 2. menet: feltöltés `limit`-ig a kiválasztott tételek maradék kérdésbankjából.
+ * - 3. menet: tartalék fallback a kurzus-szintű (targetKey === null) kérdésekre, csak ha még < limit.
+ */
+export function selectMultiTopicReferenceSamples(opts: SelectMultiTopicSamplesOptions): ExamQuestionItem[] {
+	const cap = Math.max(0, Math.floor(opts.limit ?? MAX_LAUNCH_SAMPLES));
+	if (cap === 0 || opts.questions.length === 0 || opts.containerIds.size === 0) return [];
+
+	const containerQuestions = opts.questions.filter((q) => opts.containerIds.has(q.containerId));
+	if (containerQuestions.length === 0) return [];
+
+	const selected: ExamQuestionItem[] = [];
+	const selectedIds = new Set<string>();
+	const selectedPoolById = new Map<string, ExamQuestionItem>();
+
+	// 1. menet: tételcsoportonként 1 legkevésbé használt minta (diverzitás több tétel között)
+	for (const groupKeys of opts.selectedTopicTargetKeyGroups) {
+		if (groupKeys.length === 0) continue;
+		const keySet = new Set(groupKeys);
+		const topicPool = containerQuestions.filter((q) => q.targetKey !== null && keySet.has(q.targetKey));
+		for (const q of topicPool) {
+			if (!selectedPoolById.has(q.id)) selectedPoolById.set(q.id, q);
+		}
+		if (selected.length >= cap) continue;
+		const remaining = topicPool.filter((q) => !selectedIds.has(q.id));
+		if (remaining.length === 0) continue;
+		const picked = selectRotatedReferenceSamples(remaining, opts.usageMap, 1);
+		for (const q of picked) {
+			if (selected.length >= cap || selectedIds.has(q.id)) continue;
+			selected.push(q);
+			selectedIds.add(q.id);
+		}
+	}
+
+	// 2. menet: feltöltés limit-ig a kiválasztott tételek összpooljából
+	if (selected.length < cap) {
+		const remainingSelected = [...selectedPoolById.values()].filter((q) => !selectedIds.has(q.id));
+		const extra = selectRotatedReferenceSamples(remainingSelected, opts.usageMap, cap - selected.length);
+		for (const q of extra) {
+			if (selected.length >= cap || selectedIds.has(q.id)) continue;
+			selected.push(q);
+			selectedIds.add(q.id);
+		}
+	}
+
+	// 3. menet: tartalék fallback kurzus-szintű (targetKey === null) kérdésekre
+	if (selected.length < cap) {
+		const unlinkedPool = containerQuestions.filter((q) => q.targetKey === null && !selectedIds.has(q.id));
+		const fallback = selectRotatedReferenceSamples(unlinkedPool, opts.usageMap, cap - selected.length);
+		for (const q of fallback) {
+			if (selected.length >= cap || selectedIds.has(q.id)) continue;
+			selected.push(q);
+			selectedIds.add(q.id);
+		}
+	}
+
+	return selected;
+}
+
+export function resolveStyleProfileForContainers(
+	styleProfileByContainer: Readonly<Record<string, string>> | undefined,
+	containerIds: readonly (string | null | undefined)[],
+): string | null {
+	if (!styleProfileByContainer) return null;
+	for (const id of containerIds) {
+		if (!id) continue;
+		const raw = styleProfileByContainer[id];
+		if (raw && sanitizeReferenceText(raw, MAX_STYLE_PROFILE_LEN)) {
+			return raw;
+		}
+	}
+	return null;
+}
+
 /** Szanitizált Practice referencia-adatblokk + ténylegesen beillesztett kérdés-azonosítók: max 4 kérdés (<=350 kar./db, <=1600 kar. összesen) + styleProfile (<=800 kar.), 0 utasítás. */
 export function formatExamReferenceSamplesWithIds(
 	questions: readonly ExamQuestionItem[],

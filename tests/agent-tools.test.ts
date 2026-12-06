@@ -184,10 +184,19 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 		const h = createAgentHarness(dir);
 		const dispose = activate(h.ctx);
 		try {
-			assert.equal(h.instructions.length, 1);
-			assert.deepEqual(h.instructions[0]!.agents, ["prober", "teacher", "practice"]);
-			assert.match(h.instructions[0]!.text, /\(teacher\)/);
-			assert.doesNotMatch(h.instructions[0]!.text, /\(teacher\/practice\)/);
+			assert.equal(h.instructions.length, 3);
+			const sharedInstr = h.instructions.find((i) => i.agents.length === 3);
+			const teacherInstr = h.instructions.find((i) => i.agents.length === 1 && i.agents[0] === "teacher");
+			const practiceInstr = h.instructions.find((i) => i.agents.length === 1 && i.agents[0] === "practice");
+			assert.ok(sharedInstr, "shared instruction registration missing");
+			assert.ok(teacherInstr, "teacher instruction registration missing");
+			assert.ok(practiceInstr, "practice instruction registration missing");
+			assert.deepEqual(sharedInstr.agents, ["prober", "teacher", "practice"]);
+			assert.doesNotMatch(sharedInstr.text, /\bplan_init\b|\bask_user_question\b/);
+			assert.match(teacherInstr.text, /6\/10/);
+			assert.match(practiceInstr.text, /exam_planner_propose_progress/);
+			assert.match(practiceInstr.text, /Practice módban/);
+			assert.doesNotMatch(practiceInstr.text, /\bplan_init\b|\bask_user_question\b|\bvisual\b|\bdemo\b/i);
 			assert.equal(h.toolFactories.length, 1);
 			assert.deepEqual(h.toolFactories[0]!.agents, ["prober", "teacher", "practice"]);
 
@@ -226,7 +235,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			);
 			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
 
-			// Teacher: get_context + sample_questions + source tools + propose_progress; Practice: 0 propose_progress!
+			// Teacher & Practice: get_context + sample_questions + source tools + propose_progress (manuális kurzus mellett); Prober marad read-only!
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((tool) => tool.name),
@@ -246,6 +255,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 					"exam_planner_sample_questions",
 					"exam_planner_search_source",
 					"exam_planner_read_section",
+					"exam_planner_propose_progress",
 				],
 			);
 			assert.doesNotMatch(practiceTools[0]!.description, /Aktív kötés:/);
@@ -550,7 +560,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				todayIso: "2026-06-01",
 			});
 
-			// 0 manuális kurzus mellett is regisztrálódnak a read-only toolok, de teacher-nél sincs propose_progress!
+			// 0 manuális kurzus mellett is regisztrálódnak a read-only toolok, de teacher-nél ÉS practice-nél sincs propose_progress!
 			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
 			assert.deepEqual(
 				teacherTools.map((t) => t.name),
@@ -561,6 +571,17 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 					"exam_planner_read_section",
 				],
 				"Path-only esetben csak read-only toolok jelenhetnek meg (0 propose_progress)!",
+			);
+			const practicePathOnlyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "practice" });
+			assert.deepEqual(
+				practicePathOnlyTools.map((t) => t.name),
+				[
+					"exam_planner_get_context",
+					"exam_planner_sample_questions",
+					"exam_planner_search_source",
+					"exam_planner_read_section",
+				],
+				"Path-only esetben practice ágensnél sem jelenhet meg propose_progress!",
 			);
 			assert.match(
 				teacherTools[0]!.description,
@@ -719,17 +740,83 @@ describe("lh-bc4 exam focus in native tools", () => {
 		}
 	});
 
-	it("S6 registers initial exam-plan weighting, parking, and visual fallback in the prompt", () => {
+	it("S6 registers initial exam-plan weighting, parking, and visual fallback scoped strictly to teacher", () => {
 		const h = createAgentHarness(makeTempDir());
 		const dispose = activate(h.ctx);
 		try {
-			assert.equal(h.instructions.length, 1);
-			const text = h.instructions[0]!.text;
-			assert.doesNotMatch(text, /\(teacher\/practice\)/);
-			assert.match(text, /^10\..*plan_init.*node map.*dedicated nodes.*zero-hit side details/im);
-			assert.match(text, /^11\..*park.*needs_review.*ask_user_question/im);
-			assert.match(text, /^12\..*visual.*demo.*quiz.*YouTube/im);
-			assert.match(text, /^12\..*Never paste raw TikZ code.*multistage 3D or biological processes.*prefer a step-by-step interactive demo over a crowded static SVG/im);
+			assert.equal(h.instructions.length, 3);
+			const teacherText = h.instructions
+				.filter((i) => i.agents.includes("teacher"))
+				.map((i) => i.text)
+				.join("\n");
+			const practiceText = h.instructions
+				.filter((i) => i.agents.includes("practice"))
+				.map((i) => i.text)
+				.join("\n");
+			const proberText = h.instructions
+				.filter((i) => i.agents.includes("prober"))
+				.map((i) => i.text)
+				.join("\n");
+			assert.match(teacherText, /^10\..*plan_init.*node map.*dedicated nodes.*zero-hit side details/im);
+			assert.match(teacherText, /^11\..*park.*needs_review.*ask_user_question/im);
+			assert.match(teacherText, /^12\..*visual.*demo.*quiz.*YouTube/im);
+			assert.match(teacherText, /^12\..*Never paste raw TikZ code.*multistage 3D or biological processes.*prefer a step-by-step interactive demo over a crowded static SVG/im);
+			assert.doesNotMatch(practiceText, /\bplan_init\b|\bask_user_question\b|\bvisual\b|\bdemo\b/i);
+			assert.doesNotMatch(proberText, /\bplan_init\b|\bask_user_question\b|\bvisual\b|\bdemo\b/i);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("lh-bp8: exam_planner_propose_progress elfogadja a 6..10 szinteket és elutasítja a 0 / 11 értékeket", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const c = await h.call("save-course", {
+				name: "Diszkrét matematika",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Gráfelmélet",
+				status: "in_progress",
+				confidence: 6,
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-conf-10", agent: "teacher" });
+			const propose = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
+			const res = await propose.execute(
+				"tc-conf-9",
+				{ topicId, proposedStatus: "understood", proposedConfidence: 9, reason: "Önálló időnyomásos gyakorlás hibátlan." },
+				new AbortController().signal,
+			);
+			assert.equal((res.details as { proposedConfidence?: number }).proposedConfidence, 9);
+			assert.equal((res.details as { confidenceScale?: number }).confidenceScale, 10);
+
+			await assert.rejects(
+				() =>
+					propose.execute(
+						"tc-conf-0",
+						{ topicId, proposedStatus: "in_progress", proposedConfidence: 0, reason: "invalid" },
+						new AbortController().signal,
+					),
+				/1 és 10/,
+			);
+			await assert.rejects(
+				() =>
+					propose.execute(
+						"tc-conf-11",
+						{ topicId, proposedStatus: "understood", proposedConfidence: 11, reason: "invalid" },
+						new AbortController().signal,
+					),
+				/1 és 10/,
+			);
 		} finally {
 			dispose();
 		}
