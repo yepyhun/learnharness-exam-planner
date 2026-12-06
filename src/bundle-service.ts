@@ -24,6 +24,7 @@ import {
 	assertNotSymlinkDirectory,
 	isForbiddenKey,
 	isPlainObject,
+	pruneCourseMockSessionsForValidRefs,
 	pruneRoadmapOverlay,
 	renameWithRetrySync,
 	resolveConfidenceForScale,
@@ -723,11 +724,16 @@ export class ExamBundleService {
 			state.proposals !== undefined
 				? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
 				: undefined;
+		const prunedMocks =
+			state.courseMockSessions !== undefined
+				? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+				: undefined;
 
 		const baseNext = withStatePreserved(state, {
 			courses: nextCourses,
 			topics: nextTopics,
 			...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+			...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 		});
 		const prunedOverlay =
 			mode === "replace" && baseNext.roadmapOverlay

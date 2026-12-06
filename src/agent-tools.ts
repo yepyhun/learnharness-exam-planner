@@ -7,17 +7,27 @@ import type {
 	PluginTools,
 } from "learnharness-plugin-api";
 import { formatConfidenceRubricPromptLines, getConfidenceEntry, isConfidenceLevel } from "./confidence.ts";
-import { buildTodayFocus, calculateCourseMetrics, localTodayIso, truncateCleanAtBoundary } from "./planner.ts";
+import {
+	buildCompactMistakesForContext,
+	buildTodayFocus,
+	calculateCourseMetrics,
+	localTodayIso,
+	truncateCleanAtBoundary,
+} from "./planner.ts";
 import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
 import {
 	CONTEXT_MULTI_TOPIC_NOTE_SNIPPET,
+	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_PROPOSAL_REASON_LEN,
+	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type CourseMetrics,
+	type CourseMockMistakeWindow,
 	type CourseSourceRef,
 	type ExamPlannerState,
+	type SavedMistakeInput,
 	type SyncedLearningPath,
 	type SyncedLearningPathNode,
 	type Topic,
@@ -53,7 +63,7 @@ export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
 ].join("\n");
 
 export const EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS =
-	"Practice módban az exam_planner_propose_progress eszközt CSAK a gyakorlóív lezárásakor (legalább 2–3 lezárt feladat / retest alapján) vagy kifejezett tanulói kérésre hívd meg — SOHA aktív feladat közben, és SOHA egyetlen nyitó bemelegítő feladat után; ha van conclude, csak a munkamenet végső összegzésekor vagy a feladatok között hívd (fordulónként max. 1×).";
+	"Practice módban az exam_planner_propose_progress eszközt CSAK a gyakorlóív lezárásakor (legalább 2–3 lezárt feladat / retest alapján) vagy kifejezett tanulói kérésre hívd meg — SOHA aktív feladat közben, és SOHA egyetlen nyitó bemelegítő feladat után; ha van conclude, csak a munkamenet végső összegzésekor vagy a feladatok között hívd (1-témás Practice módban fordulónként max. 1×; többtémás Vizsga-főpróba / Course Mock záró összegzésénél érdemben vizsgáztatott tételenként legfeljebb 1×, valódi topicId-val).";
 
 export const EXAM_PLANNER_INSTRUCTIONS = [
 	EXAM_PLANNER_SHARED_INSTRUCTIONS,
@@ -168,6 +178,12 @@ export interface AgentToolDeps {
 		getExamFocus?: AgentToolDeps["getExamFocus"];
 		getTopicSessionIds?: (topicId: string) => readonly string[] | undefined;
 		questionCountByContainer?: Readonly<Record<string, number>>;
+		getTopicMistakes?: (topicId: string) => readonly SavedMistakeInput[] | undefined;
+		getPathNodeMistakes?: (pathId: string, nodeId: string) => readonly SavedMistakeInput[] | undefined;
+		getCourseMistakes?: (
+			courseId: string,
+			options?: { selectedTopicIds?: readonly string[]; mistakeWindow?: CourseMockMistakeWindow },
+		) => readonly SavedMistakeInput[] | undefined;
 	};
 }
 
@@ -541,11 +557,26 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 	const linkedPathNodesSnapshot = findLinkedPathNodes(
 		visiblePathsSnapshot, snapshotState, context.chatId, initialRoadmap?.attachedPathNodes,
 	);
+	const snapshotMockLink = snapshotState.courseMockSessions?.[context.chatId];
+	const snapshotMockCourse = snapshotMockLink ? courseMap.get(snapshotMockLink.courseId) : undefined;
+	const snapshotMockTopicIds =
+		snapshotMockLink && snapshotMockCourse
+			? snapshotMockLink.topicIds.filter((tid) =>
+					snapshotState.topics.some((t) => t.id === tid && t.courseId === snapshotMockCourse.id),
+				)
+			: [];
+	const hasSnapshotMock = Boolean(snapshotMockLink && snapshotMockCourse && snapshotMockTopicIds.length > 0);
 
 	let getContextDescription =
 		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, Learning Path ütemterv, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
 	const activeBindings: string[] = [];
-	for (const t of linkedTopics.slice(0, 3)) {
+	if (hasSnapshotMock && snapshotMockLink && snapshotMockCourse) {
+		const modeLabel = snapshotMockLink.mode === "strict" ? "Szigorú vizsgamód" : "Tanuló mód";
+		activeBindings.push(
+			`Vizsga-főpróba — "${snapshotMockCourse.name}" (${snapshotMockTopicIds.length} tétel, ${modeLabel}, courseId: "${snapshotMockCourse.id}")`,
+		);
+	}
+	for (const t of linkedTopics.slice(0, Math.max(0, 3 - activeBindings.length))) {
 		const c = courseMap.get(t.courseId);
 		const cName = c?.name ?? "Ismeretlen tantárgy";
 		const examDate = c?.examDate ?? "?";
@@ -559,7 +590,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			`"${m.node.title}" (Learning Path: ${m.pathTitle}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
 		);
 	}
-	const totalBindings = linkedTopics.length + linkedPathNodesSnapshot.length;
+	const totalBindings = (hasSnapshotMock ? 1 : 0) + linkedTopics.length + linkedPathNodesSnapshot.length;
 	if (totalBindings > 0) {
 		const suffix = totalBindings > 3 ? ` (+${totalBindings - 3} további)` : "";
 		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix}`;
@@ -613,10 +644,17 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const sessionIdsForTopic = (t: Topic) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
 			const detailedTopic = (
 				topic: Topic,
-				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean },
+				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean; includeMistakes?: boolean },
 			) => {
 				const course = coursesById.get(topic.courseId);
 				const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
+				const activeMistakes =
+					viewOptions.includeMistakes === true
+						? buildCompactMistakesForContext(
+								roadmap?.getTopicMistakes?.(topic.id) ?? [],
+								SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
+							)
+						: [];
 				return {
 					...buildDetailedTopicView(
 						{ ...topic, linkedSessionIds: [...sessionIdsForTopic(topic)] },
@@ -635,14 +673,25 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						},
 					),
 					...(examFocus ? { examFocus } : {}),
+					...(activeMistakes.length > 0 ? { activeMistakes } : {}),
 				};
 			};
+			const topicsById = new Map(state.topics.map((t) => [t.id, t]));
+			const activeMockLink = state.courseMockSessions?.[context.chatId];
+			const activeMockCourse = activeMockLink ? coursesById.get(activeMockLink.courseId) : undefined;
+			const activeMockTopics: Topic[] =
+				activeMockLink && activeMockCourse
+					? activeMockLink.topicIds
+							.map((tid) => topicsById.get(tid))
+							.filter((t): t is Topic => Boolean(t && t.courseId === activeMockCourse.id))
+					: [];
+			const hasActiveMock = Boolean(activeMockLink && activeMockCourse && activeMockTopics.length > 0);
 			const currentLinked = state.topics.filter((t) => sessionIdsForTopic(t).includes(context.chatId));
 			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId, roadmap?.attachedPathNodes);
 			const requestedScope = params.scope ?? "auto";
 			const resolvedScope =
 				requestedScope === "auto"
-					? currentLinked.length > 0 || currentLinkedPaths.length > 0
+					? currentLinked.length > 0 || currentLinkedPaths.length > 0 || hasActiveMock
 						? "linked"
 						: "today"
 					: requestedScope;
@@ -690,13 +739,13 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			let summaryText: string;
 
 			if (resolvedScope === "linked") {
-				const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
-				const detailed = currentLinked.map((topic) =>
-					detailedTopic(topic, { noteMode: linkedNoteMode, includeCourseNotes: true }),
-				);
 				const detailedPathNodes = currentLinkedPaths.map((m) => {
 					const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
 					const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
+					const nodeMistakes = buildCompactMistakesForContext(
+						roadmap?.getPathNodeMistakes?.(m.pathId, m.node.id) ?? [],
+						SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
+					);
 					return {
 						pathId: m.pathId,
 						pathTitle: m.pathTitle,
@@ -709,21 +758,72 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						examDate: m.examDate,
 						daysUntilExam: m.daysUntilExam,
 						activeErrors: m.node.activeErrors,
+						...(nodeMistakes.length > 0 ? { activeMistakes: nodeMistakes } : {}),
 						...(examFocus ? { examFocus } : {}),
 						gpsStatus: gps,
 					};
 				});
-				payload = {
-					scope: "linked",
-					todayIso,
-					chatId: context.chatId,
-					linkedTopics: detailed,
-					linkedPathNodes: detailedPathNodes,
-					coursesOverview: courseOverview,
-					learningPathsOverview,
-				};
-				const totalLinked = detailed.length + detailedPathNodes.length;
-				summaryText = totalLinked > 0 ? `Kötött téma (${totalLinked} db)` : "Nincs kötött téma";
+				if (hasActiveMock && activeMockLink && activeMockCourse) {
+					const mockDetailedTopics = activeMockTopics.map((topic) => ({
+						...detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }),
+						targetKey: "topic:" + topic.id,
+					}));
+					const mockMistakes = buildCompactMistakesForContext(
+						roadmap?.getCourseMistakes?.(activeMockCourse.id, {
+							selectedTopicIds: activeMockTopics.map((t) => t.id),
+							mistakeWindow: activeMockLink.mistakeWindow,
+						}) ?? [],
+						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+					);
+					const mockMetrics = metricsByCourse[activeMockCourse.id];
+					const compactSources = summarizeCourseSources(activeMockCourse.sources);
+					payload = {
+						scope: "linked",
+						todayIso,
+						chatId: context.chatId,
+						mockSession: {
+							courseId: activeMockCourse.id,
+							courseName: activeMockCourse.name,
+							examDate: activeMockCourse.examDate,
+							daysUntilExam: mockMetrics?.daysUntilExam ?? null,
+							mode: activeMockLink.mode,
+							questionCount: activeMockLink.questionCount,
+							mistakeWindow: activeMockLink.mistakeWindow,
+							topicIds: activeMockTopics.map((t) => t.id),
+						},
+						course: {
+							courseId: activeMockCourse.id,
+							name: activeMockCourse.name,
+							examDate: activeMockCourse.examDate,
+							metrics: mockMetrics,
+							...(includeNotes && activeMockCourse.courseNotes ? { courseNotes: activeMockCourse.courseNotes } : {}),
+							...(compactSources ? { sources: compactSources } : {}),
+							questionBankCount: courseQuestionCount(activeMockCourse.id, activeMockCourse.linkedPathId),
+						},
+						linkedTopics: mockDetailedTopics,
+						linkedPathNodes: detailedPathNodes,
+						...(mockMistakes.length > 0 ? { activeMistakes: mockMistakes } : {}),
+						coursesOverview: courseOverview,
+						learningPathsOverview,
+					};
+					summaryText = `Vizsga-főpróba: ${activeMockCourse.name} (${activeMockTopics.length} tétel)`;
+				} else {
+					const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
+					const detailed = currentLinked.map((topic) =>
+						detailedTopic(topic, { noteMode: linkedNoteMode, includeCourseNotes: true, includeMistakes: true }),
+					);
+					payload = {
+						scope: "linked",
+						todayIso,
+						chatId: context.chatId,
+						linkedTopics: detailed,
+						linkedPathNodes: detailedPathNodes,
+						coursesOverview: courseOverview,
+						learningPathsOverview,
+					};
+					const totalLinked = detailed.length + detailedPathNodes.length;
+					summaryText = totalLinked > 0 ? `Kötött téma (${totalLinked} db)` : "Nincs kötött téma";
+				}
 			} else if (resolvedScope === "today") {
 				const focus = buildTodayFocus(state.courses, state.topics, metricsByCourse).map((item) => ({
 					courseId: item.courseId,
@@ -779,8 +879,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								: true,
 						)
 						.sort((a, b) => a.order - b.order)
-						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false }));
+						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }));
 					const { courseNotes: targetCourseNotes, ...targetCourseRest } = targetCourse;
+					const courseMistakes = buildCompactMistakesForContext(
+						roadmap?.getCourseMistakes?.(targetCourse.id, { mistakeWindow: "active_14d" }) ?? [],
+						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+					);
 					payload = {
 						scope: "course",
 						todayIso,
@@ -791,6 +895,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							metrics: metricsByCourse[targetCourse.id],
 							questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId),
 						},
+						...(courseMistakes.length > 0 ? { activeMistakes: courseMistakes } : {}),
 						topics: matchingTopics,
 					};
 					summaryText = `${targetCourse.name} (${matchingTopics.length} tétel)`;
@@ -809,7 +914,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				}
 				const topicNoteMode = matched.length === 1 ? "full" : "snippet";
 				const detailed = matched.map((topic) =>
-					detailedTopic(topic, { noteMode: topicNoteMode, includeCourseNotes: true }),
+					detailedTopic(topic, { noteMode: topicNoteMode, includeCourseNotes: true, includeMistakes: true }),
 				);
 				payload = {
 					scope: "topic",
@@ -825,7 +930,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				details: {
 					scope: resolvedScope,
 					summary: summaryText,
-					linkedCount: currentLinked.length + currentLinkedPaths.length,
+					linkedCount: (hasActiveMock ? activeMockTopics.length : currentLinked.length) + currentLinkedPaths.length,
 					courseCount: state.courses.length,
 					learningPathCount: visiblePaths.length,
 					topicCount: state.topics.length,

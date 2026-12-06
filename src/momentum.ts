@@ -16,6 +16,7 @@ import {
 	MOMENTUM_AWAY_MIN_MS,
 	MOMENTUM_MICRO_GLANCE_MIN_MS,
 	type AdaptiveRoadmapSnapshot,
+	type CourseMockSessionLink,
 	type ExternalCardLoadSummary,
 	type ExternalCardsTodaySummary,
 	type FocusReport,
@@ -143,6 +144,7 @@ export interface ComputeMomentumInput {
 	dailyPracticeCap: number;
 	totalDueTodayCount: number;
 	topics?: readonly Pick<Topic, "id" | "status" | "lastReviewedAt" | "linkedSessionIds">[];
+	courseMockSessions?: Readonly<Record<string, Pick<CourseMockSessionLink, "chatId" | "topicIds">>>;
 	persisted?: MomentumPersistedState;
 	externalCardLoad?: ExternalCardLoadSummary;
 }
@@ -1233,13 +1235,30 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	}
 
 	// Optional milestone floor gated strictly on topic.lastReviewedAt === todayKey && status === "understood"
-	// ONLY for topics with zero today chat events (editing notes on old topics never spikes todayProgressTEU).
+	// ONLY for topics with zero today chat events (editing notes on old topics never spikes todayProgressTEU,
+	// and approving a Course Mock wrap-up proposal never double-credits on top of today's mock Practice TEU).
 	if (Array.isArray(input.topics)) {
+		const mockChatIdsByTopicId = new Map<string, string[]>();
+		if (input.courseMockSessions) {
+			for (const link of Object.values(input.courseMockSessions)) {
+				if (!link || typeof link.chatId !== "string" || !Array.isArray(link.topicIds)) continue;
+				for (const tid of link.topicIds) {
+					const list = mockChatIdsByTopicId.get(tid);
+					if (list) {
+						list.push(link.chatId);
+					} else {
+						mockChatIdsByTopicId.set(tid, [link.chatId]);
+					}
+				}
+			}
+		}
 		for (const topic of input.topics) {
 			if (topic.lastReviewedAt !== todayKey || topic.status !== "understood") continue;
+			const mockChats = mockChatIdsByTopicId.get(topic.id);
 			const hasTodayChat =
-				Array.isArray(topic.linkedSessionIds) &&
-				topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid));
+				(Array.isArray(topic.linkedSessionIds) &&
+					topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid))) ||
+				(mockChats !== undefined && mockChats.some((sid) => chatsWithTodayEvents.has(sid)));
 			if (!hasTodayChat) {
 				chatProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
 			}

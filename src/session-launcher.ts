@@ -1,6 +1,10 @@
 import { localTodayIso } from "./planner.ts";
 import type {
+	CourseMockMistakeWindow,
+	CourseMockMode,
+	CourseMockQuestionCount,
 	PracticeTarget,
+	PrepareCourseMockLaunchResult,
 	PrepareSessionLaunchResult,
 	PrepareSmartPracticeLaunchResult,
 } from "./types.ts";
@@ -291,5 +295,107 @@ export async function launchSmartSession(
 		chatId,
 		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
 		learningPathLinked,
+	};
+}
+
+export interface LaunchCourseMockInput {
+	courseId: string;
+	topicIds?: string[];
+	questionCount?: CourseMockQuestionCount;
+	mode?: CourseMockMode;
+	mistakeWindow?: CourseMockMistakeWindow;
+}
+
+/** Többtémás Vizsga-főpróba (Practice) indítása: POST /api/chats -> openingPrompt -> link-course-mock-session (0 FSRS-szennyezés!). */
+export async function launchCourseMockSession(
+	deps: LaunchTopicSessionDeps,
+	input: LaunchCourseMockInput,
+): Promise<{ chatId: string; title: string; selectedTopicIds: string[] }> {
+	const todayIso = deps.todayIso ?? localTodayIso();
+	const prepared = await deps.call<PrepareCourseMockLaunchResult>("prepare-course-mock-launch", {
+		courseId: input.courseId,
+		...(input.topicIds !== undefined ? { topicIds: input.topicIds } : {}),
+		...(input.questionCount !== undefined ? { questionCount: input.questionCount } : {}),
+		...(input.mode !== undefined ? { mode: input.mode } : {}),
+		...(input.mistakeWindow !== undefined ? { mistakeWindow: input.mistakeWindow } : {}),
+		recordUsage: true,
+		todayIso,
+	});
+
+	if (deps.signal?.aborted) {
+		throw new Error("A főpróba indítása megszakadt.");
+	}
+
+	const body: Record<string, unknown> = {
+		title: prepared.title,
+		kind: "practice",
+		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
+	};
+
+	const res = deps.fetchFn
+		? await deps.fetchFn("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			})
+		: await fetch("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			});
+
+	if (!res.ok) {
+		throw new Error(`Nem sikerült létrehozni az új főpróba-munkamenetet (HTTP ${res.status}).`);
+	}
+
+	const created = (await res.json()) as { id?: unknown; title?: unknown };
+	const chatId = typeof created?.id === "string" ? created.id : "";
+	if (!VALID_CHAT_ID_RE.test(chatId)) {
+		throw new Error("A szerver érvénytelen munkamenet-azonosítót adott vissza.");
+	}
+
+	const storage: StorageLike | null =
+		deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+	if (!storage) {
+		throw new Error(
+			"A böngésző sessionStorage nem érhető el — a nyitó prompt nem tárolható. Használd a Prompt másolása gombot.",
+		);
+	}
+
+	const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+	if (!stashedOk) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error(
+			"Nem sikerült eltárolni a nyitó promptot a sessionStorage-ban (read-back hiba). Használd a Prompt másolása lehetőséget.",
+		);
+	}
+
+	try {
+		await deps.call("link-course-mock-session", {
+			courseId: prepared.courseId,
+			chatId,
+			topicIds: prepared.selectedTopicIds,
+			mode: prepared.mode,
+			questionCount: prepared.questionCount,
+			mistakeWindow: prepared.mistakeWindow,
+			todayIso,
+		});
+	} catch (error) {
+		clearOpeningPromptKey(chatId, storage);
+		throw error;
+	}
+
+	if (deps.signal?.aborted) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("A főpróba indítása megszakadt.");
+	}
+
+	deps.openSession(chatId);
+	return {
+		chatId,
+		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+		selectedTopicIds: prepared.selectedTopicIds,
 	};
 }

@@ -28,6 +28,19 @@ export const MAX_COURSE_NOTES_LEN = 12_000;
 export const LAUNCH_TOPIC_NOTES_BUDGET = 8_000;
 export const LAUNCH_COURSE_NOTES_BUDGET = 4_000;
 export const CONTEXT_MULTI_TOPIC_NOTE_SNIPPET = 600;
+export const MAX_MISTAKE_CONCEPT_CHARS = 100;
+export const MAX_MISTAKE_WHY_CHARS = 160;
+export const MAX_MISTAKE_AVOID_CHARS = 160;
+export const MAX_MISTAKE_CAUSE_CHARS = 40;
+export const MAX_MISTAKE_SUBJECT_CHARS = 60;
+export const SINGLE_TOPIC_MISTAKES_MAX_ENTRIES = 5;
+export const SINGLE_TOPIC_MISTAKES_MAX_CHARS = 1_200;
+export const COURSE_MOCK_MISTAKES_MAX_ENTRIES = 8;
+export const COURSE_MOCK_MISTAKES_MAX_CHARS = 1_600;
+export const PRE_EXAM_MISTAKE_WINDOW_DAYS = 14;
+export const MAX_COURSE_MOCK_SESSIONS = 200;
+export const COURSE_MOCK_COURSE_NOTES_BUDGET = 2_000;
+export const COURSE_MOCK_TOPICS_BUDGET = 2_400;
 export const MAX_BUFFER_DAYS = 365;
 export const MAX_DAILY_TARGET = 100;
 export const DEFAULT_BUFFER_DAYS = 3;
@@ -449,6 +462,91 @@ export interface RoadmapOverlayState {
 	dismissedTriggerKey?: string;
 }
 
+export type CourseMockPreset = "weak_and_mistakes" | "all_studied" | "all_course";
+export type CourseMockMode = "learner" | "strict";
+export type CourseMockQuestionCount = 5 | 8 | 12;
+export type CourseMockMistakeWindow = "active_14d" | "active_only" | "off";
+
+export interface CourseMockSessionLink {
+	chatId: string;
+	courseId: string;
+	topicIds: string[];
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	createdAt: string;
+}
+
+export interface SavedMistakeInput {
+	id?: string;
+	concept: string;
+	cause: string;
+	whyHappened?: string;
+	howToAvoid?: string;
+	subject?: string;
+	createdAt?: string;
+	/** true (alapértelmezett) = aktív; false = tiszta gyakorlással csillapított, de 14 napos elővizsga-ablakban megőrzött */
+	active?: boolean;
+	windowTag?: "recent_window";
+}
+
+export interface FormatSavedMistakesOptions {
+	maxEntries: number;
+	maxChars: number;
+	fallbackConcept?: string;
+}
+
+export interface CompactMistakeContextItem {
+	concept: string;
+	cause: string;
+	whyHappened?: string;
+	howToAvoid?: string;
+	subject?: string;
+	createdAt?: string;
+	active: boolean;
+	windowTag?: "recent_window";
+}
+
+export interface CourseMockTopicMeta {
+	topicId: string;
+	targetKey: string;
+	title: string;
+	order: number;
+	status: TopicStatus;
+	confidence: ConfidenceLevel;
+	rExamSkip: number | null;
+	rToday: number | null;
+	activeMistakeCount: number;
+	recentWindowMistakeCount: number;
+	openRetestCount: number;
+	questionCount: number;
+	examYieldBoost: number;
+	weaknessScore: number;
+	hasStudyActivity: boolean;
+	isWeak: boolean;
+}
+
+export interface CourseMockMistakeIndexItem {
+	id: string;
+	active: boolean;
+	inWindow14d: boolean;
+	topicIds: string[];
+	courseWide: boolean;
+}
+
+export interface CourseMockMetadataResult {
+	courseId: string;
+	courseName: string;
+	examDate: string;
+	daysUntilExam: number;
+	topics: CourseMockTopicMeta[];
+	mistakeIndex: CourseMockMistakeIndexItem[];
+	courseUnlinkedQuestionCount: number;
+	hasStyleProfile: boolean;
+	recommendedPreset: CourseMockPreset;
+	recommendedMode: CourseMockMode;
+}
+
 export interface ExamPlannerState {
 	version: typeof EXAM_PLANNER_STATE_VERSION;
 	revision: number;
@@ -461,6 +559,7 @@ export interface ExamPlannerState {
 	practiceSettings?: PracticeFsrsSettings;
 	roadmapOverlay?: RoadmapOverlayState;
 	momentum?: MomentumPersistedState;
+	courseMockSessions?: Record<string, CourseMockSessionLink>;
 }
 
 export interface CourseMetrics {
@@ -1006,6 +1105,41 @@ export interface PrepareSmartPracticeLaunchResult {
 	title: string;
 	prompt: string;
 	propositions: GraphContextPick[];
+}
+
+export interface PrepareCourseMockLaunchInput {
+	courseId: string;
+	topicIds?: string[];
+	questionCount?: CourseMockQuestionCount;
+	mode?: CourseMockMode;
+	mistakeWindow?: CourseMockMistakeWindow;
+	recordUsage?: boolean;
+	todayIso?: string;
+}
+
+export interface PrepareCourseMockLaunchResult {
+	courseId: string;
+	courseName: string;
+	sessionKind: "practice";
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	title: string;
+	prompt: string;
+	propositions: GraphContextPick[];
+	selectedTopicIds: string[];
+	includedMistakeCount: number;
+	includedQuestionSampleCount: number;
+}
+
+export interface LinkCourseMockSessionInput {
+	courseId: string;
+	chatId: string;
+	topicIds: string[];
+	mode: CourseMockMode;
+	questionCount: CourseMockQuestionCount;
+	mistakeWindow: CourseMockMistakeWindow;
+	todayIso?: string;
 }
 
 export interface LinkPathNodeSessionInput {

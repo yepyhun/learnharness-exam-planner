@@ -2,7 +2,10 @@ import type { ChatListItem, ChatRecord, GraphNode } from "learnharness-plugin-ap
 import { selectAntiStarvationNewMaterialRows, type NewMaterialCandidateInput } from "./adaptive-roadmap.ts";
 import {
 	ExternalSyncReader,
+	buildCourseMatchNorms,
 	isMistakeActive,
+	isWithinPreExamWindow,
+	matchCourseMistrackerEntries,
 	matchMistrackerEntries,
 	mistakeCauseWeight,
 	normalizeMatchText,
@@ -25,6 +28,9 @@ import {
 	formatExamFocusBlock,
 	formatLaunchCourseNotes,
 	formatLaunchNotes,
+	formatSavedMistakesBlock,
+	sanitizeMistakeField,
+	truncateCleanAtBoundary,
 } from "./planner.ts";
 import {
 	PracticeDigestCache,
@@ -34,23 +40,41 @@ import {
 	type PracticeProblemDigest,
 } from "./practice-extractor.ts";
 import {
+	MAX_LAUNCH_SAMPLES,
 	buildTopicExamFocusSummary,
 	computePracticeYieldPriorityBonus,
 	computeTopicYieldBoost,
 	formatExamReferenceSamplesBlock,
+	formatExamReferenceSamplesWithIds,
+	resolveStyleProfileForContainers,
 	sanitizeReferenceText,
+	selectMultiTopicReferenceSamples,
 } from "./question-bank.ts";
 import { resolvePracticeSettings } from "./store.ts";
 import {
 	COURSE_COLOR_PALETTE,
+	COURSE_MOCK_COURSE_NOTES_BUDGET,
+	COURSE_MOCK_MISTAKES_MAX_CHARS,
+	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+	COURSE_MOCK_TOPICS_BUDGET,
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
 	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_GRAPH_CONTEXT_PICKS,
 	MAX_STYLE_PROFILE_LEN,
+	PRE_EXAM_MISTAKE_WINDOW_DAYS,
+	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
+	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	type AvailableLearningPathOption,
 	type Course,
 	type CourseMetrics,
+	type CourseMockMetadataResult,
+	type CourseMockMistakeIndexItem,
+	type CourseMockMistakeWindow,
+	type CourseMockMode,
+	type CourseMockPreset,
+	type CourseMockQuestionCount,
+	type CourseMockTopicMeta,
 	type ExamPlannerState,
 	type ExamQuestionItem,
 	type GraphContextPick,
@@ -59,7 +83,10 @@ import {
 	type PracticeFsrsSettings,
 	type PracticeTarget,
 	type PracticeTopicProjection,
+	type PrepareCourseMockLaunchResult,
 	type PrepareSmartPracticeLaunchResult,
+	type QuestionUsageEntry,
+	type SavedMistakeInput,
 	type SmartDashboardSnapshot,
 	type SmartPracticeRow,
 	type SyncedLearningPath,
@@ -231,10 +258,12 @@ export interface InternalTopicContext {
 function collectDigestsForSessionIds(
 	sessionIds: readonly string[],
 	digestsByChatId: ReadonlyMap<string, PracticeProblemDigest[]>,
+	excludeChatIds?: ReadonlySet<string>,
 ): PracticeProblemDigest[] {
 	const seen = new Set<string>();
 	const out: PracticeProblemDigest[] = [];
 	for (const sid of sessionIds) {
+		if (excludeChatIds?.has(sid)) continue;
 		const list = digestsByChatId.get(sid);
 		if (!list) continue;
 		for (const d of list) {
@@ -417,8 +446,11 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	inheritedKeysByTopicKey: Map<string, string[]>;
 	inheritedNodeKeysByCourseId: Map<string, string[]>;
 	inheritedFallbackNodes: InheritedFallbackNode[];
+	mtEntries: ParsedMistrackerEntry[];
+	matchedMtByTargetKey: Map<string, ParsedMistrackerEntry[]>;
 } {
 	const practiceSettings = resolvePracticeSettings(input.state);
+	const mockChatIdSet = new Set(Object.keys(input.state.courseMockSessions ?? {}));
 	const lpResult = input.externalSync.readLearningPaths();
 	const mtResult = input.externalSync.readMistracker();
 	const courseMap = new Map<string, Course>(input.state.courses.map((c) => [c.id, c]));
@@ -546,7 +578,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 						containerName: course.name,
 						containerAliases: aliases,
 						title: node.title,
-						sessionIds: nodeSessionIds,
+						sessionIds: nodeSessionIds.filter((sid) => !mockChatIdSet.has(sid)),
 					});
 				}
 			}
@@ -575,7 +607,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			containerName: course.name,
 			...(aliases.length > 0 ? { containerAliases: aliases } : {}),
 			title: topic.title,
-			sessionIds: effectiveSessions,
+			sessionIds: effectiveSessions.filter((sid) => !mockChatIdSet.has(sid)),
 		});
 	}
 
@@ -601,7 +633,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 					targetKey: key,
 					containerName: rawPath.title,
 					title: node.title,
-					sessionIds,
+					sessionIds: sessionIds.filter((sid) => !mockChatIdSet.has(sid)),
 				});
 			}
 		}
@@ -666,7 +698,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
 		}
 
-		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
 		const ctx = computeTopicDetails({
 			target,
 			title: topic.title,
@@ -715,7 +747,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			teachSessionCount > 0 ||
 			item.node.progression === "in_progress" ||
 			item.node.progression === "consolidated";
-		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
 		const ctx = computeTopicDetails({
 			target,
 			title: item.node.title,
@@ -820,7 +852,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 				const hasTeachActivity =
 					teachSessionCount > 0 || node.progression === "in_progress" || node.progression === "consolidated";
 
-				const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId);
+				const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
 				const ctx = computeTopicDetails({
 					target,
 					title: node.title,
@@ -995,6 +1027,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		inheritedKeysByTopicKey,
 		inheritedNodeKeysByCourseId,
 		inheritedFallbackNodes,
+		mtEntries: mtResult.entries,
+		matchedMtByTargetKey: matchedMt.byTargetKey,
 	};
 }
 
@@ -1216,25 +1250,14 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		lines.push("", "Korábbi gyakorlási megfigyelések (belső diagnosztika):", ...diagnosticItems.slice(0, 2));
 	}
 
-	// Aktív Mistracker (status === "saved") + !err.resolved node.errors[] nyers tényei (max 3 db)
-	const mistakeLines: string[] = [];
-	if (detailCtx) {
-		for (const mt of detailCtx.activeMistracker) {
-			if (mistakeLines.length >= 3) break;
-			const parts = [`${mt.concept || topicTitle} (${mt.cause || "hiba"})`];
-			if (mt.whyHappened) parts.push(`ok: ${mt.whyHappened}`);
-			if (mt.howToAvoid) parts.push(`elkerülés: ${mt.howToAvoid}`);
-			mistakeLines.push(`- ${parts.join(" · ")}`);
-		}
-		for (const err of detailCtx.activeNodeErrors) {
-			if (mistakeLines.length >= 3) break;
-			const parts = [`${err.concept || topicTitle} (${err.cause})`];
-			if (err.description) parts.push(err.description);
-			mistakeLines.push(`- ${parts.join(" · ")}`);
-		}
-	}
-	if (mistakeLines.length > 0) {
-		lines.push("", "Aktív hibák / buktatók (belső diagnosztika):", ...mistakeLines);
+	// Szanitizált, XML-be zárt, keretezett <saved_mistakes> blokk (max 5 db, <= 1200 kar.)
+	const savedMistakesBlock = formatSavedMistakesBlock(collectTopicSavedMistakes(detailCtx), {
+		maxEntries: SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
+		maxChars: SINGLE_TOPIC_MISTAKES_MAX_CHARS,
+		fallbackConcept: topicTitle,
+	});
+	if (savedMistakesBlock) {
+		lines.push("", savedMistakesBlock);
 	}
 
 	// v4.1+: Szanitizált, adatblokkba zárt vizsgakérdés-referencia (max 4 rotált kérdés + <=800 kar. stílusprofil, 0 utasítás!)
@@ -1254,5 +1277,641 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		title,
 		prompt: lines.join("\n"),
 		propositions,
+	};
+}
+
+export function collectTopicSavedMistakes(detailCtx: InternalTopicContext | undefined): SavedMistakeInput[] {
+	if (!detailCtx) return [];
+	const out: SavedMistakeInput[] = [];
+	const seenIds = new Set<string>();
+	for (const mt of detailCtx.activeMistracker) {
+		if (seenIds.has(mt.id)) continue;
+		seenIds.add(mt.id);
+		out.push({
+			id: mt.id,
+			concept: mt.concept,
+			cause: mt.cause,
+			whyHappened: mt.whyHappened,
+			howToAvoid: mt.howToAvoid,
+			subject: mt.subject,
+			createdAt: mt.createdAt,
+			active: true,
+		});
+	}
+	for (const err of detailCtx.activeNodeErrors) {
+		const id = `lp-err:${err.concept}|${err.cause}|${err.description}`;
+		if (seenIds.has(id)) continue;
+		seenIds.add(id);
+		out.push({
+			id,
+			concept: err.concept,
+			cause: err.cause,
+			...(err.description ? { whyHappened: err.description } : {}),
+			active: true,
+		});
+	}
+	return out;
+}
+
+export type InternalDashboardContext = ReturnType<typeof buildInternalDashboardContext>;
+
+export function collectCourseSavedMistakes(opts: {
+	state: ExamPlannerState;
+	course: Course;
+	dashboard: InternalDashboardContext;
+	todayIso: string;
+	selectedTopicIds?: readonly string[];
+	mistakeWindow?: CourseMockMistakeWindow;
+}): SavedMistakeInput[] {
+	const mistakeWindow = opts.mistakeWindow ?? "active_14d";
+	if (mistakeWindow === "off") return [];
+
+	const practiceSettings = resolvePracticeSettings(opts.state);
+	const courseTopics = opts.state.topics.filter((t) => t.courseId === opts.course.id);
+	const fallbackKeys = opts.dashboard.inheritedNodeKeysByCourseId.get(opts.course.id) ?? [];
+	const allCourseTargetKeys = [
+		...courseTopics.map((t) => targetKeyOf({ kind: "topic", topicId: t.id })),
+		...fallbackKeys,
+	];
+
+	const selectedTopicSet =
+		opts.selectedTopicIds && opts.selectedTopicIds.length > 0 ? new Set(opts.selectedTopicIds) : null;
+	const selectedTopics = selectedTopicSet
+		? courseTopics.filter((t) => selectedTopicSet.has(t.id))
+		: courseTopics;
+	const selectedTargetKeys = [
+		...selectedTopics.map((t) => targetKeyOf({ kind: "topic", topicId: t.id })),
+		...(!selectedTopicSet ? fallbackKeys : []),
+	];
+
+	const activeEntryIdsByTargetKey = new Map<string, ReadonlySet<string>>();
+	for (const tKey of allCourseTargetKeys) {
+		const ctx = opts.dashboard.contextsByKey.get(tKey);
+		if (ctx) {
+			activeEntryIdsByTargetKey.set(tKey, new Set(ctx.activeMistracker.map((e) => e.id)));
+		}
+	}
+
+	const selectedNodeErrors: SyncedLearningPathError[] = [];
+	for (const tKey of selectedTargetKeys) {
+		const ctx = opts.dashboard.contextsByKey.get(tKey);
+		if (ctx && ctx.activeNodeErrors.length > 0) {
+			selectedNodeErrors.push(...ctx.activeNodeErrors);
+		}
+	}
+
+	const courseMockChatIds = new Set<string>();
+	for (const link of Object.values(opts.state.courseMockSessions ?? {})) {
+		if (link.courseId === opts.course.id) {
+			courseMockChatIds.add(link.chatId);
+		}
+	}
+
+	const linkedPathTitle = opts.course.linkedPathId
+		? (opts.dashboard.rawPaths.find((p) => p.id === opts.course.linkedPathId)?.title ?? null)
+		: null;
+
+	return matchCourseMistrackerEntries({
+		course: opts.course,
+		linkedPathTitle,
+		allCourseTargetKeys,
+		selectedTargetKeys,
+		courseMockChatIds,
+		entries: opts.dashboard.mtEntries,
+		matchedByTargetKey: opts.dashboard.matchedMtByTargetKey,
+		activeEntryIdsByTargetKey,
+		selectedNodeErrors,
+		mistakeWindow,
+		todayIso: opts.todayIso,
+		dayStartHour: practiceSettings.dayStartHour,
+		windowDays: PRE_EXAM_MISTAKE_WINDOW_DAYS,
+	});
+}
+
+export function computeMockTopicWeaknessScore(input: {
+	status: Topic["status"];
+	confidence: Topic["confidence"];
+	priorityScore: number;
+	rExamSkip: number | null;
+	activeMistakeCount: number;
+	recentWindowMistakeCount: number;
+	openRetestCount: number;
+	lastReviewedAt: string | null;
+	todayIso: string;
+	examYieldBoost: number;
+}): number {
+	const statusWeight =
+		input.status === "needs_review"
+			? 4.0
+			: input.status === "in_progress"
+				? 3.0
+				: input.status === "not_started"
+					? 1.5
+					: 0.5;
+	const confWeakness = ((10 - input.confidence) / 9) * 2.0;
+	const fsrsRisk =
+		Math.max(0, input.priorityScore) * 2.0 +
+		(input.rExamSkip !== null ? Math.max(0, 1 - input.rExamSkip) * 2.0 : 0);
+	const mistakeBoost =
+		(input.activeMistakeCount > 0 ? 1.5 : 0) +
+		(input.recentWindowMistakeCount > 0 ? 0.75 : 0) +
+		(input.openRetestCount > 0 ? 1.0 : 0);
+	const staleBonus =
+		input.lastReviewedAt !== null && diffCalendarDays(input.lastReviewedAt, input.todayIso) > 7 ? 0.5 : 0;
+	const yieldBonus = Math.max(0, (input.examYieldBoost - 1.0) / 0.35) * 1.5;
+	return Number((statusWeight + confWeakness + fsrsRisk + mistakeBoost + staleBonus + yieldBonus).toFixed(4));
+}
+
+export function buildCourseMockMetadata(opts: {
+	state: ExamPlannerState;
+	courseId: string;
+	dashboard: InternalDashboardContext;
+	todayIso: string;
+	questions: readonly ExamQuestionItem[];
+	styleProfileByContainer: Readonly<Record<string, string>>;
+}): CourseMockMetadataResult {
+	const course = opts.state.courses.find((c) => c.id === opts.courseId);
+	if (!course) {
+		throw new Error(`Nem található tantárgy: "${opts.courseId}".`);
+	}
+
+	const practiceSettings = resolvePracticeSettings(opts.state);
+	const daysUntilExam = diffCalendarDays(opts.todayIso, course.examDate);
+	const courseTopics = opts.state.topics
+		.filter((t) => t.courseId === course.id)
+		.sort((a, b) => a.order - b.order);
+
+	const containerIds = new Set<string>([course.id, ...(course.linkedPathId ? [course.linkedPathId] : [])]);
+	const containerQuestions = opts.questions.filter((q) => containerIds.has(q.containerId));
+	const questionCountByTarget = new Map<string, number>();
+	let courseUnlinkedQuestionCount = 0;
+	for (const q of containerQuestions) {
+		if (q.targetKey === null) {
+			courseUnlinkedQuestionCount += 1;
+		} else {
+			questionCountByTarget.set(q.targetKey, (questionCountByTarget.get(q.targetKey) ?? 0) + 1);
+		}
+	}
+
+	const fallbackKeys = opts.dashboard.inheritedNodeKeysByCourseId.get(course.id) ?? [];
+	const allCourseTargetKeys = [
+		...courseTopics.map((t) => targetKeyOf({ kind: "topic", topicId: t.id })),
+		...fallbackKeys,
+	];
+
+	// Partition 1 index (topic-bound entries across this course)
+	const courseBoundEntryIds = new Set<string>();
+	for (const tKey of allCourseTargetKeys) {
+		for (const e of opts.dashboard.matchedMtByTargetKey.get(tKey) ?? []) {
+			courseBoundEntryIds.add(e.id);
+		}
+	}
+
+	const boundIndexMap = new Map<
+		string,
+		{ id: string; active: boolean; inWindow14d: boolean; topicIds: Set<string> }
+	>();
+	const topicMetas: CourseMockTopicMeta[] = [];
+
+	for (const topic of courseTopics) {
+		const targetKey = targetKeyOf({ kind: "topic", topicId: topic.id });
+		const ctx = opts.dashboard.contextsByKey.get(targetKey);
+		const proj = ctx?.projection;
+		const activeIds = new Set((ctx?.activeMistracker ?? []).map((e) => e.id));
+		const boundEntries = opts.dashboard.matchedMtByTargetKey.get(targetKey) ?? [];
+
+		let activeMistakeCount = activeIds.size + (ctx?.activeNodeErrors.length ?? 0);
+		let recentWindowMistakeCount = 0;
+
+		for (const entry of boundEntries) {
+			const isActiveHere = activeIds.has(entry.id);
+			const inWin14 = isWithinPreExamWindow(
+				entry.createdAt,
+				opts.todayIso,
+				PRE_EXAM_MISTAKE_WINDOW_DAYS,
+				practiceSettings.dayStartHour,
+			);
+			if (!isActiveHere && inWin14) {
+				recentWindowMistakeCount += 1;
+			}
+			const existing = boundIndexMap.get(entry.id);
+			if (!existing) {
+				boundIndexMap.set(entry.id, {
+					id: entry.id,
+					active: isActiveHere,
+					inWindow14d: isActiveHere || inWin14,
+					topicIds: new Set([topic.id]),
+				});
+			} else {
+				existing.topicIds.add(topic.id);
+				if (isActiveHere) existing.active = true;
+				if (isActiveHere || inWin14) existing.inWindow14d = true;
+			}
+		}
+
+		for (const err of ctx?.activeNodeErrors ?? []) {
+			const id = `lp-err:${err.concept}|${err.cause}|${err.description}`;
+			const existing = boundIndexMap.get(id);
+			if (!existing) {
+				boundIndexMap.set(id, { id, active: true, inWindow14d: true, topicIds: new Set([topic.id]) });
+			} else {
+				existing.topicIds.add(topic.id);
+				existing.active = true;
+				existing.inWindow14d = true;
+			}
+		}
+
+		const inheritedKeys = opts.dashboard.inheritedKeysByTopicKey.get(targetKey) ?? [];
+		const questionCount = [targetKey, ...inheritedKeys].reduce(
+			(sum, k) => sum + (questionCountByTarget.get(k) ?? 0),
+			0,
+		);
+		const examYieldBoost = opts.dashboard.topicYieldBoostByKey.get(targetKey) ?? 1.0;
+		const rExamSkip = proj?.rExamSkip ?? null;
+		const rToday = proj?.rToday ?? null;
+		const openRetestCount = proj?.openRetestCount ?? 0;
+		const reps = proj?.reps ?? 0;
+		const hasTeachActivity = proj ? proj.lifecycle !== "unstarted" : false;
+		const hasStudyActivity =
+			topic.status !== "not_started" || topic.confidence > 1 || reps > 0 || hasTeachActivity;
+		const isWeak =
+			topic.status === "needs_review" ||
+			(hasStudyActivity && topic.confidence <= 5) ||
+			activeMistakeCount > 0 ||
+			recentWindowMistakeCount > 0 ||
+			openRetestCount > 0 ||
+			(rExamSkip !== null && rExamSkip < practiceSettings.targetRetention);
+
+		const weaknessScore = computeMockTopicWeaknessScore({
+			status: topic.status,
+			confidence: topic.confidence,
+			priorityScore: proj?.priorityScore ?? 0,
+			rExamSkip,
+			activeMistakeCount,
+			recentWindowMistakeCount,
+			openRetestCount,
+			lastReviewedAt: topic.lastReviewedAt,
+			todayIso: opts.todayIso,
+			examYieldBoost,
+		});
+
+		topicMetas.push({
+			topicId: topic.id,
+			targetKey,
+			title: topic.title,
+			order: topic.order,
+			status: topic.status,
+			confidence: topic.confidence,
+			rExamSkip,
+			rToday,
+			activeMistakeCount,
+			recentWindowMistakeCount,
+			openRetestCount,
+			questionCount,
+			examYieldBoost,
+			weaknessScore,
+			hasStudyActivity,
+			isWeak,
+		});
+	}
+
+	const mistakeIndex: CourseMockMistakeIndexItem[] = [];
+	for (const item of boundIndexMap.values()) {
+		if (!item.active && !item.inWindow14d) continue;
+		mistakeIndex.push({
+			id: item.id,
+			active: item.active,
+			inWindow14d: item.inWindow14d,
+			topicIds: [...item.topicIds],
+			courseWide: false,
+		});
+	}
+
+	// Partition 2 index (course-wide entries NOT bound to any target of this course)
+	const courseMockChatIds = new Set<string>();
+	for (const link of Object.values(opts.state.courseMockSessions ?? {})) {
+		if (link.courseId === course.id) courseMockChatIds.add(link.chatId);
+	}
+	const linkedPathTitle = course.linkedPathId
+		? (opts.dashboard.rawPaths.find((p) => p.id === course.linkedPathId)?.title ?? null)
+		: null;
+	const courseNorms = buildCourseMatchNorms(course, linkedPathTitle);
+	const seenWideIds = new Set<string>();
+	for (const entry of opts.dashboard.mtEntries) {
+		if (courseBoundEntryIds.has(entry.id) || seenWideIds.has(entry.id)) continue;
+		const byMockChat = Boolean(entry.chatId && courseMockChatIds.has(entry.chatId));
+		const subjNorm = normalizeMatchText(entry.subject);
+		const bySubject = Boolean(subjNorm && courseNorms.some((cNorm) => textMatchesNormalized(subjNorm, cNorm)));
+		if (byMockChat || bySubject) {
+			seenWideIds.add(entry.id);
+			mistakeIndex.push({
+				id: entry.id,
+				active: true,
+				inWindow14d: true,
+				topicIds: [],
+				courseWide: true,
+			});
+		}
+	}
+
+	const hasStyleProfile = Boolean(
+		resolveStyleProfileForContainers(opts.styleProfileByContainer, [course.id, course.linkedPathId]),
+	);
+	const hasStudied = topicMetas.some((t) => t.hasStudyActivity);
+	const hasStudiedWeak = topicMetas.some((t) => t.hasStudyActivity && t.isWeak);
+	const recommendedPreset: CourseMockPreset = hasStudiedWeak
+		? "weak_and_mistakes"
+		: hasStudied
+			? "all_studied"
+			: "all_course";
+	const recommendedMode: CourseMockMode = daysUntilExam <= 3 ? "strict" : "learner";
+
+	return {
+		courseId: course.id,
+		courseName: course.name,
+		examDate: course.examDate,
+		daysUntilExam,
+		topics: topicMetas,
+		mistakeIndex,
+		courseUnlinkedQuestionCount,
+		hasStyleProfile,
+		recommendedPreset,
+		recommendedMode,
+	};
+}
+
+export interface PrepareCourseMockLaunchFullInput extends BuildSmartDashboardInput {
+	courseId: string;
+	topicIds?: readonly string[];
+	questionCount?: CourseMockQuestionCount;
+	mode?: CourseMockMode;
+	mistakeWindow?: CourseMockMistakeWindow;
+	recordUsage?: boolean;
+	propositionMap: ReadonlyMap<string, GraphNode>;
+	propIdsByChatId: ReadonlyMap<string, ReadonlySet<string>>;
+	styleProfileByContainer: Readonly<Record<string, string>>;
+	questionUsageMap: Readonly<Record<string, QuestionUsageEntry>>;
+	onServedQuestionIds?: (ids: string[]) => void;
+}
+
+function formatCourseMockTopicsBlueprint(
+	ranked: ReadonlyArray<{ topic: Topic; meta: CourseMockTopicMeta }>,
+): string {
+	const count = ranked.length;
+	const noteCap = count <= 8 ? 140 : count <= 16 ? 60 : 0;
+	const lines: string[] = [];
+	let currentLen = 0;
+	let included = 0;
+
+	for (let idx = 0; idx < ranked.length; idx += 1) {
+		const { topic, meta } = ranked[idx]!;
+		const signals: string[] = [`magabiztosság: ${topic.confidence}/10`];
+		if (meta.rExamSkip !== null) {
+			signals.push(`R_vizsga: ${Math.round(meta.rExamSkip * 100)}%`);
+		} else {
+			signals.push(`állapot: ${topic.status}`);
+		}
+		if (meta.activeMistakeCount > 0) signals.push(`aktív hiba: ${meta.activeMistakeCount}`);
+		if (meta.recentWindowMistakeCount > 0) signals.push(`14n hiba: ${meta.recentWindowMistakeCount}`);
+		if (meta.openRetestCount > 0) signals.push(`nyitott retest: ${meta.openRetestCount}`);
+		const noteSnippet =
+			noteCap > 0 && topic.notes.trim() ? sanitizeMistakeField(topic.notes, noteCap) : "";
+		const titleClean = sanitizeMistakeField(topic.title, 120) || topic.title.slice(0, 120);
+		const line = noteSnippet
+			? `- ${titleClean} [topicId: "${topic.id}", targetKey: "${meta.targetKey}"] (${signals.join(", ")}) — ${noteSnippet}`
+			: `- ${titleClean} [topicId: "${topic.id}", targetKey: "${meta.targetKey}"] (${signals.join(", ")})`;
+
+		const remainingCount = ranked.length - (idx + 1);
+		const trailerReserve = remainingCount > 0 ? 48 : 0;
+		const sep = lines.length > 0 ? 1 : 0;
+		if (currentLen + sep + line.length + trailerReserve > COURSE_MOCK_TOPICS_BUDGET && lines.length > 0) {
+			const omitted = ranked.length - included;
+			lines.push(`… +${omitted} további kiválasztott tétel (teljes lista: exam_planner_get_context)`);
+			break;
+		}
+		const finalLine =
+			lines.length === 0 && line.length > COURSE_MOCK_TOPICS_BUDGET
+				? truncateCleanAtBoundary(line, COURSE_MOCK_TOPICS_BUDGET, "…")
+				: line;
+		lines.push(finalLine);
+		currentLen += sep + finalLine.length;
+		included += 1;
+	}
+
+	return lines.join("\n");
+}
+
+export function prepareCourseMockPracticeLaunch(
+	input: PrepareCourseMockLaunchFullInput,
+): PrepareCourseMockLaunchResult {
+	const course = input.state.courses.find((c) => c.id === input.courseId);
+	if (!course) {
+		throw new Error(`Nem található tantárgy: "${input.courseId}".`);
+	}
+	const courseTopics = input.state.topics
+		.filter((t) => t.courseId === course.id)
+		.sort((a, b) => a.order - b.order);
+	if (courseTopics.length === 0) {
+		throw new Error("A tantárgyhoz még nincs tétel rögzítve, így nem indítható főpróba.");
+	}
+
+	const dashboard = buildInternalDashboardContext(input);
+	const questions = input.questions ?? [];
+	const meta = buildCourseMockMetadata({
+		state: input.state,
+		courseId: course.id,
+		dashboard,
+		todayIso: input.todayIso,
+		questions,
+		styleProfileByContainer: input.styleProfileByContainer,
+	});
+
+	const metaByTopicId = new Map<string, CourseMockTopicMeta>(meta.topics.map((m) => [m.topicId, m]));
+	const topicById = new Map<string, Topic>(courseTopics.map((t) => [t.id, t]));
+
+	let selectedTopicIds: string[];
+	if (input.topicIds !== undefined) {
+		const seen = new Set<string>();
+		selectedTopicIds = [];
+		for (const rawId of input.topicIds) {
+			if (typeof rawId !== "string") continue;
+			const tid = rawId.trim();
+			if (!tid || seen.has(tid) || !topicById.has(tid)) continue;
+			seen.add(tid);
+			selectedTopicIds.push(tid);
+		}
+		if (selectedTopicIds.length === 0) {
+			throw new Error("Legalább 1 érvényes tételt ki kell választani a főpróbához.");
+		}
+	} else {
+		const weakTopics = meta.topics.filter((m) => m.isWeak);
+		if (weakTopics.length > 0) {
+			selectedTopicIds = weakTopics.map((m) => m.topicId);
+		} else {
+			const studied = meta.topics.filter((m) => m.hasStudyActivity);
+			const base = studied.length > 0 ? studied : meta.topics;
+			selectedTopicIds = [...base]
+				.sort((a, b) => b.weaknessScore - a.weaknessScore || a.order - b.order)
+				.slice(0, Math.min(8, base.length))
+				.map((m) => m.topicId);
+		}
+	}
+
+	const questionCount: CourseMockQuestionCount =
+		input.questionCount === 5 || input.questionCount === 8 || input.questionCount === 12
+			? input.questionCount
+			: 8;
+	const mode: CourseMockMode =
+		input.mode === "strict" || input.mode === "learner" ? input.mode : meta.recommendedMode;
+	const mistakeWindow: CourseMockMistakeWindow =
+		input.mistakeWindow === "active_14d" || input.mistakeWindow === "active_only" || input.mistakeWindow === "off"
+			? input.mistakeWindow
+			: "active_14d";
+
+	const ranked = selectedTopicIds
+		.map((tid) => ({ topic: topicById.get(tid)!, meta: metaByTopicId.get(tid)! }))
+		.sort((a, b) => b.meta.weaknessScore - a.meta.weaknessScore || a.topic.order - b.topic.order);
+
+	const courseMistakes = collectCourseSavedMistakes({
+		state: input.state,
+		course,
+		dashboard,
+		todayIso: input.todayIso,
+		selectedTopicIds,
+		mistakeWindow,
+	});
+	const mistakesBlock =
+		mistakeWindow !== "off"
+			? formatSavedMistakesBlock(courseMistakes, {
+					maxEntries: COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+					maxChars: COURSE_MOCK_MISTAKES_MAX_CHARS,
+					fallbackConcept: course.name,
+				})
+			: null;
+	const includedMistakeCount = mistakesBlock
+		? mistakesBlock.split("\n").filter((line) => line.startsWith("- ")).length
+		: 0;
+
+	// Multi-topic rotated exam reference samples (Amendment #7)
+	const containerIds = new Set<string>([course.id, ...(course.linkedPathId ? [course.linkedPathId] : [])]);
+	const selectedTopicTargetKeyGroups = ranked.map(({ meta: tm }) => [
+		tm.targetKey,
+		...(dashboard.inheritedKeysByTopicKey.get(tm.targetKey) ?? []),
+	]);
+	const sampledQuestions = selectMultiTopicReferenceSamples({
+		questions,
+		containerIds,
+		selectedTopicTargetKeyGroups,
+		usageMap: input.questionUsageMap,
+		limit: MAX_LAUNCH_SAMPLES,
+	});
+	const resolvedStyleProfile = resolveStyleProfileForContainers(input.styleProfileByContainer, [
+		course.id,
+		course.linkedPathId,
+	]);
+	const { block: refSamplesBlock, includedIds: servedQuestionIds } = formatExamReferenceSamplesWithIds(
+		sampledQuestions,
+		resolvedStyleProfile,
+	);
+	if (input.recordUsage !== false && servedQuestionIds.length > 0) {
+		input.onServedQuestionIds?.(servedQuestionIds);
+	}
+
+	// Propositions: max 64 unique verified propositions distributed across selected topics (0 arg_...)
+	const mockChatIdSet = new Set(Object.keys(input.state.courseMockSessions ?? {}));
+	const propIds = new Set<string>();
+	for (const { topic, meta: tm } of ranked) {
+		if (propIds.size >= MAX_GRAPH_CONTEXT_PICKS) break;
+		for (const nid of topic.linkedNodeIds) {
+			if (nid.startsWith("arg_")) continue;
+			if (input.propositionMap.has(nid)) {
+				propIds.add(nid);
+				if (propIds.size >= MAX_GRAPH_CONTEXT_PICKS) break;
+			}
+		}
+		if (propIds.size >= MAX_GRAPH_CONTEXT_PICKS) break;
+		const effectiveSessions = dashboard.contextsByKey.get(tm.targetKey)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
+		for (const sid of effectiveSessions) {
+			if (mockChatIdSet.has(sid)) continue;
+			const derived = input.propIdsByChatId.get(sid);
+			if (!derived) continue;
+			for (const pid of derived) {
+				if (pid.startsWith("arg_")) continue;
+				if (input.propositionMap.has(pid)) {
+					propIds.add(pid);
+					if (propIds.size >= MAX_GRAPH_CONTEXT_PICKS) break;
+				}
+			}
+			if (propIds.size >= MAX_GRAPH_CONTEXT_PICKS) break;
+		}
+	}
+	const propositions: GraphContextPick[] = [...propIds].slice(0, MAX_GRAPH_CONTEXT_PICKS).map((id) => {
+		const node = input.propositionMap.get(id)!;
+		return { id: node.id, name: node.name, statement: node.statement };
+	});
+
+	const modeLabel = mode === "strict" ? "Szigorú vizsgamód" : "Tanuló mód";
+	const examDateLine =
+		meta.daysUntilExam >= 0
+			? `${course.examDate} (${meta.daysUntilExam} nap van hátra)`
+			: `${course.examDate} (${Math.abs(meta.daysUntilExam)} napja lejárt)`;
+	const courseMetrics = input.metricsByCourse[course.id];
+	const readinessLine = courseMetrics
+		? `${courseMetrics.understoodTopics}/${courseMetrics.totalTopics} tétel „Értem” (${courseMetrics.progressPct}%), átlagos magabiztosság: ${courseMetrics.averageConfidence}/10`
+		: `${selectedTopicIds.length}/${courseTopics.length} tétel kiválasztva`;
+
+	// B3-clean prompt blueprint (0 numbered 1./2. lists, strictly budgeted < 9000 chars)
+	const lines: string[] = [
+		`Vizsga-főpróba (többtémás gyakorlás) — ${course.name} [courseId: "${course.id}"]`,
+		`Mód: ${modeLabel} · Tervezett hossz: ${questionCount} kérdés · Kiválasztott tételek: ${selectedTopicIds.length}/${courseTopics.length}`,
+		`Vizsga dátuma: ${examDateLine}`,
+		`Tantárgyi felkészültség: ${readinessLine}`,
+		"",
+		"Főpróba lebonyolítási irányelvek:",
+		`- Keverve (interleaving) kérdezz a kiválasztott tételekből, nagyobb súllyal a gyengébb / magasabb kockázatú tételekre (ne fejezetenként sorban haladj).`,
+		...(mode === "strict"
+			? [
+					"- Szigorú vizsgamód: ne áruld el előre, melyik tételből jön az adott kérdés; csak akkor adj segítséget, ha a tanuló kifejezetten kéri.",
+					`- A ${questionCount} kérdés végén adj tételenkénti összegzést és vizsgakészség-értékelést, majd a valósan vizsgáztatott tételekre tegyél előrehaladási javaslatot (exam_planner_propose_progress) a valódi topicId megadásával.`,
+				]
+			: [
+					"- Tanuló mód: minden válasz után adj tömör, diagnosztikus visszajelzést, a hibás lépésekre célzottan rávilágítva.",
+					`- A ${questionCount} kérdés végén adj tételenkénti összegzést, és igény szerint tegyél előrehaladási javaslatot (exam_planner_propose_progress) a valódi topicId megadásával.`,
+				]),
+		"- További valódi vizsgakérdés-mintákhoz hívd meg az exam_planner_sample_questions(targetKey) eszközt, teljes tételjegyzetekhez és forrásokhoz pedig az exam_planner_get_context(scope:\"linked\") eszközt.",
+	];
+
+	const courseNotes = course.courseNotes
+		? formatLaunchCourseNotes(course.courseNotes, COURSE_MOCK_COURSE_NOTES_BUDGET)
+		: "";
+	if (courseNotes) {
+		lines.push("", `Tantárgyi irányelvek: ${courseNotes}`);
+	}
+
+	const topicsBlueprint = formatCourseMockTopicsBlueprint(ranked);
+	lines.push("", "Kiválasztott tételek (kockázat szerint rendezve):", topicsBlueprint);
+
+	if (mistakesBlock) {
+		lines.push("", mistakesBlock);
+	}
+	if (refSamplesBlock) {
+		lines.push("", refSamplesBlock);
+	}
+
+	const title = buildSessionTitle("Vizsga-főpróba", `${course.name} (${mode === "strict" ? "Szigorú" : "Tanuló"}, ${questionCount} kérdés)`);
+
+	return {
+		courseId: course.id,
+		courseName: course.name,
+		sessionKind: "practice",
+		mode,
+		questionCount,
+		mistakeWindow,
+		title,
+		prompt: lines.join("\n"),
+		propositions,
+		selectedTopicIds: ranked.map((r) => r.topic.id),
+		includedMistakeCount,
+		includedQuestionSampleCount: servedQuestionIds.length,
 	};
 }

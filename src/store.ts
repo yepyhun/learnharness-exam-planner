@@ -13,6 +13,7 @@ import {
 	MAX_BACKUP_BYTES,
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
+	MAX_COURSE_MOCK_SESSIONS,
 	MAX_COURSE_NAME_LEN,
 	MAX_COURSE_NOTES_LEN,
 	MAX_COURSES,
@@ -55,6 +56,10 @@ import {
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type Course,
+	type CourseMockMistakeWindow,
+	type CourseMockMode,
+	type CourseMockQuestionCount,
+	type CourseMockSessionLink,
 	type CourseSourceKind,
 	type CourseSourceRef,
 	type ExamPlannerAiSettings,
@@ -256,11 +261,15 @@ export function validateIdArray(value: unknown, fieldName: string): string[] {
 	return out;
 }
 
-function validateNonEmptyId(value: unknown, label: string): string {
-	if (typeof value !== "string" || !value.trim() || value.length > 128) {
+function validateNonEmptyId(value: unknown, label: string, maxLen = 128): string {
+	if (typeof value !== "string" || !value.trim() || value.trim().length > maxLen) {
 		throw new Error(`Érvénytelen ${label} azonosító.`);
 	}
-	return value.trim();
+	const trimmed = value.trim();
+	if (isForbiddenKey(trimmed)) {
+		throw new Error(`Tiltott ${label} kulcs.`);
+	}
+	return trimmed;
 }
 
 function validateIsoTimestamp(value: unknown, label: string): string {
@@ -885,6 +894,117 @@ export function validateExternalSessionLinks(raw: unknown): Record<string, strin
 	return out;
 }
 
+const VALID_MOCK_MODES = new Set<CourseMockMode>(["learner", "strict"]);
+const VALID_MOCK_QUESTION_COUNTS = new Set<CourseMockQuestionCount>([5, 8, 12]);
+const VALID_MOCK_MISTAKE_WINDOWS = new Set<CourseMockMistakeWindow>(["active_14d", "active_only", "off"]);
+
+export function validateCourseMockSessionLink(raw: unknown, keyHint?: string): CourseMockSessionLink {
+	if (!isPlainObject(raw)) {
+		throw new Error("A courseMockSessions bejegyzés objektum kell legyen.");
+	}
+	const chatId = validateNonEmptyId(raw.chatId, "courseMockSessions.chatId", 200);
+	if (keyHint !== undefined && keyHint !== chatId) {
+		throw new Error(`A courseMockSessions kulcs ("${keyHint}") eltér a chatId mezőtől ("${chatId}").`);
+	}
+	const courseId = validateNonEmptyId(raw.courseId, "courseMockSessions.courseId", 128);
+	const topicIds = validateIdArray(raw.topicIds, "courseMockSessions.topicIds");
+	if (topicIds.length === 0) {
+		throw new Error("A courseMockSessions.topicIds legalább 1 tételt kell tartalmazzon.");
+	}
+	if (typeof raw.mode !== "string" || !VALID_MOCK_MODES.has(raw.mode as CourseMockMode)) {
+		throw new Error('Érvénytelen courseMockSessions.mode (elvárt: "learner" vagy "strict").');
+	}
+	if (
+		typeof raw.questionCount !== "number" ||
+		!VALID_MOCK_QUESTION_COUNTS.has(raw.questionCount as CourseMockQuestionCount)
+	) {
+		throw new Error("Érvénytelen courseMockSessions.questionCount (elvárt: 5, 8 vagy 12).");
+	}
+	if (
+		typeof raw.mistakeWindow !== "string" ||
+		!VALID_MOCK_MISTAKE_WINDOWS.has(raw.mistakeWindow as CourseMockMistakeWindow)
+	) {
+		throw new Error('Érvénytelen courseMockSessions.mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+	}
+	const createdAt = validateIsoTimestamp(raw.createdAt, "courseMockSessions.createdAt");
+	return {
+		chatId,
+		courseId,
+		topicIds,
+		mode: raw.mode as CourseMockMode,
+		questionCount: raw.questionCount as CourseMockQuestionCount,
+		mistakeWindow: raw.mistakeWindow as CourseMockMistakeWindow,
+		createdAt,
+	};
+}
+
+export function pruneCourseMockSessions(
+	sessions: Readonly<Record<string, CourseMockSessionLink>> | undefined,
+	maxEntries = MAX_COURSE_MOCK_SESSIONS,
+): Record<string, CourseMockSessionLink> | undefined {
+	if (!sessions) return undefined;
+	const items = Object.values(sessions);
+	if (items.length === 0) return undefined;
+	const cap = Math.max(1, Math.floor(maxEntries));
+	const sorted =
+		items.length > cap
+			? [...items]
+					.sort((a, b) => {
+						const ta = Date.parse(a.createdAt);
+						const tb = Date.parse(b.createdAt);
+						const va = Number.isFinite(ta) ? ta : 0;
+						const vb = Number.isFinite(tb) ? tb : 0;
+						if (va !== vb) return vb - va;
+						return b.chatId.localeCompare(a.chatId, "en");
+					})
+					.slice(0, cap)
+			: items;
+	const out: Record<string, CourseMockSessionLink> = {};
+	for (const item of sorted) {
+		if (!isForbiddenKey(item.chatId)) {
+			out[item.chatId] = item;
+		}
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function pruneCourseMockSessionsForValidRefs(
+	sessions: Readonly<Record<string, CourseMockSessionLink>> | undefined,
+	validCourseIds: ReadonlySet<string>,
+	validTopicIds: ReadonlySet<string>,
+): Record<string, CourseMockSessionLink> | undefined {
+	if (!sessions) return undefined;
+	const out: Record<string, CourseMockSessionLink> = {};
+	for (const [key, link] of Object.entries(sessions)) {
+		if (isForbiddenKey(key) || isForbiddenKey(link.chatId)) continue;
+		if (!validCourseIds.has(link.courseId)) continue;
+		const filteredTopics = link.topicIds.filter((tid) => validTopicIds.has(tid));
+		if (filteredTopics.length === 0) continue;
+		out[link.chatId] =
+			filteredTopics.length === link.topicIds.length ? link : { ...link, topicIds: filteredTopics };
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function validateCourseMockSessions(raw: unknown): Record<string, CourseMockSessionLink> | undefined {
+	if (!isPlainObject(raw)) {
+		throw new Error("A courseMockSessions mező objektum kell legyen.");
+	}
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_COURSE_MOCK_SESSIONS * 2) {
+		throw new Error(
+			`Túl sok courseMockSessions bejegyzés (${entries.length} > ${MAX_COURSE_MOCK_SESSIONS * 2}).`,
+		);
+	}
+	const collected: Record<string, CourseMockSessionLink> = {};
+	for (const [key, value] of entries) {
+		const trimmedKey = validateNonEmptyId(key, "courseMockSessions kulcs", 200);
+		const validated = validateCourseMockSessionLink(value, trimmedKey);
+		collected[trimmedKey] = validated;
+	}
+	return pruneCourseMockSessions(collected, MAX_COURSE_MOCK_SESSIONS);
+}
+
 export function validateRoadmapOverlay(raw: unknown): RoadmapOverlayState {
 	if (!isPlainObject(raw)) {
 		throw new Error("A roadmapOverlay mező objektum kell legyen.");
@@ -1221,6 +1341,7 @@ export function withStatePreserved(
 		practiceSettings?: PracticeFsrsSettings;
 		roadmapOverlay?: RoadmapOverlayState | null;
 		momentum?: MomentumPersistedState | null;
+		courseMockSessions?: Record<string, CourseMockSessionLink> | null;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -1296,6 +1417,15 @@ export function withStatePreserved(
 		};
 		next.momentum = normalizedMomentum;
 	}
+	const rawCourseMockSessions =
+		patch.courseMockSessions === null
+			? undefined
+			: patch.courseMockSessions !== undefined
+				? patch.courseMockSessions
+				: prev.courseMockSessions;
+	if (rawCourseMockSessions !== undefined && Object.keys(rawCourseMockSessions).length > 0) {
+		next.courseMockSessions = rawCourseMockSessions;
+	}
 	return next;
 }
 
@@ -1361,6 +1491,12 @@ export function validateStateRecordsDetailed(
 	}
 	if (raw.momentum !== undefined) {
 		result.momentum = validateMomentumState(raw.momentum);
+	}
+	if (raw.courseMockSessions !== undefined) {
+		const validatedMocks = validateCourseMockSessions(raw.courseMockSessions);
+		if (validatedMocks !== undefined) {
+			result.courseMockSessions = validatedMocks;
+		}
 	}
 	let oversizedNoteCount = 0;
 	for (const course of courses) {

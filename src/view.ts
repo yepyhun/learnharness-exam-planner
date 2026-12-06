@@ -1,6 +1,7 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { formatConfidenceOption } from "./confidence.ts";
 import { createConfidencePill, createConfidenceSelectWidget } from "./confidence-ui.ts";
+import { openCourseMockDialog } from "./course-mock-dialog.ts";
 import { isMomentumSnapshot } from "./momentum-ui.ts";
 import {
 	bindAdaptiveBufferDaysInputs,
@@ -40,6 +41,7 @@ import {
 	type ImageOcclusionHandoffResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type PrepareSessionLaunchResult,
 	type ReadCourseAssetsBatchResult,
 	type ReadCourseSourceRawResult,
 	type StrategyPlanPreview,
@@ -1255,6 +1257,20 @@ export function mountPlannerView(
 	async function handleDismissTrigger(triggerKey: string): Promise<void> {
 		if (mountSignal.aborted) return;
 		await runMutation("dismiss-strategy-trigger", { triggerKey });
+	}
+
+	function handleOpenCourseMock(courseId: string): void {
+		if (mountSignal.aborted || !snapshot) return;
+		openCourseMockDialog(ctx, {
+			snapshot,
+			initialCourseId: courseId,
+			signal: mountSignal,
+			onShowInfo: (msg) => showInfo(msg),
+			onError: (err) => setError(err),
+			onLaunched: () => {
+				void refreshState();
+			},
+		});
 	}
 
 	async function handleLaunchSmart(
@@ -2966,7 +2982,18 @@ export function mountPlannerView(
 									key: "prompt-practice",
 									label: "Gyakorlási prompt másolása",
 									onSelect: async () => {
-										const prompt = buildPracticePrompt(course, topic, metrics);
+										let prompt: string;
+										try {
+											const prepared = await ctx.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+												topicId: topic.id,
+												kind: "practice",
+												todayIso: localTodayIso(),
+											});
+											prompt = prepared.prompt;
+										} catch {
+											prompt = buildPracticePrompt(course, topic, metrics);
+										}
+										if (mountSignal.aborted) return;
 										const res = await copyTextWithDialogFallback(
 											ctx,
 											`Gyakorlási prompt — ${topic.title}`,
@@ -3641,10 +3668,32 @@ export function mountPlannerView(
 		}
 		detailHeader.appendChild(titleBlock);
 
+		const allTopicsOfCourse = snap.state.topics
+			.filter((t) => t.courseId === selectedCourse.id)
+			.sort((a, b) => a.order - b.order);
+		const hasCourseTopics = allTopicsOfCourse.length > 0;
+
 		const detailActions = createEl("div", { className: "ep-action-group" });
+		const mockSlot = createEl("span", {
+			title: hasCourseTopics
+				? "Konfigurálható, többtémás Vizsga-főpróba indítása ehhez a tantárgyhoz"
+				: "Adj hozzá legalább 1 tételt a Vizsga-főpróba indításához.",
+		});
 		const bulkSlot = createEl("span");
 		const addTopicSlot = createEl("span");
-		detailActions.append(bulkSlot, addTopicSlot);
+		detailActions.append(mockSlot, bulkSlot, addTopicSlot);
+		ctx.ui.mountButton(
+			mockSlot,
+			{
+				label: "Vizsga-főpróba (Practice)",
+				icon: STATIC_TARGET_SVG,
+				variant: "secondary",
+				size: "sm",
+				disabled: !hasCourseTopics,
+				onClick: () => handleOpenCourseMock(selectedCourse.id),
+			},
+			{ signal },
+		);
 		ctx.ui.mountButton(
 			bulkSlot,
 			{
@@ -3670,9 +3719,6 @@ export function mountPlannerView(
 		detailHeader.appendChild(detailActions);
 		detail.appendChild(detailHeader);
 
-		const allTopicsOfCourse = snap.state.topics
-			.filter((t) => t.courseId === selectedCourse.id)
-			.sort((a, b) => a.order - b.order);
 		const courseQCount = snap.questionBankSummary?.questionCountByContainer?.[selectedCourse.id] ?? 0;
 
 		// Kompakt Kanonikus Források szekció (.md / .pdf csatolás, PDF indexelés, törlés)
@@ -4170,6 +4216,7 @@ export function mountPlannerView(
 						activeTab = "courses";
 						render();
 					},
+					onOpenCourseMock: (courseId) => handleOpenCourseMock(courseId),
 					onOpenRoadmapStrategy: () => {
 						activeTab = "roadmap";
 						render();

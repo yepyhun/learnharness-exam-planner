@@ -34,6 +34,7 @@ export interface TodayViewCallbacks {
 	onLaunchSmart: (target: PracticeTarget, sessionKind: "practice" | "teach", targetKey: string) => void;
 	onOpenNewCourse: () => void;
 	onOpenCoursesTab: () => void;
+	onOpenCourseMock?: (courseId: string) => void;
 	onOpenRoadmapStrategy?: () => void;
 	onDismissStrategyTrigger?: (triggerKey: string) => void;
 }
@@ -308,6 +309,37 @@ export function renderTodayView(
 				text: `${dash.heroPracticeRows.length} téma kiválasztva`,
 			}),
 		);
+	}
+	if (callbacks.onOpenCourseMock) {
+		const nearestUpcoming = snap.state.courses
+			.map((c) => ({ course: c, metrics: snap.metricsByCourse[c.id] }))
+			.filter(
+				(item): item is { course: (typeof snap.state.courses)[number]; metrics: NonNullable<(typeof item)["metrics"]> } =>
+					Boolean(item.metrics && item.metrics.daysUntilExam >= 0 && item.metrics.totalTopics > 0),
+			)
+			.sort(
+				(a, b) =>
+					a.metrics.daysUntilExam - b.metrics.daysUntilExam ||
+					a.course.name.localeCompare(b.course.name, "hu"),
+			)[0];
+		if (nearestUpcoming) {
+			const mockSlot = createEl("span", {
+				className: "ep-hero-mock-trigger",
+				title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
+			});
+			heroHead.appendChild(mockSlot);
+			ctx.ui.mountButton(
+				mockSlot,
+				{
+					label: `Vizsga-főpróba: ${nearestUpcoming.course.name}`,
+					icon: STATIC_TARGET_SVG,
+					variant: "secondary",
+					size: "sm",
+					onClick: () => callbacks.onOpenCourseMock?.(nearestUpcoming.course.id),
+				},
+				{ signal },
+			);
+		}
 	}
 	heroCard.appendChild(heroHead);
 

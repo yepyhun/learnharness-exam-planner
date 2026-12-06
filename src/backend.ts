@@ -75,8 +75,12 @@ import {
 	computeUserPaceCalibration,
 } from "./session-telemetry.ts";
 import {
+	buildCourseMockMetadata,
 	buildInternalDashboardContext,
+	collectCourseSavedMistakes,
+	collectTopicSavedMistakes,
 	getTargetExamFocus,
+	prepareCourseMockPracticeLaunch,
 	prepareSmartPracticeLaunch,
 	targetKeyOf,
 } from "./smart-practice.ts";
@@ -94,6 +98,8 @@ import {
 	assertNotSymlinkDirectory,
 	isForbiddenKey,
 	isPlainObject,
+	pruneCourseMockSessions,
+	pruneCourseMockSessionsForValidRefs,
 	pruneProposals,
 	pruneRoadmapOverlay,
 	resolveAiSettings,
@@ -135,6 +141,7 @@ import {
 	EXAM_PLANNER_STATE_VERSION,
 	FOCUS_REPORT_FILENAME,
 	MAX_ASSET_BATCH_ITEMS,
+	MAX_COURSE_MOCK_SESSIONS,
 	MAX_COURSES,
 	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_EXTERNAL_LINK_KEYS,
@@ -168,6 +175,11 @@ import {
 	type Course,
 	type CourseLiveSummary,
 	type CourseMetrics,
+	type CourseMockMetadataResult,
+	type CourseMockMistakeWindow,
+	type CourseMockMode,
+	type CourseMockQuestionCount,
+	type CourseMockSessionLink,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExamPlannerAiSettings,
@@ -187,6 +199,7 @@ import {
 	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
+	type PrepareCourseMockLaunchResult,
 	type PrepareSessionLaunchResult,
 	type PrepareSmartPracticeLaunchResult,
 	type QuestionBankState,
@@ -595,10 +608,14 @@ function buildSnapshot(
 		questions: qBankState.questions,
 	});
 
-	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás!)
+	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba aktív percek is kalibrálják a napi tanulási időt.)
+	const telemetryRelevantChatIds =
+		state.courseMockSessions && Object.keys(state.courseMockSessions).length > 0
+			? new Set([...dashInternal.relevantChatIds, ...Object.keys(state.courseMockSessions)])
+			: dashInternal.relevantChatIds;
 	const telemetrySnap = telemetryCache.getSnapshot(
 		sessions,
-		dashInternal.relevantChatIds,
+		telemetryRelevantChatIds,
 		(id) => ctx.learning.getSession(id),
 		todayIso,
 		practiceSettings.dayStartHour,
@@ -930,6 +947,7 @@ function buildSnapshot(
 		dailyPracticeCap: practiceSettings.dailyPracticeCap,
 		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
 		topics: state.topics,
+		courseMockSessions: state.courseMockSessions,
 		persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
 		externalCardLoad: cardProjection.summary,
 	});
@@ -1453,6 +1471,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 										.filter((t) => t.linkedSessionIds.includes(req.chatId))
 										.map((t) => t.courseId),
 								);
+								const mockLink = state.courseMockSessions?.[req.chatId];
+								if (mockLink) linkedCourseIds.add(mockLink.courseId);
 								const targetCourses =
 									linkedCourseIds.size > 0
 										? state.courses.filter((c) => linkedCourseIds.has(c.id))
@@ -1579,6 +1599,22 @@ export function activate(ctx: PluginBackendContext): () => void {
 								getExamFocus: buildExamFocusLookup(state, qBankState, dashboard),
 								getTopicSessionIds: (topicId: string) => dashboard.contextsByKey.get("topic:" + topicId)?.projection.linkedSessionIds,
 								questionCountByContainer: snapshot.questionBankSummary.questionCountByContainer,
+								getTopicMistakes: (topicId: string) =>
+									collectTopicSavedMistakes(dashboard.contextsByKey.get("topic:" + topicId)),
+								getPathNodeMistakes: (pathId: string, nodeId: string) =>
+									collectTopicSavedMistakes(dashboard.contextsByKey.get("lp:" + pathId + ":" + nodeId)),
+								getCourseMistakes: (courseId: string, opts) => {
+									const course = state.courses.find((c) => c.id === courseId);
+									if (!course) return [];
+									return collectCourseSavedMistakes({
+										state,
+										course,
+										dashboard,
+										todayIso: snapshot.todayIso,
+										selectedTopicIds: opts?.selectedTopicIds,
+										mistakeWindow: opts?.mistakeWindow,
+									});
+								},
 							};
 						},
 					},
@@ -2258,10 +2294,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nextTopics = state.topics.filter((t) => t.courseId !== id);
 				const nextProposals =
 					state.proposals !== undefined ? state.proposals.filter((p) => p.courseId !== id) : undefined;
+				const validCourseIds = new Set(nextCourses.map((c) => c.id));
+				const validTopicIds = new Set(nextTopics.map((t) => t.id));
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 				const baseNext = withStatePreserved(state, {
 					courses: nextCourses,
 					topics: nextTopics,
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 				});
 				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
 				const nextState =
@@ -2545,9 +2588,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const nextTopics = state.topics.filter((t) => t.id !== id);
 				const nextProposals =
 					state.proposals !== undefined ? state.proposals.filter((p) => p.topicId !== id) : undefined;
+				const validCourseIds = new Set(state.courses.map((c) => c.id));
+				const validTopicIds = new Set(nextTopics.map((t) => t.id));
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 				const baseNext = withStatePreserved(state, {
 					topics: nextTopics,
 					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 				});
 				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
 				const nextState =
@@ -2593,23 +2643,26 @@ export function activate(ctx: PluginBackendContext): () => void {
 			);
 			const title = buildSessionTitle(course.name, topic.title);
 			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const dashboard = buildInternalDashboardContext({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse: { [course.id]: metrics },
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+			});
 			let prompt: string;
 			if (kind === "teach") {
-				const dashboard = buildInternalDashboardContext({
-					state,
-					todayIso,
-					sessions,
-					sessionMap,
-					metricsByCourse: { [course.id]: metrics },
-					getSession: (id) => ctx.learning.getSession(id),
-					digestCache,
-					externalSync,
-					questions: qBankState.questions,
-				});
 				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKeyOf({ kind: "topic", topicId }), course.id);
 				prompt = buildStudyPrompt(course, topic, metrics, examFocus);
 			} else {
-				prompt = buildPracticePrompt(course, topic, metrics);
+				const topicMistakes = collectTopicSavedMistakes(
+					dashboard.contextsByKey.get(targetKeyOf({ kind: "topic", topicId })),
+				);
+				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes);
 			}
 			const propIds = new Set<string>();
 			for (const id of topic.linkedNodeIds) {
@@ -2851,8 +2904,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				// Túlcsordulásnál itt dob, 0 írás, a proposal marad pending!
 				validateTopicNotes(mergedNotes);
 
+				const isCourseMockChat = Boolean(state.courseMockSessions?.[proposal.chatId]);
 				const linkedSessionIds =
-					linkCurrentSession && !prevTopic.linkedSessionIds.includes(proposal.chatId)
+					linkCurrentSession && !isCourseMockChat && !prevTopic.linkedSessionIds.includes(proposal.chatId)
 						? [...prevTopic.linkedSessionIds, proposal.chatId]
 						: prevTopic.linkedSessionIds;
 
@@ -3137,6 +3191,203 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	unregisters.push(
+		ctx.handle("get-course-mock-metadata", (rawInput): CourseMockMetadataResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
+			const input = asInputObject(rawInput);
+			const todayIso = resolveTodayIso(input.todayIso);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			const { sessions, sessionMap } = buildGraphIndexes(ctx);
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const course of state.courses) {
+				metricsByCourse[course.id] = calculateCourseMetrics(
+					course,
+					state.topics.filter((t) => t.courseId === course.id),
+					todayIso,
+				);
+			}
+			const dashboard = buildInternalDashboardContext({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse,
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+			});
+			return buildCourseMockMetadata({
+				state,
+				courseId,
+				dashboard,
+				todayIso,
+				questions: qBankState.questions,
+				styleProfileByContainer: qBankState.styleProfileByContainer,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("prepare-course-mock-launch", (rawInput): PrepareCourseMockLaunchResult => {
+			syncFromDiskIfChanged({ strictOnInvalid: false });
+			const input = asInputObject(rawInput);
+			const todayIso = resolveTodayIso(input.todayIso);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			let topicIds: string[] | undefined;
+			if (input.topicIds !== undefined) {
+				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
+					throw new Error("A topicIds mező szöveges azonosítók tömbje kell legyen.");
+				}
+				topicIds = input.topicIds as string[];
+			}
+			let questionCount: CourseMockQuestionCount | undefined;
+			if (input.questionCount !== undefined) {
+				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
+					throw new Error("Érvénytelen kérdésszám (elvárt: 5, 8 vagy 12).");
+				}
+				questionCount = input.questionCount;
+			}
+			let mode: CourseMockMode | undefined;
+			if (input.mode !== undefined) {
+				if (input.mode !== "learner" && input.mode !== "strict") {
+					throw new Error('Érvénytelen főpróba mód (elvárt: "learner" vagy "strict").');
+				}
+				mode = input.mode;
+			}
+			let mistakeWindow: CourseMockMistakeWindow | undefined;
+			if (input.mistakeWindow !== undefined) {
+				if (
+					input.mistakeWindow !== "active_14d" &&
+					input.mistakeWindow !== "active_only" &&
+					input.mistakeWindow !== "off"
+				) {
+					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+				}
+				mistakeWindow = input.mistakeWindow;
+			}
+			const recordUsage = input.recordUsage !== false;
+
+			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const metricsByCourse: Record<string, CourseMetrics> = {};
+			for (const course of state.courses) {
+				metricsByCourse[course.id] = calculateCourseMetrics(
+					course,
+					state.topics.filter((t) => t.courseId === course.id),
+					todayIso,
+				);
+			}
+
+			return prepareCourseMockPracticeLaunch({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse,
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				questions: qBankState.questions,
+				courseId,
+				topicIds,
+				questionCount,
+				mode,
+				mistakeWindow,
+				recordUsage,
+				propositionMap,
+				propIdsByChatId,
+				styleProfileByContainer: qBankState.styleProfileByContainer,
+				questionUsageMap: questionUsageStore.load().entries,
+				onServedQuestionIds: (ids) => {
+					if (recordUsage && ids.length > 0) {
+						questionUsageStore.recordServed(ids);
+					}
+				},
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("link-course-mock-session", (rawInput) =>
+			enqueue(() => {
+				const input = asInputObject(rawInput);
+				const todayIso = resolveTodayIso(input.todayIso);
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = input.courseId.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
+					throw new Error("Érvénytelen chatId.");
+				}
+				const chatId = input.chatId.trim();
+				if (isForbiddenKey(chatId)) {
+					throw new Error("Tiltott chatId kulcs.");
+				}
+				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
+					throw new Error("A topicIds mező szöveges tétel-azonosítók tömbje kell legyen.");
+				}
+				const validCourseTopicIds = new Set(
+					state.topics.filter((t) => t.courseId === courseId).map((t) => t.id),
+				);
+				const dedupedTopicIds: string[] = [];
+				const seenTopicIds = new Set<string>();
+				for (const rawTid of input.topicIds as string[]) {
+					const tid = rawTid.trim();
+					if (!tid || !validCourseTopicIds.has(tid)) {
+						throw new Error(`Érvénytelen vagy más tantárgyhoz tartozó tétel: "${rawTid}".`);
+					}
+					if (!seenTopicIds.has(tid)) {
+						seenTopicIds.add(tid);
+						dedupedTopicIds.push(tid);
+					}
+				}
+				if (dedupedTopicIds.length === 0) {
+					throw new Error("Legalább 1 érvényes tételt meg kell adni a topicIds listában.");
+				}
+				if (input.mode !== "learner" && input.mode !== "strict") {
+					throw new Error('Érvénytelen mode (elvárt: "learner" vagy "strict").');
+				}
+				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
+					throw new Error("Érvénytelen questionCount (elvárt: 5, 8 vagy 12).");
+				}
+				if (
+					input.mistakeWindow !== "active_14d" &&
+					input.mistakeWindow !== "active_only" &&
+					input.mistakeWindow !== "off"
+				) {
+					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+				}
+
+				const link: CourseMockSessionLink = {
+					chatId,
+					courseId,
+					topicIds: dedupedTopicIds,
+					mode: input.mode,
+					questionCount: input.questionCount,
+					mistakeWindow: input.mistakeWindow,
+					createdAt: new Date().toISOString(),
+				};
+				const merged: Record<string, CourseMockSessionLink> = {
+					...(state.courseMockSessions ?? {}),
+					[chatId]: link,
+				};
+				const pruned = pruneCourseMockSessions(merged, MAX_COURSE_MOCK_SESSIONS);
+				const nextState = withStatePreserved(state, { courseMockSessions: pruned ?? null });
+				commit(nextState);
+				return snapshotFor(todayIso);
+			}),
+		),
+	);
+
+	unregisters.push(
 		ctx.handle("export-backup", (): ExportBackupResult => {
 			syncFromDiskIfChanged({ strictOnInvalid: false });
 			const backup: ExamPlannerBackupPayload = {
@@ -3241,11 +3492,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 					state.proposals !== undefined
 						? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
 						: undefined;
+				const prunedMocks =
+					state.courseMockSessions !== undefined
+						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
+						: undefined;
 
 				const baseNext = withStatePreserved(state, {
 					courses: nextCourses,
 					topics: nextTopics,
 					...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
 					...(nextPathConfigs !== undefined ? { pathConfigs: nextPathConfigs } : {}),
 					...(nextExternalLinks !== undefined ? { externalSessionLinks: nextExternalLinks } : {}),
 					...(nextPracticeSettings !== undefined ? { practiceSettings: nextPracticeSettings } : {}),
