@@ -18,9 +18,18 @@ import type {
 import { activate as activateBackend } from "../src/backend.ts";
 import { activate as activateFrontend } from "../src/main.ts";
 import {
+	MOMENTUM_CARD_DAILY_CAP_TEU,
+	MOMENTUM_CARD_REVIEW_TEU,
 	MOMENTUM_IDLE_GAP_MS,
 	MOMENTUM_MAX_PILL_CHARS,
 	MOMENTUM_PAUSED_LABEL,
+	MOMENTUM_PRACTICE_HINTS_TEU,
+	MOMENTUM_PRACTICE_OTHER_TEU,
+	MOMENTUM_PRACTICE_SOLVED_TEU,
+	MOMENTUM_PRACTICE_THINKING_TURN_TEU,
+	MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU,
+	MOMENTUM_PRIOR_FADE_MINUTES,
+	MOMENTUM_PRIOR_MINUTES,
 	buildDailyRollup,
 	buildFocusReport,
 	classifyMomentumTier,
@@ -29,6 +38,7 @@ import {
 	computeHelperFriction,
 	computeMomentumActiveMs,
 	computeMomentumSnapshot,
+	computePacedVelocity,
 	computeRolling7d,
 	countValidMicroGlances,
 	formatPillLabel,
@@ -48,6 +58,7 @@ import {
 	computeLiveFocusClockSeconds,
 	createFocusTelemetryTracker,
 	formatFocusClockMMSS,
+	isNeutralCardRoute,
 	parseChatIdFromPathname,
 	playMomentumChime,
 	registerMomentumTopBar,
@@ -2578,8 +2589,8 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				assert.match(t0Text, /^\d{2,}:\d{2}$/);
 				assert.ok(dialogEl.textContent.includes("ablakváltás"));
 
-				// Advance clock by +2s -> text node updates in-place (exact same StubElement reference!)
-				fakeNow += 2_000;
+				// Advance clock by +1.2s -> text node updates in-place (exact same StubElement reference!)
+				fakeNow += 1_200;
 				await new Promise((r) => setTimeout(r, 35));
 				const sameClockNode = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true");
 				assert.equal(sameClockNode, clockNode, "1s clock must update textContent without rebuilding DOM");
@@ -4578,5 +4589,500 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				backendAbort.abort();
 			}
 		});
+	});
+});
+
+describe("lh-v82: Fair Decaying Prior Momentum, Practice Escrow & Decoupled Card Review", () => {
+	it("finite-horizon decaying prior: 2026-12-06 live scenario (11m, 1 solvedWithHints, baseline=4.0) gives ~0.65x amber, 30s live tick has 0 jump, raw activeVelocity/vsPersonalPct preserved, 35m+ slacking gives <0.10x red", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 10, 0);
+		// Exam requiring baselineVelocity = 4.0 TEU/h (budget = 90m -> requiredDailyTEU >= 6.0 TEU)
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			minutesPerTEU: 45, // historicalVelocity = 1.333 TEU/h
+			exams: [{ daysUntilExam: 2, bufferDays: 0, totalWorkTEU: 30, remainingWorkTEU: 15 }],
+		});
+
+		const session11m: MomentumSessionInput = {
+			chatId: "prac-live-11m",
+			kind: "practice",
+			messages: [
+				{ id: "m1", role: "user", content: "Kezdjük", timestamp: base },
+				{ id: "m2", role: "assistant", content: "Feladat 1", timestamp: base + 5 * 60_000 },
+				{ id: "m3", role: "custom", customType: "practice-thinking", content: "Próbálom", timestamp: base + 9 * 60_000 },
+				{
+					id: "m4a",
+					role: "assistant",
+					timestamp: base + 11 * 60_000 - 1000,
+					content: [{ type: "toolCall", id: "c-live-1", name: "conclude", arguments: { outcome: "solvedWithHints" } }],
+				},
+				{
+					id: "m4r",
+					role: "toolResult",
+					toolCallId: "c-live-1",
+					toolName: "conclude",
+					isError: false,
+					timestamp: base + 11 * 60_000,
+				},
+			],
+		};
+
+		const snap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: "prac-live-11m",
+			sessions: [session11m],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		assert.equal(snap.isWarmup, false);
+		assert.equal(snap.activeMinutes, 11);
+		assert.equal(snap.baselineVelocity, 4.0);
+		assert.equal(snap.todayProgressTEU, 0.22);
+		// Raw activeVelocity = 0.22 / (11/60) = 1.20 TEU/h (NOT vPaced!)
+		assert.equal(snap.activeVelocity, 1.2);
+		// vsPersonalPct computed from raw activeVelocity (1.20 / 1.3333 - 1 = -10%), NOT vPaced (+106%)!
+		assert.ok(snap.vsPersonalPct !== null && snap.vsPersonalPct <= 0, `expected raw negative vsPersonalPct, got ${String(snap.vsPersonalPct)}`);
+		// Decaying prior paceMultiplier ~0.65x -> amber ("behind"), NOT 0.13x red!
+		assert.ok(snap.paceMultiplier >= 0.60 && snap.paceMultiplier <= 0.70, `expected ~0.65x amber, got ${snap.paceMultiplier}x`);
+		assert.equal(snap.tier.id, "behind");
+
+		// 30s live tick must match computePacedVelocity smoothly without jumping
+		const live30s = projectLiveMomentum(snap, snap.computedAtMs + 30_000, { isActive: true, isAiThinking: false });
+		assert.ok(
+			Math.abs(live30s.paceMultiplier - snap.paceMultiplier) <= 0.03,
+			`30s live tick jumped from ${snap.paceMultiplier}x to ${live30s.paceMultiplier}x`,
+		);
+
+		// Genuine slacking at 35m+ with 0.10 TEU -> prior completely faded (0m), pace < 0.10x red!
+		assert.equal(MOMENTUM_PRIOR_MINUTES, 20);
+		assert.equal(MOMENTUM_PRIOR_FADE_MINUTES, 35);
+		assert.equal(MOMENTUM_PRACTICE_SOLVED_TEU, 0.30);
+		assert.equal(MOMENTUM_PRACTICE_HINTS_TEU, 0.22);
+		assert.equal(MOMENTUM_PRACTICE_OTHER_TEU, 0.06);
+		assert.equal(MOMENTUM_PRACTICE_THINKING_TURN_TEU, 0.03);
+		assert.equal(MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU, 0.12);
+		assert.equal(MOMENTUM_CARD_REVIEW_TEU, 0.01);
+		assert.equal(MOMENTUM_CARD_DAILY_CAP_TEU, 0.45);
+		const vSlack = computePacedVelocity(0.10, 35, 4.0);
+		const slackMult = Number((vSlack / 4.0).toFixed(2));
+		assert.ok(slackMult < 0.10, `expected genuine 35m slacking < 0.10x red, got ${slackMult}x`);
+		assert.equal(classifyMomentumTier(Math.round(slackMult * 100)).id, "very_behind");
+	});
+
+	it("Practice escrow: unconcluded turns credit up to 0.12 TEU (max 1/exchange), exit warmup, subsume cleanly on solved (0.30) and roll back on surrendered (0.06)", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 1, totalWorkTEU: 15, remainingWorkTEU: 8 }],
+		});
+
+		// 1) Consecutive spam without assistant response counts max 1 (+0.03), exits warmup
+		const spamSession: MomentumSessionInput = {
+			chatId: "prac-escrow",
+			kind: "practice",
+			messages: [
+				{ id: "a0", role: "assistant", content: "Feladat 1", timestamp: base },
+				{ id: "u1", role: "custom", customType: "practice-thinking", content: "1", timestamp: base + 60_000 },
+				{ id: "u2", role: "user", content: "2", timestamp: base + 120_000 },
+				{ id: "u3", role: "custom", customType: "plugin-problem-submission", content: "3", timestamp: base + 180_000 },
+			],
+		};
+		const spamSnap = computeMomentumSnapshot({
+			nowMs: base + 180_000,
+			todayKey,
+			sessions: [spamSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(spamSnap.isWarmup, false, "unconcluded Practice turn must exit warmup");
+		assert.equal(spamSnap.todayProgressTEU, 0.03, "multiple turns in one exchange count max 1 (0.03 TEU)");
+
+		// 2) 5 exchanges with unconcluded turns hit cap 0.12 TEU
+		const fiveExchangeMsgs: unknown[] = [];
+		for (let i = 0; i < 5; i += 1) {
+			fiveExchangeMsgs.push({ id: `a-${i}`, role: "assistant", content: `Prompt ${i}`, timestamp: base + i * 2 * 60_000 });
+			fiveExchangeMsgs.push({
+				id: `t-${i}`,
+				role: i % 2 === 0 ? "custom" : "user",
+				...(i % 2 === 0 ? { customType: "practice-thinking" } : {}),
+				content: `Attempt ${i}`,
+				timestamp: base + (i * 2 + 1) * 60_000,
+			});
+		}
+		const cappedSnap = computeMomentumSnapshot({
+			nowMs: base + 10 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: fiveExchangeMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(cappedSnap.todayProgressTEU, 0.12, "unconcluded turns capped at 0.12 TEU");
+
+		// 3) Conclude "solved" subsumes escrow cleanly -> exact 0.30 TEU (0 double-counting!)
+		const solvedMsgs = [
+			...fiveExchangeMsgs,
+			{
+				id: "ca",
+				role: "assistant",
+				timestamp: base + 11 * 60_000 - 1000,
+				content: [{ type: "toolCall", id: "c-sol", name: "conclude", arguments: { outcome: "solved" } }],
+			},
+			{
+				id: "cr",
+				role: "toolResult",
+				toolCallId: "c-sol",
+				toolName: "conclude",
+				isError: false,
+				timestamp: base + 11 * 60_000,
+			},
+		];
+		const solvedSnap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: solvedMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(solvedSnap.todayProgressTEU, 0.30, "solved must subsume escrow cleanly to exact 0.30 TEU");
+
+		// 4) Conclude "surrendered" rolls back 0.12 -> 0.06 TEU honestly!
+		const surrenderedMsgs = [
+			...fiveExchangeMsgs,
+			{
+				id: "sa",
+				role: "assistant",
+				timestamp: base + 11 * 60_000 - 1000,
+				content: [{ type: "toolCall", id: "c-sur", name: "conclude", arguments: { outcome: "surrendered" } }],
+			},
+			{
+				id: "sr",
+				role: "toolResult",
+				toolCallId: "c-sur",
+				toolName: "conclude",
+				isError: false,
+				timestamp: base + 11 * 60_000,
+			},
+		];
+		const surrenderedSnap = computeMomentumSnapshot({
+			nowMs: base + 11 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "prac-escrow", kind: "practice", messages: surrenderedMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(surrenderedSnap.todayProgressTEU, 0.06, "surrendered must roll back 0.12 escrow to 0.06 TEU");
+	});
+
+	it("Flashcards / Image Occlusion: 50 Again -> 0 TEU; 45 passed -> +0.45 daily-goal TEU (capped) while paceMultiplier & live projection stay 100% immune", () => {
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 12, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 1, totalWorkTEU: 15, remainingWorkTEU: 9 }],
+		});
+		const teachSession: MomentumSessionInput = {
+			chatId: "teach-cards",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+				{ kind: "user", offsetMin: 15 },
+			]),
+		};
+
+		const baseSnap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		const makeCardLoad = (reviewedTodayCount: number, againTodayCount: number) => ({
+			imageOcclusion: {
+				status: "ok" as const,
+				dueReviewCount: 0,
+				dueNewCount: 0,
+				totalDueToday: 0,
+				totalCards: 0,
+				warnings: [],
+				reviewedTodayCount: 0,
+				againTodayCount: 0,
+				relearningCount: 0,
+				lapsedCardCount: 0,
+				strongCount: 0,
+				totalActiveCards: 0,
+			},
+			flashcards: {
+				status: "ok" as const,
+				dueReviewCount: 10,
+				dueNewCount: 0,
+				totalDueToday: 10,
+				totalCards: 120,
+				warnings: [],
+				reviewedTodayCount,
+				againTodayCount,
+				relearningCount: 0,
+				lapsedCardCount: 0,
+				strongCount: 80,
+				totalActiveCards: 120,
+			},
+			totalDueToday: 10,
+		});
+
+		// 50 Again clicks -> 0 card TEU
+		const againSpamSnap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(50, 50),
+		});
+		assert.equal(againSpamSnap.todayProgressTEU, baseSnap.todayProgressTEU, "50 Again clicks must yield 0 TEU");
+		assert.equal(againSpamSnap.paceMultiplier, baseSnap.paceMultiplier);
+
+		// 45 passed cards (50 reviewed, 5 again) -> +0.45 daily-goal TEU, paceMultiplier UNCHANGED!
+		const passed45Snap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(50, 5),
+		});
+		assert.equal(
+			Number((passed45Snap.todayProgressTEU - baseSnap.todayProgressTEU).toFixed(2)),
+			0.45,
+			"45 non-Again cards must add +0.45 daily-goal TEU",
+		);
+		assert.ok(passed45Snap.todayProgressPct > baseSnap.todayProgressPct, "card credit must advance daily-goal progress ring");
+		assert.equal(passed45Snap.paceMultiplier, baseSnap.paceMultiplier, "card credit must NEVER inflate paceMultiplier");
+		assert.equal(passed45Snap.activeVelocity, baseSnap.activeVelocity, "card credit must NEVER inflate activeVelocity");
+
+		// Live tick on passed45Snap must ALSO keep paceMultiplier decoupled from cardProgressTEU!
+		const baseLive = projectLiveMomentum(baseSnap, baseSnap.computedAtMs + 60_000, { isActive: true });
+		const cardLive = projectLiveMomentum(passed45Snap, passed45Snap.computedAtMs + 60_000, { isActive: true });
+		assert.equal(cardLive.paceMultiplier, baseLive.paceMultiplier, "live projection must NOT leak card TEU into paceMultiplier");
+
+		// 120 passed cards still capped at +0.45 TEU
+		const passed120Snap = computeMomentumSnapshot({
+			nowMs: base + 15 * 60_000,
+			todayKey,
+			sessions: [teachSession],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			externalCardLoad: makeCardLoad(120, 0),
+		});
+		assert.equal(passed120Snap.todayProgressTEU, passed45Snap.todayProgressTEU, "card daily TEU must cap at 0.45");
+	});
+
+	it("Neutral card routes (/plugins/flashcards & /plugins/image-occlusion) freeze live pace without logging away, keep /plugins/exam-planner active, and still log blur away", async () => {
+		assert.equal(isNeutralCardRoute("/plugins/flashcards"), true);
+		assert.equal(isNeutralCardRoute("/plugins/flashcards/review"), true);
+		assert.equal(isNeutralCardRoute("/plugins/image-occlusion"), true);
+		assert.equal(isNeutralCardRoute("/plugins/image-occlusion/decks"), true);
+		assert.equal(isNeutralCardRoute("/plugins/exam-planner"), false);
+		assert.equal(isNeutralCardRoute("/plugins/exam-planner/planner"), false);
+
+		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+		const nav = new StubEventTarget();
+		win.navigation = nav;
+		const doc = new StubEventTarget() as StubEventTarget & {
+			visibilityState: string;
+			hasFocus: () => boolean;
+		};
+		let focused = true;
+		let visible = true;
+		Object.defineProperty(doc, "visibilityState", { get: () => (visible ? "visible" : "hidden") });
+		doc.hasFocus = () => focused;
+
+		let currentPath = "/chat/chat-1";
+		let clock = localMs(2026, 12, 6, 14, 0);
+		const flushedAway: Array<Array<{ startMs: number; endMs: number }>> = [];
+		const flushedTelemetry: FocusTelemetryBatch[] = [];
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			now: () => clock,
+			windowTarget: win,
+			documentTarget: doc,
+			debounceMs: 10,
+			safetyFlushMs: 0,
+			routePollMs: 0,
+			onFlush: async (batch) => {
+				flushedAway.push(batch);
+				return true;
+			},
+			onFlushTelemetry: async (batch) => {
+				flushedTelemetry.push(batch);
+				return true;
+			},
+		});
+
+		try {
+			assert.equal(tracker.getEngaged(), true);
+			assert.equal(tracker.getIsActive(), true);
+
+			// /plugins/exam-planner stays active
+			currentPath = "/plugins/exam-planner/planner";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+
+			// /plugins/flashcards freezes live pace (isActive=false) WITHOUT recording away!
+			const neutralStart = clock;
+			currentPath = "/plugins/flashcards";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), false, "/plugins/flashcards must freeze live pace");
+			clock += 90_000;
+
+			// /plugins/image-occlusion also freezes live pace WITHOUT recording away!
+			currentPath = "/plugins/image-occlusion/review";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), false, "/plugins/image-occlusion must freeze live pace");
+			clock += 60_000;
+
+			// Return to chat -> 0 away intervals recorded, 150s neutral pause flushed via telemetry!
+			currentPath = "/chat/chat-1";
+			nav.dispatch("navigatesuccess");
+			assert.equal(tracker.getIsActive(), true);
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(flushedAway.length, 0, "card-review routes must NEVER record away distractions");
+			const neutralBatches = flushedTelemetry.filter((b) => Array.isArray(b.neutralPauses) && b.neutralPauses.length > 0);
+			assert.equal(neutralBatches.length, 1, "leaving neutral card route must flush neutralPauses telemetry");
+			assert.deepEqual(neutralBatches[0]!.neutralPauses, [{ startMs: neutralStart, endMs: neutralStart + 150_000 }]);
+
+			// Blur while on /plugins/flashcards DOES record genuine away!
+			currentPath = "/plugins/flashcards";
+			nav.dispatch("navigatesuccess");
+			const blurStart = clock;
+			focused = false;
+			win.dispatch("blur");
+			clock += 25_000;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(flushedAway.length, 1, "blurring window on card route must still log genuine away");
+			assert.deepEqual(flushedAway[0], [{ startMs: blurStart, endMs: blurStart + 25_000 }]);
+		} finally {
+			tracker.dispose();
+		}
+	});
+
+	it("Backend record-telemetry neutralPauses excludes <10m flashcard detour from chat activeMinutes without setting paused or away", async () => {
+		const dir = makeTempDir("ep-neutral-pause-");
+		const todayKey = "2026-12-06";
+		const base = localMs(2026, 12, 6, 15, 0);
+		const chatId = "chat-neutral-detour";
+		const chatRecord: ChatRecord = {
+			id: chatId,
+			title: "Detour teszt",
+			createdAt: new Date(base).toISOString(),
+			updatedAt: new Date(base + 8 * 60_000).toISOString(),
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 0 },
+				// 8m gap (<10m idle), with a 5m flashcard detour from +1m to +6m
+				{ kind: "check_quiz", offsetMin: 8, correct: true },
+			]),
+		} as unknown as ChatRecord;
+
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+		const backendCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.4.0", minAppVersion: "0.7.0" },
+			directory: dir,
+			dataDirectory: dir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: dir,
+				listSessions: () => [
+					{
+						id: chatId,
+						title: chatRecord.title,
+						kind: "teach",
+						createdAt: chatRecord.createdAt,
+						updatedAt: chatRecord.updatedAt,
+						messageCount: chatRecord.messages.length,
+						phase: "teach",
+						busy: false,
+						compacting: false,
+						pendingQuestion: false,
+						pendingProblem: false,
+					} as unknown as ChatListItem,
+				],
+				getSession: (id: string) => (id === chatId ? chatRecord : null),
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({ models: [], defaults: null, rolePins: {}, slots: { strong: null, cheap: null, vision: null }, providers: [] }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = activateBackend(backendCtx);
+		try {
+			const before = (await rpcHandlers.get("get-momentum")!({ activeChatId: chatId, todayIso: todayKey })) as MomentumSnapshot;
+			assert.equal(before.activeMinutes, 8);
+			assert.equal(before.paused, false);
+			assert.equal(before.focus.interruptionCount, 0);
+
+			const after = (await rpcHandlers.get("update-momentum-state")!({
+				action: "record-telemetry",
+				batchId: "batch-neutral-1",
+				neutralPauses: [{ startMs: base + 1 * 60_000, endMs: base + 6 * 60_000 }],
+				activeChatId: chatId,
+				todayIso: todayKey,
+			})) as MomentumSnapshot;
+			assert.equal(after.activeMinutes, 3, "5m flashcard detour must be subtracted from 8m chat span -> 3m");
+			assert.equal(after.paused, false, "closed neutral pause must NEVER set paused=true");
+			assert.equal(after.focus.interruptionCount, 0, "neutral card detour must NOT increment awayCount");
+			assert.equal(after.focus.awayMinutes, 0, "neutral card detour must NOT increment awayMinutes");
+		} finally {
+			dispose();
+			abort.abort();
+		}
 	});
 });

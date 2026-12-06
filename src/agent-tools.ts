@@ -28,25 +28,36 @@ import {
 
 export const EXAM_PLANNER_AGENT_KINDS: PluginAgentKind[] = ["prober", "teacher", "practice"];
 
-export const EXAM_PLANNER_INSTRUCTIONS = [
+export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 	"Vizsgatervező (Exam Planner) együttműködési szabályok:",
 	"1. Ha nincs exam_planner_* eszköz elérhető ebben a fordulóban, hagyd teljesen figyelmen kívül ezt a szakaszt.",
 	"2. Ha az exam_planner_get_context leírása aktív kötést jelez ehhez a chathez, hívd meg egyszer az elején (vagy szükség szerint) a teljes jegyzetek, határidő és kapcsolt tudásgráf-állítások beolvasásához.",
 	"3. Nem kötött chatben ne hozd fel magadtól a vizsgatervezőt; csak akkor hívd meg az exam_planner_get_context eszközt, ha a tanuló a vizsgatervére, mai penzumára, határidőire vagy tételsorára kérdez rá.",
-	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher), soha ne állítsd, hogy már módosítottad a tervezőt: érdemi szakasz végén vagy tanulói kérésre hívd meg fordulónként legfeljebb 1×.",
+	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher, practice), soha ne állítsd, hogy már módosítottad a tervezőt; fordulónként legfeljebb 1× hívd meg.",
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
 	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
 	"9. A magabiztosság 1–10-es kalibrált skálán működik. Ha exam_planner_propose_progress-t hívsz:\n" +
-		"  - Teach-only (önálló, segítség nélküli Practice bizonyíték nélkül): legfeljebb 6/10, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.\n" +
 		"  - 7–10/10 kizárólag önálló, segítség nélküli Practice bizonyítékkal adható.\n" +
 		"  - Azonos napi első sikeres Practice után: legfeljebb 9/10.\n" +
 		"  - 10/10 kizárólag több nap kihagyás utáni, előzetes átnézés nélküli hibátlan felidézés (delayed cold recall) után adható.\n" +
 		formatConfidenceRubricPromptLines(),
+].join("\n");
+
+export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
+	"Teach módban az exam_planner_propose_progress eszközt érdemi szakasz végén vagy tanulói kérésre hívd (fordulónként legfeljebb 1×). Teach-only (önálló, segítség nélküli Practice bizonyíték nélkül): legfeljebb 6/10, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.",
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
 	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
 	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
+].join("\n");
+
+export const EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS =
+	"Practice módban az exam_planner_propose_progress eszközt CSAK a gyakorlóív lezárásakor (legalább 2–3 lezárt feladat / retest alapján) vagy kifejezett tanulói kérésre hívd meg — SOHA aktív feladat közben, és SOHA egyetlen nyitó bemelegítő feladat után; ha van conclude, csak a munkamenet végső összegzésekor vagy a feladatok között hívd (fordulónként max. 1×).";
+
+export const EXAM_PLANNER_INSTRUCTIONS = [
+	EXAM_PLANNER_SHARED_INSTRUCTIONS,
+	EXAM_PLANNER_TEACHER_INSTRUCTIONS,
 ].join("\n");
 
 const STATUS_HU: Record<TopicStatus, string> = {
@@ -1029,8 +1040,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		tools.push(readSectionTool);
 	}
 
-	// B1: propose_progress kizárólag teacher ágens ÉS >= 1 manuális kurzus esetén (0 idegen plugin írás!)
-	if (context.agent !== "teacher" || snapshotState.courses.length === 0) {
+	// B1 / lh-v82: propose_progress teacher és practice ágens esetén ÉS >= 1 manuális kurzus esetén (prober read-only; 0 idegen plugin írás!)
+	if ((context.agent !== "teacher" && context.agent !== "practice") || snapshotState.courses.length === 0) {
 		return tools;
 	}
 

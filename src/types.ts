@@ -231,6 +231,7 @@ export interface MomentumSnapshot {
 	activeMinutes: number;
 	todayTargetMinutes: number;
 	todayProgressTEU: number;
+	paceProgressTEU?: number;
 	todayTargetTEU: number;
 	todayProgressPct: number;
 	todayRingPct: number;
@@ -275,6 +276,7 @@ export interface UpdateMomentumStateInput {
 	dailyMinutesBudget?: number;
 	awayIntervals?: MomentumAwayInterval[];
 	microGlances?: MomentumAwayInterval[];
+	neutralPauses?: MomentumAwayInterval[];
 	appOpenDelta?: number;
 	lessonOpenDelta?: number;
 	bootId?: string;
