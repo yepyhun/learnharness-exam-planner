@@ -41,7 +41,7 @@ export const EXAM_PLANNER_AGENT_KINDS: PluginAgentKind[] = ["prober", "teacher",
 export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 	"Vizsgatervező (Exam Planner) együttműködési szabályok:",
 	"1. Ha nincs exam_planner_* eszköz elérhető ebben a fordulóban, hagyd teljesen figyelmen kívül ezt a szakaszt.",
-	"2. Ha az exam_planner_get_context leírása aktív kötést jelez ehhez a chathez, hívd meg egyszer az elején (vagy szükség szerint) a teljes jegyzetek, határidő és kapcsolt tudásgráf-állítások beolvasásához.",
+	"2. Ha az exam_planner_get_context leírása aktív kötést jelez ehhez a chathez, és a nyitó tanulói üzenet már tartalmazza a tétel teljes Exam Planner indító kontextusát (csonkolás és kihagyott tételek, pl. [truncated] vagy … +N további nélkül), az 1. fordulóban NE hívd meg feleslegesen az exam_planner_get_context eszközt; hívd meg akkor, ha a kontextus hiányzik (kézzel kötött, régebbi vagy tömörített chat), csonkolt/hiányos, forráskereséshez sourceId kell, a tanuló témát vált, vagy friss tervezőállapot szükséges.",
 	"3. Nem kötött chatben ne hozd fel magadtól a vizsgatervezőt; csak akkor hívd meg az exam_planner_get_context eszközt, ha a tanuló a vizsgatervére, mai penzumára, határidőire vagy tételsorára kérdez rá.",
 	"4. Ha az exam_planner_propose_progress eszköz elérhető (teacher, practice), soha ne állítsd, hogy már módosítottad a tervezőt; fordulónként legfeljebb 1× hívd meg.",
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
@@ -593,7 +593,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 	const totalBindings = (hasSnapshotMock ? 1 : 0) + linkedTopics.length + linkedPathNodesSnapshot.length;
 	if (totalBindings > 0) {
 		const suffix = totalBindings > 3 ? ` (+${totalBindings - 3} további)` : "";
-		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix}`;
+		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix} (Ha a nyitó üzenet már tartalmazza a teljes, csonkolatlan indító kontextust, az 1. fordulóban kihagyható.)`;
 	}
 
 	const getContextTool: NativeTool = {

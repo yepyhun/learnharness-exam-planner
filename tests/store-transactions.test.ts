@@ -943,3 +943,42 @@ describe("EARS-ST-06: Cascade reference pruning (deleteTopic, deleteCourse, impo
 	});
 });
 
+describe("EARS-05a (A2b): ExamPlannerStore.commit emitStateChanged option", () => {
+	it("suppresses onStateChanged when emitStateChanged is false while still saving to disk, and emits by default or when true", () => {
+		const dir = makeTempDir();
+		const revisions: number[] = [];
+		const store = new ExamPlannerStore(dir, {
+			onStateChanged: (rev) => revisions.push(rev),
+		});
+		store.load();
+
+		const s1 = withStatePreserved(store.getState(), {
+			momentum: { studyDay: "2026-06-15", pauses: [], soundEnabled: true },
+		});
+		store.commit(s1, { emitStateChanged: false });
+		assert.equal(store.getState().revision, 1);
+		assert.equal(store.getState().momentum?.soundEnabled, true);
+		assert.deepEqual(revisions, [], "emitStateChanged: false must suppress onStateChanged");
+
+		// Verify persisted on disk
+		const disk1 = new ExamPlannerStore(dir).load().state;
+		assert.equal(disk1.revision, 1);
+		assert.equal(disk1.momentum?.soundEnabled, true);
+
+		// Default commit (no opts) emits onStateChanged
+		const s2 = withStatePreserved(store.getState(), {
+			momentum: { studyDay: "2026-06-15", pauses: [], soundEnabled: false },
+		});
+		store.commit(s2);
+		assert.deepEqual(revisions, [2], "default commit must emit onStateChanged");
+
+		// Explicit emitStateChanged: true emits onStateChanged
+		const s3 = withStatePreserved(store.getState(), {
+			momentum: { studyDay: "2026-06-15", pauses: [], soundEnabled: true },
+		});
+		store.commit(s3, { emitStateChanged: true });
+		assert.deepEqual(revisions, [2, 3], "emitStateChanged: true must emit onStateChanged");
+	});
+});
+
+

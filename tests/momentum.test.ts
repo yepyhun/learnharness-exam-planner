@@ -6950,3 +6950,289 @@ describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", ()
 		}
 	});
 });
+
+describe("EARS-04 (A2a): Backend MomentumSessionCache reuse & side-chats-changed invalidation", () => {
+	it("caches getSession across repeated get-momentum calls and invalidates on side-chats-changed, turn-settled, and record-changed", async () => {
+		const tmpDir = makeTempDir("momentum-backend-cache-");
+		const TODAY = "2026-06-15";
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const updatedIso = new Date(t0 + 25 * 60_000).toISOString();
+		const chatId = "chat-cache-live";
+
+		let sideChats: Array<{ messages: Array<{ at: number }> }> = [];
+		let getSessionCalls = 0;
+		const eventListeners: Array<(ev: unknown) => void> = [];
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+
+		const sessionItem: ChatListItem = {
+			id: chatId,
+			title: "Cache live teach",
+			createdAt: new Date(t0).toISOString(),
+			updatedAt: updatedIso,
+			kind: "teach",
+			messageCount: 4,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		};
+
+		const backendCtx = {
+			manifest: {
+				apiVersion: 1,
+				id: "exam-planner",
+				name: "Vizsgatervező",
+				version: "2.0.0",
+				minAppVersion: "0.7.0",
+				main: "main.js",
+				backend: "backend.cjs",
+				styles: "styles.css",
+			},
+			directory: tmpDir,
+			dataDirectory: tmpDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: tmpDir,
+				listSessions: () => [sessionItem],
+				getSession: (id: string) => {
+					getSessionCalls += 1;
+					if (id !== chatId) return null;
+					return {
+						id: chatId,
+						kind: "teach",
+						updatedAt: updatedIso,
+						messages: [
+							{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+							{ role: "user", timestamp: t0 + 1 * 60_000, content: "Magyarázd el!" },
+							{ role: "assistant", timestamp: t0 + 2 * 60_000, content: [{ type: "text", text: "Rendben." }] },
+						],
+						sideChats,
+					} as unknown as ChatRecord;
+				},
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: (fn: (ev: unknown) => void) => {
+					eventListeners.push(fn);
+					return () => {
+						const idx = eventListeners.indexOf(fn);
+						if (idx >= 0) eventListeners.splice(idx, 1);
+					};
+				},
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const realDateNow = Date.now;
+		Date.now = () => t0 + 30 * 60_000;
+		const dispose = activateBackend(backendCtx);
+		try {
+			const getMomentum = rpcHandlers.get("get-momentum")!;
+			const m1 = (await getMomentum({ activeChatId: chatId, todayIso: TODAY })) as MomentumSnapshot;
+			assert.equal(getSessionCalls, 1, "first get-momentum populates MomentumSessionCache");
+			assert.equal(m1.helperFriction.active, false);
+
+			// Second get-momentum with identical session metadata MUST hit cache (0 extra getSession calls)
+			const m2 = (await getMomentum({ activeChatId: chatId, todayIso: TODAY })) as MomentumSnapshot;
+			assert.equal(getSessionCalls, 1, "second get-momentum must reuse cached slim session");
+			assert.equal(m2.helperFriction.active, false);
+
+			// Mutate sideChats in memory (without changing updatedAt/messageCount) + emit side-chats-changed
+			sideChats = [{ messages: [{ at: t0 + 5 * 60_000 }, { at: t0 + 13 * 60_000 }, { at: t0 + 21 * 60_000 }] }];
+			for (const l of eventListeners) l({ type: "side-chats-changed", chatId });
+
+			const m3 = (await getMomentum({ activeChatId: chatId, todayIso: TODAY })) as MomentumSnapshot;
+			assert.equal(getSessionCalls, 2, "side-chats-changed must invalidate MomentumSessionCache");
+			assert.equal(m3.helperFriction.active, true, "reloaded sideChats must activate helperFriction");
+
+			// turn-settled invalidates cache
+			for (const l of eventListeners) l({ type: "turn-settled", chatId });
+			await getMomentum({ activeChatId: chatId, todayIso: TODAY });
+			assert.equal(getSessionCalls, 3, "turn-settled must invalidate MomentumSessionCache");
+
+			// record-changed invalidates cache
+			for (const l of eventListeners) l({ type: "record-changed", chatId });
+			await getMomentum({ activeChatId: chatId, todayIso: TODAY });
+			assert.equal(getSessionCalls, 4, "record-changed must invalidate MomentumSessionCache");
+		} finally {
+			Date.now = realDateNow;
+			dispose();
+			abort.abort();
+		}
+	});
+});
+
+describe("EARS-05b (A2b): update-momentum-state suppresses state-changed when disk unchanged, preserves C-03 emit on external edit", () => {
+	it("emits 0 state-changed on unchanged disk during update-momentum-state, while emitting state-changed on external disk edit", async () => {
+		const tmpDir = makeTempDir("momentum-no-cascade-");
+		const TODAY = "2026-06-15";
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const emitted: Array<{ topic: string; data: unknown }> = [];
+		const rpcHandlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abort = new AbortController();
+
+		const backendCtx = {
+			manifest: {
+				apiVersion: 1,
+				id: "exam-planner",
+				name: "Vizsgatervező",
+				version: "2.0.0",
+				minAppVersion: "0.7.0",
+				main: "main.js",
+				backend: "backend.cjs",
+				styles: "styles.css",
+			},
+			directory: tmpDir,
+			dataDirectory: tmpDir,
+			signal: abort.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: tmpDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+			},
+			inference: {
+				catalog: async () => ({
+					models: [],
+					defaults: null,
+					rolePins: {},
+					slots: { strong: null, cheap: null, vision: null },
+					providers: [],
+				}),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
+				rpcHandlers.set(name, fn);
+				return () => rpcHandlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: (topic: string, data?: unknown) => {
+					emitted.push({ topic, data });
+				},
+			},
+		} as unknown as PluginBackendContext;
+
+		const realDateNow = Date.now;
+		Date.now = () => t0 + 10 * 60_000;
+		const dispose = activateBackend(backendCtx);
+		try {
+			// Seed initial course so exam-planner.json exists on disk
+			await rpcHandlers.get("save-course")!({
+				name: "Fizika",
+				color: "#2563eb",
+				examDate: "2026-07-01",
+				todayIso: TODAY,
+			});
+
+			const stateChangedBefore = emitted.filter((e) => e.topic === "state-changed").length;
+			const momentumBefore = emitted.filter((e) => e.topic === "momentum-updated").length;
+
+			const update = rpcHandlers.get("update-momentum-state")!;
+			await update({ action: "set-sound", soundEnabled: true, todayIso: TODAY });
+			await update({
+				action: "record-away",
+				awayIntervals: [{ startMs: t0 + 1 * 60_000, endMs: t0 + 2 * 60_000 }],
+				todayIso: TODAY,
+			});
+			await update({
+				action: "record-telemetry",
+				batchId: "b-no-cascade-1",
+				microGlances: [{ startMs: t0 + 3 * 60_000, endMs: t0 + 3 * 60_000 + 5_000 }],
+				todayIso: TODAY,
+			});
+
+			assert.equal(
+				emitted.filter((e) => e.topic === "state-changed").length,
+				stateChangedBefore,
+				"update-momentum-state with unchanged disk must emit 0 state-changed events",
+			);
+			assert.equal(
+				emitted.filter((e) => e.topic === "momentum-updated").length,
+				momentumBefore + 3,
+				"update-momentum-state must still emit momentum-updated",
+			);
+
+			// C-03 external edit preservation: modify exam-planner.json externally -> next update-momentum-state MUST adopt & emit state-changed
+			const statePath = path.join(tmpDir, "exam-planner.json");
+			const onDisk = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			onDisk.courses[0]!.courseNotes = "EXTERNAL_EDIT_PRESERVED";
+			fs.writeFileSync(statePath, JSON.stringify(onDisk, null, 2), "utf8");
+			const future = new Date(Date.now() + 5000);
+			fs.utimesSync(statePath, future, future);
+
+			await update({
+				action: "record-telemetry",
+				batchId: "b-external-edit-2",
+				microGlances: [{ startMs: t0 + 4 * 60_000, endMs: t0 + 4 * 60_000 + 5_000 }],
+				todayIso: TODAY,
+			});
+
+			assert.equal(
+				emitted.filter((e) => e.topic === "state-changed").length,
+				stateChangedBefore + 1,
+				"external disk edit must still emit state-changed via syncFromDisk",
+			);
+			const afterDisk = JSON.parse(fs.readFileSync(statePath, "utf8")) as ExamPlannerState;
+			assert.equal(afterDisk.courses[0]!.courseNotes, "EXTERNAL_EDIT_PRESERVED");
+		} finally {
+			Date.now = realDateNow;
+			dispose();
+			abort.abort();
+		}
+	});
+});

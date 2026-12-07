@@ -1921,7 +1921,7 @@ export class ExamPlannerStore {
 		return adoptedAny;
 	}
 
-	commit(nextState: ExamPlannerState): ExamPlannerState {
+	commit(nextState: ExamPlannerState, opts?: { emitStateChanged?: boolean }): ExamPlannerState {
 		if (this.options.signal?.aborted) {
 			throw new Error("A plugin deaktiválva lett, a mentés megszakítva.");
 		}
@@ -1932,7 +1932,9 @@ export class ExamPlannerStore {
 		}
 		this.save(nextState);
 		this.currentState = nextState;
-		this.options.onStateChanged?.(nextState.revision);
+		if (opts?.emitStateChanged !== false) {
+			this.options.onStateChanged?.(nextState.revision);
+		}
 		return nextState;
 	}
 
