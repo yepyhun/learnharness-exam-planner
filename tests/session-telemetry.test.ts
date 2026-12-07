@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ChatListItem, ChatRecord } from "learnharness-plugin-api";
 import {
+	MAX_ACTIVE_GAP_MS,
 	SessionTelemetryCache,
 	computeChatActiveTime,
 	computeEffectiveDailyCapacityTEU,
@@ -236,6 +237,178 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 			assert.equal(fs.existsSync(path.join(dir, "exam-planner.json")), false);
 		} finally {
 			cache.dispose();
+		}
+	});
+
+	it("10-minute idle gap cutoff: splits/excludes 11–14 min gaps while keeping <=10 min gaps contiguous", () => {
+		assert.equal(MAX_ACTIVE_GAP_MS, 10 * 60 * 1000);
+
+		const base = new Date(2026, 5, 2, 10, 0, 0).getTime();
+		const min = 60_000;
+
+		// 9-min gaps stay contiguous (9 + 9 = 18 min, last message is user -> no final tail)
+		const contiguous9m = computeChatActiveTime(
+			[
+				{ id: "c1", role: "user", content: "Start", timestamp: base },
+				{ id: "c2", role: "assistant", content: [], timestamp: base + 9 * min },
+				{ id: "c3", role: "user", content: "Continue", timestamp: base + 18 * min },
+			],
+			4,
+		);
+		assert.equal(contiguous9m.activeMinutes, 18);
+
+		// Exact 10-min gap stays contiguous (10 + 2 assistant tail = 12 min)
+		const exact10m = computeChatActiveTime(
+			[
+				{ id: "e1", role: "user", content: "Start", timestamp: base },
+				{ id: "e2", role: "assistant", content: [], timestamp: base + 10 * min },
+			],
+			4,
+		);
+		assert.equal(exact10m.activeMinutes, 12);
+
+		// 10m + 1ms gap crosses cutoff -> split with +2 min reading tail only
+		const justOver10m = computeChatActiveTime(
+			[
+				{ id: "o1", role: "user", content: "Start", timestamp: base },
+				{ id: "o2", role: "user", content: "Back", timestamp: base + 10 * min + 1 },
+			],
+			4,
+		);
+		assert.equal(justOver10m.activeMinutes, 2);
+
+		// 11-min gap is split/excluded: block1 (4 + 2 tail) + block2 (5 + 2 final assistant tail) = 13 min (not 22)
+		const gap11m = computeChatActiveTime(
+			[
+				{ id: "g1", role: "user", content: "Q1", timestamp: base },
+				{ id: "g2", role: "assistant", content: [], timestamp: base + 4 * min },
+				{ id: "g3", role: "user", content: "Q2", timestamp: base + 15 * min }, // 11-min gap
+				{ id: "g4", role: "assistant", content: [], timestamp: base + 20 * min }, // +5 min
+			],
+			4,
+		);
+		assert.equal(gap11m.activeMinutes, 13);
+
+		// 14-min gap is split/excluded: block1 (3 + 2 tail) + block2 (4, ends on user) = 9 min (not 21)
+		const gap14m = computeChatActiveTime(
+			[
+				{ id: "h1", role: "user", content: "Q1", timestamp: base },
+				{ id: "h2", role: "assistant", content: [], timestamp: base + 3 * min },
+				{ id: "h3", role: "user", content: "Q2", timestamp: base + 17 * min }, // 14-min gap
+				{ id: "h4", role: "user", content: "Q3", timestamp: base + 21 * min }, // +4 min
+			],
+			4,
+		);
+		assert.equal(gap14m.activeMinutes, 9);
+	});
+
+	it("SessionTelemetryCache v2 invalidates stale v1 cached durations and recomputes with 10-min cutoff", async () => {
+		const dir = makeTempDir();
+		const cachePath = path.join(dir, "session-telemetry-cache.json");
+		const baseTs = new Date(2026, 5, 10, 10, 0, 0).getTime();
+		const min = 60_000;
+
+		// Pre-seed a stale v1 cache entry computed under the old 15-min cutoff (activeMinutes: 22)
+		fs.writeFileSync(
+			cachePath,
+			JSON.stringify({
+				version: 1,
+				dayStartHour: 4,
+				entries: {
+					"chat-v1": {
+						chatId: "chat-v1",
+						updatedAt: "2026-06-10T10:20:00.000Z",
+						messageCount: 4,
+						activeMinutes: 22,
+						minutesByDay: { "2026-06-10": 22 },
+						lastActiveDay: "2026-06-10",
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const sessions: ChatListItem[] = [
+			{
+				id: "chat-v1",
+				title: "Legacy cached session",
+				createdAt: "2026-06-10T10:00:00.000Z",
+				updatedAt: "2026-06-10T10:20:00.000Z",
+				kind: "teach",
+				messageCount: 4,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+
+		let fetchCount = 0;
+		const getSession = (id: string): ChatRecord | null => {
+			fetchCount += 1;
+			if (id !== "chat-v1") return null;
+			return {
+				id,
+				title: "Legacy cached session",
+				kind: "teach",
+				createdAt: "2026-06-10T10:00:00.000Z",
+				updatedAt: "2026-06-10T10:20:00.000Z",
+				messages: [
+					{ id: "m1", role: "user", content: "Q1", timestamp: baseTs },
+					{ id: "m2", role: "assistant", content: [], timestamp: baseTs + 4 * min },
+					{ id: "m3", role: "user", content: "Q2", timestamp: baseTs + 15 * min }, // 11-min gap
+					{ id: "m4", role: "assistant", content: [], timestamp: baseTs + 20 * min },
+				],
+			} as unknown as ChatRecord;
+		};
+
+		const cache = new SessionTelemetryCache(dir);
+		try {
+			const relevant = new Set(["chat-v1"]);
+			const first = cache.getSnapshot(sessions, relevant, getSession, "2026-06-15", 4);
+			assert.equal(first.entries.has("chat-v1"), false, "stale v1 cache entry must be discarded");
+			assert.equal(first.hydrating, true);
+			assert.equal(first.missingCount, 1);
+
+			await cache.waitForHydration();
+			assert.equal(fetchCount, 1);
+
+			const hydrated = cache.getSnapshot(sessions, relevant, getSession, "2026-06-15", 4);
+			assert.equal(hydrated.hydrating, false);
+			assert.equal(hydrated.entries.get("chat-v1")?.activeMinutes, 13);
+
+			cache.flushSync();
+			const persisted = JSON.parse(fs.readFileSync(cachePath, "utf8")) as {
+				version: number;
+				entries: Record<string, { activeMinutes: number }>;
+			};
+			assert.equal(persisted.version, 2);
+			assert.equal(persisted.entries["chat-v1"]?.activeMinutes, 13);
+		} finally {
+			cache.dispose();
+		}
+
+		// Reloading a v2 cache must hit without calling getSession
+		const reloaded = new SessionTelemetryCache(dir);
+		try {
+			let reloadFetches = 0;
+			const snap = reloaded.getSnapshot(
+				sessions,
+				new Set(["chat-v1"]),
+				() => {
+					reloadFetches += 1;
+					return null;
+				},
+				"2026-06-15",
+				4,
+			);
+			assert.equal(snap.hydrating, false);
+			assert.equal(snap.missingCount, 0);
+			assert.equal(snap.entries.get("chat-v1")?.activeMinutes, 13);
+			assert.equal(reloadFetches, 0);
+		} finally {
+			reloaded.dispose();
 		}
 	});
 });

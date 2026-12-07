@@ -15,7 +15,7 @@ import { DEFAULT_DAY_START_HOUR, type UserPaceCalibration } from "./types.ts";
 
 export { computeEffectiveDailyCapacityTEU };
 
-export const MAX_ACTIVE_GAP_MS = 15 * 60 * 1000;
+export const MAX_ACTIVE_GAP_MS = 10 * 60 * 1000;
 export const TAIL_READ_MS = 2 * 60 * 1000;
 export const MAX_DAILY_ACTIVE_MINUTES = 480;
 export const TELEMETRY_WINDOW_DAYS = 30;
@@ -25,6 +25,7 @@ export const PRIOR_MINUTES_PER_TEU = 45;
 export const BAYES_PRIOR_WEIGHT = 5;
 export const EWMA_ALPHA = 0.30;
 
+export const TELEMETRY_CACHE_VERSION = 2;
 const TELEMETRY_CACHE_FILENAME = "session-telemetry-cache.json";
 const HUMAN_CUSTOM_TYPES = new Set(["practice-thinking", "plugin-problem-submission"]);
 
@@ -38,7 +39,7 @@ export interface ChatTelemetryEntry {
 }
 
 interface TelemetryCacheFile {
-	version: 1;
+	version: typeof TELEMETRY_CACHE_VERSION;
 	dayStartHour: number;
 	entries: Record<string, ChatTelemetryEntry>;
 }
@@ -109,7 +110,7 @@ export function computeChatActiveTime(
 		if (delta <= MAX_ACTIVE_GAP_MS) {
 			addMs(curr.ts, delta);
 		} else {
-			// Kihagyás > 15 perc: előző blokk lezárul +2 perc farokkal, a köztes idő = 0 perc
+			// Gap > 10 min: close previous block with +2 min reading tail; idle gap = 0 min
 			addMs(prev.ts, TAIL_READ_MS);
 		}
 	}
@@ -322,7 +323,7 @@ export class SessionTelemetryCache {
 				assertNoForbiddenKeys(parsed);
 				if (
 					isPlainObject(parsed) &&
-					parsed.version === 1 &&
+					parsed.version === TELEMETRY_CACHE_VERSION &&
 					parsed.dayStartHour === dayStartHour &&
 					isPlainObject(parsed.entries)
 				) {
@@ -384,7 +385,7 @@ export class SessionTelemetryCache {
 			fs.mkdirSync(this.dataDirectory, { recursive: true });
 			assertSafeChildFile(this.dataDirectory, this.cachePath);
 			const payload: TelemetryCacheFile = {
-				version: 1,
+				version: TELEMETRY_CACHE_VERSION,
 				dayStartHour: this.dayStartHour,
 				entries: Object.fromEntries(this.entries.entries()),
 			};
