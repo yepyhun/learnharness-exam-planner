@@ -6,10 +6,12 @@ import { afterEach, describe, it } from "node:test";
 import type { ModelCatalogResponse, PluginInference } from "learnharness-plugin-api";
 import {
 	QuestionBankStore,
+	buildTopicExamFocusSummary,
 	computeCourseExamYieldMultiplier,
 	computePracticeYieldPriorityBonus,
 	computeTopicYieldBoost,
 	extractExamQuestions,
+	extractTopTestedConcepts,
 	formatExamReferenceSamplesBlock,
 	pruneQuestionBankForDeletedCourse,
 	pruneQuestionBankForDeletedTopic,
@@ -255,4 +257,133 @@ it("S1 strips focus, reference-sample, and exam-paper wrappers from reference da
 	assert.doesNotMatch(block, /<\/?exam_(?:focus|paper)>/i);
 	assert.equal((block.match(/<\/?exam_reference_samples>/g) ?? []).length, 2);
 	assert.match(block, /Trace the kelplattice\./);
+});
+
+function makeExamQuestion(
+	id: string,
+	text: string,
+	targetKey: string | null = "topic:golgi",
+	containerId = "c1",
+): ExamQuestionItem {
+	return {
+		id,
+		containerId,
+		targetKey,
+		text,
+		questionType: "rövid válasz",
+		difficulty: "medium",
+		sourceName: "mintateszt.pdf",
+		createdAt: "2026-06-01T10:00:00.000Z",
+	};
+}
+
+describe("extractTopTestedConcepts & buildTopicExamFocusSummary course-level TF-IDF", () => {
+	it("strips bracketed label prefixes while preserving inner answer concepts", () => {
+		const concepts = extractTopTestedConcepts([
+			makeExamQuestion("q1", "[Kulcs: COPI = Golgi->ER (KDEL), Asn/Ser]"),
+			makeExamQuestion("q2", "[Key: Asn, Ser/Thr] [Megjegyzés: klatrin, MPF]"),
+		]);
+		const terms = concepts.map((c) => c.term);
+		assert.ok(terms.includes("KDEL"));
+		assert.ok(terms.includes("COPI"));
+		assert.ok(terms.includes("Asn/Ser"));
+		assert.ok(terms.includes("Asn"));
+		assert.ok(terms.includes("Ser/Thr"));
+		assert.ok(terms.includes("klatrin"));
+		assert.ok(terms.includes("MPF"));
+		assert.equal(terms.some((t) => /^(kulcs|key|megjegyzés)$/i.test(t)), false);
+		assert.deepEqual(Object.keys(concepts[0]!).sort(), ["hits", "term"]);
+	});
+
+	it("excludes ordinals and EN/HU meta stopwords while preserving scientific codes that win ties over all-caps emphasis", () => {
+		const concepts = extractTopTestedConcepts([
+			makeExamQuestion(
+				"q1",
+				"1-es 2-es 1-st pl vs nincs csak igaz HAMIS állítás történik kulcs válasz megoldás kivéve true false statement key answer solution except only none UTÁNI ALBUMBÓL 2p CD63 B12 M6P p53 G1/S KDEL COPI COPII",
+			),
+		]);
+		const terms = concepts.map((c) => c.term);
+		for (const excluded of ["1-es", "2-es", "1-st", "pl", "történik", "HAMIS", "hamis", "true", "statement", "kulcs", "kivéve", "only", "none"]) {
+			assert.equal(terms.some((t) => t.toLowerCase() === excluded.toLowerCase()), false, `${excluded} should be excluded`);
+		}
+		for (const code of ["2p", "CD63", "B12", "M6P", "p53", "G1/S", "KDEL", "COPI", "COPII"]) {
+			assert.ok(terms.includes(code), `${code} should survive`);
+		}
+		const maxCodeIdx = Math.max(...["2p", "CD63", "B12", "M6P", "p53", "G1/S", "KDEL", "COPI", "COPII"].map((c) => terms.indexOf(c)));
+		for (const shout of ["UTÁNI", "ALBUMBÓL"]) {
+			const shoutIdx = terms.indexOf(shout);
+			assert.notEqual(shoutIdx, -1, `${shout} should be present at tail of tie list`);
+			assert.ok(maxCodeIdx < shoutIdx, `compact codes should rank before ${shout}`);
+		}
+	});
+
+	it("demotes corpus-wide boilerplate via smoothed TF-IDF while preserving domain terms shared with a sibling topic", () => {
+		const topicQuestions = [
+			makeExamQuestion("g1", "5p csapda Esszé Pr M6P COPII vezikula", "topic:golgi"),
+			makeExamQuestion("g2", "5p csapda Esszé Pr KDEL COPI ciszterna", "topic:golgi"),
+			makeExamQuestion("g3", "5p csapda Esszé Pr klatrin TGN transz", "topic:golgi"),
+		];
+		const siblingBooster = [
+			makeExamQuestion("b1", "5p csapda Esszé Pr M6P COPII lizoszóma", "topic:booster"),
+		];
+		const otherCourseQuestions = Array.from({ length: 46 }, (_, i) =>
+			makeExamQuestion(`o${i}`, `5p csapda Esszé Pr egyedi${i} altéma${i}`, `topic:other_${i}`),
+		);
+		const corpus = [...topicQuestions, ...siblingBooster, ...otherCourseQuestions];
+
+		const withIdf = extractTopTestedConcepts(topicQuestions, corpus);
+		const terms = withIdf.map((c) => c.term);
+		assert.ok(terms.includes("M6P"));
+		assert.ok(terms.includes("COPII"));
+		assert.ok(terms.includes("KDEL"));
+		assert.ok(terms.includes("COPI"));
+
+		const m6pIdx = terms.indexOf("M6P");
+		const cop2Idx = terms.indexOf("COPII");
+		for (const boiler of ["5p", "csapda", "Esszé", "Pr"]) {
+			const bIdx = terms.indexOf(boiler);
+			if (bIdx !== -1) {
+				assert.ok(m6pIdx < bIdx && cop2Idx < bIdx, `M6P & COPII (df=2/50) must outrank boilerplate ${boiler}`);
+			}
+		}
+	});
+
+	it("Golgi 6-question slice inside 50-question course corpus surfaces KDEL/COPI/COPII/M6P and drops Kulcs/pl/történik/1-es/5p", () => {
+		const golgiSlice = [
+			makeExamQuestion("g1", "5p 1-es feladat: Mi történik, ha KDEL szekvencia hiányzik? [Kulcs: COPI retrográd Golgi->ER transzport, pl rezidens enzimek]", "topic:golgi"),
+			makeExamQuestion("g2", "5p 2-es kérdés: Melyik állítás HAMIS? [Kulcs: COPII anterográd ER->Golgi burkolat, Sar1 aktiváció]", "topic:golgi"),
+			makeExamQuestion("g3", "5p Esszé csapda Pr: M6P jelölés a cisz-Golgi hálózatban és TGN válogatás [Kulcs: M6P receptor lizoszóma célzás]", "topic:golgi"),
+			makeExamQuestion("g4", "3p KDEL receptor kötődése savas pH mellett, COPI vezikula lefűződés ARF1 segítségével [Kulcs: KDEL, COPI]", "topic:golgi"),
+			makeExamQuestion("g5", "2p Mi történik O-glikoziláció során Ser/Thr oldalláncon, pl mucinok? [Kulcs: glikoziltranszferáz, szulfatáció]", "topic:golgi"),
+			makeExamQuestion("g6", "2p COPII és klatrin burok összehasonlítása UTÁNI ALBUMBÓL [Kulcs: COPII, M6P, SNARE fúzió]", "topic:golgi"),
+		];
+		const siblingBooster = [
+			makeExamQuestion("b1", "5p Esszé csapda Pr: M6P receptor újrahasznosítása és COPII kilépés", "topic:booster"),
+		];
+		const otherQuestions = Array.from({ length: 43 }, (_, i) =>
+			makeExamQuestion(
+				`c${i}`,
+				`5p 1-es Esszé csapda Pr: Mi történik pl az állítás kapcsán? [Kulcs: téma_${i} mechanizmus_${i}]`,
+				`topic:t_${i}`,
+			),
+		);
+		const summary = buildTopicExamFocusSummary({
+			targetKey: "topic:golgi",
+			containerIds: ["c1"],
+			questions: [...golgiSlice, ...siblingBooster, ...otherQuestions],
+			topicCountInContainer: 12,
+		});
+		assert.ok(summary !== null);
+		const terms = summary.topTestedConcepts.map((c) => c.term);
+		for (const expected of ["KDEL", "COPI", "COPII", "M6P"]) {
+			assert.ok(terms.includes(expected), `expected ${expected} in topTestedConcepts, got: ${terms.join(", ")}`);
+		}
+		for (const noisy of ["Kulcs", "pl", "történik", "1-es", "5p"]) {
+			assert.equal(
+				terms.some((t) => t.toLowerCase() === noisy.toLowerCase()),
+				false,
+				`noisy token ${noisy} must not appear in topTestedConcepts, got: ${terms.join(", ")}`,
+			);
+		}
+	});
 });
