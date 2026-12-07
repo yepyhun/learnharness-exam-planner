@@ -2,6 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { studyDay } from "./fsrs-practice.ts";
 import { diffCalendarDays } from "./planner.ts";
+import {
+	aggregateDailyRatings,
+	classifyProblemDigest,
+	requiredProvenTargetCount,
+	type AggregatedDailyPractice,
+	type PracticeProblemDigest,
+} from "./practice-extractor.ts";
 import { assertNoForbiddenKeys, isPlainObject } from "./store.ts";
 import {
 	DEFAULT_DAY_START_HOUR,
@@ -31,6 +38,7 @@ export interface ParsedMistrackerEntry {
 	id: string;
 	status: "saved";
 	chatId: string | null;
+	toolCallId?: string | null;
 	subject: string;
 	concept: string;
 	cause: string;
@@ -312,6 +320,8 @@ function parseMistrackerFile(rawText: string): { entries: ParsedMistrackerEntry[
 				? item.id.trim()
 				: keyId ?? `mt_${i}`;
 		const chatId = typeof item.chatId === "string" && item.chatId.trim() ? item.chatId.trim() : null;
+		const toolCallId =
+			typeof item.toolCallId === "string" && item.toolCallId.trim() ? item.toolCallId.trim() : null;
 		const subject = typeof item.subject === "string" ? item.subject.trim() : "";
 		const concept = typeof item.concept === "string" ? item.concept.trim() : "";
 		const cause = typeof item.cause === "string" ? item.cause.trim() : "";
@@ -323,6 +333,7 @@ function parseMistrackerFile(rawText: string): { entries: ParsedMistrackerEntry[
 			id,
 			status: "saved",
 			chatId,
+			...(toolCallId ? { toolCallId } : {}),
 			subject,
 			concept,
 			cause,
@@ -520,22 +531,103 @@ export interface LastCleanPracticeInfo {
 	chatIds: ReadonlySet<string>;
 }
 
-/** Mistracker lecsengés: csak későbbi studyDay-en ÉS külön chatben történt tiszta Practice csillapítja le! */
+export interface MistakeActivityContext {
+	digests: readonly PracticeProblemDigest[];
+	dailyRatings?: readonly AggregatedDailyPractice[];
+}
+
+export const PROVENANCE_ESCAPE_CLEAN_DAYS = 3;
+export const UNTAGGED_CLEAN_DAYS = 2;
+
 export function isMistakeActive(
-	entry: Pick<ParsedMistrackerEntry, "createdAt" | "chatId">,
+	entry: Pick<ParsedMistrackerEntry, "createdAt" | "chatId"> &
+		Partial<Pick<ParsedMistrackerEntry, "toolCallId" | "cause">>,
 	lastCleanPractice: LastCleanPracticeInfo | null,
 	dayStartHour = DEFAULT_DAY_START_HOUR,
+	context?: MistakeActivityContext,
 ): boolean {
-	if (!lastCleanPractice) return true;
-	if (entry.chatId && lastCleanPractice.chatIds.has(entry.chatId)) return true;
-
-	// R2 Plan Arbiter WARNING #1: defenzív dátum-guard studyDay() előtt (0 RangeError!)
 	if (typeof entry.createdAt !== "string" || !entry.createdAt.trim()) return true;
 	const parsedMs = Date.parse(entry.createdAt);
 	if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) return true;
 
 	const entryDay = studyDay(parsedMs, dayStartHour);
-	return entryDay >= lastCleanPractice.studyDay;
+
+	if (context === undefined) {
+		if (!lastCleanPractice) return true;
+		if (entry.chatId && lastCleanPractice.chatIds.has(entry.chatId)) return true;
+		return entryDay >= lastCleanPractice.studyDay;
+	}
+
+	const dailyRatings = context.dailyRatings ?? aggregateDailyRatings(context.digests, false);
+	const laterCleanDays = new Set<string>();
+	for (const d of dailyRatings) {
+		if (d.studyDay > entryDay && d.rating >= 3 && !d.hasOpenRetest) {
+			laterCleanDays.add(d.studyDay);
+		}
+	}
+	const laterCleanDayCount = laterCleanDays.size;
+
+	const entryToolCallId = typeof entry.toolCallId === "string" ? entry.toolCallId.trim() : "";
+	const originDigest = entryToolCallId
+		? context.digests.find(
+				(d) =>
+					(!entry.chatId || d.chatId === entry.chatId) &&
+					Array.isArray(d.relatedToolCallIds) &&
+					d.relatedToolCallIds.includes(entryToolCallId),
+			)
+		: undefined;
+	const originTargets = new Set<string>();
+	if (originDigest?.targetIds) {
+		for (const rawTarget of originDigest.targetIds) {
+			const trimmed = typeof rawTarget === "string" ? rawTarget.trim() : "";
+			if (trimmed) originTargets.add(trimmed);
+		}
+	}
+
+	if (originTargets.size > 0) {
+		if (laterCleanDayCount >= PROVENANCE_ESCAPE_CLEAN_DAYS) return false;
+
+		const targetDayStats = new Map<string, Map<string, { clean: number; nonClean: number }>>();
+		for (const d of context.digests) {
+			if (d.studyDay <= entryDay || !d.targetIds || d.targetIds.length === 0) continue;
+			const grade = classifyProblemDigest(d);
+			const seenInDigest = new Set<string>();
+			for (const rawTarget of d.targetIds) {
+				const targetId = typeof rawTarget === "string" ? rawTarget.trim() : "";
+				if (!targetId || !originTargets.has(targetId) || seenInDigest.has(targetId)) continue;
+				seenInDigest.add(targetId);
+				let byDay = targetDayStats.get(targetId);
+				if (!byDay) {
+					byDay = new Map();
+					targetDayStats.set(targetId, byDay);
+				}
+				let stat = byDay.get(d.studyDay);
+				if (!stat) {
+					stat = { clean: 0, nonClean: 0 };
+					byDay.set(d.studyDay, stat);
+				}
+				if (grade === 3) {
+					stat.clean += 1;
+				} else {
+					stat.nonClean += 1;
+				}
+			}
+		}
+
+		let provenCount = 0;
+		for (const byDay of targetDayStats.values()) {
+			for (const stat of byDay.values()) {
+				if (stat.clean >= 1 && stat.nonClean === 0) {
+					provenCount += 1;
+					break;
+				}
+			}
+		}
+
+		return provenCount < requiredProvenTargetCount(originTargets.size);
+	}
+
+	return laterCleanDayCount < UNTAGGED_CLEAN_DAYS;
 }
 
 const SEVERE_CAUSES = new Set([
