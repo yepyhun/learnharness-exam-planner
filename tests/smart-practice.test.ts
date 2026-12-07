@@ -5,8 +5,12 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ChatListItem, ChatRecord, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
+import { ExternalSyncReader } from "../src/external-sync.ts";
+import { calculateCourseMetrics } from "../src/planner.ts";
+import { PracticeDigestCache } from "../src/practice-extractor.ts";
 import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
-import type { PlannerSnapshot } from "../src/types.ts";
+import { buildSmartDashboard } from "../src/smart-practice.ts";
+import type { Course, ExamPlannerState, PlannerSnapshot, Topic } from "../src/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -646,4 +650,436 @@ describe("lh-bc4 teach launch and note boundaries", () => {
 			});
 		}
 	}
+});
+
+describe("C-03 E2E buildSmartDashboard: target-provenance mistake & retest resolution (K=1, K=2, K=9)", () => {
+	function makePoseAndConcludeMessages(opts: {
+		poseId: string;
+		concludeId: string;
+		timestampMs: number;
+		targetIds?: string[];
+		mode?: string;
+		outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+		rung?: "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
+		missClass?: "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
+		retest?: boolean;
+		mistakeToolCallId?: string;
+	}): unknown[] {
+		const concludeContent: unknown[] = [
+			{
+				type: "toolCall",
+				id: opts.concludeId,
+				name: "conclude",
+				arguments: {
+					outcome: opts.outcome,
+					verdict: "Assessment",
+					rung: opts.rung ?? null,
+					missClass: opts.missClass ?? null,
+					retest: opts.retest ?? false,
+				},
+			},
+		];
+		if (opts.mistakeToolCallId) {
+			concludeContent.push({
+				type: "toolCall",
+				id: opts.mistakeToolCallId,
+				name: "mistracker_log",
+				arguments: { concept: "Target concept", cause: "Misconception" },
+			});
+		}
+		const msgs: unknown[] = [
+			{
+				id: `msg_pose_${opts.poseId}`,
+				role: "assistant",
+				timestamp: opts.timestampMs - 2000,
+				content: [
+					{
+						type: "toolCall",
+						id: opts.poseId,
+						name: "problem",
+						arguments: {
+							statement: "Practice problem",
+							mode: opts.mode ?? "recall",
+							...(opts.targetIds ? { target: opts.targetIds } : {}),
+						},
+					},
+				],
+			},
+			{
+				id: `msg_pose_res_${opts.poseId}`,
+				role: "toolResult",
+				toolCallId: opts.poseId,
+				toolName: "problem",
+				isError: false,
+				timestamp: opts.timestampMs - 1500,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: `msg_conc_${opts.concludeId}`,
+				role: "assistant",
+				timestamp: opts.timestampMs,
+				content: concludeContent,
+			},
+			{
+				id: `msg_conc_res_${opts.concludeId}`,
+				role: "toolResult",
+				toolCallId: opts.concludeId,
+				toolName: "conclude",
+				isError: false,
+				timestamp: opts.timestampMs,
+				content: [{ type: "text", text: "concluded" }],
+			},
+		];
+		if (opts.mistakeToolCallId) {
+			msgs.push({
+				id: `msg_mt_res_${opts.mistakeToolCallId}`,
+				role: "toolResult",
+				toolCallId: opts.mistakeToolCallId,
+				toolName: "mistracker_log",
+				isError: false,
+				timestamp: opts.timestampMs + 50,
+				content: [{ type: "text", text: "saved" }],
+			});
+		}
+		return msgs;
+	}
+
+	function runDashboardFixture(opts: {
+		topicId: string;
+		linkedSessionIds: string[];
+		sessions: ChatListItem[];
+		records: Map<string, ChatRecord>;
+		mistrackerEntries: Record<string, unknown>;
+		todayIso: string;
+	}) {
+		const dataDir = makeTempDir();
+		const learningDir = makeTempDir();
+		writeJson(path.join(learningDir, "plugins", "mistracker", "data", "mistracker.json"), {
+			version: 2,
+			revision: 1,
+			entries: opts.mistrackerEntries,
+		});
+
+		const course: Course = {
+			id: "course-1",
+			name: "Algorithms",
+			color: "#3b82f6",
+			examDate: "2026-06-25",
+			bufferDays: 3,
+			dailyTarget: 2,
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-06-01T00:00:00.000Z",
+		};
+		const topic: Topic = {
+			id: opts.topicId,
+			courseId: course.id,
+			order: 0,
+			title: "Graph Shortest Paths",
+			status: "in_progress",
+			confidence: 5,
+			notes: "",
+			lastReviewedAt: "2026-06-01T14:00:00.000Z",
+			linkedSessionIds: opts.linkedSessionIds,
+			linkedNodeIds: [],
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-06-01T14:00:00.000Z",
+		};
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [course],
+			topics: [topic],
+		};
+
+		const digestCache = new PracticeDigestCache(dataDir);
+		const externalSync = new ExternalSyncReader(learningDir);
+		try {
+			const dashboard = buildSmartDashboard({
+				state,
+				todayIso: opts.todayIso,
+				sessions: opts.sessions,
+				sessionMap: new Map(opts.sessions.map((s) => [s.id, s])),
+				metricsByCourse: { [course.id]: calculateCourseMetrics(course, [topic], opts.todayIso) },
+				getSession: (id) => opts.records.get(id) ?? null,
+				digestCache,
+				externalSync,
+			});
+			return dashboard.projectionsByKey[`topic:${opts.topicId}`]!;
+		} finally {
+			digestCache.dispose();
+		}
+	}
+
+	function makeSessionItem(id: string, createdAt: string, updatedAt: string, messageCount: number, kind: "practice" | "teach" = "practice"): ChatListItem {
+		return {
+			id,
+			title: id,
+			createdAt,
+			updatedAt,
+			kind,
+			messageCount,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		};
+	}
+
+	it("K=1: unrelated clean on Day 2 keeps severe mistake and retest active; targeted cold clean on Day 3 (including same-chat cross-day) resolves both", () => {
+		const d1Ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const d2Ts = new Date(2026, 5, 2, 14, 0, 0).getTime();
+		const d3Ts = new Date(2026, 5, 3, 14, 0, 0).getTime();
+
+		const mtEntries = {
+			m1: {
+				status: "saved",
+				chatId: "chat-p1",
+				toolCallId: "tc_mt_k1",
+				subject: "Algorithms",
+				concept: "Graph Shortest Paths",
+				cause: "Misconception",
+				whyHappened: "Missed negative edge guard",
+				howToAvoid: "Check edge weights first",
+				createdAt: new Date(d1Ts).toISOString(),
+			},
+		};
+
+		const day1FailMsgs = makePoseAndConcludeMessages({
+			poseId: "p-d1",
+			concludeId: "c-d1",
+			timestampMs: d1Ts,
+			targetIds: ["prop_a"],
+			outcome: "surrendered",
+			rung: "R3",
+			missClass: "structural",
+			retest: true,
+			mistakeToolCallId: "tc_mt_k1",
+		});
+		const day2UnrelatedMsgs = makePoseAndConcludeMessages({
+			poseId: "p-d2-b",
+			concludeId: "c-d2-b",
+			timestampMs: d2Ts,
+			targetIds: ["prop_b"],
+			outcome: "solved",
+		});
+		const day3TargetedMsgs = makePoseAndConcludeMessages({
+			poseId: "p-d3-a",
+			concludeId: "c-d3-a",
+			timestampMs: d3Ts,
+			targetIds: ["prop_a"],
+			outcome: "solved",
+		});
+
+		// Stage 1: Day 2 clean on unrelated target prop_b in another chat must NOT clear prop_a mistake or retest
+		const stage1Messages = [...day1FailMsgs];
+		const stage1Chat2Msgs = [...day2UnrelatedMsgs];
+		const projAfterUnrelated = runDashboardFixture({
+			topicId: "t-k1",
+			linkedSessionIds: ["chat-p1", "chat-p2"],
+			sessions: [
+				makeSessionItem("chat-p1", "2026-06-01T13:00:00.000Z", "2026-06-01T14:00:00.000Z", stage1Messages.length),
+				makeSessionItem("chat-p2", "2026-06-02T13:00:00.000Z", "2026-06-02T14:00:00.000Z", stage1Chat2Msgs.length),
+			],
+			records: new Map([
+				["chat-p1", { id: "chat-p1", title: "p1", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-01T14:00:00.000Z", kind: "practice", messages: stage1Messages as ChatRecord["messages"] }],
+				["chat-p2", { id: "chat-p2", title: "p2", createdAt: "2026-06-02T13:00:00.000Z", updatedAt: "2026-06-02T14:00:00.000Z", kind: "practice", messages: stage1Chat2Msgs as ChatRecord["messages"] }],
+			]),
+			mistrackerEntries: mtEntries,
+			todayIso: "2026-06-02",
+		});
+
+		assert.equal(projAfterUnrelated.activeMistakeCount, 1, "Unrelated clean day must NOT clear targeted mistake");
+		assert.equal(projAfterUnrelated.hasSevereMistake, true);
+		assert.equal(projAfterUnrelated.openRetestCount, 1);
+		assert.equal(projAfterUnrelated.evidence.level, "assisted");
+
+		// Stage 2: Day 3 cold clean on prop_a in the SAME chat-p1 resolves both mistake AND open retest
+		const stage2Chat1Msgs = [...day1FailMsgs, ...day2UnrelatedMsgs, ...day3TargetedMsgs];
+		const projAfterTargeted = runDashboardFixture({
+			topicId: "t-k1",
+			linkedSessionIds: ["chat-p1"],
+			sessions: [
+				makeSessionItem("chat-p1", "2026-06-01T13:00:00.000Z", "2026-06-03T14:00:00.000Z", stage2Chat1Msgs.length),
+			],
+			records: new Map([
+				["chat-p1", { id: "chat-p1", title: "p1", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-03T14:00:00.000Z", kind: "practice", messages: stage2Chat1Msgs as ChatRecord["messages"] }],
+			]),
+			mistrackerEntries: mtEntries,
+			todayIso: "2026-06-03",
+		});
+
+		assert.equal(projAfterTargeted.activeMistakeCount, 0, "Targeted cold clean in same chat must resolve mistake");
+		assert.equal(projAfterTargeted.hasSevereMistake, false);
+		assert.equal(projAfterTargeted.openRetestCount, 0);
+		assert.equal(projAfterTargeted.evidence.level, "independent");
+	});
+
+	it("K=2 and K=9: real buildSmartDashboard enforces requiredProvenTargetCount (2/2 and 5/9)", () => {
+		const d1Ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const d2Ts = new Date(2026, 5, 2, 14, 0, 0).getTime();
+		const d3Ts = new Date(2026, 5, 3, 14, 0, 0).getTime();
+
+		// K=2 fixture
+		const k2Origin = makePoseAndConcludeMessages({
+			poseId: "k2-p1",
+			concludeId: "k2-c1",
+			timestampMs: d1Ts,
+			targetIds: ["p1", "p2"],
+			outcome: "surrendered",
+			rung: "R3",
+			retest: true,
+			mistakeToolCallId: "tc_mt_k2",
+		});
+		const k2Clean1 = makePoseAndConcludeMessages({ poseId: "k2-p2", concludeId: "k2-c2", timestampMs: d2Ts, targetIds: ["p1"], outcome: "solved" });
+		const k2Clean2 = makePoseAndConcludeMessages({ poseId: "k2-p3", concludeId: "k2-c3", timestampMs: d3Ts, targetIds: ["p2"], outcome: "solved" });
+		const k2Mt = {
+			m2: {
+				status: "saved",
+				chatId: "chat-k2",
+				toolCallId: "tc_mt_k2",
+				subject: "Algorithms",
+				concept: "Graph Shortest Paths",
+				cause: "Misconception",
+				createdAt: new Date(d1Ts).toISOString(),
+			},
+		};
+
+		const k2PartialMsgs = [...k2Origin, ...k2Clean1];
+		const projK2Partial = runDashboardFixture({
+			topicId: "t-k2",
+			linkedSessionIds: ["chat-k2"],
+			sessions: [makeSessionItem("chat-k2", "2026-06-01T13:00:00.000Z", "2026-06-02T14:00:00.000Z", k2PartialMsgs.length)],
+			records: new Map([["chat-k2", { id: "chat-k2", title: "k2", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-02T14:00:00.000Z", kind: "practice", messages: k2PartialMsgs as ChatRecord["messages"] }]]),
+			mistrackerEntries: k2Mt,
+			todayIso: "2026-06-02",
+		});
+		assert.equal(projK2Partial.activeMistakeCount, 1);
+		assert.equal(projK2Partial.openRetestCount, 1);
+
+		const k2FullMsgs = [...k2Origin, ...k2Clean1, ...k2Clean2];
+		const projK2Full = runDashboardFixture({
+			topicId: "t-k2",
+			linkedSessionIds: ["chat-k2"],
+			sessions: [makeSessionItem("chat-k2", "2026-06-01T13:00:00.000Z", "2026-06-03T14:00:00.000Z", k2FullMsgs.length)],
+			records: new Map([["chat-k2", { id: "chat-k2", title: "k2", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-03T14:00:00.000Z", kind: "practice", messages: k2FullMsgs as ChatRecord["messages"] }]]),
+			mistrackerEntries: k2Mt,
+			todayIso: "2026-06-03",
+		});
+		assert.equal(projK2Full.activeMistakeCount, 0);
+		assert.equal(projK2Full.openRetestCount, 0);
+
+		// K=9 fixture (requires ceil(9/2) = 5 proven targets)
+		const nine = Array.from({ length: 9 }, (_, i) => `t${i + 1}`);
+		const k9Origin = makePoseAndConcludeMessages({
+			poseId: "k9-p0",
+			concludeId: "k9-c0",
+			timestampMs: d1Ts,
+			targetIds: nine,
+			outcome: "surrendered",
+			rung: "R4",
+			retest: true,
+			mistakeToolCallId: "tc_mt_k9",
+		});
+		const k9FirstFour = nine.slice(0, 4).flatMap((t, i) =>
+			makePoseAndConcludeMessages({
+				poseId: `k9-p-${i + 1}`,
+				concludeId: `k9-c-${i + 1}`,
+				timestampMs: d2Ts + i * 60_000,
+				targetIds: [t],
+				outcome: "solved",
+			}),
+		);
+		const k9Fifth = makePoseAndConcludeMessages({
+			poseId: "k9-p-5",
+			concludeId: "k9-c-5",
+			timestampMs: d3Ts,
+			targetIds: [nine[4]!],
+			outcome: "solved",
+		});
+		const k9Mt = {
+			m9: {
+				status: "saved",
+				chatId: "chat-k9",
+				toolCallId: "tc_mt_k9",
+				subject: "Algorithms",
+				concept: "Graph Shortest Paths",
+				cause: "Misconception",
+				createdAt: new Date(d1Ts).toISOString(),
+			},
+		};
+
+		const k9FourMsgs = [...k9Origin, ...k9FirstFour];
+		const projK9Four = runDashboardFixture({
+			topicId: "t-k9",
+			linkedSessionIds: ["chat-k9"],
+			sessions: [makeSessionItem("chat-k9", "2026-06-01T13:00:00.000Z", "2026-06-02T15:00:00.000Z", k9FourMsgs.length)],
+			records: new Map([["chat-k9", { id: "chat-k9", title: "k9", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-02T15:00:00.000Z", kind: "practice", messages: k9FourMsgs as ChatRecord["messages"] }]]),
+			mistrackerEntries: k9Mt,
+			todayIso: "2026-06-02",
+		});
+		assert.equal(projK9Four.activeMistakeCount, 1);
+		assert.equal(projK9Four.openRetestCount, 1);
+
+		const k9FiveMsgs = [...k9Origin, ...k9FirstFour, ...k9Fifth];
+		const projK9Five = runDashboardFixture({
+			topicId: "t-k9",
+			linkedSessionIds: ["chat-k9"],
+			sessions: [makeSessionItem("chat-k9", "2026-06-01T13:00:00.000Z", "2026-06-03T15:00:00.000Z", k9FiveMsgs.length)],
+			records: new Map([["chat-k9", { id: "chat-k9", title: "k9", createdAt: "2026-06-01T13:00:00.000Z", updatedAt: "2026-06-03T15:00:00.000Z", kind: "practice", messages: k9FiveMsgs as ChatRecord["messages"] }]]),
+			mistrackerEntries: k9Mt,
+			todayIso: "2026-06-03",
+		});
+		assert.equal(projK9Five.activeMistakeCount, 0);
+		assert.equal(projK9Five.openRetestCount, 0);
+	});
+
+	it("untagged Teach-origin mistake requires 2 later clean practice days in buildSmartDashboard", () => {
+		const d1Ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const d2Ts = new Date(2026, 5, 2, 14, 0, 0).getTime();
+		const d3Ts = new Date(2026, 5, 3, 14, 0, 0).getTime();
+		const teachMt = {
+			mTeach: {
+				status: "saved",
+				chatId: "chat-teach",
+				subject: "Algorithms",
+				concept: "Graph Shortest Paths",
+				cause: "Misconception",
+				createdAt: new Date(d1Ts).toISOString(),
+			},
+		};
+		const day2Clean = makePoseAndConcludeMessages({ poseId: "u-p2", concludeId: "u-c2", timestampMs: d2Ts, targetIds: ["pX"], outcome: "solved" });
+		const day3Clean = makePoseAndConcludeMessages({ poseId: "u-p3", concludeId: "u-c3", timestampMs: d3Ts, targetIds: ["pY"], outcome: "solved" });
+
+		const projOneDay = runDashboardFixture({
+			topicId: "t-teach",
+			linkedSessionIds: ["chat-teach", "chat-p2"],
+			sessions: [
+				makeSessionItem("chat-teach", "2026-06-01T13:00:00.000Z", "2026-06-01T14:00:00.000Z", 6, "teach"),
+				makeSessionItem("chat-p2", "2026-06-02T13:00:00.000Z", "2026-06-02T14:00:00.000Z", day2Clean.length, "practice"),
+			],
+			records: new Map([
+				["chat-p2", { id: "chat-p2", title: "p2", createdAt: "2026-06-02T13:00:00.000Z", updatedAt: "2026-06-02T14:00:00.000Z", kind: "practice", messages: day2Clean as ChatRecord["messages"] }],
+			]),
+			mistrackerEntries: teachMt,
+			todayIso: "2026-06-02",
+		});
+		assert.equal(projOneDay.activeMistakeCount, 1, "Single later clean day must NOT resolve untagged Teach-origin mistake");
+
+		const twoDayMsgs = [...day2Clean, ...day3Clean];
+		const projTwoDays = runDashboardFixture({
+			topicId: "t-teach",
+			linkedSessionIds: ["chat-teach", "chat-p2"],
+			sessions: [
+				makeSessionItem("chat-teach", "2026-06-01T13:00:00.000Z", "2026-06-01T14:00:00.000Z", 6, "teach"),
+				makeSessionItem("chat-p2", "2026-06-02T13:00:00.000Z", "2026-06-03T14:00:00.000Z", twoDayMsgs.length, "practice"),
+			],
+			records: new Map([
+				["chat-p2", { id: "chat-p2", title: "p2", createdAt: "2026-06-02T13:00:00.000Z", updatedAt: "2026-06-03T14:00:00.000Z", kind: "practice", messages: twoDayMsgs as ChatRecord["messages"] }],
+			]),
+			mistrackerEntries: teachMt,
+			todayIso: "2026-06-03",
+		});
+		assert.equal(projTwoDays.activeMistakeCount, 0, "Two later clean days must resolve untagged Teach-origin mistake");
+	});
 });

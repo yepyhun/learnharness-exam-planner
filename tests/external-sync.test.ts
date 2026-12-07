@@ -5,11 +5,15 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
 	ExternalSyncReader,
+	PROVENANCE_ESCAPE_CLEAN_DAYS,
+	UNTAGGED_CLEAN_DAYS,
 	classifyErrorNeed,
 	isMistakeActive,
 	matchMistrackerEntries,
 	mistakeCauseWeight,
+	type MistakeActivityContext,
 } from "../src/external-sync.ts";
+import type { PracticeProblemDigest } from "../src/practice-extractor.ts";
 
 const tempDirs: string[] = [];
 
@@ -381,5 +385,263 @@ describe("EARS-03: Külső plugin read-only szinkron (learning-path v1 + mistrac
 		assert.equal(classifyErrorNeed("misconception"), "structural");
 		assert.equal(classifyErrorNeed("procedural_slip"), null);
 		assert.equal(classifyErrorNeed("cue_failure"), null);
+	});
+});
+
+describe("Mistake target provenance: toolCallId parsing and context-aware isMistakeActive", () => {
+	function makeDigest(overrides: Partial<PracticeProblemDigest>): PracticeProblemDigest {
+		return {
+			concludeCallId: "c1",
+			chatId: "chat-1",
+			timestamp: Date.parse("2026-06-01T14:00:00.000Z"),
+			studyDay: "2026-06-01",
+			outcome: "solved",
+			rung: null,
+			missClass: null,
+			retest: false,
+			mode: "recall",
+			verdictSnippet: "ok",
+			...overrides,
+		};
+	}
+
+	it("parses trimmed toolCallId from mistracker.json and omits toolCallId when absent or blank", () => {
+		const root = makeTempDir();
+		const mtPath = path.join(root, "plugins", "mistracker", "data", "mistracker.json");
+		writeJson(mtPath, {
+			version: 2,
+			revision: 1,
+			entries: {
+				withId: {
+					status: "saved",
+					chatId: "chat-1",
+					toolCallId: "  tc_mistake_42  ",
+					subject: "Algorithms",
+					concept: "Shortest Paths",
+					cause: "Misconception",
+					createdAt: "2026-06-01T14:00:00.000Z",
+				},
+				withoutId: {
+					status: "saved",
+					chatId: "chat-1",
+					subject: "Algorithms",
+					concept: "BFS",
+					cause: "Forgot",
+					createdAt: "2026-06-01T14:05:00.000Z",
+				},
+				blankId: {
+					status: "saved",
+					chatId: "chat-1",
+					toolCallId: "   ",
+					subject: "Algorithms",
+					concept: "DFS",
+					cause: "Forgot",
+					createdAt: "2026-06-01T14:10:00.000Z",
+				},
+			},
+		});
+
+		const reader = new ExternalSyncReader(root);
+		const mt = reader.readMistracker();
+		assert.equal(mt.status, "ok");
+		const byId = new Map(mt.entries.map((e) => [e.id, e]));
+		assert.equal(byId.get("withId")?.toolCallId, "tc_mistake_42");
+		assert.equal("toolCallId" in byId.get("withoutId")!, false);
+		assert.equal("toolCallId" in byId.get("blankId")!, false);
+	});
+
+	it("targeted mistake requires cold spaced target proof (K=1, K=2, K=9), allows same-chat cross-day, and honors PROVENANCE_ESCAPE_CLEAN_DAYS=3", () => {
+		assert.equal(PROVENANCE_ESCAPE_CLEAN_DAYS, 3);
+		assert.equal(UNTAGGED_CLEAN_DAYS, 2);
+
+		const day1Iso = new Date(2026, 5, 1, 14, 0, 0).toISOString();
+		const entryK1 = {
+			createdAt: day1Iso,
+			chatId: "chat-1",
+			toolCallId: "tc_mt_1",
+			cause: "Misconception",
+		};
+		const originK1 = makeDigest({
+			concludeCallId: "c-origin",
+			chatId: "chat-1",
+			studyDay: "2026-06-01",
+			outcome: "surrendered",
+			rung: "R3",
+			retest: true,
+			targetIds: ["pA"],
+			relatedToolCallIds: ["tc_mt_1"],
+		});
+
+		// Invalid createdAt stays active with 0 RangeError
+		assert.equal(
+			isMistakeActive({ createdAt: "bad-date", chatId: "chat-1", toolCallId: "tc_mt_1" }, null, 4, { digests: [originK1] }),
+			true,
+		);
+
+		// Same-day CLEAN on pA is NOT cold spaced proof -> stays active
+		const sameDayClean = makeDigest({
+			concludeCallId: "c-d1-clean",
+			chatId: "chat-2",
+			studyDay: "2026-06-01",
+			timestamp: Date.parse("2026-06-01T16:00:00.000Z"),
+			targetIds: ["pA"],
+		});
+		assert.equal(isMistakeActive(entryK1, null, 4, { digests: [originK1, sameDayClean] }), true);
+
+		// Later-day CLEAN on unrelated target pB -> stays active
+		const d2Unrelated = makeDigest({
+			concludeCallId: "c-d2-b",
+			chatId: "chat-2",
+			studyDay: "2026-06-02",
+			timestamp: Date.parse("2026-06-02T14:00:00.000Z"),
+			targetIds: ["pB"],
+		});
+		assert.equal(isMistakeActive(entryK1, null, 4, { digests: [originK1, d2Unrelated] }), true);
+
+		// Later-day mixed day on pA (HARD + CLEAN on same day) -> NOT cold spaced proof -> stays active
+		const d2HardA = makeDigest({
+			concludeCallId: "c-d2-a-hard",
+			chatId: "chat-2",
+			studyDay: "2026-06-02",
+			timestamp: Date.parse("2026-06-02T14:00:00.000Z"),
+			outcome: "solvedWithHints",
+			rung: "R1",
+			targetIds: ["pA"],
+		});
+		const d2CleanA = makeDigest({
+			concludeCallId: "c-d2-a-clean",
+			chatId: "chat-2",
+			studyDay: "2026-06-02",
+			timestamp: Date.parse("2026-06-02T14:10:00.000Z"),
+			targetIds: ["pA"],
+		});
+		assert.equal(isMistakeActive(entryK1, null, 4, { digests: [originK1, d2HardA, d2CleanA] }), true);
+
+		// Later-day cold CLEAN on pA in the SAME chatId (even if pB failed on that day) -> resolves!
+		const d3SameChatCleanA = makeDigest({
+			concludeCallId: "c-d3-a-clean",
+			chatId: "chat-1",
+			studyDay: "2026-06-03",
+			timestamp: Date.parse("2026-06-03T14:00:00.000Z"),
+			targetIds: ["pA"],
+		});
+		const d3FailB = makeDigest({
+			concludeCallId: "c-d3-b-fail",
+			chatId: "chat-1",
+			studyDay: "2026-06-03",
+			timestamp: Date.parse("2026-06-03T14:10:00.000Z"),
+			outcome: "surrendered",
+			rung: "R3",
+			retest: true,
+			targetIds: ["pB"],
+		});
+		assert.equal(isMistakeActive(entryK1, null, 4, { digests: [originK1, d3SameChatCleanA, d3FailB] }), false);
+
+		// Escape valve: 2 later clean days on unrelated targets stay active; 3rd resolves (even in same chat)
+		const d3Unrelated = makeDigest({
+			concludeCallId: "c-d3-c",
+			chatId: "chat-1",
+			studyDay: "2026-06-03",
+			timestamp: Date.parse("2026-06-03T14:00:00.000Z"),
+			targetIds: ["pC"],
+		});
+		const d4UnrelatedWithRetest = makeDigest({
+			concludeCallId: "c-d4-d-ret",
+			chatId: "chat-1",
+			studyDay: "2026-06-04",
+			timestamp: Date.parse("2026-06-04T14:00:00.000Z"),
+			outcome: "solvedWithHints",
+			rung: "R1",
+			retest: true,
+			targetIds: ["pD"],
+		});
+		const d5Unrelated = makeDigest({
+			concludeCallId: "c-d5-e",
+			chatId: "chat-1",
+			studyDay: "2026-06-05",
+			timestamp: Date.parse("2026-06-05T14:00:00.000Z"),
+			targetIds: ["pE"],
+		});
+		assert.equal(
+			isMistakeActive(entryK1, null, 4, { digests: [originK1, d2Unrelated, d3Unrelated, d4UnrelatedWithRetest] }),
+			true,
+		);
+		assert.equal(
+			isMistakeActive(entryK1, null, 4, { digests: [originK1, d2Unrelated, d3Unrelated, d4UnrelatedWithRetest, d5Unrelated] }),
+			false,
+		);
+
+		// K=2: requires 2/2 proven across later days
+		const originK2 = makeDigest({
+			concludeCallId: "c-k2",
+			chatId: "chat-k2",
+			studyDay: "2026-06-01",
+			outcome: "surrendered",
+			rung: "R3",
+			targetIds: ["pA", "pB"],
+			relatedToolCallIds: ["tc_k2"],
+		});
+		const entryK2 = { createdAt: day1Iso, chatId: "chat-k2", toolCallId: "tc_k2" };
+		const k2Day2A = makeDigest({ concludeCallId: "k2-d2-a", chatId: "chat-k2", studyDay: "2026-06-02", targetIds: ["pA"] });
+		const k2Day3B = makeDigest({ concludeCallId: "k2-d3-b", chatId: "chat-k2", studyDay: "2026-06-03", targetIds: ["pB"] });
+		assert.equal(isMistakeActive(entryK2, null, 4, { digests: [originK2, k2Day2A] }), true);
+		assert.equal(isMistakeActive(entryK2, null, 4, { digests: [originK2, k2Day2A, k2Day3B] }), false);
+
+		// K=9: requires ceil(9/2) = 5 proven targets
+		const nine = Array.from({ length: 9 }, (_, i) => `t${i + 1}`);
+		const originK9 = makeDigest({
+			concludeCallId: "c-k9",
+			chatId: "chat-k9",
+			studyDay: "2026-06-01",
+			outcome: "surrendered",
+			rung: "R4",
+			targetIds: nine,
+			relatedToolCallIds: ["tc_k9"],
+		});
+		const entryK9 = { createdAt: day1Iso, chatId: "chat-k9", toolCallId: "tc_k9" };
+		const k9FourOnDay2 = nine.slice(0, 4).map((t, i) =>
+			makeDigest({
+				concludeCallId: `k9-d2-${i}`,
+				chatId: "chat-k9",
+				studyDay: "2026-06-02",
+				timestamp: Date.parse("2026-06-02T14:00:00.000Z") + i * 1000,
+				targetIds: [t],
+			}),
+		);
+		const k9FifthOnDay3 = makeDigest({
+			concludeCallId: "k9-d3-5",
+			chatId: "chat-k9",
+			studyDay: "2026-06-03",
+			timestamp: Date.parse("2026-06-03T14:00:00.000Z"),
+			targetIds: [nine[4]!],
+		});
+		assert.equal(isMistakeActive(entryK9, null, 4, { digests: [originK9, ...k9FourOnDay2] }), true);
+		assert.equal(isMistakeActive(entryK9, null, 4, { digests: [originK9, ...k9FourOnDay2, k9FifthOnDay3] }), false);
+	});
+
+	it("untagged / Teach-origin / chat-mismatched mistakes resolve at UNTAGGED_CLEAN_DAYS=2 (including same-chat cross-day)", () => {
+		const day1Iso = new Date(2026, 5, 1, 14, 0, 0).toISOString();
+		const teachEntry = { createdAt: day1Iso, chatId: "chat-teach-1", toolCallId: null };
+		const cleanDay2 = makeDigest({ concludeCallId: "u-d2", chatId: "chat-teach-1", studyDay: "2026-06-02", targetIds: ["pA"] });
+		const cleanDay3 = makeDigest({ concludeCallId: "u-d3", chatId: "chat-teach-1", studyDay: "2026-06-03", targetIds: ["pB"] });
+
+		const ctxOneDay: MistakeActivityContext = { digests: [cleanDay2] };
+		const ctxTwoDays: MistakeActivityContext = { digests: [cleanDay2, cleanDay3] };
+		assert.equal(isMistakeActive(teachEntry, null, 4, ctxOneDay), true);
+		assert.equal(isMistakeActive(teachEntry, null, 4, ctxTwoDays), false);
+
+		// Different chatId on entry prevents matching originDigest from another chat, falling back to untagged rule
+		const foreignOrigin = makeDigest({
+			concludeCallId: "c-foreign",
+			chatId: "chat-other",
+			studyDay: "2026-06-01",
+			outcome: "surrendered",
+			rung: "R3",
+			targetIds: ["pA"],
+			relatedToolCallIds: ["tc_shared"],
+		});
+		const mismatchedEntry = { createdAt: day1Iso, chatId: "chat-mine", toolCallId: "tc_shared" };
+		assert.equal(isMistakeActive(mismatchedEntry, null, 4, { digests: [foreignOrigin, cleanDay2] }), true);
+		assert.equal(isMistakeActive(mismatchedEntry, null, 4, { digests: [foreignOrigin, cleanDay2, cleanDay3] }), false);
 	});
 });

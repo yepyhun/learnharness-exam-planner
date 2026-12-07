@@ -22,6 +22,15 @@ export interface PracticeProblemDigest {
 	retest: boolean;
 	mode: string | null;
 	verdictSnippet: string;
+	targetIds?: string[];
+	relatedToolCallIds?: string[];
+}
+
+export const PRACTICE_DIGEST_CACHE_VERSION = 2;
+
+export function requiredProvenTargetCount(targetCount: number): number {
+	if (targetCount <= 0) return 0;
+	return targetCount <= 2 ? targetCount : Math.ceil(targetCount / 2);
 }
 
 interface PracticeDigestCacheEntry {
@@ -31,12 +40,25 @@ interface PracticeDigestCacheEntry {
 }
 
 interface PracticeDigestCacheFile {
-	version: 1;
+	version: typeof PRACTICE_DIGEST_CACHE_VERSION;
 	dayStartHour: number;
 	entries: Record<string, PracticeDigestCacheEntry>;
 }
 
 const CACHE_FILENAME = "practice-digest-cache.json";
+const NON_MISTAKE_TOOL_NAMES = new Set([
+	"problem",
+	"conclude",
+	"read",
+	"ls",
+	"find",
+	"grep",
+	"research",
+	"pdf",
+	"show_image",
+]);
+const MAX_TARGET_IDS_PER_DIGEST = 64;
+const MAX_RELATED_CALL_IDS_PER_DIGEST = 16;
 const VALID_OUTCOMES = new Set<string>(["solved", "solvedWithHints", "movedOn", "surrendered"]);
 const VALID_RUNGS = new Set<string>(["R0", "R1", "R2", "R3", "R4", "R5"]);
 const VALID_MISS_CLASSES = new Set<string>(["cue", "discrimination", "execution", "careless", "structural"]);
@@ -51,36 +73,73 @@ function parseFiniteTimestamp(raw: unknown): number | null {
 	return null;
 }
 
-/** Tiszta toolResult (isError !== true) azonosítók és időbélyegek kinyerése. */
+function extractTargetIds(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const trimmed = item.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+		if (out.length >= MAX_TARGET_IDS_PER_DIGEST) break;
+	}
+	return out;
+}
+
+function appendUniqueBounded(target: string[], value: string, maxLen: number): void {
+	if (!value || target.length >= maxLen || target.includes(value)) return;
+	target.push(value);
+}
+
+function attachRelatedCallId(digest: PracticeProblemDigest, callId: string): void {
+	if (!callId) return;
+	if (!digest.relatedToolCallIds) {
+		digest.relatedToolCallIds = [callId];
+		return;
+	}
+	appendUniqueBounded(digest.relatedToolCallIds, callId, MAX_RELATED_CALL_IDS_PER_DIGEST);
+}
+
 function collectCleanToolResults(messages: readonly unknown[]): {
 	cleanIds: Set<string>;
+	erroredIds: Set<string>;
 	timestampsById: Map<string, number>;
 } {
 	const cleanIds = new Set<string>();
+	const erroredIds = new Set<string>();
 	const timestampsById = new Map<string, number>();
 	for (const raw of messages) {
 		if (!raw || typeof raw !== "object") continue;
 		const m = raw as Record<string, unknown>;
 		if (m.role !== "toolResult") continue;
-		if (m.isError === true) continue;
 		if (typeof m.toolCallId !== "string" || !m.toolCallId) continue;
+		if (m.isError === true) {
+			erroredIds.add(m.toolCallId);
+			cleanIds.delete(m.toolCallId);
+			continue;
+		}
+		if (erroredIds.has(m.toolCallId)) continue;
 		cleanIds.add(m.toolCallId);
 		const ts = parseFiniteTimestamp(m.timestamp);
 		if (ts !== null) timestampsById.set(m.toolCallId, ts);
 	}
-	return { cleanIds, timestampsById };
+	return { cleanIds, erroredIds, timestampsById };
 }
 
-/** Kinyeri a tiszta, nem-dismissed Practice conclude eseményeket a megelőző problem mode mezőjével. */
 export function extractChatPracticeDigests(
 	chatId: string,
 	messages: readonly unknown[],
 	dayStartHour = DEFAULT_DAY_START_HOUR,
 ): PracticeProblemDigest[] {
 	if (!Array.isArray(messages) || messages.length === 0) return [];
-	const { cleanIds, timestampsById } = collectCleanToolResults(messages);
+	const { cleanIds, erroredIds, timestampsById } = collectCleanToolResults(messages);
 	const digests: PracticeProblemDigest[] = [];
 	let lastPoseMode: string | null = null;
+	let lastPoseTargetIds: string[] = [];
+	let pendingRelatedCallIds: string[] = [];
+	let lastDigest: PracticeProblemDigest | null = null;
 
 	for (const raw of messages) {
 		if (!raw || typeof raw !== "object") continue;
@@ -88,48 +147,89 @@ export function extractChatPracticeDigests(
 		if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
 		const msgTs = parseFiniteTimestamp(m.timestamp);
 
+		const msgBlocks: Array<{
+			callId: string;
+			name: string;
+			args: Record<string, unknown> | null;
+			isPose: boolean;
+			isConclude: boolean;
+			isRelated: boolean;
+		}> = [];
+
 		for (const blockRaw of m.content) {
 			if (!blockRaw || typeof blockRaw !== "object") continue;
 			const block = blockRaw as Record<string, unknown>;
 			if (block.type !== "toolCall") continue;
 			const callId = typeof block.id === "string" ? block.id : "";
 			const name = typeof block.name === "string" ? block.name : "";
-			if (!callId || !cleanIds.has(callId)) continue;
+			if (!callId) continue;
 
 			const args =
 				block.arguments && typeof block.arguments === "object" && !Array.isArray(block.arguments)
 					? (block.arguments as Record<string, unknown>)
 					: null;
 
-			if (name === "problem") {
-				lastPoseMode = typeof args?.mode === "string" ? args.mode : null;
+			const isClean = cleanIds.has(callId);
+			const isPluginPose =
+				name !== "problem" && name !== "conclude" && args !== null && typeof args.mode === "string";
+			const isPose = isClean && (name === "problem" || isPluginPose);
+			const isConclude = isClean && name === "conclude";
+			const isRelated =
+				!erroredIds.has(callId) &&
+				name.length > 0 &&
+				!NON_MISTAKE_TOOL_NAMES.has(name) &&
+				!isPluginPose;
+
+			msgBlocks.push({ callId, name, args, isPose, isConclude, isRelated });
+		}
+
+		let discardTrailingSiblings = false;
+		for (let i = 0; i < msgBlocks.length; i += 1) {
+			const b = msgBlocks[i]!;
+
+			if (b.isPose) {
+				lastPoseMode = typeof b.args?.mode === "string" ? b.args.mode : null;
+				lastPoseTargetIds = extractTargetIds(b.args?.target);
+				pendingRelatedCallIds = [];
+				lastDigest = null;
+				discardTrailingSiblings = false;
 				continue;
 			}
 
-			if (name === "conclude") {
-				const rawOutcome = typeof args?.outcome === "string" ? args.outcome : "";
-				// dismissed és ismeretlen outcome -> NO-OP
+			if (b.isConclude) {
+				const rawOutcome = typeof b.args?.outcome === "string" ? b.args.outcome : "";
+				// dismissed and unknown outcomes reset active problem state
 				if (!VALID_OUTCOMES.has(rawOutcome)) {
 					lastPoseMode = null;
+					lastPoseTargetIds = [];
+					pendingRelatedCallIds = [];
+					lastDigest = null;
+					discardTrailingSiblings = true;
 					continue;
 				}
 				const outcome = rawOutcome as PracticeOutcome;
 				const rung: PracticeRung =
-					typeof args?.rung === "string" && VALID_RUNGS.has(args.rung) ? (args.rung as PracticeRung) : null;
+					typeof b.args?.rung === "string" && VALID_RUNGS.has(b.args.rung) ? (b.args.rung as PracticeRung) : null;
 				const missClass: PracticeMissClass =
-					typeof args?.missClass === "string" && VALID_MISS_CLASSES.has(args.missClass)
-						? (args.missClass as PracticeMissClass)
+					typeof b.args?.missClass === "string" && VALID_MISS_CLASSES.has(b.args.missClass)
+						? (b.args.missClass as PracticeMissClass)
 						: null;
-				const retest = args?.retest === true;
-				const verdictSnippet = typeof args?.verdict === "string" ? args.verdict.trim().slice(0, 200) : "";
-				const ts = timestampsById.get(callId) ?? msgTs;
+				const retest = b.args?.retest === true;
+				const verdictSnippet = typeof b.args?.verdict === "string" ? b.args.verdict.trim().slice(0, 200) : "";
+				const ts = timestampsById.get(b.callId) ?? msgTs;
 				if (ts === null) {
 					lastPoseMode = null;
+					lastPoseTargetIds = [];
+					pendingRelatedCallIds = [];
+					lastDigest = null;
+					discardTrailingSiblings = true;
 					continue;
 				}
 
-				digests.push({
-					concludeCallId: callId,
+				const targetIds = lastPoseTargetIds.length > 0 ? [...lastPoseTargetIds] : undefined;
+				const relatedToolCallIds = pendingRelatedCallIds.length > 0 ? [...pendingRelatedCallIds] : undefined;
+				const digest: PracticeProblemDigest = {
+					concludeCallId: b.callId,
 					chatId,
 					timestamp: ts,
 					studyDay: studyDay(ts, dayStartHour),
@@ -139,14 +239,35 @@ export function extractChatPracticeDigests(
 					retest,
 					mode: lastPoseMode,
 					verdictSnippet,
-				});
+					...(targetIds ? { targetIds } : {}),
+					...(relatedToolCallIds ? { relatedToolCallIds } : {}),
+				};
+				digests.push(digest);
 				lastPoseMode = null;
+				lastPoseTargetIds = [];
+				pendingRelatedCallIds = [];
+				lastDigest = digest;
+				discardTrailingSiblings = false;
 				continue;
 			}
 
-			// Plugin-posed problem felismerése (ha mode mezőt hordoz a pose)
-			if (args && typeof args.mode === "string") {
-				lastPoseMode = args.mode;
+			if (b.isRelated) {
+				if (discardTrailingSiblings) continue;
+				let hasUpcomingConclude = false;
+				for (let j = i + 1; j < msgBlocks.length; j += 1) {
+					if (msgBlocks[j]!.isPose) break;
+					if (msgBlocks[j]!.isConclude) {
+						hasUpcomingConclude = true;
+						break;
+					}
+				}
+				if (hasUpcomingConclude) {
+					appendUniqueBounded(pendingRelatedCallIds, b.callId, MAX_RELATED_CALL_IDS_PER_DIGEST);
+				} else if (lastDigest !== null) {
+					attachRelatedCallId(lastDigest, b.callId);
+				} else {
+					appendUniqueBounded(pendingRelatedCallIds, b.callId, MAX_RELATED_CALL_IDS_PER_DIGEST);
+				}
 			}
 		}
 	}
@@ -184,7 +305,6 @@ export function classifyProblemDigest(d: PracticeProblemDigest): ProblemGrade {
 	return 2;
 }
 
-/** Egy chatben a későbbi CLEAN (3) conclude feloldja a megelőző retest/FAIL tételeket. */
 function collectResolvedCallIds(digests: readonly PracticeProblemDigest[]): Set<string> {
 	const resolved = new Set<string>();
 	const byChat = new Map<string, PracticeProblemDigest[]>();
@@ -200,14 +320,31 @@ function collectResolvedCallIds(digests: readonly PracticeProblemDigest[]): Set<
 	for (const list of byChat.values()) {
 		const ordered = [...list].sort((a, b) => a.timestamp - b.timestamp || a.concludeCallId.localeCompare(b.concludeCallId));
 		let sawLaterClean = false;
+		const laterCleanTargets = new Set<string>();
 		for (let i = ordered.length - 1; i >= 0; i -= 1) {
 			const item = ordered[i]!;
 			const grade = classifyProblemDigest(item);
-			if (sawLaterClean && (grade === 1 || item.retest)) {
-				resolved.add(item.concludeCallId);
+			if (grade === 1 || item.retest) {
+				if (item.targetIds && item.targetIds.length > 0) {
+					const uniqueTargets = new Set(item.targetIds);
+					let provenCount = 0;
+					for (const targetId of uniqueTargets) {
+						if (laterCleanTargets.has(targetId)) provenCount += 1;
+					}
+					if (provenCount >= requiredProvenTargetCount(uniqueTargets.size)) {
+						resolved.add(item.concludeCallId);
+					}
+				} else if (sawLaterClean) {
+					resolved.add(item.concludeCallId);
+				}
 			}
 			if (grade === 3) {
 				sawLaterClean = true;
+				if (item.targetIds) {
+					for (const targetId of item.targetIds) {
+						laterCleanTargets.add(targetId);
+					}
+				}
 			}
 		}
 	}
@@ -334,6 +471,22 @@ function isSafeCachePath(dataDirectory: string, targetPath: string): boolean {
 	return true;
 }
 
+function validateOptionalStringArray(raw: unknown, maxLen: number): string[] | undefined | null {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw)) return null;
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") return null;
+		const trimmed = item.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+		if (out.length >= maxLen) break;
+	}
+	return out.length > 0 ? out : undefined;
+}
+
 function validateDigestRecord(raw: unknown): PracticeProblemDigest | null {
 	if (!isPlainObject(raw)) return null;
 	if (
@@ -359,6 +512,11 @@ function validateDigestRecord(raw: unknown): PracticeProblemDigest | null {
 				: null;
 	const mode = raw.mode === null ? null : typeof raw.mode === "string" ? raw.mode : null;
 
+	const targetIds = validateOptionalStringArray(raw.targetIds, MAX_TARGET_IDS_PER_DIGEST);
+	if (targetIds === null) return null;
+	const relatedToolCallIds = validateOptionalStringArray(raw.relatedToolCallIds, MAX_RELATED_CALL_IDS_PER_DIGEST);
+	if (relatedToolCallIds === null) return null;
+
 	return {
 		concludeCallId: raw.concludeCallId,
 		chatId: raw.chatId,
@@ -370,6 +528,8 @@ function validateDigestRecord(raw: unknown): PracticeProblemDigest | null {
 		retest: raw.retest,
 		mode,
 		verdictSnippet: raw.verdictSnippet,
+		...(targetIds ? { targetIds } : {}),
+		...(relatedToolCallIds ? { relatedToolCallIds } : {}),
 	};
 }
 
@@ -397,7 +557,7 @@ export class PracticeDigestCache {
 			const rawText = fs.readFileSync(this.cachePath, "utf8");
 			const parsed = JSON.parse(rawText);
 			assertNoForbiddenKeys(parsed);
-			if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.entries)) return;
+			if (!isPlainObject(parsed) || parsed.version !== PRACTICE_DIGEST_CACHE_VERSION || !isPlainObject(parsed.entries)) return;
 			if (
 				typeof parsed.dayStartHour === "number" &&
 				Number.isInteger(parsed.dayStartHour) &&
@@ -519,7 +679,7 @@ export class PracticeDigestCache {
 			if (!isSafeCachePath(this.dataDirectory, this.cachePath)) return;
 
 			const payload: PracticeDigestCacheFile = {
-				version: 1,
+				version: PRACTICE_DIGEST_CACHE_VERSION,
 				dayStartHour: this.dayStartHour,
 				entries: Object.fromEntries(this.entries.entries()),
 			};

@@ -10,7 +10,6 @@ import {
 	mistakeCauseWeight,
 	normalizeMatchText,
 	textMatchesNormalized,
-	type LastCleanPracticeInfo,
 	type MatchableTarget,
 	type ParsedMistrackerEntry,
 	type RawSyncedLearningPath,
@@ -301,23 +300,15 @@ function computeTopicDetails(opts: {
 	const targetKey = targetKeyOf(opts.target);
 	const openRetests = getOpenRetestDigests(opts.digests);
 
-	// 1. Előzetes napi rating-ek a lastCleanPractice meghatározásához (rating >= 3 független Easy vs Good-tól)
+	// 1. Preliminary daily ratings for provenance-aware mistake activity (rating >= 3 is independent of Easy vs Good)
 	const prelimDaily = aggregateDailyRatings(opts.digests, false);
-	let lastCleanPractice: LastCleanPracticeInfo | null = null;
-	for (let i = prelimDaily.length - 1; i >= 0; i -= 1) {
-		const day = prelimDaily[i]!;
-		if (day.rating >= 3 && !day.hasOpenRetest) {
-			lastCleanPractice = {
-				studyDay: day.studyDay,
-				chatIds: new Set(day.chatIds),
-			};
-			break;
-		}
-	}
 
-	// 2. Aktív Mistracker hibák + B4: mind az 5 learning-path hibakategória pontos súlyozása
+	// 2. Active Mistracker entries and learning-path node errors
 	const activeMistracker = opts.matchedMistracker.filter((e) =>
-		isMistakeActive(e, lastCleanPractice, opts.practiceSettings.dayStartHour),
+		isMistakeActive(e, null, opts.practiceSettings.dayStartHour, {
+			digests: opts.digests,
+			dailyRatings: prelimDaily,
+		}),
 	);
 	let mistakeBoost = 0;
 	let hasSevereMistake = false;
