@@ -2186,10 +2186,38 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 			const elapsedMs = Math.floor(rng() * 40 * 60_000); // 0..40m
 			const targetNow = snap.computedAtMs + elapsedMs;
 
-			// Frozen cases: paused/warmup freeze both clocks (exact same reference).
+			// Frozen cases: paused freezes both clocks; warmup freezes pace/schedule/tier/pill while advancing Clock 1 ONLY when active & non-neutral.
 			// Dual-clock split: isAiThinking/isActive:false freeze Clock 1 (activeMinutes/focus/studyPace) while Clock 2 (schedule) runs unless isNeutralRoute is true.
 			assert.equal(projectLiveMomentum({ ...snap, paused: true }, targetNow).activeMinutes, snap.activeMinutes);
-			assert.equal(projectLiveMomentum({ ...snap, isWarmup: true }, targetNow).activeMinutes, snap.activeMinutes);
+			const warmupSnap: MomentumSnapshot = { ...snap, isWarmup: true };
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isActive: false }), warmupSnap);
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isAiThinking: true }), warmupSnap);
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isNeutralRoute: true }), warmupSnap);
+			const warmupLive = projectLiveMomentum(warmupSnap, targetNow, { isAiThinking: false, isActive: true });
+			assert.equal(warmupLive.isWarmup, true);
+			assert.equal(warmupLive.paceMultiplier, warmupSnap.paceMultiplier);
+			assert.equal(warmupLive.pacePct, warmupSnap.pacePct);
+			assert.equal(warmupLive.studyPaceMultiplier, warmupSnap.studyPaceMultiplier);
+			assert.equal(warmupLive.schedulePaceMultiplier, warmupSnap.schedulePaceMultiplier);
+			assert.equal(warmupLive.scheduleElapsedMinutes, warmupSnap.scheduleElapsedMinutes);
+			assert.equal(warmupLive.tier, warmupSnap.tier);
+			assert.equal(warmupLive.pillLabel, warmupSnap.pillLabel);
+			assert.equal(warmupLive.todayProgressPct, warmupSnap.todayProgressPct);
+			assert.equal(warmupLive.todayRingPct, warmupSnap.todayRingPct);
+			assert.ok(
+				warmupLive.activeMinutes >= warmupSnap.activeMinutes &&
+					warmupLive.activeMinutes <= warmupSnap.activeMinutes + 10.01,
+				`case ${i}: warmup activeMinutes out of bounds (${warmupLive.activeMinutes} vs ${warmupSnap.activeMinutes})`,
+			);
+			assert.ok(
+				warmupLive.focus.currentFocusBlockMinutes >= 0 &&
+					warmupLive.focus.currentFocusBlockMinutes <= warmupLive.focus.longestFocusBlockMinutes &&
+					warmupLive.focus.longestFocusBlockMinutes <= warmupLive.activeMinutes,
+				`case ${i}: warmup focus invariant failed`,
+			);
+			if (elapsedMs >= 60_000 && warmupSnap.activeMinutes < 720) {
+				assert.ok(warmupLive.activeMinutes > warmupSnap.activeMinutes, `case ${i}: warmup Clock 1 must advance when active`);
+			}
 			const aiProj = projectLiveMomentum(snap, targetNow, { isAiThinking: true });
 			assert.equal(aiProj.activeMinutes, snap.activeMinutes);
 			assert.deepEqual(aiProj.focus, snap.focus);
@@ -2200,6 +2228,7 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 			assert.equal(awayProj.studyPaceMultiplier, snap.studyPaceMultiplier);
 			assert.equal(projectLiveMomentum(snap, targetNow, { isAiThinking: true, isNeutralRoute: true }), snap);
 			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: false, isNeutralRoute: true }), snap);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: true, isNeutralRoute: true }), snap);
 
 			// Live projection checks
 			const live = projectLiveMomentum(snap, targetNow, { isAiThinking: false, isActive: true });
@@ -7234,5 +7263,311 @@ describe("EARS-05b (A2b): update-momentum-state suppresses state-changed when di
 			dispose();
 			abort.abort();
 		}
+	});
+});
+
+describe("Momentum Reset-Clock Fix: plan_init exclusion, warmup-symmetric per-cluster human check, warmup Clock-1 & excludedActiveMs", () => {
+	const TODAY = "2026-06-15";
+
+	it("EARS-1 & EARS-2: excludes plan_init and AI-only tool clusters in teach & practice; keeps only clusters with true human interaction", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// 1. Teach session with ONLY post-probe AI setup / background tools (plan_init, read, grep, pdf_search, web_search, show_image, list_sessions, exam_planner_get_context)
+		const aiOnlyTeach: MomentumSessionInput = {
+			chatId: "teach-ai-only",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "c-plan", name: "plan_init", arguments: { title: "Terv" } }],
+				},
+				{ role: "toolResult", toolCallId: "c-plan", toolName: "plan_init", timestamp: t0 + 2 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [
+						{ type: "toolCall", id: "c-read", name: "read", arguments: { path: "notes.md" } },
+						{ type: "toolCall", id: "c-grep", name: "grep", arguments: { q: "x" } },
+						{ type: "toolCall", id: "c-pdf", name: "pdf_search", arguments: {} },
+						{ type: "toolCall", id: "c-web", name: "web_search", arguments: {} },
+						{ type: "toolCall", id: "c-img", name: "show_image", arguments: {} },
+						{ type: "toolCall", id: "c-ls", name: "list_sessions", arguments: {} },
+						{ type: "toolCall", id: "c-ep", name: "exam_planner_get_context", arguments: {} },
+					],
+				},
+				{ role: "toolResult", toolCallId: "c-read", toolName: "read", timestamp: t0 + 4 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-grep", toolName: "grep", timestamp: t0 + 4.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-pdf", toolName: "pdf_search", timestamp: t0 + 5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-web", toolName: "web_search", timestamp: t0 + 5.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-img", toolName: "show_image", timestamp: t0 + 6 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-ls", toolName: "list_sessions", timestamp: t0 + 6.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-ep", toolName: "exam_planner_get_context", timestamp: t0 + 7 * 60_000, isError: false },
+				{ role: "user", content: "   \n\t  ", timestamp: t0 + 7.5 * 60_000 }, // empty user content is NOT substantive
+				{
+					role: "toolResult",
+					toolCallId: "c-q-err",
+					toolName: "quiz",
+					timestamp: t0 + 8 * 60_000,
+					isError: true,
+					details: { kind: "quiz" },
+				},
+				{
+					role: "toolResult",
+					toolCallId: "c-q-dis",
+					toolName: "quiz",
+					timestamp: t0 + 8.5 * 60_000,
+					isError: false,
+					details: { kind: "quiz", dismissed: true },
+				},
+			],
+		};
+
+		assert.equal(computeMomentumActiveMs(aiOnlyTeach, TODAY), 0, "AI-only teach setup/tools/empty-user/error-or-dismissed-quiz must yield 0 active ms");
+		const aiOnlySnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [aiOnlyTeach],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(aiOnlySnap.activeMinutes, 0);
+		assert.equal(aiOnlySnap.isWarmup, true);
+		assert.equal(aiOnlySnap.focus.currentFocusBlockMinutes, 0);
+
+		// 2. Practice session with ONLY problem / read / error conclude / dismissed conclude / invalid outcome conclude -> 0 active ms
+		const aiOnlyPractice: MomentumSessionInput = {
+			chatId: "practice-ai-only",
+			kind: "practice",
+			messages: [
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "p-prob", name: "problem", arguments: { prompt: "Q1" } }],
+				},
+				{ role: "toolResult", toolCallId: "p-prob", toolName: "problem", timestamp: t0 + 2 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [
+						{ type: "toolCall", id: "p-bad-conclude", name: "conclude", arguments: { outcome: "invalid_outcome" } },
+						{ type: "toolCall", id: "p-err-conclude", name: "conclude", arguments: { outcome: "solved" } },
+						{ type: "toolCall", id: "p-dis-conclude", name: "conclude", arguments: { outcome: "solved" } },
+					],
+				},
+				{ role: "toolResult", toolCallId: "p-bad-conclude", toolName: "conclude", timestamp: t0 + 4 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "p-err-conclude", toolName: "conclude", timestamp: t0 + 5 * 60_000, isError: true },
+				{
+					role: "toolResult",
+					toolCallId: "p-dis-conclude",
+					toolName: "conclude",
+					timestamp: t0 + 6 * 60_000,
+					isError: false,
+					details: { dismissed: true },
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(aiOnlyPractice, TODAY), 0, "practice session without valid human interaction must yield 0 active ms");
+
+		// 3. Practice session with valid conclude (toolName resolved via toolCallsById when omitted on toolResult) -> counted!
+		const validPracticeConclude: MomentumSessionInput = {
+			chatId: "practice-valid-conclude",
+			kind: "practice",
+			messages: [
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "p-ok", name: "conclude", arguments: { outcome: "solved" } }],
+				},
+				{ role: "toolResult", toolCallId: "p-ok", timestamp: t0 + 4 * 60_000, isError: false },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(validPracticeConclude, TODAY), 4 * 60_000);
+
+		// 4. Practice session with human custom type (practice-thinking) -> counted!
+		const validPracticeCustom: MomentumSessionInput = {
+			chatId: "practice-custom",
+			kind: "practice",
+			messages: [
+				{ role: "assistant", timestamp: t0, content: [{ type: "text", text: "Solve this" }] },
+				{ role: "custom", customType: "practice-thinking", timestamp: t0 + 3 * 60_000 },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(validPracticeCustom, TODAY), 3 * 60_000);
+
+		// 5. Per-cluster isolation:
+		//    Cluster A (10:00..10:04): AI-only plan_init + read (NO human)
+		//    15-minute gap (> 10m idle threshold)
+		//    Cluster B (10:19..10:25): human user + assistant + quiz (6 min)
+		//    15-minute gap (> 10m idle threshold)
+		//    Cluster C (10:40..10:45): AI-only grep/read burst (NO human)
+		const multiClusterTeach: MomentumSessionInput = {
+			chatId: "teach-clusters",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				// Cluster A: AI-only 10:00..10:04
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "a-plan", name: "plan_init", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "a-plan", toolName: "plan_init", timestamp: t0 + 1 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 2 * 60_000,
+					content: [{ type: "toolCall", id: "a-read", name: "read", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "a-read", toolName: "read", timestamp: t0 + 4 * 60_000, isError: false },
+				// Cluster B: human 10:19..10:25 (6m)
+				{ role: "user", content: "Kezdjük az első tételt!", timestamp: t0 + 19 * 60_000 },
+				{
+					role: "assistant",
+					timestamp: t0 + 21 * 60_000,
+					content: [{ type: "toolCall", id: "b-exp", name: "explain", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "b-exp",
+					toolName: "explain",
+					timestamp: t0 + 25 * 60_000,
+					isError: false,
+					details: { kind: "explain" },
+				},
+				// Cluster C: AI-only 10:40..10:45
+				{
+					role: "assistant",
+					timestamp: t0 + 40 * 60_000,
+					content: [{ type: "toolCall", id: "c-g", name: "grep", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "c-g", toolName: "grep", timestamp: t0 + 45 * 60_000, isError: false },
+			],
+		};
+
+		assert.equal(computeMomentumActiveMs(multiClusterTeach, TODAY), 6 * 60_000, "Only human Cluster B (6m) must count; AI-only Clusters A & C must be dropped");
+		const clusterSnap = computeMomentumSnapshot({
+			nowMs: t0 + 49 * 60_000, // 10:49 -> 30m after Cluster B start (10:19), NOT 49m after Cluster A (10:00)
+			todayKey: TODAY,
+			sessions: [multiClusterTeach],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(clusterSnap.activeMinutes, 6);
+		assert.equal(clusterSnap.scheduleElapsedMinutes, 30, "firstActivityMs must anchor to Cluster B (10:19), never AI-only Cluster A (10:00)");
+	});
+
+	it("EARS-3: projectLiveMomentum advances Clock 1 during warmup while freezing pace/schedule/tier, and subtracts excludedActiveMs from Clock 1 only", () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// Fresh post-reset warmup snapshot (0 active min, 0 focus)
+		const warmupSnap = computeMomentumSnapshot({
+			nowMs: t0,
+			todayKey: TODAY,
+			sessions: [],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [], resetAtMs: t0 },
+		});
+		assert.equal(warmupSnap.isWarmup, true);
+		assert.equal(warmupSnap.activeMinutes, 0);
+		assert.equal(warmupSnap.focus.currentFocusBlockMinutes, 0);
+
+		// Active during warmup (+4m): Clock 1 advances; pace/tier/pill/todayPct/schedule/isWarmup untouched
+		const w4 = projectLiveMomentum(warmupSnap, t0 + 4 * 60_000, { isActive: true, isAiThinking: false });
+		assert.equal(w4.activeMinutes, 4);
+		assert.equal(w4.focus.currentFocusBlockMinutes, 4);
+		assert.equal(w4.focus.longestFocusBlockMinutes, 4);
+		assert.equal(w4.isWarmup, true);
+		assert.equal(w4.paceMultiplier, warmupSnap.paceMultiplier);
+		assert.equal(w4.pacePct, warmupSnap.pacePct);
+		assert.equal(w4.tier, warmupSnap.tier);
+		assert.equal(w4.pillLabel, warmupSnap.pillLabel);
+		assert.equal(w4.todayProgressPct, warmupSnap.todayProgressPct);
+		assert.equal(w4.scheduleElapsedMinutes, warmupSnap.scheduleElapsedMinutes);
+
+		// 10m idle cap during warmup
+		const w25 = projectLiveMomentum(warmupSnap, t0 + 25 * 60_000, { isActive: true, isAiThinking: false });
+		assert.equal(w25.activeMinutes, 10);
+		assert.equal(w25.focus.currentFocusBlockMinutes, 10);
+
+		// excludedActiveMs subtracts inactive gap during warmup
+		const wExcl = projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, {
+			isActive: true,
+			isAiThinking: false,
+			excludedActiveMs: 3 * 60_000,
+		});
+		assert.equal(wExcl.activeMinutes, 2);
+		assert.equal(wExcl.focus.currentFocusBlockMinutes, 2);
+
+		// excludedActiveMs >= elapsed -> unchanged -> exact same snapshot reference
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isActive: true, excludedActiveMs: 6 * 60_000 }),
+			warmupSnap,
+		);
+		// Non-finite / negative excludedActiveMs treated as 0
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 3 * 60_000, { isActive: true, excludedActiveMs: Number.NaN }).activeMinutes,
+			3,
+		);
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 3 * 60_000, { isActive: true, excludedActiveMs: -60_000 }).activeMinutes,
+			3,
+		);
+
+		// Frozen warmup guards return exact same reference
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isActive: false }), warmupSnap);
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isAiThinking: true }), warmupSnap);
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isNeutralRoute: true }), warmupSnap);
+		const pausedWarmup = { ...warmupSnap, paused: true };
+		assert.equal(projectLiveMomentum(pausedWarmup, t0 + 5 * 60_000, { isActive: true }), pausedWarmup);
+
+		// Non-warmup: excludedActiveMs reduces Clock 1 ONLY; Clock 2 (schedule) still advances by full raw elapsed!
+		const activeSnap = computeMomentumSnapshot({
+			nowMs: t0 + 20 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "nw-1",
+					kind: "teach",
+					messages: makeTeachingMessages(t0, [
+						{ kind: "probe_skip", offsetMin: 0 },
+						{ kind: "user", offsetMin: 2 },
+						{ kind: "check_quiz", offsetMin: 10, correct: true },
+						{ kind: "user", offsetMin: 15 },
+					]),
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(activeSnap.isWarmup, false);
+		const projExcl = projectLiveMomentum(activeSnap, activeSnap.computedAtMs + 5 * 60_000, {
+			isActive: true,
+			isAiThinking: false,
+			excludedActiveMs: 3 * 60_000,
+		});
+		assert.equal(projExcl.activeMinutes, Number((activeSnap.activeMinutes + 2).toFixed(2)), "Clock 1 must exclude 3m away gap and add only 2m");
+		assert.equal(
+			projExcl.focus.currentFocusBlockMinutes,
+			Number((activeSnap.focus.currentFocusBlockMinutes + 2).toFixed(2)),
+		);
+		assert.equal(
+			projExcl.scheduleElapsedMinutes,
+			Number((activeSnap.scheduleElapsedMinutes! + 5).toFixed(2)),
+			"Clock 2 (schedule) must still advance by full raw 5m despite excludedActiveMs",
+		);
 	});
 });

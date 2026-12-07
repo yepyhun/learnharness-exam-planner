@@ -436,7 +436,7 @@ export function formatFocusClockHuman(totalSeconds: number): string {
 
 /**
  * Computes monotonic focus-block seconds from baseSnapshot + unrounded elapsed ms so the 1s popover clock
- * never stalls or skips seconds, while freezing cleanly on pause/warmup/AI-thinking/away.
+ * never stalls or skips seconds, while freezing cleanly on pause/AI-thinking/away (ticks during warmup too).
  */
 export function computeLiveFocusClockSeconds(
 	baseSnapshot: MomentumSnapshot,
@@ -447,7 +447,6 @@ export function computeLiveFocusClockSeconds(
 	const baseSeconds = Math.max(0, Math.round(focus.currentFocusBlockMinutes * 60));
 	const frozen =
 		baseSnapshot.paused ||
-		baseSnapshot.isWarmup ||
 		options.isAiThinking ||
 		!options.isActive;
 	if (frozen || !Number.isFinite(nowMs) || nowMs <= baseSnapshot.computedAtMs) {
@@ -1312,6 +1311,8 @@ export function registerMomentumTopBar(
 	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
 	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
+	let excludedInactiveMs = 0;
+	let inactiveSinceMs: number | null = null;
 	let openDialogHandle: PluginWidgetHandle<unknown> | null = null;
 	let openDialogContainer: HTMLElement | null = null;
 	let openDialogSignal: AbortSignal | null = null;
@@ -1421,12 +1422,21 @@ export function registerMomentumTopBar(
 		}
 	}
 
+	function getCurrentExcludedInactiveMs(nowMs: number): number {
+		return excludedInactiveMs + (inactiveSinceMs !== null ? Math.max(0, nowMs - inactiveSinceMs) : 0);
+	}
+
 	function updateOpenClockDom(): void {
 		if (!openClockEl || !openDialogSignal || openDialogSignal.aborted) return;
-		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
-			isAiThinking: isCurrentChatAiThinking(),
-			isActive: telemetry.getIsActive(),
-		});
+		const now = nowFn();
+		const clockState = computeLiveFocusClockSeconds(
+			baseSnapshot,
+			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
+			{
+				isAiThinking: isCurrentChatAiThinking(),
+				isActive: hasHydrated && telemetry.getIsActive(),
+			},
+		);
 		openClockEl.textContent = formatFocusClockHuman(clockState.totalSeconds);
 		if (openLiveDotEl) {
 			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
@@ -1435,10 +1445,15 @@ export function registerMomentumTopBar(
 
 	function updateSidebarClockDom(): void {
 		if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
-		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
-			isAiThinking: isCurrentChatAiThinking(),
-			isActive: telemetry.getIsActive(),
-		});
+		const now = nowFn();
+		const clockState = computeLiveFocusClockSeconds(
+			baseSnapshot,
+			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
+			{
+				isAiThinking: isCurrentChatAiThinking(),
+				isActive: hasHydrated && telemetry.getIsActive(),
+			},
+		);
 		sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
 		sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
 	}
@@ -1508,7 +1523,13 @@ export function registerMomentumTopBar(
 				return false;
 			}
 		},
-		onActiveChange: (_nextActive, nextChatId) => {
+		onActiveChange: (nextActive, nextChatId) => {
+			if (nextActive && inactiveSinceMs !== null) {
+				excludedInactiveMs += Math.max(0, nowFn() - inactiveSinceMs);
+				inactiveSinceMs = null;
+			} else if (!nextActive && inactiveSinceMs === null) {
+				inactiveSinceMs = nowFn();
+			}
 			if (nextChatId !== activeRouteChatId && activeRouteChatId !== null) {
 				thinkingChatIds.delete(activeRouteChatId);
 			}
@@ -1517,6 +1538,7 @@ export function registerMomentumTopBar(
 			updateSidebarClockDom();
 		},
 	});
+	inactiveSinceMs = telemetry.getIsActive() ? null : nowFn();
 
 	function updatePillChrome(snap: MomentumSnapshot): void {
 		if (!pillAction) return;
@@ -2050,10 +2072,15 @@ export function registerMomentumTopBar(
 		const metaLines: HTMLElement[] = [];
 
 		// Live 1s focus-block line (updated in-place without DOM rebuilds)
-		const clockState = computeLiveFocusClockSeconds(baseSnapshot, nowFn(), {
-			isAiThinking: isCurrentChatAiThinking(),
-			isActive: telemetry.getIsActive(),
-		});
+		const now = nowFn();
+		const clockState = computeLiveFocusClockSeconds(
+			baseSnapshot,
+			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
+			{
+				isAiThinking: isCurrentChatAiThinking(),
+				isActive: hasHydrated && telemetry.getIsActive(),
+			},
+		);
 		const focusLine = createEl("div", {
 			className: "ep-mom-meta-line ep-mom-focus-line ep-tabular",
 			attrs: { "data-ep-momentum-focus-line": "true" },
@@ -2297,6 +2324,8 @@ export function registerMomentumTopBar(
 		if (!isLiveProjection) {
 			hasHydrated = true;
 			baseSnapshot = next;
+			excludedInactiveMs = 0;
+			inactiveSinceMs = telemetry.getIsActive() ? null : nowFn();
 		}
 		displaySnapshot = next;
 		updatePillChrome(next);
@@ -2492,10 +2521,12 @@ export function registerMomentumTopBar(
 		liveTickTimer = setInterval(() => {
 			if (ctx.signal.aborted || !hasHydrated) return;
 			if (baseSnapshot.pillHidden) return;
-			const projected = projectLiveMomentum(baseSnapshot, nowFn(), {
+			const now = nowFn();
+			const projected = projectLiveMomentum(baseSnapshot, now, {
 				isAiThinking: isCurrentChatAiThinking(),
 				isActive: telemetry.getIsActive(),
 				isNeutralRoute: telemetry.getIsNeutralActive(),
+				excludedActiveMs: getCurrentExcludedInactiveMs(now),
 			});
 			if (projected === displaySnapshot) return;
 			if (

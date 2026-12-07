@@ -541,7 +541,7 @@ export function findPostProbeStartIndex(messages: readonly unknown[]): number {
 
 function isExcludedDiagnosticToolCall(block: Record<string, unknown>): boolean {
 	const name = typeof block.name === "string" ? block.name : "";
-	if (name === "probe" || name === "recall" || name === "probe_done") return true;
+	if (name === "probe" || name === "recall" || name === "probe_done" || name === "plan_init") return true;
 	if (name === "quiz" || name === "explain") {
 		const args = isRecord(block.arguments) ? block.arguments : null;
 		const qType = normalizeQuizType(args?.type);
@@ -579,7 +579,7 @@ function isExcludedTeachingMessage(
 		const callId = typeof m.toolCallId === "string" ? m.toolCallId : "";
 		const matched = callId ? toolCallsById.get(callId) : undefined;
 		const toolName = typeof m.toolName === "string" ? m.toolName : matched?.name ?? "";
-		if (toolName === "probe" || toolName === "recall" || toolName === "probe_done") {
+		if (toolName === "probe" || toolName === "recall" || toolName === "probe_done" || toolName === "plan_init") {
 			return true;
 		}
 		const details = isRecord(m.details) ? m.details : null;
@@ -599,9 +599,35 @@ function isExcludedTeachingMessage(
 	return false;
 }
 
-function isHumanInteractiveMessage(m: Record<string, unknown>): boolean {
-	if (m.role === "user" || m.role === "toolResult") return true;
-	if (m.role === "custom" && typeof m.customType === "string" && HUMAN_CUSTOM_TYPES.has(m.customType)) {
+function isHumanInteractiveMessage(
+	m: Record<string, unknown>,
+	isPractice: boolean,
+	toolCallsById: ReadonlyMap<string, ParsedToolCallInfo>,
+): boolean {
+	if (m.role === "user") return hasSubstantiveUserContent(m);
+	if (m.role === "custom") {
+		return typeof m.customType === "string" && HUMAN_CUSTOM_TYPES.has(m.customType);
+	}
+	if (m.role === "toolResult") {
+		if (m.isError === true) return false;
+		const details = isRecord(m.details) ? m.details : null;
+		if (details?.dismissed === true) return false;
+		const callId = typeof m.toolCallId === "string" ? m.toolCallId : "";
+		const matched = callId ? toolCallsById.get(callId) : undefined;
+		const toolName = typeof m.toolName === "string" ? m.toolName : matched?.name ?? "";
+		if (!isPractice) {
+			return (
+				toolName === "quiz" ||
+				toolName === "explain" ||
+				details?.kind === "quiz" ||
+				details?.kind === "explain"
+			);
+		}
+		if (toolName !== "conclude") return false;
+		if (matched) {
+			const outcome = typeof matched.arguments?.outcome === "string" ? matched.arguments.outcome : "";
+			return VALID_PRACTICE_OUTCOMES.has(outcome);
+		}
 		return true;
 	}
 	return false;
@@ -669,9 +695,8 @@ function collectSessionEligibleSpans(
 	const startIdx = isPractice ? 0 : findPostProbeStartIndex(messages);
 	if (startIdx >= messages.length) return [];
 
-	const toolCallsById = isPractice ? new Map<string, ParsedToolCallInfo>() : buildToolCallLookup(messages);
-	const points: number[] = [];
-	let hasHumanInteraction = false;
+	const toolCallsById = buildToolCallLookup(messages);
+	const points: Array<{ ts: number; isHuman: boolean }> = [];
 
 	for (let i = startIdx; i < messages.length; i += 1) {
 		const raw = messages[i];
@@ -688,25 +713,38 @@ function collectSessionEligibleSpans(
 		if (resetAtMs !== null && ts < resetAtMs) continue;
 		if (getStudyDayKey(ts, safeHour) !== todayKey) continue;
 
-		if (isHumanInteractiveMessage(raw)) {
-			hasHumanInteraction = true;
-		}
-		points.push(ts);
+		points.push({ ts, isHuman: isHumanInteractiveMessage(raw, isPractice, toolCallsById) });
 	}
 
-	if (!hasHumanInteraction || points.length < 2) return [];
+	if (points.length < 2) return [];
 
-	points.sort((a, b) => a - b);
+	points.sort((a, b) => a.ts - b.ts);
 	const spans: NormalizedPauseInterval[] = [];
+	let clusterSpans: NormalizedPauseInterval[] = [];
+	let clusterHasHuman = points[0]!.isHuman;
+
 	for (let i = 1; i < points.length; i += 1) {
 		const prev = points[i - 1]!;
 		const curr = points[i]!;
-		const rawDelta = curr - prev;
-		if (rawDelta <= 0) continue;
-		const unpaused = rawDelta - intervalOverlapMs(mergedPauses, prev, curr);
-		if (unpaused > 0 && unpaused <= MOMENTUM_IDLE_GAP_MS) {
-			spans.push({ startMs: prev, endMs: curr });
+		const rawDelta = curr.ts - prev.ts;
+		const unpaused = rawDelta > 0 ? rawDelta - intervalOverlapMs(mergedPauses, prev.ts, curr.ts) : 0;
+		if (unpaused > MOMENTUM_IDLE_GAP_MS) {
+			if (clusterHasHuman && clusterSpans.length > 0) {
+				spans.push(...clusterSpans);
+			}
+			clusterSpans = [];
+			clusterHasHuman = curr.isHuman;
+		} else {
+			if (curr.isHuman) {
+				clusterHasHuman = true;
+			}
+			if (unpaused > 0) {
+				clusterSpans.push({ startMs: prev.ts, endMs: curr.ts });
+			}
 		}
+	}
+	if (clusterHasHuman && clusterSpans.length > 0) {
+		spans.push(...clusterSpans);
 	}
 	return spans;
 }
@@ -914,12 +952,14 @@ export interface ProjectLiveMomentumOptions {
 	isAiThinking?: boolean;
 	isActive?: boolean;
 	isNeutralRoute?: boolean;
+	excludedActiveMs?: number;
 }
 
 /**
  * Pure frontend live projection between backend events (0 RPCs, 0 disk I/O).
  * Dual-clock split:
- * - Clock 1 (Active clock): caps passive elapsed time at 10m (MOMENTUM_IDLE_GAP_MS), freezes when AI-thinking/away.
+ * - Clock 1 (Active clock): caps passive elapsed time at 10m (MOMENTUM_IDLE_GAP_MS), freezes when AI-thinking/away/neutral,
+ *   and ticks during warmup (updating activeMinutes/focus only while pace/schedule/tier/pill stay frozen).
  * - Clock 2 (Schedule clock): advances elapsed day schedule even when away/AI-thinking (uncapped by 10m, clamped at dayEndMs),
  *   and freezes when paused/warmup/overcharged/neutral card route.
  * Keeps todayProgressPct/todayRingPct/isOvercharged anchored to snapshot, and preserves 0 <= cur <= best <= activeMinutes.
@@ -929,16 +969,45 @@ export function projectLiveMomentum(
 	nowMs: number,
 	options: ProjectLiveMomentumOptions = {},
 ): MomentumSnapshot {
-	if (
-		snapshot.paused ||
-		snapshot.isWarmup ||
-		!Number.isFinite(nowMs) ||
-		nowMs <= snapshot.computedAtMs
-	) {
+	if (snapshot.paused || !Number.isFinite(nowMs) || nowMs <= snapshot.computedAtMs) {
 		return snapshot;
 	}
 
-	const activeClockRunning = options.isAiThinking !== true && options.isActive !== false;
+	const activeClockRunning =
+		options.isAiThinking !== true && options.isActive !== false && options.isNeutralRoute !== true;
+	const excludedMs =
+		typeof options.excludedActiveMs === "number" && Number.isFinite(options.excludedActiveMs)
+			? Math.max(0, options.excludedActiveMs)
+			: 0;
+	const rawActiveElapsedMs = Math.max(0, nowMs - snapshot.computedAtMs - excludedMs);
+	const elapsedMin = clamp(rawActiveElapsedMs, 0, MOMENTUM_IDLE_GAP_MS) / 60_000;
+
+	if (snapshot.isWarmup) {
+		if (!activeClockRunning) {
+			return snapshot;
+		}
+		const nextActive = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
+		const added = Math.max(0, nextActive - snapshot.activeMinutes);
+		const nextCur = round2(Math.max(0, Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added)));
+		const nextBest = round2(Math.min(nextActive, Math.max(snapshot.focus.longestFocusBlockMinutes, nextCur)));
+		if (
+			nextActive === snapshot.activeMinutes &&
+			nextCur === snapshot.focus.currentFocusBlockMinutes &&
+			nextBest === snapshot.focus.longestFocusBlockMinutes
+		) {
+			return snapshot;
+		}
+		return {
+			...snapshot,
+			activeMinutes: nextActive,
+			focus: {
+				...snapshot.focus,
+				currentFocusBlockMinutes: nextCur,
+				longestFocusBlockMinutes: nextBest,
+			},
+		};
+	}
+
 	const hasValidDayEnd =
 		typeof snapshot.scheduleDayEndMs === "number" && Number.isFinite(snapshot.scheduleDayEndMs);
 	const effectiveScheduleNowMs = hasValidDayEnd ? Math.min(nowMs, snapshot.scheduleDayEndMs!) : nowMs;
@@ -968,7 +1037,6 @@ export function projectLiveMomentum(
 	let vsPersonalPct = snapshot.vsPersonalPct;
 
 	if (activeClockRunning) {
-		const elapsedMin = clamp(nowMs - snapshot.computedAtMs, 0, MOMENTUM_IDLE_GAP_MS) / 60_000;
 		nextActive = round2(Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES, snapshot.activeMinutes + elapsedMin));
 		const added = Math.max(0, nextActive - snapshot.activeMinutes);
 		nextCur = round2(Math.min(nextActive, snapshot.focus.currentFocusBlockMinutes + added));
