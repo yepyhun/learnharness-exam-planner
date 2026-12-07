@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { ChatListItem, GraphNode, PluginBackendContext } from "learnharness-plugin-api";
 import {
 	simulateMultiExamRoadmap,
@@ -22,21 +20,12 @@ import { ExamBundleService } from "./bundle-service.ts";
 import { ExternalCardSyncReader } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
-	buildDailyRollup,
-	buildFocusReport,
-	computeExamReadinessStats,
-	computeMomentumSnapshot,
-	countValidMicroGlances,
-	getStudyDayKey,
-	hasRollupActivity,
-	mergeIntervals,
-	normalizePauseIntervals,
-	reconcileRolloverRollup,
-	serializeFocusReport,
-	studyDayWindowMs,
-	upsertDailyHistory,
-	type MomentumSessionInput,
-} from "./momentum.ts";
+	createFsFocusReportAdapter,
+	createFsSoundReader,
+	createMomentumEngine,
+	loadTodayMomentumSessions,
+} from "./momentum-engine.ts";
+import { computeMomentumSnapshot, getStudyDayKey } from "./momentum.ts";
 import {
 	buildPracticePrompt,
 	buildSessionTitle,
@@ -51,7 +40,7 @@ import {
 	resolveDefaultBufferDaysForExamDate,
 	resolveTodayIso,
 } from "./planner.ts";
-import { PracticeDigestCache, classifyProblemDigest, extractChatPracticeDigests } from "./practice-extractor.ts";
+import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
 import {
 	MAX_LAUNCH_SAMPLES,
 	QuestionBankStore,
@@ -96,8 +85,6 @@ import {
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
-	assertNotSymlinkDirectory,
-	assertSafeChildFile,
 	isForbiddenKey,
 	isPlainObject,
 	pruneCourseMockSessions,
@@ -128,7 +115,6 @@ import {
 	validateTopicStatus,
 	validateTopicTitle,
 	withStatePreserved,
-	writeFileAtomicSync,
 } from "./store.ts";
 import {
 	CLAUDE_CODE_PROVIDER,
@@ -141,21 +127,12 @@ import {
 	DEFAULT_BUFFER_DAYS,
 	DEFAULT_DAILY_TARGET,
 	EXAM_PLANNER_STATE_VERSION,
-	FOCUS_REPORT_FILENAME,
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_COURSE_MOCK_SESSIONS,
 	MAX_COURSES,
-	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_GRAPH_CONTEXT_PICKS,
-	MAX_MOMENTUM_AWAY_BATCH,
-	MAX_MOMENTUM_AWAY_INTERVALS,
-	MAX_MOMENTUM_MICRO_GLANCES,
-	MAX_MOMENTUM_OPENS_PER_DAY,
-	MAX_MOMENTUM_PAUSES,
-	MAX_MOMENTUM_SEEN_BATCH_IDS,
-	MAX_MOMENTUM_SEEN_BOOT_IDS,
 	MAX_PATH_CONFIGS,
 	MAX_QUESTIONS_PER_CONTAINER,
 	MAX_RAW_SOURCE_READ_BYTES,
@@ -164,8 +141,6 @@ import {
 	MAX_STYLE_PROFILE_LEN,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TOPICS,
-	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
-	MOMENTUM_AWAY_MIN_MS,
 	QUESTION_BANK_BACKUP_FORMAT,
 	type AdaptiveRoadmapSnapshot,
 	type ApplyProgressProposalResult,
@@ -194,11 +169,8 @@ import {
 	type GetQuestionBankResult,
 	type GraphContextPick,
 	type ListAiModelsResult,
-	type MomentumAwayInterval,
-	type MomentumPauseInterval,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
-	type MomentumSoundCue,
 	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
@@ -501,63 +473,6 @@ function buildExamFocusLookup(
 			: questions;
 		return getTargetExamFocus(targetKey, containerId, course, dashboard, allQuestions, bank.styleProfileByContainer);
 	};
-}
-
-function loadTodayMomentumSessions(
-	ctx: PluginBackendContext,
-	sessions: readonly ChatListItem[],
-	todayKey: string,
-	dayStartHour: number,
-	preferredActiveChatId: string | null,
-	includeLaterUpdated = false,
-): { momentumSessions: MomentumSessionInput[]; effectiveActiveChatId: string | null } {
-	const dayWindow = includeLaterUpdated ? studyDayWindowMs(todayKey, dayStartHour) : null;
-	const todayList = sessions
-		.filter((s) => {
-			const updatedMs = Date.parse(s.updatedAt);
-			if (!Number.isFinite(updatedMs)) return false;
-			if (dayWindow) {
-				return updatedMs >= dayWindow.startMs;
-			}
-			return getStudyDayKey(updatedMs, dayStartHour) === todayKey;
-		})
-		.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-
-	const idsToLoad = new Set<string>(todayList.map((s) => s.id));
-	if (preferredActiveChatId) {
-		idsToLoad.add(preferredActiveChatId);
-	}
-
-	const momentumSessions: MomentumSessionInput[] = [];
-	const loadedIds = new Set<string>();
-	for (const id of idsToLoad) {
-		let record = null;
-		try {
-			record = ctx.learning.getSession(id);
-		} catch {
-			record = null;
-		}
-		if (!record) continue;
-		loadedIds.add(record.id);
-		const messages = Array.isArray(record.messages) ? record.messages : [];
-		const kind = record.kind ?? "teach";
-		momentumSessions.push({
-			chatId: record.id,
-			kind,
-			updatedAt: record.updatedAt,
-			messages,
-			sideChats: record.sideChats,
-			practiceDigests:
-				kind === "practice" ? extractChatPracticeDigests(record.id, messages, dayStartHour) : undefined,
-		});
-	}
-
-	const effectiveActiveChatId =
-		preferredActiveChatId && loadedIds.has(preferredActiveChatId)
-			? preferredActiveChatId
-			: todayList.find((s) => loadedIds.has(s.id))?.id ?? null;
-
-	return { momentumSessions, effectiveActiveChatId };
 }
 
 function buildSnapshot(
@@ -933,14 +848,14 @@ function buildSnapshot(
 	const momentumTodayKey = momentumOptions?.explicitTodayIso
 		? todayIso
 		: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
-	const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions(
-		ctx,
+	const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions({
 		sessions,
-		momentumTodayKey,
-		practiceSettings.dayStartHour,
-		momentumOptions?.activeChatId ?? null,
-		momentumOptions?.includeLaterUpdated === true,
-	);
+		getSession: (id) => ctx.learning.getSession(id),
+		todayKey: momentumTodayKey,
+		dayStartHour: practiceSettings.dayStartHour,
+		preferredActiveChatId: momentumOptions?.activeChatId ?? null,
+		includeLaterUpdated: momentumOptions?.includeLaterUpdated === true,
+	});
 	const momentum = computeMomentumSnapshot({
 		nowMs: momentumNowMs,
 		todayKey: momentumTodayKey,
@@ -1013,18 +928,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 	});
 
 	let strategyInFlight = false;
-	let lastActiveChatId: string | null = null;
-	let momentumDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-	let pendingMomentumChatId: string | null = null;
-
-	const clearMomentumTimer = (): void => {
-		if (momentumDebounceTimer) {
-			clearTimeout(momentumDebounceTimer);
-			momentumDebounceTimer = null;
-		}
-		pendingMomentumChatId = null;
-	};
-	ctx.signal.addEventListener("abort", clearMomentumTimer, { once: true });
 
 	const collectCurrentValidTargetKeys = (nextState: ExamPlannerState): Set<string> => {
 		const valid = new Set<string>();
@@ -1062,7 +965,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			telemetryCache,
 			externalSync,
 			externalCardSync,
-			momentumOptions ?? { activeChatId: lastActiveChatId },
+			momentumOptions ?? { activeChatId: momentumEngine.lastActiveChatId },
 		);
 	const snapshotFor = (
 		todayIso: string,
@@ -1074,215 +977,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 			includeLaterUpdated?: boolean;
 		},
 	) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
-
-	const computeCurrentMomentum = (opts?: {
-		activeChatId?: string | null;
-		todayIso?: string;
-		nowMs?: number;
-		persistedOverride?: MomentumPersistedState;
-		includeLaterUpdated?: boolean;
-	}): MomentumSnapshot => {
-		const nowMs = opts?.nowMs ?? Date.now();
-		const hasExplicitToday = typeof opts?.todayIso === "string" && opts.todayIso.trim().length > 0;
-		const practiceSettings = resolvePracticeSettings(state);
-		const effectiveTodayIso = hasExplicitToday
-			? resolveTodayIso(opts.todayIso)
-			: getStudyDayKey(nowMs, practiceSettings.dayStartHour);
-		const preferredChatId = opts?.activeChatId ?? lastActiveChatId;
-		return snapshotFor(effectiveTodayIso, {
-			activeChatId: preferredChatId,
-			nowMs,
-			explicitTodayIso: hasExplicitToday,
-			persistedOverride: opts?.persistedOverride,
-			includeLaterUpdated: opts?.includeLaterUpdated,
-		}).momentum!;
-	};
-
-	const computeExactReadinessForDay = (todayKey: string, nowMs: number): number | null =>
-		computeExamReadinessStats(
-			snapshotFor(todayKey, { activeChatId: lastActiveChatId, nowMs, explicitTodayIso: true }).adaptiveRoadmap,
-		)?.exactPct ?? null;
-
-	const OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
-	let lastWrittenFocusReportFingerprint: string | null = null;
-	const seenBatchIdsSet = new Set<string>();
-	const seenBatchIdsQueue: string[] = [];
-
-	const rememberBatchId = (batchId: string): void => {
-		if (seenBatchIdsSet.has(batchId)) return;
-		seenBatchIdsSet.add(batchId);
-		seenBatchIdsQueue.push(batchId);
-		while (seenBatchIdsQueue.length > MAX_MOMENTUM_SEEN_BATCH_IDS) {
-			const oldest = seenBatchIdsQueue.shift()!;
-			seenBatchIdsSet.delete(oldest);
-		}
-	};
-
-	const syncFocusReport = (snap: MomentumSnapshot, persisted: MomentumPersistedState | undefined): void => {
-		if (ctx.signal.aborted) return;
-		try {
-			const practiceSettings = resolvePracticeSettings(state);
-			const report = buildFocusReport({
-				snapshot: snap,
-				persisted,
-				dayStartHour: practiceSettings.dayStartHour,
-			});
-			const { json, fingerprint } = serializeFocusReport(report);
-			const reportPath = path.join(ctx.dataDirectory, FOCUS_REPORT_FILENAME);
-			if (lastWrittenFocusReportFingerprint === fingerprint && fs.existsSync(reportPath)) {
-				return;
-			}
-			assertNotSymlinkDirectory(ctx.dataDirectory);
-			fs.mkdirSync(ctx.dataDirectory, { recursive: true });
-			assertNotSymlinkDirectory(ctx.dataDirectory);
-			writeFileAtomicSync(ctx.dataDirectory, reportPath, json);
-			lastWrittenFocusReportFingerprint = fingerprint;
-		} catch {
-			// Fail-silent: focus-report.json export must never break RPCs or event loop.
-			// Deliberately skip updating lastWrittenFocusReportFingerprint so next event retries.
-		}
-	};
-
-	const finalizeStaleMomentumDay = (
-		prev: MomentumPersistedState,
-		targetStudyDay: string,
-		dayStartHour: number,
-		targetReadinessOverride?: number | null,
-	): MomentumPersistedState => {
-		const prevWindow = studyDayWindowMs(prev.studyDay, dayStartHour);
-		const prevFinalSnap = computeCurrentMomentum({
-			activeChatId: null,
-			todayIso: prev.studyDay,
-			nowMs: prevWindow.endMs,
-			persistedOverride: prev,
-			includeLaterUpdated: true,
-		});
-		const recomputed = buildDailyRollup(prevFinalSnap, {
-			microGlanceCount: prev.microGlanceCount,
-			appOpenCount: prev.appOpenCount,
-			lessonOpenCount: prev.lessonOpenCount,
-		});
-		const reconciled = reconcileRolloverRollup(recomputed, prev.todayRollup);
-		const nextHistory = upsertDailyHistory(prev.dailyHistory, reconciled, targetStudyDay);
-		const targetReadiness =
-			targetReadinessOverride !== undefined
-				? targetReadinessOverride
-				: computeExactReadinessForDay(targetStudyDay, Date.now());
-		return {
-			studyDay: targetStudyDay,
-			pauses: [],
-			...(targetReadiness !== null ? { dayStartReadinessPct: targetReadiness } : {}),
-			...(nextHistory.length > 0 ? { dailyHistory: nextHistory } : {}),
-			...(prev.soundEnabled !== undefined ? { soundEnabled: prev.soundEnabled } : {}),
-			...(prev.pillHidden === true ? { pillHidden: true } : {}),
-			...(prev.dailyMinutesBudget !== undefined ? { dailyMinutesBudget: prev.dailyMinutesBudget } : {}),
-		};
-	};
-
-	const captureDayStartReadinessBeforeMutation = (
-		studyDayKey: string,
-		nowMs: number,
-	): MomentumPersistedState | undefined => {
-		if (state.momentum && state.momentum.studyDay > studyDayKey) {
-			return undefined;
-		}
-		if (state.momentum?.studyDay === studyDayKey && state.momentum.dayStartReadinessPct !== undefined) {
-			return undefined;
-		}
-		const preReadiness = computeExactReadinessForDay(studyDayKey, nowMs);
-		if (preReadiness === null) {
-			return undefined;
-		}
-		if (state.momentum && state.momentum.studyDay < studyDayKey) {
-			return finalizeStaleMomentumDay(
-				state.momentum,
-				studyDayKey,
-				resolvePracticeSettings(state).dayStartHour,
-				preReadiness,
-			);
-		}
-		return {
-			...(state.momentum ?? { studyDay: studyDayKey, pauses: [] }),
-			studyDay: studyDayKey,
-			dayStartReadinessPct: preReadiness,
-		};
-	};
-
-	const scheduleMomentumEmit = (chatId?: string | null): void => {
-		if (ctx.signal.aborted) return;
-		if (typeof chatId === "string" && chatId.trim().length > 0 && chatId.length <= 200) {
-			lastActiveChatId = chatId.trim();
-			pendingMomentumChatId = chatId.trim();
-		}
-		if (momentumDebounceTimer) {
-			clearTimeout(momentumDebounceTimer);
-		}
-		momentumDebounceTimer = setTimeout(() => {
-			momentumDebounceTimer = null;
-			if (ctx.signal.aborted) return;
-			const targetChatId = pendingMomentumChatId ?? lastActiveChatId;
-			pendingMomentumChatId = null;
-			try {
-				syncFromDiskIfChanged({ strictOnInvalid: false });
-				const nowMs = Date.now();
-				const practiceSettings = resolvePracticeSettings(state);
-				const todayKey = getStudyDayKey(nowMs, practiceSettings.dayStartHour);
-				const needsRollover = Boolean(state.momentum && state.momentum.studyDay < todayKey);
-				const needsBaselineSeed =
-					!needsRollover &&
-					state.momentum?.studyDay === todayKey &&
-					state.momentum.dayStartReadinessPct === undefined &&
-					computeExactReadinessForDay(todayKey, nowMs) !== null;
-				if (needsRollover || needsBaselineSeed) {
-					void enqueue(() => {
-						const curNowMs = Date.now();
-						const curSettings = resolvePracticeSettings(state);
-						const curTodayKey = getStudyDayKey(curNowMs, curSettings.dayStartHour);
-						if (state.momentum && state.momentum.studyDay < curTodayKey) {
-							const rolled = finalizeStaleMomentumDay(state.momentum, curTodayKey, curSettings.dayStartHour);
-							const snap = computeCurrentMomentum({
-								activeChatId: targetChatId,
-								nowMs: curNowMs,
-								persistedOverride: rolled,
-							});
-							const rollup = buildDailyRollup(snap);
-							if (hasRollupActivity(rollup)) {
-								rolled.todayRollup = rollup;
-							}
-							const nextState = withStatePreserved(state, { momentum: rolled });
-							commit(nextState);
-							syncFocusReport(snap, state.momentum);
-							ctx.events.emit("momentum-updated", snap);
-							return;
-						}
-						if (state.momentum?.studyDay === curTodayKey && state.momentum.dayStartReadinessPct === undefined) {
-							const seededReadiness = computeExactReadinessForDay(curTodayKey, curNowMs);
-							if (seededReadiness !== null) {
-								const seededMomentum: MomentumPersistedState = {
-									...state.momentum,
-									dayStartReadinessPct: seededReadiness,
-								};
-								const nextState = withStatePreserved(state, { momentum: seededMomentum });
-								commit(nextState);
-							}
-						}
-						const snap = computeCurrentMomentum({ activeChatId: targetChatId, nowMs: curNowMs });
-						syncFocusReport(snap, state.momentum);
-						ctx.events.emit("momentum-updated", snap);
-					}).catch(() => {
-						// Live notification must never crash the backend event loop
-					});
-					return;
-				}
-				const momentumSnap = computeCurrentMomentum({ activeChatId: targetChatId, nowMs });
-				syncFocusReport(momentumSnap, state.momentum);
-				ctx.events.emit("momentum-updated", momentumSnap);
-			} catch {
-				// Live notification must never crash the backend event loop
-			}
-		}, 200);
-		momentumDebounceTimer.unref?.();
-	};
 
 	const syncFromDiskIfChanged = (opts: { strictOnInvalid: boolean }): void => {
 		const stateReload = store.reloadIfChangedOnDisk();
@@ -1348,6 +1042,36 @@ export function activate(ctx: PluginBackendContext): () => void {
 		state = nextState;
 		ctx.events.emit("state-changed", { revision: state.revision });
 	}
+
+	const momentumEngine = createMomentumEngine({
+		getState: () => state,
+		syncFromDiskIfChanged,
+		enqueue,
+		commitMomentum: (nextMomentum) => {
+			const nextState = withStatePreserved(state, { momentum: nextMomentum });
+			commit(nextState);
+		},
+		getRoadmapContext: (req) => {
+			const snap = snapshotFor(req.todayIso, {
+				activeChatId: req.activeChatId,
+				nowMs: req.nowMs,
+				explicitTodayIso: req.explicitTodayIso,
+				persistedOverride: req.persistedOverride,
+				includeLaterUpdated: req.includeLaterUpdated,
+			});
+			return {
+				momentum: snap.momentum!,
+				adaptiveRoadmap: snap.adaptiveRoadmap,
+			};
+		},
+		emitMomentumUpdated: (snap) => {
+			ctx.events.emit("momentum-updated", snap);
+		},
+		focusReport: createFsFocusReportAdapter(ctx.dataDirectory),
+		readSoundFile: createFsSoundReader(ctx.dataDirectory),
+		isAborted: () => ctx.signal.aborted,
+		signal: ctx.signal,
+	});
 
 	function commitQuestionBank(nextQBank: QuestionBankState): void {
 		if (ctx.signal.aborted) {
@@ -1415,9 +1139,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (event.type === "turn-settled" || event.type === "record-changed") {
 					digestCache.invalidateChat(event.chatId);
 					telemetryCache.invalidateChat(event.chatId);
-					scheduleMomentumEmit(event.chatId);
+					momentumEngine.scheduleEmit(event.chatId);
 				} else if (event.type === "side-chats-changed") {
-					scheduleMomentumEmit(event.chatId);
+					momentumEngine.scheduleEmit(event.chatId);
 				} else if (
 					event.type === "plugin-message" &&
 					((event.pluginId === "learning-path" && event.topic === "paths-changed") ||
@@ -1427,7 +1151,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				) {
 					ctx.events.emit("state-changed", { revision: state.revision });
 					if (event.pluginId === "image-occlusion" || event.pluginId === "flashcards") {
-						scheduleMomentumEmit();
+						momentumEngine.scheduleEmit();
 					}
 				}
 			}),
@@ -1691,642 +1415,24 @@ export function activate(ctx: PluginBackendContext): () => void {
 			const hasExplicitToday = input.todayIso !== undefined;
 			const todayIso = resolveTodayIso(input.todayIso);
 			return snapshotFor(todayIso, {
-				activeChatId: lastActiveChatId,
+				activeChatId: momentumEngine.lastActiveChatId,
 				explicitTodayIso: hasExplicitToday,
 			});
 		}),
 	);
 
-	const ALLOWED_MOMENTUM_SOUND_CUES = new Set<MomentumSoundCue>([
-		"very_behind",
-		"normal",
-		"accelerated",
-		"ultra",
-		"godlike",
-		"overcharge",
-	]);
-	const MOMENTUM_SOUND_EXTS: ReadonlyArray<{ ext: string; mime: string }> = [
-		{ ext: ".mp3", mime: "audio/mpeg" },
-		{ ext: ".wav", mime: "audio/wav" },
-		{ ext: ".ogg", mime: "audio/ogg" },
-	];
-	const MAX_MOMENTUM_SOUND_BYTES = 512 * 1024;
-
 	unregisters.push(
-		ctx.handle("read-momentum-sound", (rawInput): ReadMomentumSoundResult => {
-			try {
-				const input = asInputObject(rawInput);
-				const cue = typeof input.cue === "string" ? input.cue : "";
-				if (!ALLOWED_MOMENTUM_SOUND_CUES.has(cue as MomentumSoundCue)) {
-					return null;
-				}
-				assertNotSymlinkDirectory(ctx.dataDirectory);
-				const soundsDir = path.join(ctx.dataDirectory, "sounds");
-				if (!fs.existsSync(soundsDir)) {
-					return null;
-				}
-				assertNotSymlinkDirectory(soundsDir);
-				for (const { ext, mime } of MOMENTUM_SOUND_EXTS) {
-					const filePath = path.join(soundsDir, `${cue}${ext}`);
-					assertSafeChildFile(soundsDir, filePath);
-					const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-					if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > MAX_MOMENTUM_SOUND_BYTES) {
-						continue;
-					}
-					const buf = fs.readFileSync(filePath);
-					if (buf.byteLength <= 0 || buf.byteLength > MAX_MOMENTUM_SOUND_BYTES) {
-						continue;
-					}
-					return { mime, base64: buf.toString("base64") };
-				}
-				return null;
-			} catch {
-				return null;
-			}
-		}),
+		ctx.handle("read-momentum-sound", (rawInput): ReadMomentumSoundResult => momentumEngine.readSound(rawInput)),
 	);
 
 	unregisters.push(
-		ctx.handle("get-momentum", (rawInput): MomentumSnapshot => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
-			const input = asInputObject(rawInput);
-			let activeChatId: string | null | undefined = undefined;
-			if (typeof input.activeChatId === "string" && input.activeChatId.trim()) {
-				const trimmed = input.activeChatId.trim();
-				if (trimmed.length <= 200) {
-					lastActiveChatId = trimmed;
-					activeChatId = trimmed;
-				}
-			} else if (input.activeChatId === null) {
-				activeChatId = null;
-			}
-			const todayIso = typeof input.todayIso === "string" ? input.todayIso : undefined;
-			return computeCurrentMomentum({ activeChatId, todayIso });
-		}),
+		ctx.handle("get-momentum", (rawInput): MomentumSnapshot => momentumEngine.getSnapshot(rawInput)),
 	);
 
 	unregisters.push(
-		ctx.handle("update-momentum-state", (rawInput): Promise<MomentumSnapshot> =>
-			enqueue(() => {
-				const input = asInputObject(rawInput);
-				const action = input.action;
-				if (
-					action !== "toggle-pause" &&
-					action !== "set-pause" &&
-					action !== "set-sound" &&
-					action !== "set-budget" &&
-					action !== "toggle-hidden" &&
-					action !== "record-away" &&
-					action !== "record-telemetry" &&
-					action !== "reset-today"
-				) {
-					throw new Error("Érvénytelen momentum művelet.");
-				}
-				const nowMs = Date.now();
-				const practiceSettings = resolvePracticeSettings(state);
-				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
-				const todayKey = hasExplicitToday
-					? resolveTodayIso(input.todayIso)
-					: getStudyDayKey(nowMs, practiceSettings.dayStartHour);
-
-				if (typeof input.activeChatId === "string" && input.activeChatId.trim() && input.activeChatId.length <= 200) {
-					lastActiveChatId = input.activeChatId.trim();
-				}
-				const resolvedChatId =
-					typeof input.activeChatId === "string" && input.activeChatId.trim()
-						? input.activeChatId.trim()
-						: lastActiveChatId;
-
-				const prev = state.momentum;
-
-				// Clock-backwards / older explicit todayIso guard: never regress studyDay or wipe newer-day data!
-				if (prev && prev.studyDay > todayKey) {
-					const isPreferenceAction =
-						action === "set-sound" || action === "set-budget" || action === "toggle-hidden";
-					if (!isPreferenceAction) {
-						return computeCurrentMomentum({
-							activeChatId: resolvedChatId,
-							todayIso: hasExplicitToday ? todayKey : undefined,
-							nowMs,
-						});
-					}
-					const preserved: MomentumPersistedState = {
-						studyDay: prev.studyDay,
-						...(typeof prev.resetAtMs === "number" && prev.resetAtMs > 0 ? { resetAtMs: prev.resetAtMs } : {}),
-						...(typeof prev.dayStartReadinessPct === "number" && Number.isFinite(prev.dayStartReadinessPct)
-							? { dayStartReadinessPct: prev.dayStartReadinessPct }
-							: {}),
-						pauses: prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
-						...(prev.awayIntervals && prev.awayIntervals.length > 0
-							? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
-							: {}),
-						...(typeof prev.microGlanceCount === "number" && prev.microGlanceCount > 0
-							? { microGlanceCount: prev.microGlanceCount }
-							: {}),
-						...(typeof prev.appOpenCount === "number" && prev.appOpenCount > 0
-							? { appOpenCount: prev.appOpenCount }
-							: {}),
-						...(typeof prev.lessonOpenCount === "number" && prev.lessonOpenCount > 0
-							? { lessonOpenCount: prev.lessonOpenCount }
-							: {}),
-						...(prev.seenBootIds && prev.seenBootIds.length > 0 ? { seenBootIds: [...prev.seenBootIds] } : {}),
-						...(prev.todayRollup !== undefined ? { todayRollup: { ...prev.todayRollup } } : {}),
-						...(prev.dailyHistory && prev.dailyHistory.length > 0
-							? { dailyHistory: prev.dailyHistory.map((h) => ({ ...h })) }
-							: {}),
-						...(prev.soundEnabled !== undefined ? { soundEnabled: prev.soundEnabled } : {}),
-						...(prev.pillHidden === true ? { pillHidden: true } : {}),
-						...(prev.dailyMinutesBudget !== undefined
-							? { dailyMinutesBudget: prev.dailyMinutesBudget }
-							: {}),
-					};
-					if (action === "set-sound") {
-						if (typeof input.soundEnabled !== "boolean") {
-							throw new Error("A soundEnabled mező logikai érték (boolean) kell legyen.");
-						}
-						preserved.soundEnabled = input.soundEnabled;
-					} else if (action === "set-budget") {
-						if (
-							typeof input.dailyMinutesBudget !== "number" ||
-							!Number.isFinite(input.dailyMinutesBudget) ||
-							input.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES ||
-							input.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES
-						) {
-							throw new Error(
-								`A napi időkeret ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} és ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc közötti szám kell legyen.`,
-							);
-						}
-						preserved.dailyMinutesBudget = Math.round(input.dailyMinutesBudget);
-					} else if (action === "toggle-hidden") {
-						if (input.pillHidden !== undefined && typeof input.pillHidden !== "boolean") {
-							throw new Error("A pillHidden mező logikai érték (boolean) kell legyen.");
-						}
-						const wantHidden =
-							typeof input.pillHidden === "boolean" ? input.pillHidden : !(prev.pillHidden === true);
-						if (wantHidden) {
-							preserved.pillHidden = true;
-						} else {
-							delete preserved.pillHidden;
-						}
-					}
-					const nextState = withStatePreserved(state, { momentum: preserved });
-					commit(nextState);
-					const prevWindow = studyDayWindowMs(preserved.studyDay, practiceSettings.dayStartHour);
-					const reportSnap = computeCurrentMomentum({
-						activeChatId: resolvedChatId,
-						todayIso: preserved.studyDay,
-						nowMs: nowMs < prevWindow.startMs ? prevWindow.endMs : nowMs,
-					});
-					syncFocusReport(reportSnap, state.momentum);
-					const returnedSnap = computeCurrentMomentum({
-						activeChatId: resolvedChatId,
-						todayIso: hasExplicitToday ? todayKey : undefined,
-						nowMs,
-					});
-					ctx.events.emit("momentum-updated", returnedSnap);
-					return returnedSnap;
-				}
-
-				// Stale-day rollover (prev.studyDay < todayKey): finalize prior day into dailyHistory first!
-				const didRollover = Boolean(prev && prev.studyDay < todayKey);
-				const baseMomentum: MomentumPersistedState = didRollover
-					? finalizeStaleMomentumDay(prev!, todayKey, practiceSettings.dayStartHour)
-					: {
-							studyDay: todayKey,
-							...(typeof prev?.resetAtMs === "number" && prev.resetAtMs > 0
-								? { resetAtMs: prev.resetAtMs }
-								: {}),
-							...(typeof prev?.dayStartReadinessPct === "number" &&
-							Number.isFinite(prev.dayStartReadinessPct)
-								? { dayStartReadinessPct: prev.dayStartReadinessPct }
-								: {}),
-							pauses: prev ? prev.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })) : [],
-							...(prev?.awayIntervals && prev.awayIntervals.length > 0
-								? { awayIntervals: prev.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
-								: {}),
-							...(typeof prev?.microGlanceCount === "number" && prev.microGlanceCount > 0
-								? { microGlanceCount: prev.microGlanceCount }
-								: {}),
-							...(typeof prev?.appOpenCount === "number" && prev.appOpenCount > 0
-								? { appOpenCount: prev.appOpenCount }
-								: {}),
-							...(typeof prev?.lessonOpenCount === "number" && prev.lessonOpenCount > 0
-								? { lessonOpenCount: prev.lessonOpenCount }
-								: {}),
-							...(prev?.seenBootIds && prev.seenBootIds.length > 0
-								? { seenBootIds: [...prev.seenBootIds] }
-								: {}),
-							...(prev?.todayRollup !== undefined ? { todayRollup: { ...prev.todayRollup } } : {}),
-							...(prev?.dailyHistory && prev.dailyHistory.length > 0
-								? { dailyHistory: prev.dailyHistory.map((h) => ({ ...h })) }
-								: {}),
-							...(prev?.soundEnabled !== undefined ? { soundEnabled: prev.soundEnabled } : {}),
-							...(prev?.pillHidden === true ? { pillHidden: true } : {}),
-							...(prev?.dailyMinutesBudget !== undefined
-								? { dailyMinutesBudget: prev.dailyMinutesBudget }
-								: {}),
-						};
-
-				const nextMomentum: MomentumPersistedState = {
-					...baseMomentum,
-					pauses: baseMomentum.pauses.map((p) => ({ startMs: p.startMs, endMs: p.endMs })),
-					...(baseMomentum.awayIntervals
-						? { awayIntervals: baseMomentum.awayIntervals.map((a) => ({ startMs: a.startMs, endMs: a.endMs })) }
-						: {}),
-					...(baseMomentum.seenBootIds ? { seenBootIds: [...baseMomentum.seenBootIds] } : {}),
-					...(baseMomentum.dailyHistory
-						? { dailyHistory: baseMomentum.dailyHistory.map((h) => ({ ...h })) }
-						: {}),
-				};
-
-				const existingAway = nextMomentum.awayIntervals ?? [];
-				let snapNowMs = nowMs;
-				let batchIdToRemember: string | null = null;
-				let seededBaseline = false;
-				if (action !== "reset-today" && nextMomentum.dayStartReadinessPct === undefined) {
-					const seededReadiness = computeExactReadinessForDay(todayKey, nowMs);
-					if (seededReadiness !== null) {
-						nextMomentum.dayStartReadinessPct = seededReadiness;
-						seededBaseline = true;
-					}
-				}
-
-				const validateIntervalBatch = (
-					rawList: unknown,
-					fieldLabel: string,
-					minLen: number,
-				): MomentumAwayInterval[] => {
-					if (!Array.isArray(rawList)) {
-						throw new Error(`A(z) ${fieldLabel} mező tömb kell legyen.`);
-					}
-					if (rawList.length < minLen || rawList.length > MAX_MOMENTUM_AWAY_BATCH) {
-						throw new Error(
-							`A(z) ${fieldLabel} köteg mérete ${minLen} és ${MAX_MOMENTUM_AWAY_BATCH} között kell legyen.`,
-						);
-					}
-					const out: MomentumAwayInterval[] = [];
-					for (const entry of rawList) {
-						if (!isPlainObject(entry)) {
-							throw new Error(`Minden ${fieldLabel} elem objektum kell legyen.`);
-						}
-						if (
-							typeof entry.startMs !== "number" ||
-							!Number.isFinite(entry.startMs) ||
-							entry.startMs <= 0
-						) {
-							throw new Error(`Érvénytelen ${fieldLabel} startMs időbélyeg.`);
-						}
-						if (
-							typeof entry.endMs !== "number" ||
-							!Number.isFinite(entry.endMs) ||
-							entry.endMs <= entry.startMs
-						) {
-							throw new Error(`Érvénytelen ${fieldLabel} endMs időbélyeg.`);
-						}
-						out.push({ startMs: entry.startMs, endMs: entry.endMs });
-					}
-					return out;
-				};
-
-				const applyAwayBatch = (
-					rawIntervals: MomentumAwayInterval[],
-					dayStartMs: number,
-					upperBound: number,
-				): { changed: boolean; capped: MomentumAwayInterval[] } => {
-					const accepted: MomentumAwayInterval[] = [];
-					for (const entry of rawIntervals) {
-						const cs = Math.max(entry.startMs, dayStartMs);
-						const ce = Math.min(entry.endMs, upperBound);
-						if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
-							accepted.push({ startMs: cs, endMs: ce });
-						}
-					}
-					if (accepted.length === 0) {
-						return { changed: false, capped: existingAway };
-					}
-					const merged = mergeIntervals([...existingAway, ...accepted]);
-					const capped =
-						merged.length > MAX_MOMENTUM_AWAY_INTERVALS
-							? merged.slice(merged.length - MAX_MOMENTUM_AWAY_INTERVALS)
-							: merged;
-					const sameAsBefore =
-						capped.length === existingAway.length &&
-						capped.every(
-							(c, idx) =>
-								c.startMs === existingAway[idx]!.startMs && c.endMs === existingAway[idx]!.endMs,
-						);
-					return { changed: !sameAsBefore, capped };
-				};
-
-				if (action === "toggle-pause" || action === "set-pause") {
-					const openIdx = nextMomentum.pauses.findIndex((p) => p.endMs === null);
-					const wantPaused = action === "toggle-pause" ? openIdx === -1 : Boolean(input.paused);
-					if (wantPaused && openIdx === -1) {
-						while (nextMomentum.pauses.length >= MAX_MOMENTUM_PAUSES) {
-							nextMomentum.pauses.shift();
-						}
-						nextMomentum.pauses.push({ startMs: nowMs, endMs: null });
-					} else if (!wantPaused && openIdx !== -1) {
-						for (const p of nextMomentum.pauses) {
-							if (p.endMs === null) {
-								p.endMs = Math.max(p.startMs, nowMs);
-							}
-						}
-					}
-				} else if (action === "set-sound") {
-					if (typeof input.soundEnabled !== "boolean") {
-						throw new Error("A soundEnabled mező logikai érték (boolean) kell legyen.");
-					}
-					nextMomentum.soundEnabled = input.soundEnabled;
-				} else if (action === "set-budget") {
-					if (
-						typeof input.dailyMinutesBudget !== "number" ||
-						!Number.isFinite(input.dailyMinutesBudget) ||
-						input.dailyMinutesBudget < MIN_DAILY_MOMENTUM_BUDGET_MINUTES ||
-						input.dailyMinutesBudget > MAX_DAILY_MOMENTUM_BUDGET_MINUTES
-					) {
-						throw new Error(
-							`A napi időkeret ${MIN_DAILY_MOMENTUM_BUDGET_MINUTES} és ${MAX_DAILY_MOMENTUM_BUDGET_MINUTES} perc közötti szám kell legyen.`,
-						);
-					}
-					nextMomentum.dailyMinutesBudget = Math.round(input.dailyMinutesBudget);
-				} else if (action === "toggle-hidden") {
-					if (input.pillHidden !== undefined && typeof input.pillHidden !== "boolean") {
-						throw new Error("A pillHidden mező logikai érték (boolean) kell legyen.");
-					}
-					const wantHidden =
-						typeof input.pillHidden === "boolean" ? input.pillHidden : !(prev?.pillHidden === true);
-					if (wantHidden) {
-						nextMomentum.pillHidden = true;
-					} else {
-						delete nextMomentum.pillHidden;
-					}
-				} else if (action === "record-away") {
-					const rawAway = validateIntervalBatch(input.awayIntervals, "awayIntervals", 1);
-					const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(
-						todayKey,
-						practiceSettings.dayStartHour,
-					);
-					const effectiveStartMs =
-						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
-							? Math.max(dayStartMs, nextMomentum.resetAtMs)
-							: dayStartMs;
-					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
-					const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
-					if (!changed && !didRollover && !seededBaseline) {
-						return computeCurrentMomentum({
-							activeChatId: resolvedChatId,
-							todayIso: hasExplicitToday ? todayKey : undefined,
-							nowMs:
-								hasExplicitToday && nowMs < dayStartMs && capped.length > 0
-									? capped[capped.length - 1]!.endMs
-									: nowMs,
-						});
-					}
-					if (capped.length > 0) {
-						nextMomentum.awayIntervals = capped;
-					}
-					if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
-						snapNowMs = capped[capped.length - 1]!.endMs;
-					}
-				} else if (action === "reset-today") {
-					nextMomentum.studyDay = todayKey;
-					nextMomentum.resetAtMs = Math.floor(nowMs);
-					nextMomentum.pauses = [];
-					delete nextMomentum.awayIntervals;
-					delete nextMomentum.microGlanceCount;
-					delete nextMomentum.appOpenCount;
-					delete nextMomentum.lessonOpenCount;
-					delete nextMomentum.todayRollup;
-					const resetReadiness = computeExactReadinessForDay(todayKey, nowMs);
-					if (resetReadiness !== null) {
-						nextMomentum.dayStartReadinessPct = resetReadiness;
-					} else {
-						delete nextMomentum.dayStartReadinessPct;
-					}
-				} else if (action === "record-telemetry") {
-					let batchId: string | null = null;
-					if (input.batchId !== undefined) {
-						if (typeof input.batchId !== "string" || !OPAQUE_ID_RE.test(input.batchId)) {
-							throw new Error("Érvénytelen batchId azonosító.");
-						}
-						batchId = input.batchId;
-					}
-					let bootId: string | null = null;
-					if (input.bootId !== undefined) {
-						if (typeof input.bootId !== "string" || !OPAQUE_ID_RE.test(input.bootId)) {
-							throw new Error("Érvénytelen bootId azonosító.");
-						}
-						bootId = input.bootId;
-					}
-					let appOpenDelta = 0;
-					if (input.appOpenDelta !== undefined) {
-						if (
-							typeof input.appOpenDelta !== "number" ||
-							!Number.isInteger(input.appOpenDelta) ||
-							input.appOpenDelta < 0 ||
-							input.appOpenDelta > 10
-						) {
-							throw new Error("Az appOpenDelta 0 és 10 közötti egész szám kell legyen.");
-						}
-						appOpenDelta = input.appOpenDelta;
-					}
-					let lessonOpenDelta = 0;
-					if (input.lessonOpenDelta !== undefined) {
-						if (
-							typeof input.lessonOpenDelta !== "number" ||
-							!Number.isInteger(input.lessonOpenDelta) ||
-							input.lessonOpenDelta < 0 ||
-							input.lessonOpenDelta > 50
-						) {
-							throw new Error("A lessonOpenDelta 0 és 50 közötti egész szám kell legyen.");
-						}
-						lessonOpenDelta = input.lessonOpenDelta;
-					}
-					const rawMicro =
-						input.microGlances !== undefined
-							? validateIntervalBatch(input.microGlances, "microGlances", 0)
-							: [];
-					const rawNeutral =
-						input.neutralPauses !== undefined
-							? validateIntervalBatch(input.neutralPauses, "neutralPauses", 0)
-							: [];
-					const rawAway =
-						input.awayIntervals !== undefined
-							? validateIntervalBatch(input.awayIntervals, "awayIntervals", 0)
-							: [];
-
-					if (
-						input.awayIntervals === undefined &&
-						input.microGlances === undefined &&
-						input.neutralPauses === undefined &&
-						input.appOpenDelta === undefined &&
-						input.lessonOpenDelta === undefined
-					) {
-						throw new Error("A record-telemetry híváshoz legalább egy telemetria mező szükséges.");
-					}
-
-					// In-memory retry dedup for retried telemetry batches (including across 04:00 rollover!)
-					const isDuplicateBatch = batchId !== null && seenBatchIdsSet.has(batchId);
-					if (isDuplicateBatch && !didRollover && !seededBaseline) {
-						return computeCurrentMomentum({
-							activeChatId: resolvedChatId,
-							todayIso: hasExplicitToday ? todayKey : undefined,
-							nowMs,
-						});
-					}
-
-					const { startMs: dayStartMs, endMs: dayEndMs } = studyDayWindowMs(
-						todayKey,
-						practiceSettings.dayStartHour,
-					);
-					const effectiveStartMs =
-						typeof nextMomentum.resetAtMs === "number" && nextMomentum.resetAtMs > 0
-							? Math.max(dayStartMs, nextMomentum.resetAtMs)
-							: dayStartMs;
-					const upperBound = hasExplicitToday ? dayEndMs : Math.min(nowMs, dayEndMs);
-					let telemetryChanged = false;
-
-					if (!isDuplicateBatch) {
-						if (rawNeutral.length > 0) {
-							const acceptedNeutral: MomentumAwayInterval[] = [];
-							for (const entry of rawNeutral) {
-								const cs = Math.max(entry.startMs, effectiveStartMs);
-								const ce = Math.min(entry.endMs, upperBound);
-								if (ce - cs >= MOMENTUM_AWAY_MIN_MS) {
-									acceptedNeutral.push({ startMs: cs, endMs: ce });
-								}
-							}
-							if (acceptedNeutral.length > 0) {
-								const openPauses = nextMomentum.pauses.filter((p) => p.endMs === null);
-								const closedExisting = nextMomentum.pauses.filter(
-									(p): p is { startMs: number; endMs: number } =>
-										typeof p.endMs === "number" && p.endMs > p.startMs,
-								);
-								const mergedClosed = mergeIntervals([...closedExisting, ...acceptedNeutral]);
-								const maxClosed = Math.max(0, MAX_MOMENTUM_PAUSES - openPauses.length);
-								const cappedClosed =
-									mergedClosed.length > maxClosed
-										? mergedClosed.slice(mergedClosed.length - maxClosed)
-										: mergedClosed;
-								const combinedPauses: MomentumPauseInterval[] = [
-									...cappedClosed.map((c) => ({ startMs: c.startMs, endMs: c.endMs })),
-									...openPauses.map((o) => ({ startMs: o.startMs, endMs: o.endMs })),
-								];
-								const samePauses =
-									combinedPauses.length === nextMomentum.pauses.length &&
-									combinedPauses.every(
-										(p, idx) =>
-											p.startMs === nextMomentum.pauses[idx]!.startMs &&
-											p.endMs === nextMomentum.pauses[idx]!.endMs,
-									);
-								if (!samePauses) {
-									nextMomentum.pauses = combinedPauses;
-									telemetryChanged = true;
-								}
-							}
-						}
-
-						if (rawAway.length > 0) {
-							const { changed, capped } = applyAwayBatch(rawAway, effectiveStartMs, upperBound);
-							if (changed) {
-								nextMomentum.awayIntervals = capped;
-								telemetryChanged = true;
-							}
-							if (hasExplicitToday && nowMs < dayStartMs && capped.length > 0) {
-								snapNowMs = capped[capped.length - 1]!.endMs;
-							}
-						}
-
-						if (rawMicro.length > 0) {
-							const { intervals: mergedPauses } = normalizePauseIntervals(nextMomentum.pauses, {
-								nowMs: upperBound,
-								todayKey,
-								dayStartHour: practiceSettings.dayStartHour,
-								persistedStudyDay: todayKey,
-								resetAtMs: nextMomentum.resetAtMs,
-							});
-							const validMicro = countValidMicroGlances(rawMicro, {
-								dayStartMs: effectiveStartMs,
-								upperBoundMs: upperBound,
-								mergedPauses,
-							});
-							if (validMicro > 0) {
-								const prevMicro = nextMomentum.microGlanceCount ?? 0;
-								const nextMicro = Math.min(MAX_MOMENTUM_MICRO_GLANCES, prevMicro + validMicro);
-								if (nextMicro !== prevMicro) {
-									nextMomentum.microGlanceCount = nextMicro;
-									telemetryChanged = true;
-								}
-							}
-						}
-
-						if (appOpenDelta > 0) {
-							const seenBoots = nextMomentum.seenBootIds ? [...nextMomentum.seenBootIds] : [];
-							const alreadyCountedBoot = bootId !== null && seenBoots.includes(bootId);
-							if (!alreadyCountedBoot) {
-								if (bootId !== null) {
-									seenBoots.push(bootId);
-									while (seenBoots.length > MAX_MOMENTUM_SEEN_BOOT_IDS) {
-										seenBoots.shift();
-									}
-									nextMomentum.seenBootIds = seenBoots;
-									telemetryChanged = true;
-								}
-								const prevApp = nextMomentum.appOpenCount ?? 0;
-								const nextApp = Math.min(MAX_MOMENTUM_OPENS_PER_DAY, prevApp + appOpenDelta);
-								if (nextApp !== prevApp) {
-									nextMomentum.appOpenCount = nextApp;
-									telemetryChanged = true;
-								}
-							}
-						}
-
-						if (lessonOpenDelta > 0) {
-							const prevLesson = nextMomentum.lessonOpenCount ?? 0;
-							const nextLesson = Math.min(MAX_MOMENTUM_OPENS_PER_DAY, prevLesson + lessonOpenDelta);
-							if (nextLesson !== prevLesson) {
-								nextMomentum.lessonOpenCount = nextLesson;
-								telemetryChanged = true;
-							}
-						}
-					}
-
-					if (!telemetryChanged && !didRollover && !seededBaseline) {
-						if (batchId !== null) rememberBatchId(batchId);
-						return computeCurrentMomentum({
-							activeChatId: resolvedChatId,
-							todayIso: hasExplicitToday ? todayKey : undefined,
-							nowMs,
-						});
-					}
-					batchIdToRemember = batchId;
-				}
-
-				const snap = computeCurrentMomentum({
-					activeChatId: resolvedChatId,
-					todayIso: hasExplicitToday ? todayKey : undefined,
-					nowMs: snapNowMs,
-					persistedOverride: nextMomentum,
-				});
-				const todayRollup = buildDailyRollup(snap, {
-					microGlanceCount: nextMomentum.microGlanceCount,
-					appOpenCount: nextMomentum.appOpenCount,
-					lessonOpenCount: nextMomentum.lessonOpenCount,
-				});
-				if (hasRollupActivity(todayRollup)) {
-					nextMomentum.todayRollup = todayRollup;
-				}
-
-				const nextState = withStatePreserved(state, { momentum: nextMomentum });
-				commit(nextState);
-				if (batchIdToRemember !== null) {
-					rememberBatchId(batchIdToRemember);
-				}
-				syncFocusReport(snap, state.momentum);
-				ctx.events.emit("momentum-updated", snap);
-				return snap;
-			}),
+		ctx.handle(
+			"update-momentum-state",
+			(rawInput): Promise<MomentumSnapshot> => momentumEngine.dispatchAction(rawInput),
 		),
 	);
 
@@ -2560,7 +1666,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					const studyDayKey = hasExplicitToday
 						? todayIso
 						: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
-					seededMomentum = captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
+					seededMomentum = momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
 					nextTopics = [...state.topics];
 					nextTopics[idx] = updated;
 				} else {
@@ -3099,7 +2205,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const studyDayKey = hasExplicitToday
 					? todayIso
 					: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
-				const seededMomentum = captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
+				const seededMomentum = momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
 
 				const nextTopics = [...state.topics];
 				nextTopics[topicIdx] = updatedTopic;
@@ -4513,8 +3619,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	return () => {
-		ctx.signal.removeEventListener("abort", clearMomentumTimer);
-		clearMomentumTimer();
+		momentumEngine.dispose();
 		for (const unregister of unregisters) {
 			unregister();
 		}
