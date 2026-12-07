@@ -2,11 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { migrateConfidenceV1ToV2 } from "./confidence.ts";
-import { isValidCalendarDate } from "./planner.ts";
+import {
+	computeDefaultBufferDays,
+	diffCalendarDays,
+	isValidCalendarDate,
+	parseBulkTopicLines,
+	resolveDefaultBufferDaysForExamDate,
+} from "./planner.ts";
 import {
 	BACKUP_FORMAT,
 	CONFIDENCE_LEVELS,
 	DEFAULT_AI_SETTINGS,
+	DEFAULT_DAILY_TARGET,
 	DEFAULT_PRACTICE_SETTINGS,
 	EXAM_PLANNER_STATE_VERSION,
 	LEGACY_CONFIDENCE_LEVELS,
@@ -43,6 +50,7 @@ import {
 	MAX_SOURCES_PER_COURSE,
 	MAX_SUBJECT_ALIAS_LEN,
 	MAX_SUBJECT_ALIASES,
+	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TARGET_RETENTION,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
@@ -1458,6 +1466,72 @@ export function withStatePreserved(
 	return next;
 }
 
+export type StatePatch = Parameters<typeof withStatePreserved>[1];
+
+export function buildPrunedStateAfterRefChange(
+	prev: ExamPlannerState,
+	patch: StatePatch,
+	opts?: {
+		collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string>;
+		pruneOverlay?: boolean;
+	},
+): ExamPlannerState {
+	const nextCourses = patch.courses ?? prev.courses;
+	const nextTopics = patch.topics ?? prev.topics;
+	const validCourseIds = new Set(nextCourses.map((c) => c.id));
+	const validTopicIds = new Set(nextTopics.map((t) => t.id));
+
+	const baseProposals = patch.proposals !== undefined ? patch.proposals : prev.proposals;
+	const filteredProposals =
+		baseProposals !== undefined
+			? baseProposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
+			: undefined;
+
+	const rawMocks =
+		patch.courseMockSessions === null
+			? undefined
+			: patch.courseMockSessions !== undefined
+				? patch.courseMockSessions
+				: prev.courseMockSessions;
+	const prunedMocks =
+		rawMocks !== undefined
+			? (pruneCourseMockSessionsForValidRefs(rawMocks, validCourseIds, validTopicIds) ?? null)
+			: patch.courseMockSessions === null
+				? null
+				: undefined;
+
+	const baseNext = withStatePreserved(prev, {
+		...patch,
+		courses: nextCourses,
+		topics: nextTopics,
+		...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
+		...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
+	});
+
+	const shouldPruneOverlay = opts?.pruneOverlay ?? opts?.collectValidTargetKeys !== undefined;
+	if (!shouldPruneOverlay || !baseNext.roadmapOverlay) {
+		return baseNext;
+	}
+	let validTargetKeys: Set<string>;
+	if (opts?.collectValidTargetKeys) {
+		validTargetKeys = opts.collectValidTargetKeys(baseNext);
+	} else {
+		validTargetKeys = new Set<string>();
+		for (const t of baseNext.topics) {
+			validTargetKeys.add(`topic:${t.id}`);
+		}
+		for (const key of Object.keys(baseNext.roadmapOverlay.effortWeights)) {
+			if (!key.startsWith("topic:")) {
+				validTargetKeys.add(key);
+			}
+		}
+	}
+	const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, validTargetKeys);
+	return prunedOverlay !== undefined
+		? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
+		: baseNext;
+}
+
 export interface ValidateStateDetailedResult {
 	state: ExamPlannerState;
 	oversizedNoteCount: number;
@@ -1719,16 +1793,976 @@ export function writeFileAtomicSync(dataDirectory: string, targetPath: string, s
 	}
 }
 
+function mergeTopicNotes(existingNotes: string, noteAppend: string): string {
+	const trimmedAppend = noteAppend.trim();
+	if (!trimmedAppend) return existingNotes;
+	const trimmedExisting = existingNotes.trimEnd();
+	if (!trimmedExisting) return trimmedAppend;
+	return `${trimmedExisting}\n\n${trimmedAppend}`;
+}
+
+export interface CompanionSyncResult {
+	adopted: boolean;
+	error?: string;
+}
+
+export interface ExamPlannerStoreOptions {
+	signal?: AbortSignal;
+	onStateChanged?: (revision: number) => void;
+	syncCompanion?: () => CompanionSyncResult;
+}
+
+export interface CreateProposalInput {
+	chatId: string;
+	toolCallId: string;
+	topicId: string;
+	proposedStatus: TopicStatus;
+	proposedConfidence: ConfidenceLevel;
+	reason: string;
+	noteAppend: string;
+	linkCurrentSession: boolean;
+}
+
+export interface StoreTransaction {
+	readonly state: ExamPlannerState;
+	commit(nextState: ExamPlannerState): ExamPlannerState;
+	upsertCourse(input: Record<string, unknown>, todayIso: string): Course;
+	deleteCourse(
+		idRaw: unknown,
+		opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+	): string;
+	upsertTopic(
+		input: Record<string, unknown>,
+		todayIso: string,
+		opts?: { beforeUpdateCommit?: (prevState: ExamPlannerState) => MomentumPersistedState | undefined },
+	): Topic;
+	bulkAddTopics(courseIdRaw: unknown, text: unknown): Topic[];
+	bulkAddTopicsStructured(courseIdRaw: unknown, items: unknown): Topic[];
+	deleteTopic(
+		idRaw: unknown,
+		opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+	): string;
+	linkTopicSession(topicIdRaw: unknown, chatIdRaw: unknown, todayIso: string): Topic;
+	createProposal(req: CreateProposalInput): TopicProgressProposal;
+	applyProposal(
+		input: Record<string, unknown>,
+		todayIso: string,
+		opts?: { beforeCommit?: (prevState: ExamPlannerState) => MomentumPersistedState | undefined },
+	): { proposal: TopicProgressProposal; idempotentNoOp: boolean };
+	dismissProposal(proposalIdRaw: unknown): { proposal: TopicProgressProposal; idempotentNoOp: boolean };
+	updatePracticeSettings(input: Record<string, unknown>): PracticeFsrsSettings;
+	updatePathConfig(input: Record<string, unknown>, todayIso: string): PathOverlayConfig;
+	linkCourseMockSession(input: Record<string, unknown>): CourseMockSessionLink;
+	importBackup(
+		input: { mode: unknown; rawJson: unknown },
+		opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+	): ExamPlannerState;
+}
+
 export class ExamPlannerStore {
 	readonly dataDirectory: string;
 	readonly statePath: string;
 	readonly backupPath: string;
+	private readonly options: ExamPlannerStoreOptions;
 	private lastFingerprint: FileFingerprint | null = null;
+	private currentState: ExamPlannerState = createEmptyState();
+	private recoveryWarning: RecoveryWarning | null = null;
+	private queue: Promise<unknown> = Promise.resolve();
 
-	constructor(dataDirectory: string) {
+	constructor(dataDirectory: string, options: ExamPlannerStoreOptions = {}) {
 		this.dataDirectory = path.resolve(dataDirectory);
 		this.statePath = path.join(this.dataDirectory, STATE_FILENAME);
 		this.backupPath = path.join(this.dataDirectory, BACKUP_FILENAME);
+		this.options = options;
+	}
+
+	getState(): ExamPlannerState {
+		return this.currentState;
+	}
+
+	getRecoveryWarning(): RecoveryWarning | null {
+		return this.recoveryWarning;
+	}
+
+	dismissRecoveryWarning(): void {
+		this.recoveryWarning = null;
+	}
+
+	syncFromDisk(opts: { strictOnInvalid: boolean }): boolean {
+		const stateReload = this.reloadIfChangedOnDisk();
+		const companion = this.options.syncCompanion?.();
+
+		let adoptedAny = false;
+		if (stateReload.changed && "result" in stateReload) {
+			this.currentState = stateReload.result.state;
+			if (!this.recoveryWarning || this.recoveryWarning.corruptBackupFile === "") {
+				this.recoveryWarning = stateReload.result.recoveryWarning;
+			}
+			adoptedAny = true;
+		}
+		if (companion?.adopted) {
+			adoptedAny = true;
+		}
+		if (adoptedAny && !this.options.signal?.aborted) {
+			this.options.onStateChanged?.(this.currentState.revision);
+		}
+
+		if (stateReload.changed && "error" in stateReload && opts.strictOnInvalid) {
+			throw new Error(
+				`Külső állapotfájl-változás nem olvasható biztonságosan, a mentés megszakítva: ${stateReload.error}`,
+			);
+		}
+		if (companion?.error && opts.strictOnInvalid) {
+			const prefix = companion.error.startsWith("Külső ")
+				? ""
+				: "Külső kérdésbank-változás nem olvasható biztonságosan, a mentés megszakítva: ";
+			throw new Error(`${prefix}${companion.error}`);
+		}
+		return adoptedAny;
+	}
+
+	commit(nextState: ExamPlannerState): ExamPlannerState {
+		if (this.options.signal?.aborted) {
+			throw new Error("A plugin deaktiválva lett, a mentés megszakítva.");
+		}
+		if (this.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
+		}
+		this.save(nextState);
+		this.currentState = nextState;
+		this.options.onStateChanged?.(nextState.revision);
+		return nextState;
+	}
+
+	transact<R>(fn: (tx: StoreTransaction) => R | Promise<R>): Promise<R> {
+		const next = this.queue.then(async () => {
+			if (this.options.signal?.aborted) {
+				throw new Error("A plugin deaktiválva lett, a művelet megszakítva.");
+			}
+			this.syncFromDisk({ strictOnInvalid: true });
+			const tx = this.createTransaction();
+			return await fn(tx);
+		});
+		this.queue = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	}
+
+	private createTransaction(): StoreTransaction {
+		const store = this;
+		return {
+			get state(): ExamPlannerState {
+				return store.currentState;
+			},
+			commit(nextState: ExamPlannerState): ExamPlannerState {
+				return store.commit(nextState);
+			},
+			upsertCourse(input: Record<string, unknown>, todayIso: string): Course {
+				const state = store.currentState;
+				const name = validateCourseName(input.name);
+				const color = validateHexColor(input.color);
+				if (!isValidCalendarDate(input.examDate)) {
+					throw new Error("Érvénytelen vizsgadátum (valós YYYY-MM-DD szükséges).");
+				}
+				const dailyTarget =
+					input.dailyTarget === undefined ? DEFAULT_DAILY_TARGET : validateDailyTarget(input.dailyTarget);
+
+				const nowIso = new Date().toISOString();
+				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+				const hasCourseNotesInput = "courseNotes" in input;
+				const parsedCourseNotes = hasCourseNotesInput ? validateCourseNotes(input.courseNotes) : undefined;
+				const hasLinkedPathInput = "linkedPathId" in input;
+				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
+				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
+				const parsedAliases = hasAliasesInput ? validateSubjectAliases(input.subjectAliases) : undefined;
+
+				if (parsedLinkedPathId) {
+					const conflict = state.courses.find(
+						(c) => c.id !== existingId && c.linkedPathId === parsedLinkedPathId,
+					);
+					if (conflict) {
+						throw new Error(
+							`Ez a Learning Path már össze van kapcsolva a(z) „${conflict.name}” tantárggyal.`,
+						);
+					}
+				}
+
+				let nextCourses: Course[];
+				let savedCourse: Course;
+				if (existingId) {
+					const idx = state.courses.findIndex((c) => c.id === existingId);
+					if (idx === -1) {
+						throw new Error(`Nem található tantárgy: "${existingId}".`);
+					}
+					const prev = state.courses[idx]!;
+					const bufferDays =
+						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
+					const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
+					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
+					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
+					const updated: Course = {
+						...prev,
+						name,
+						color,
+						examDate: input.examDate,
+						bufferDays,
+						dailyTarget,
+						updatedAt: nowIso,
+					};
+					if (nextCourseNotes !== undefined) {
+						updated.courseNotes = nextCourseNotes;
+					} else {
+						delete updated.courseNotes;
+					}
+					if (nextLinkedPathId !== undefined) {
+						updated.linkedPathId = nextLinkedPathId;
+					} else {
+						delete updated.linkedPathId;
+					}
+					if (nextAliases && nextAliases.length > 0) {
+						updated.subjectAliases = nextAliases;
+					} else {
+						delete updated.subjectAliases;
+					}
+					nextCourses = [...state.courses];
+					nextCourses[idx] = updated;
+					savedCourse = updated;
+				} else {
+					if (state.courses.length >= MAX_COURSES) {
+						throw new Error(`Elérted a maximális tantárgyszámot (${MAX_COURSES}).`);
+					}
+					const bufferDays =
+						input.bufferDays === undefined
+							? computeDefaultBufferDays(diffCalendarDays(todayIso, input.examDate))
+							: validateBufferDays(input.bufferDays);
+					const created: Course = {
+						id: `course_${randomUUID()}`,
+						name,
+						color,
+						examDate: input.examDate,
+						bufferDays,
+						dailyTarget,
+						...(parsedCourseNotes !== undefined ? { courseNotes: parsedCourseNotes } : {}),
+						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
+						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
+						createdAt: nowIso,
+						updatedAt: nowIso,
+					};
+					nextCourses = [...state.courses, created];
+					savedCourse = created;
+				}
+
+				store.commit(withStatePreserved(state, { courses: nextCourses }));
+				return savedCourse;
+			},
+
+			deleteCourse(
+				idRaw: unknown,
+				opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+			): string {
+				const state = store.currentState;
+				if (typeof idRaw !== "string" || !idRaw.trim()) {
+					throw new Error("Hiányzó tantárgy azonosító.");
+				}
+				const id = idRaw.trim();
+				if (!state.courses.some((c) => c.id === id)) {
+					throw new Error(`Nem található tantárgy: "${id}".`);
+				}
+				const nextCourses = state.courses.filter((c) => c.id !== id);
+				const nextTopics = state.topics.filter((t) => t.courseId !== id);
+				const nextState = buildPrunedStateAfterRefChange(
+					state,
+					{ courses: nextCourses, topics: nextTopics },
+					{ collectValidTargetKeys: opts?.collectValidTargetKeys, pruneOverlay: true },
+				);
+				store.commit(nextState);
+				return id;
+			},
+
+			upsertTopic(
+				input: Record<string, unknown>,
+				todayIso: string,
+				opts?: { beforeUpdateCommit?: (prevState: ExamPlannerState) => MomentumPersistedState | undefined },
+			): Topic {
+				const state = store.currentState;
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = input.courseId.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
+				}
+
+				const title = validateTopicTitle(input.title);
+				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
+				const nowIso = new Date().toISOString();
+
+				let nextTopics: Topic[];
+				let savedTopic: Topic;
+				let seededMomentum: MomentumPersistedState | undefined;
+				if (existingId) {
+					const idx = state.topics.findIndex((t) => t.id === existingId);
+					if (idx === -1) {
+						throw new Error(`Nem található tétel: "${existingId}".`);
+					}
+					const prev = state.topics[idx]!;
+					const status = input.status === undefined ? prev.status : validateTopicStatus(input.status);
+					const confidence =
+						input.confidence === undefined ? prev.confidence : validateConfidence(input.confidence);
+					const notes = input.notes === undefined ? prev.notes : validateTopicNotes(input.notes);
+					const order =
+						input.order === undefined
+							? prev.order
+							: (() => {
+									if (typeof input.order !== "number" || !Number.isInteger(input.order) || input.order < 0) {
+										throw new Error("A tétel sorrendje nemnegatív egész szám legyen.");
+									}
+									return input.order;
+								})();
+
+					let lastReviewedAt = prev.lastReviewedAt;
+					if (input.lastReviewedAt !== undefined) {
+						if (input.lastReviewedAt === null || input.lastReviewedAt === "") {
+							lastReviewedAt = null;
+						} else if (isValidCalendarDate(input.lastReviewedAt)) {
+							lastReviewedAt = input.lastReviewedAt;
+						} else {
+							throw new Error("Érvénytelen lastReviewedAt dátum.");
+						}
+					} else if (status !== prev.status && status !== "not_started") {
+						lastReviewedAt = todayIso;
+					}
+
+					const linkedSessionIds =
+						input.linkedSessionIds === undefined
+							? prev.linkedSessionIds
+							: validateIdArray(input.linkedSessionIds, "linkedSessionIds");
+					const linkedNodeIds =
+						input.linkedNodeIds === undefined
+							? prev.linkedNodeIds
+							: validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+					const sourceAnchors =
+						input.sourceAnchors === undefined
+							? prev.sourceAnchors
+							: validateTopicSourceAnchors(input.sourceAnchors);
+
+					const updated: Topic = {
+						...prev,
+						courseId,
+						order,
+						title,
+						status,
+						confidence,
+						notes,
+						lastReviewedAt,
+						linkedSessionIds,
+						linkedNodeIds,
+						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
+						updatedAt: nowIso,
+					};
+					seededMomentum = opts?.beforeUpdateCommit?.(state);
+					nextTopics = [...state.topics];
+					nextTopics[idx] = updated;
+					savedTopic = updated;
+				} else {
+					if (state.topics.length >= MAX_TOPICS) {
+						throw new Error(`Elérted a maximális tételszámot (${MAX_TOPICS}).`);
+					}
+					const courseTopics = state.topics.filter((t) => t.courseId === courseId);
+					const maxOrder = courseTopics.reduce((acc, t) => Math.max(acc, t.order), -1);
+					const order =
+						input.order === undefined
+							? maxOrder + 1
+							: (() => {
+									if (typeof input.order !== "number" || !Number.isInteger(input.order) || input.order < 0) {
+										throw new Error("A tétel sorrendje nemnegatív egész szám legyen.");
+									}
+									return input.order;
+								})();
+					const status = input.status === undefined ? "not_started" : validateTopicStatus(input.status);
+					const confidence = input.confidence === undefined ? 1 : validateConfidence(input.confidence);
+					const notes = input.notes === undefined ? "" : validateTopicNotes(input.notes);
+					let lastReviewedAt: string | null = null;
+					if (input.lastReviewedAt !== undefined && input.lastReviewedAt !== null && input.lastReviewedAt !== "") {
+						if (!isValidCalendarDate(input.lastReviewedAt)) {
+							throw new Error("Érvénytelen lastReviewedAt dátum.");
+						}
+						lastReviewedAt = input.lastReviewedAt;
+					} else if (status !== "not_started") {
+						lastReviewedAt = todayIso;
+					}
+					const linkedSessionIds =
+						input.linkedSessionIds === undefined
+							? []
+							: validateIdArray(input.linkedSessionIds, "linkedSessionIds");
+					const linkedNodeIds =
+						input.linkedNodeIds === undefined ? [] : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
+					const sourceAnchors =
+						input.sourceAnchors === undefined ? undefined : validateTopicSourceAnchors(input.sourceAnchors);
+
+					const created: Topic = {
+						id: `topic_${randomUUID()}`,
+						courseId,
+						order,
+						title,
+						status,
+						confidence,
+						notes,
+						lastReviewedAt,
+						linkedSessionIds,
+						linkedNodeIds,
+						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
+						createdAt: nowIso,
+						updatedAt: nowIso,
+					};
+					nextTopics = [...state.topics, created];
+					savedTopic = created;
+				}
+
+				store.commit(
+					withStatePreserved(state, {
+						topics: nextTopics,
+						...(seededMomentum ? { momentum: seededMomentum } : {}),
+					}),
+				);
+				return savedTopic;
+			},
+
+			bulkAddTopics(courseIdRaw: unknown, text: unknown): Topic[] {
+				const state = store.currentState;
+				if (typeof courseIdRaw !== "string" || !courseIdRaw.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = courseIdRaw.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
+				}
+				const titles = parseBulkTopicLines(text as string);
+				if (titles.length === 0) {
+					throw new Error("Nem található egyetlen hozzáadható tétel sem a megadott szövegben.");
+				}
+				if (state.topics.length + titles.length > MAX_TOPICS) {
+					throw new Error(
+						`Túl sok tétel keletkezne (${state.topics.length + titles.length} > ${MAX_TOPICS}).`,
+					);
+				}
+
+				const maxOrder = state.topics
+					.filter((t) => t.courseId === courseId)
+					.reduce((acc, t) => Math.max(acc, t.order), -1);
+				const nowIso = new Date().toISOString();
+
+				const created: Topic[] = titles.map((title, idx) => ({
+					id: `topic_${randomUUID()}`,
+					courseId,
+					order: maxOrder + 1 + idx,
+					title,
+					status: "not_started",
+					confidence: 1,
+					notes: "",
+					lastReviewedAt: null,
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: nowIso,
+					updatedAt: nowIso,
+				}));
+
+				store.commit(withStatePreserved(state, { topics: [...state.topics, ...created] }));
+				return created;
+			},
+
+			bulkAddTopicsStructured(courseIdRaw: unknown, items: unknown): Topic[] {
+				const state = store.currentState;
+				if (typeof courseIdRaw !== "string" || !courseIdRaw.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = courseIdRaw.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
+				}
+				if (!Array.isArray(items) || items.length === 0) {
+					throw new Error("Legalább egy hozzáadható tétel szükséges.");
+				}
+				if (items.length > MAX_SYLLABUS_IMPORT_TOPICS) {
+					throw new Error(`Egyszerre legfeljebb ${MAX_SYLLABUS_IMPORT_TOPICS} tétel menthető.`);
+				}
+				if (state.topics.length + items.length > MAX_TOPICS) {
+					throw new Error(
+						`Túl sok tétel keletkezne (${state.topics.length + items.length} > ${MAX_TOPICS}).`,
+					);
+				}
+
+				const validatedItems: Array<{ title: string; notes: string }> = [];
+				for (const item of items) {
+					if (!isPlainObject(item)) {
+						throw new Error("Minden importált tétel objektum kell legyen ({ title, notes? }).");
+					}
+					const title = validateTopicTitle(item.title);
+					const notes = item.notes === undefined ? "" : validateTopicNotes(item.notes);
+					validatedItems.push({ title, notes });
+				}
+
+				const maxOrder = state.topics
+					.filter((t) => t.courseId === courseId)
+					.reduce((acc, t) => Math.max(acc, t.order), -1);
+				const nowIso = new Date().toISOString();
+
+				const created: Topic[] = validatedItems.map((item, idx) => ({
+					id: `topic_${randomUUID()}`,
+					courseId,
+					order: maxOrder + 1 + idx,
+					title: item.title,
+					status: "not_started",
+					confidence: 1,
+					notes: item.notes,
+					lastReviewedAt: null,
+					linkedSessionIds: [],
+					linkedNodeIds: [],
+					createdAt: nowIso,
+					updatedAt: nowIso,
+				}));
+
+				store.commit(withStatePreserved(state, { topics: [...state.topics, ...created] }));
+				return created;
+			},
+
+			deleteTopic(
+				idRaw: unknown,
+				opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+			): string {
+				const state = store.currentState;
+				if (typeof idRaw !== "string" || !idRaw.trim()) {
+					throw new Error("Hiányzó tétel azonosító.");
+				}
+				const id = idRaw.trim();
+				if (!state.topics.some((t) => t.id === id)) {
+					throw new Error(`Nem található tétel: "${id}".`);
+				}
+				const nextTopics = state.topics.filter((t) => t.id !== id);
+				const nextState = buildPrunedStateAfterRefChange(
+					state,
+					{ topics: nextTopics },
+					{ collectValidTargetKeys: opts?.collectValidTargetKeys, pruneOverlay: true },
+				);
+				store.commit(nextState);
+				return id;
+			},
+
+			linkTopicSession(topicIdRaw: unknown, chatIdRaw: unknown, todayIso: string): Topic {
+				const state = store.currentState;
+				if (typeof topicIdRaw !== "string" || !topicIdRaw.trim()) {
+					throw new Error("Hiányzó topicId.");
+				}
+				if (typeof chatIdRaw !== "string" || !chatIdRaw.trim() || chatIdRaw.trim().length > 200) {
+					throw new Error("Érvénytelen chatId.");
+				}
+				const topicId = topicIdRaw.trim();
+				const chatId = chatIdRaw.trim();
+				const idx = state.topics.findIndex((t) => t.id === topicId);
+				if (idx === -1) {
+					throw new Error(`Nem található tétel: "${topicId}".`);
+				}
+				const prev = state.topics[idx]!;
+				const aiSettings = resolveAiSettings(state);
+				const linkedSessionIds = prev.linkedSessionIds.includes(chatId)
+					? prev.linkedSessionIds
+					: [...prev.linkedSessionIds, chatId];
+
+				const shouldAutoStart = aiSettings.autoStatusOnLaunch && prev.status === "not_started";
+				const updated: Topic = {
+					...prev,
+					linkedSessionIds,
+					status: shouldAutoStart ? "in_progress" : prev.status,
+					lastReviewedAt: shouldAutoStart ? todayIso : prev.lastReviewedAt,
+					updatedAt: new Date().toISOString(),
+				};
+
+				const nextTopics = [...state.topics];
+				nextTopics[idx] = updated;
+				store.commit(withStatePreserved(state, { topics: nextTopics }));
+				return updated;
+			},
+
+			createProposal(req: CreateProposalInput): TopicProgressProposal {
+				const state = store.currentState;
+				const topic = state.topics.find((t) => t.id === req.topicId);
+				if (!topic) {
+					throw new Error(`Nem található tétel: "${req.topicId}".`);
+				}
+				const course = state.courses.find((c) => c.id === topic.courseId);
+				if (!course) {
+					throw new Error(`Nem található a tételhez tartozó tantárgy: "${topic.courseId}".`);
+				}
+				const proposedStatus = validateTopicStatus(req.proposedStatus);
+				const proposedConfidence = validateConfidence(req.proposedConfidence);
+				const reason = validateProposalReason(req.reason);
+				const noteAppend = validateProposalNoteAppend(req.noteAppend);
+				const nowIso = new Date().toISOString();
+
+				const proposal: TopicProgressProposal = {
+					id: `prop_${randomUUID()}`,
+					status: "pending",
+					chatId: req.chatId,
+					toolCallId: req.toolCallId,
+					topicId: topic.id,
+					courseId: course.id,
+					topicTitleSnapshot: topic.title,
+					courseNameSnapshot: course.name,
+					beforeStatus: topic.status,
+					beforeConfidence: topic.confidence,
+					proposedStatus,
+					proposedConfidence,
+					noteAppend,
+					reason,
+					linkCurrentSession: Boolean(req.linkCurrentSession),
+					createdAt: nowIso,
+					updatedAt: nowIso,
+				};
+
+				const nextProposals = pruneProposals([...(state.proposals ?? []), proposal]);
+				store.commit(withStatePreserved(state, { proposals: nextProposals }));
+				return proposal;
+			},
+
+			applyProposal(
+				input: Record<string, unknown>,
+				todayIso: string,
+				opts?: { beforeCommit?: (prevState: ExamPlannerState) => MomentumPersistedState | undefined },
+			): { proposal: TopicProgressProposal; idempotentNoOp: boolean } {
+				const state = store.currentState;
+				if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+					throw new Error("Hiányzó proposalId.");
+				}
+				const proposalId = input.proposalId.trim();
+				const proposals = state.proposals ?? [];
+				const propIdx = proposals.findIndex((p) => p.id === proposalId);
+				if (propIdx === -1) {
+					throw new Error(`Nem található javaslat: "${proposalId}".`);
+				}
+				const proposal = proposals[propIdx]!;
+
+				if (proposal.status === "applied") {
+					return { proposal, idempotentNoOp: true };
+				}
+				if (proposal.status === "dismissed") {
+					throw new Error("Ez a javaslat már elvetett (dismissed), ezért nem alkalmazható.");
+				}
+
+				const topicIdx = state.topics.findIndex((t) => t.id === proposal.topicId);
+				if (topicIdx === -1) {
+					throw new Error("A javaslathoz tartozó tétel már nem létezik.");
+				}
+				const prevTopic = state.topics[topicIdx]!;
+
+				const targetStatus =
+					input.status !== undefined ? validateTopicStatus(input.status) : proposal.proposedStatus;
+				const targetConfidence =
+					input.confidence !== undefined ? validateConfidence(input.confidence) : proposal.proposedConfidence;
+				const rawNoteAppend =
+					input.noteAppend !== undefined
+						? validateProposalNoteAppend(input.noteAppend)
+						: proposal.noteAppend;
+				const linkCurrentSession =
+					input.linkCurrentSession !== undefined
+						? Boolean(input.linkCurrentSession)
+						: proposal.linkCurrentSession;
+
+				const mergedNotes = mergeTopicNotes(prevTopic.notes, rawNoteAppend);
+				validateTopicNotes(mergedNotes);
+
+				const isCourseMockChat = Boolean(state.courseMockSessions?.[proposal.chatId]);
+				const linkedSessionIds =
+					linkCurrentSession && !isCourseMockChat && !prevTopic.linkedSessionIds.includes(proposal.chatId)
+						? [...prevTopic.linkedSessionIds, proposal.chatId]
+						: prevTopic.linkedSessionIds;
+
+				const nowIso = new Date().toISOString();
+				const updatedTopic: Topic = {
+					...prevTopic,
+					status: targetStatus,
+					confidence: targetConfidence,
+					notes: mergedNotes,
+					lastReviewedAt: targetStatus !== "not_started" ? todayIso : prevTopic.lastReviewedAt,
+					linkedSessionIds,
+					updatedAt: nowIso,
+				};
+
+				const updatedProposal: TopicProgressProposal = {
+					...proposal,
+					status: "applied",
+					appliedStatus: targetStatus,
+					appliedConfidence: targetConfidence,
+					updatedAt: nowIso,
+				};
+
+				const seededMomentum = opts?.beforeCommit?.(state);
+
+				const nextTopics = [...state.topics];
+				nextTopics[topicIdx] = updatedTopic;
+				const nextProposals = [...proposals];
+				nextProposals[propIdx] = updatedProposal;
+
+				store.commit(
+					withStatePreserved(state, {
+						topics: nextTopics,
+						proposals: pruneProposals(nextProposals),
+						...(seededMomentum ? { momentum: seededMomentum } : {}),
+					}),
+				);
+				return { proposal: updatedProposal, idempotentNoOp: false };
+			},
+
+			dismissProposal(proposalIdRaw: unknown): { proposal: TopicProgressProposal; idempotentNoOp: boolean } {
+				const state = store.currentState;
+				if (typeof proposalIdRaw !== "string" || !proposalIdRaw.trim()) {
+					throw new Error("Hiányzó proposalId.");
+				}
+				const proposalId = proposalIdRaw.trim();
+				const proposals = state.proposals ?? [];
+				const propIdx = proposals.findIndex((p) => p.id === proposalId);
+				if (propIdx === -1) {
+					throw new Error(`Nem található javaslat: "${proposalId}".`);
+				}
+				const proposal = proposals[propIdx]!;
+				if (proposal.status === "applied") {
+					throw new Error("A már jóváhagyott javaslat nem vethető el.");
+				}
+				if (proposal.status === "dismissed") {
+					return { proposal, idempotentNoOp: true };
+				}
+
+				const updatedProposal: TopicProgressProposal = {
+					...proposal,
+					status: "dismissed",
+					updatedAt: new Date().toISOString(),
+				};
+				const nextProposals = [...proposals];
+				nextProposals[propIdx] = updatedProposal;
+				store.commit(withStatePreserved(state, { proposals: pruneProposals(nextProposals) }));
+				return { proposal: updatedProposal, idempotentNoOp: false };
+			},
+
+			updatePracticeSettings(input: Record<string, unknown>): PracticeFsrsSettings {
+				const state = store.currentState;
+				const current = resolvePracticeSettings(state);
+				const validated = validatePracticeSettings({
+					dailyPracticeCap: input.dailyPracticeCap ?? current.dailyPracticeCap,
+					targetRetention: input.targetRetention ?? current.targetRetention,
+					dayStartHour: input.dayStartHour ?? current.dayStartHour,
+				});
+				store.commit(withStatePreserved(state, { practiceSettings: validated }));
+				return validated;
+			},
+
+			updatePathConfig(input: Record<string, unknown>, todayIso: string): PathOverlayConfig {
+				const state = store.currentState;
+				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
+					throw new Error("Érvénytelen pathId.");
+				}
+				const pathId = input.pathId.trim();
+				const existingMap = state.pathConfigs ?? {};
+				const prev = existingMap[pathId];
+				if (!prev && Object.keys(existingMap).length >= MAX_PATH_CONFIGS) {
+					throw new Error(`Elérted a maximális Learning Path konfigurációszámot (${MAX_PATH_CONFIGS}).`);
+				}
+
+				const examDate =
+					input.examDate === undefined
+						? (prev?.examDate ?? null)
+						: input.examDate === null || input.examDate === ""
+							? null
+							: input.examDate;
+				const bufferDays =
+					input.bufferDays === undefined
+						? (prev?.bufferDays ??
+							resolveDefaultBufferDaysForExamDate(typeof examDate === "string" ? examDate : null, todayIso))
+						: input.bufferDays;
+				const dailyTarget =
+					input.dailyTarget === undefined ? (prev?.dailyTarget ?? DEFAULT_DAILY_TARGET) : input.dailyTarget;
+				const hidden = input.hidden === undefined ? (prev?.hidden ?? false) : input.hidden;
+				const color = input.color === undefined ? prev?.color : input.color;
+
+				const validated = validatePathOverlayConfig({
+					examDate,
+					bufferDays,
+					dailyTarget,
+					hidden,
+					...(color !== undefined ? { color } : {}),
+				});
+
+				const nextPathConfigs: Record<string, PathOverlayConfig> = {
+					...existingMap,
+					[pathId]: validated,
+				};
+				store.commit(withStatePreserved(state, { pathConfigs: nextPathConfigs }));
+				return validated;
+			},
+
+			linkCourseMockSession(input: Record<string, unknown>): CourseMockSessionLink {
+				const state = store.currentState;
+				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+					throw new Error("Hiányzó courseId.");
+				}
+				const courseId = input.courseId.trim();
+				if (!state.courses.some((c) => c.id === courseId)) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
+					throw new Error("Érvénytelen chatId.");
+				}
+				const chatId = input.chatId.trim();
+				if (isForbiddenKey(chatId)) {
+					throw new Error("Tiltott chatId kulcs.");
+				}
+				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
+					throw new Error("A topicIds mező szöveges tétel-azonosítók tömbje kell legyen.");
+				}
+				const validCourseTopicIds = new Set(
+					state.topics.filter((t) => t.courseId === courseId).map((t) => t.id),
+				);
+				const dedupedTopicIds: string[] = [];
+				const seenTopicIds = new Set<string>();
+				for (const rawTid of input.topicIds as string[]) {
+					const tid = rawTid.trim();
+					if (!tid || !validCourseTopicIds.has(tid)) {
+						throw new Error(`Érvénytelen vagy más tantárgyhoz tartozó tétel: "${rawTid}".`);
+					}
+					if (!seenTopicIds.has(tid)) {
+						seenTopicIds.add(tid);
+						dedupedTopicIds.push(tid);
+					}
+				}
+				if (dedupedTopicIds.length === 0) {
+					throw new Error("Legalább 1 érvényes tételt meg kell adni a topicIds listában.");
+				}
+				if (input.mode !== "learner" && input.mode !== "strict") {
+					throw new Error('Érvénytelen mode (elvárt: "learner" vagy "strict").');
+				}
+				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
+					throw new Error("Érvénytelen questionCount (elvárt: 5, 8 vagy 12).");
+				}
+				if (
+					input.mistakeWindow !== "active_14d" &&
+					input.mistakeWindow !== "active_only" &&
+					input.mistakeWindow !== "off"
+				) {
+					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
+				}
+
+				const link: CourseMockSessionLink = {
+					chatId,
+					courseId,
+					topicIds: dedupedTopicIds,
+					mode: input.mode,
+					questionCount: input.questionCount,
+					mistakeWindow: input.mistakeWindow,
+					createdAt: new Date().toISOString(),
+				};
+				const merged: Record<string, CourseMockSessionLink> = {
+					...(state.courseMockSessions ?? {}),
+					[chatId]: link,
+				};
+				const pruned = pruneCourseMockSessions(merged, MAX_COURSE_MOCK_SESSIONS);
+				store.commit(withStatePreserved(state, { courseMockSessions: pruned ?? null }));
+				return link;
+			},
+
+			importBackup(
+				input: { mode: unknown; rawJson: unknown },
+				opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+			): ExamPlannerState {
+				const state = store.currentState;
+				const mode = input.mode;
+				if (mode !== "replace" && mode !== "merge") {
+					throw new Error('Érvénytelen import mód (elvárt: "replace" vagy "merge").');
+				}
+				if (typeof input.rawJson !== "string") {
+					throw new Error("Hiányzó rawJson backup tartalom.");
+				}
+
+				const payload = validateBackupPayload(input.rawJson);
+
+				let nextCourses: Course[];
+				let nextTopics: Topic[];
+				let nextPathConfigs: Record<string, PathOverlayConfig> | undefined;
+				let nextExternalLinks: Record<string, string[]> | undefined;
+				const nextPracticeSettings = payload.practiceSettings ?? state.practiceSettings;
+
+				if (mode === "replace") {
+					nextCourses = payload.courses;
+					nextTopics = payload.topics;
+					nextPathConfigs = payload.pathConfigs ?? state.pathConfigs;
+					nextExternalLinks = payload.externalSessionLinks ?? state.externalSessionLinks;
+				} else {
+					const courseMap = new Map<string, Course>();
+					for (const c of state.courses) courseMap.set(c.id, c);
+					for (const c of payload.courses) courseMap.set(c.id, c);
+
+					const topicMap = new Map<string, Topic>();
+					for (const t of state.topics) topicMap.set(t.id, t);
+					for (const t of payload.topics) topicMap.set(t.id, t);
+
+					nextCourses = [...courseMap.values()];
+					nextTopics = [...topicMap.values()];
+
+					if (nextCourses.length > MAX_COURSES) {
+						throw new Error(
+							`Az összevont tantárgyszám meghaladja a plafont (${nextCourses.length} > ${MAX_COURSES}).`,
+						);
+					}
+					if (nextTopics.length > MAX_TOPICS) {
+						throw new Error(
+							`Az összevont tételszám meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`,
+						);
+					}
+					validateCoursesAndTopics(nextCourses, nextTopics, { allowOversizedNotes: true });
+
+					if (state.pathConfigs !== undefined || payload.pathConfigs !== undefined) {
+						const mergedPaths: Record<string, PathOverlayConfig> = {
+							...(state.pathConfigs ?? {}),
+							...(payload.pathConfigs ?? {}),
+						};
+						if (Object.keys(mergedPaths).length > MAX_PATH_CONFIGS) {
+							throw new Error(`Az összevont pathConfigs meghaladja a plafont (${MAX_PATH_CONFIGS}).`);
+						}
+						nextPathConfigs = mergedPaths;
+					}
+
+					if (state.externalSessionLinks !== undefined || payload.externalSessionLinks !== undefined) {
+						const mergedLinks: Record<string, string[]> = { ...(state.externalSessionLinks ?? {}) };
+						for (const [key, ids] of Object.entries(payload.externalSessionLinks ?? {})) {
+							const seen = new Set<string>(mergedLinks[key] ?? []);
+							for (const id of ids) seen.add(id);
+							mergedLinks[key] = [...seen].slice(-MAX_EXTERNAL_SESSION_LINKS_PER_KEY);
+						}
+						if (Object.keys(mergedLinks).length > MAX_EXTERNAL_LINK_KEYS) {
+							throw new Error(`Az összevont externalSessionLinks meghaladja a plafont (${MAX_EXTERNAL_LINK_KEYS}).`);
+						}
+						nextExternalLinks = mergedLinks;
+					}
+				}
+
+				const nextState = buildPrunedStateAfterRefChange(
+					state,
+					{
+						courses: nextCourses,
+						topics: nextTopics,
+						...(nextPathConfigs !== undefined ? { pathConfigs: nextPathConfigs } : {}),
+						...(nextExternalLinks !== undefined ? { externalSessionLinks: nextExternalLinks } : {}),
+						...(nextPracticeSettings !== undefined ? { practiceSettings: nextPracticeSettings } : {}),
+					},
+					{
+						collectValidTargetKeys: mode === "replace" ? opts?.collectValidTargetKeys : undefined,
+						pruneOverlay: mode === "replace",
+					},
+				);
+				return store.commit(nextState);
+			},
+		};
 	}
 
 	getLastFingerprint(): FileFingerprint | null {
@@ -1826,8 +2860,11 @@ export class ExamPlannerStore {
 
 		const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
 		if (!stat) {
+			const empty = createEmptyState();
 			this.lastFingerprint = missingFileFingerprint();
-			return { state: createEmptyState(), recoveryWarning: null };
+			this.currentState = empty;
+			this.recoveryWarning = null;
+			return { state: empty, recoveryWarning: null };
 		}
 
 		const rawBuf = fs.readFileSync(this.statePath);
@@ -1876,6 +2913,8 @@ export class ExamPlannerStore {
 
 		const recoveryWarning =
 			detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
+		this.currentState = detailed.state;
+		this.recoveryWarning = recoveryWarning;
 		return { state: detailed.state, recoveryWarning };
 	}
 
@@ -1921,25 +2960,31 @@ export class ExamPlannerStore {
 		const restoredFromBak = this.tryLoadLastKnownGoodBackup();
 		if (restoredFromBak) {
 			this.save(restoredFromBak);
+			const recoveryWarning: RecoveryWarning = {
+				corruptBackupFile: backupName,
+				reason: `${reason} (Visszaállítva a biztonsági .bak másolatból.)`,
+				recoveredAt: new Date().toISOString(),
+			};
+			this.currentState = restoredFromBak;
+			this.recoveryWarning = recoveryWarning;
 			return {
 				state: restoredFromBak,
-				recoveryWarning: {
-					corruptBackupFile: backupName,
-					reason: `${reason} (Visszaállítva a biztonsági .bak másolatból.)`,
-					recoveredAt: new Date().toISOString(),
-				},
+				recoveryWarning,
 			};
 		}
 
 		const fresh = createEmptyState();
 		this.save(fresh);
+		const recoveryWarning: RecoveryWarning = {
+			corruptBackupFile: backupName,
+			reason,
+			recoveredAt: new Date().toISOString(),
+		};
+		this.currentState = fresh;
+		this.recoveryWarning = recoveryWarning;
 		return {
 			state: fresh,
-			recoveryWarning: {
-				corruptBackupFile: backupName,
-				reason,
-				recoveredAt: new Date().toISOString(),
-			},
+			recoveryWarning,
 		};
 	}
 
@@ -1967,12 +3012,14 @@ export class ExamPlannerStore {
 			}
 		}
 
-		// 2. Atomi csere a főfájlra + fingerprint frissítés
+		// 2. Atomi csere a főfájlra
 		writeFileAtomicSync(this.dataDirectory, this.statePath, serialized);
-		const savedStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
-		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 
 		// 3. Sikeres mentés után a .bak is tartsa a legfrissebb last-known-good állapotot
 		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
+
+		// 4. Fingerprint frissítés szigorúan a .bak írás SIKERE után
+		const savedStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
+		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 	}
 }
