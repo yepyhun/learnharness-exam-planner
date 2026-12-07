@@ -2462,6 +2462,15 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 	background: currentColor;
 }
 
+.ep-mom-sb-hero {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	min-width: 0;
+}
+
 .ep-mom-sb-ring-stage {
 	position: relative;
 	width: 90px;
@@ -2510,19 +2519,17 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 	position: absolute;
 	inset: 9px;
 	display: flex;
-	flex-direction: column;
 	align-items: center;
 	justify-content: center;
-	gap: 2px;
 	text-align: center;
 	pointer-events: none;
 	min-width: 0;
 }
 
 .ep-mom-sb-mult {
-	font-size: 1.25rem;
+	font-size: 1.32rem;
 	font-weight: 600;
-	line-height: 1.05;
+	line-height: 1;
 	letter-spacing: -0.03em;
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
@@ -2537,14 +2544,16 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 
 .ep-mom-sb-tier {
 	display: block;
+	width: 100%;
 	max-width: 100%;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font-size: 0.65rem;
+	text-align: center;
+	font-size: 0.72rem;
 	font-weight: 500;
-	line-height: 1.15;
-	letter-spacing: -0.015em;
+	line-height: 1.2;
+	letter-spacing: -0.008em;
 	transition: color 180ms ease;
 }
 

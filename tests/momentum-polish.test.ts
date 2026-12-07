@@ -2841,6 +2841,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				}
 
 				const card = h.container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
+				const hero = h.container.findOne((el) => el.className.includes("ep-mom-sb-hero"))!;
 				const ringStage = h.container.findOne((el) => el.className.includes("ep-mom-sb-ring-stage"))!;
 				const glow = h.container.findOne((el) => el.className.includes("ep-mom-sb-glow"))!;
 				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
@@ -2849,8 +2850,13 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				const tierEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
 				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
 
-				assert.ok(card && ringStage && glow && ring && center && multEl && tierEl && clockEl, "all luminous ring refs must exist");
-				assert.equal(tierEl.parentNode, center, "tierEl must live directly inside .ep-mom-sb-center");
+				assert.ok(card && hero && ringStage && glow && ring && center && multEl && tierEl && clockEl, "all luminous ring refs must exist");
+				assert.equal(center.children.length, 1, ".ep-mom-sb-center must contain ONLY multEl");
+				assert.equal(center.children[0], multEl, ".ep-mom-sb-center sole child must be multEl");
+				assert.equal(tierEl.parentNode, hero, "tierEl must sit directly inside .ep-mom-sb-hero below .ep-mom-sb-ring-stage");
+				assert.notEqual(tierEl.parentNode, center, "tierEl must NOT live inside .ep-mom-sb-center");
+				assert.equal(hero.children[0], ringStage, ".ep-mom-sb-hero child 0 must be .ep-mom-sb-ring-stage");
+				assert.equal(hero.children[1], tierEl, ".ep-mom-sb-hero child 1 must be tierEl");
 				assert.equal(tierEl.className.includes("ep-mom-tier-badge"), false, "tierEl must NOT carry .ep-mom-tier-badge pill class");
 				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
 				assert.equal(multEl.textContent, "0.59x");

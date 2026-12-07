@@ -1555,7 +1555,8 @@ export function registerMomentumTopBar(
 			{ signal },
 		);
 
-		// Calm Minimalist Luminous Ring Stage (90x90px, pure CSS, 0 SVG)
+		// Calm Minimalist Luminous Ring Hero (90x90px ring + centered tier label below, 0 SVG)
+		const hero = createEl("div", { className: "ep-mom-sb-hero" });
 		const ringStage = createEl("div", { className: "ep-mom-sb-ring-stage" });
 
 		const glow = createEl("span", {
@@ -1573,11 +1574,7 @@ export function registerMomentumTopBar(
 			className: "ep-mom-sb-mult ep-tabular",
 			attrs: { "data-ep-momentum-sidebar-mult": "true" },
 		});
-		const tierEl = createEl("span", {
-			className: "ep-mom-sb-tier",
-			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
-		});
-		center.append(multEl, tierEl);
+		center.appendChild(multEl);
 
 		const frictionDot = createEl("span", {
 			className: "ep-mom-sb-friction-dot",
@@ -1590,6 +1587,12 @@ export function registerMomentumTopBar(
 		frictionDot.style.display = "none";
 
 		ringStage.append(glow, ring, center, frictionDot);
+
+		const tierEl = createEl("span", {
+			className: "ep-mom-sb-tier",
+			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
+		});
+		hero.append(ringStage, tierEl);
 
 		// Minimal 2-line + 3px bar footer
 		const footer = createEl("div", { className: "ep-mom-sb-footer" });
@@ -1653,7 +1656,7 @@ export function registerMomentumTopBar(
 		cardsEl.style.display = "none";
 
 		footer.append(rowPrimary, barTrack, captionEl, scheduleEl, cardsEl);
-		triggerBtn.append(ringStage, footer);
+		triggerBtn.append(hero, footer);
 
 		const pauseBtn = createEl("button", {
 			className: "ep-mom-sb-pause",
