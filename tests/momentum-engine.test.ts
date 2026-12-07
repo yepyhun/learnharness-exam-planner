@@ -1,0 +1,698 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+	createFsFocusReportAdapter,
+	createFsSoundReader,
+	createMomentumEngine,
+	loadTodayMomentumSessions,
+	type MomentumEngine,
+	type MomentumRoadmapContextRequest,
+	type MomentumSoundFileReader,
+} from "../src/momentum-engine.ts";
+import { computeMomentumSnapshot, type MomentumSessionInput } from "../src/momentum.ts";
+import { resolvePracticeSettings } from "../src/store.ts";
+import {
+	EXAM_PLANNER_STATE_VERSION,
+	FOCUS_REPORT_FILENAME,
+	MAX_MOMENTUM_SEEN_BATCH_IDS,
+	type AdaptiveRoadmapSnapshot,
+	type ExamPlannerState,
+	type MomentumPersistedState,
+	type MomentumSnapshot,
+	type MomentumSoundCue,
+} from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function makeRoadmap(opts?: { totalWorkTEU?: number; remainingWorkTEU?: number; noExams?: boolean }): AdaptiveRoadmapSnapshot {
+	const total = opts?.totalWorkTEU ?? 10;
+	const remaining = opts?.remainingWorkTEU ?? 6;
+	const exams = opts?.noExams
+		? []
+		: [
+				{
+					containerId: "course_1",
+					containerName: "Anatomy",
+					containerColor: "#2563eb",
+					sourceKind: "manual" as const,
+					examDate: "2026-06-20",
+					daysUntilExam: 20,
+					bufferDays: 3,
+					dailyTarget: 0,
+					mode: "auto" as const,
+					status: "on_track" as const,
+					totalWorkTEU: total,
+					remainingWorkTEU: remaining,
+					completedPct: Math.round(((total - remaining) / total) * 100),
+					examYieldMultiplier: 1,
+					daysSinceLastTeachActivity: 0,
+					todayAllocTEU: 1.5,
+					todayNewSlots: 2,
+					etaDate: "2026-06-15",
+					marginDays: 2,
+					unmetWorkAtExam: 0,
+					extraMinutesPerDayNeeded: 0,
+					bottleneckCount: 0,
+					bottlenecks: [],
+					remainingItems: [],
+				},
+			];
+	return {
+		todayIso: "2026-05-10",
+		hasActiveExams: exams.length > 0,
+		horizonDays: 30,
+		calibration: {
+			activeDaysLast14: 5,
+			completedTopicsCount: 4,
+			ewmaActiveDayMinutes: 90,
+			effectiveActiveDayMinutes: 90,
+			effectiveStudyFreq: 1,
+			minutesPerTEU: 45,
+			effectiveDailyCapacityTEU: 2,
+			calibrationLevel: "calibrated",
+			calibrationLabel: "Calibrated",
+		},
+		totalDailyCapacityTEU: 2,
+		reviewOverheadTodayTEU: 0.5,
+		newCapacityTodayTEU: 1.5,
+		exams,
+		dailyNewSlotAllocation: {},
+		trigger: null,
+		appliedOverlay: null,
+		hydratingTelemetry: false,
+	};
+}
+
+function makeState(momentum?: MomentumPersistedState): ExamPlannerState {
+	return {
+		version: EXAM_PLANNER_STATE_VERSION,
+		revision: 1,
+		courses: [],
+		topics: [],
+		...(momentum ? { momentum } : {}),
+	};
+}
+
+function localMs(year: number, month: number, day: number, hour: number, minute = 0): number {
+	return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+}
+
+interface TestHarnessOptions {
+	initialState?: ExamPlannerState;
+	roadmap?: AdaptiveRoadmapSnapshot;
+	sessions?: MomentumSessionInput[];
+	nowMs?: number;
+	debounceMs?: number;
+	signal?: AbortSignal;
+	readSoundFile?: MomentumSoundFileReader;
+	focusReportAdapter?: { exists(): boolean; write(json: string): void };
+}
+
+function createHarness(opts?: TestHarnessOptions) {
+	let state: ExamPlannerState = opts?.initialState ?? makeState();
+	let roadmap: AdaptiveRoadmapSnapshot = opts?.roadmap ?? makeRoadmap();
+	let nowMs = opts?.nowMs ?? localMs(2026, 5, 10, 12, 0);
+	let aborted = false;
+	let commitShouldThrow = false;
+	let focusExists = false;
+	let focusWriteShouldThrow = false;
+	let focusWrites: string[] = [];
+	const commits: MomentumPersistedState[] = [];
+	const emits: MomentumSnapshot[] = [];
+	const contextRequests: MomentumRoadmapContextRequest[] = [];
+	const soundCalls: Array<{ cue: MomentumSoundCue; ext: string }> = [];
+	let syncDiskCalls = 0;
+
+	let queue: Promise<unknown> = Promise.resolve();
+	const enqueue = <T,>(task: () => T | Promise<T>): Promise<T> => {
+		const next = queue.then(async () => {
+			if (aborted) {
+				throw new Error("Aborted");
+			}
+			return await task();
+		});
+		queue = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	};
+
+	const soundFiles = new Map<string, Buffer>();
+
+	const defaultFocusReport = {
+		exists: () => focusExists,
+		write: (json: string) => {
+			if (focusWriteShouldThrow) {
+				throw new Error("Simulated disk write failure");
+			}
+			focusWrites.push(json);
+			focusExists = true;
+		},
+	};
+
+	const engine: MomentumEngine = createMomentumEngine({
+		getState: () => state,
+		syncFromDiskIfChanged: () => {
+			syncDiskCalls += 1;
+		},
+		enqueue,
+		commitMomentum: (nextMomentum) => {
+			if (commitShouldThrow) {
+				throw new Error("Simulated commit failure");
+			}
+			commits.push(structuredClone(nextMomentum));
+			state = { ...state, revision: state.revision + 1, momentum: structuredClone(nextMomentum) };
+		},
+		getRoadmapContext: (req) => {
+			contextRequests.push({ ...req });
+			const persisted = req.persistedOverride !== undefined ? req.persistedOverride : state.momentum;
+			const momentum = computeMomentumSnapshot({
+				nowMs: req.nowMs,
+				todayKey: req.todayIso,
+				dayStartHour: resolvePracticeSettings(state).dayStartHour,
+				activeChatId: req.activeChatId,
+				sessions: opts?.sessions ?? [],
+				roadmap,
+				dailyPracticeCap: resolvePracticeSettings(state).dailyPracticeCap,
+				totalDueTodayCount: 0,
+				topics: state.topics,
+				persisted,
+			});
+			return { momentum, adaptiveRoadmap: roadmap };
+		},
+		emitMomentumUpdated: (snap) => {
+			emits.push(snap);
+		},
+		focusReport: opts?.focusReportAdapter ?? defaultFocusReport,
+		readSoundFile:
+			opts?.readSoundFile ??
+			((cue, ext) => {
+				soundCalls.push({ cue, ext });
+				return soundFiles.get(`${cue}${ext}`) ?? null;
+			}),
+		isAborted: () => aborted,
+		signal: opts?.signal,
+		now: () => nowMs,
+		debounceMs: opts?.debounceMs ?? 20,
+	});
+
+	return {
+		engine,
+		getState: () => state,
+		setState: (next: ExamPlannerState) => {
+			state = next;
+		},
+		setRoadmap: (next: AdaptiveRoadmapSnapshot) => {
+			roadmap = next;
+		},
+		setNowMs: (ms: number) => {
+			nowMs = ms;
+		},
+		setAborted: (val: boolean) => {
+			aborted = val;
+		},
+		setCommitShouldThrow: (val: boolean) => {
+			commitShouldThrow = val;
+		},
+		setFocusExists: (val: boolean) => {
+			focusExists = val;
+		},
+		setFocusWriteShouldThrow: (val: boolean) => {
+			focusWriteShouldThrow = val;
+		},
+		soundFiles,
+		soundCalls,
+		commits,
+		emits,
+		focusWrites,
+		contextRequests,
+		getSyncDiskCalls: () => syncDiskCalls,
+	};
+}
+
+describe("MomentumEngine seam tests (EARS-ME-01..06)", () => {
+	it("EARS-ME-01: getSnapshot is strictly read-only, tracks lastActiveChatId on 1..200, and rejects non-objects / __proto__", () => {
+		const h = createHarness({ nowMs: localMs(2026, 5, 10, 12, 0) });
+
+		const s0 = h.engine.getSnapshot(undefined);
+		assert.equal(s0.studyDay, "2026-05-10");
+		assert.equal(h.engine.lastActiveChatId, null);
+		assert.equal(h.commits.length, 0);
+		assert.equal(h.focusWrites.length, 0);
+		assert.equal(h.emits.length, 0);
+		assert.equal(h.getSyncDiskCalls(), 1);
+
+		const sNull = h.engine.getSnapshot(null);
+		assert.equal(sNull.studyDay, "2026-05-10");
+
+		// Trimmed length 1..200 updates lastActiveChatId
+		const exact200 = "a".repeat(200);
+		h.engine.getSnapshot({ activeChatId: `  ${exact200}  ` });
+		assert.equal(h.engine.lastActiveChatId, exact200);
+
+		// Trimmed length 201 is ignored (keeps previous lastActiveChatId)
+		const tooLong201 = "b".repeat(201);
+		h.engine.getSnapshot({ activeChatId: tooLong201 });
+		assert.equal(h.engine.lastActiveChatId, exact200);
+
+		// Explicit activeChatId: null preserves lastActiveChatId & nullish coalescing passes it through
+		h.engine.getSnapshot({ activeChatId: "  chat_42  " });
+		assert.equal(h.engine.lastActiveChatId, "chat_42");
+		h.contextRequests.length = 0;
+		h.engine.getSnapshot({ activeChatId: null }, localMs(2026, 5, 10, 13, 0));
+		assert.equal(h.engine.lastActiveChatId, "chat_42");
+		assert.equal(h.contextRequests[0]?.activeChatId, "chat_42");
+		assert.equal(h.contextRequests[0]?.nowMs, localMs(2026, 5, 10, 13, 0));
+
+		// Still 0 side effects
+		assert.equal(h.commits.length, 0);
+		assert.equal(h.focusWrites.length, 0);
+		assert.equal(h.emits.length, 0);
+
+		// Non-object and __proto__ inputs throw
+		assert.throws(() => h.engine.getSnapshot("chat_1"), /JSON objektum/);
+		assert.throws(() => h.engine.getSnapshot(123), /JSON objektum/);
+		assert.throws(() => h.engine.getSnapshot([]), /JSON objektum/);
+		const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}');
+		assert.throws(() => h.engine.getSnapshot(protoPayload));
+
+		// loadTodayMomentumSessions helper filtering & fallback
+		const loaded = loadTodayMomentumSessions({
+			sessions: [
+				{ id: "old", updatedAt: new Date(localMs(2026, 5, 9, 10, 0)).toISOString() },
+				{ id: "today_1", updatedAt: new Date(localMs(2026, 5, 10, 11, 0)).toISOString() },
+				{ id: "broken", updatedAt: new Date(localMs(2026, 5, 10, 12, 0)).toISOString() },
+			],
+			getSession: (id) => {
+				if (id === "broken") throw new Error("read failure");
+				if (id === "today_1") {
+					return { id: "today_1", kind: "teach", updatedAt: new Date(localMs(2026, 5, 10, 11, 0)).toISOString(), messages: [] };
+				}
+				return null;
+			},
+			todayKey: "2026-05-10",
+			dayStartHour: 4,
+			preferredActiveChatId: "missing_chat",
+		});
+		assert.equal(loaded.momentumSessions.length, 1);
+		assert.equal(loaded.effectiveActiveChatId, "today_1");
+	});
+
+	it("EARS-ME-02: record-telemetry FIFO dedupe ring buffer, commit-before-rememberBatchId, and 129th eviction", async () => {
+		const h = createHarness({ nowMs: localMs(2026, 5, 10, 12, 0) });
+
+		// 1. Failed commitMomentum must NOT poison batchId
+		h.setCommitShouldThrow(true);
+		await assert.rejects(
+			() =>
+				h.engine.dispatchAction({
+					action: "record-telemetry",
+					batchId: "batch-fail-retry",
+					lessonOpenDelta: 1,
+				}),
+			/Simulated commit failure/,
+		);
+		assert.equal(h.commits.length, 0);
+		assert.equal(h.emits.length, 0);
+
+		h.setCommitShouldThrow(false);
+		await h.engine.dispatchAction({
+			action: "record-telemetry",
+			batchId: "batch-fail-retry",
+			lessonOpenDelta: 1,
+		});
+		assert.equal(h.commits.length, 1);
+		assert.equal(h.getState().momentum?.lessonOpenCount, 1);
+		assert.equal(h.emits.length, 1);
+
+		// 2. Replaying committed batchId is a no-op (0 extra commits/emits/focus writes)
+		const writesBeforeReplay = h.focusWrites.length;
+		await h.engine.dispatchAction({
+			action: "record-telemetry",
+			batchId: "batch-fail-retry",
+			lessonOpenDelta: 5,
+		});
+		assert.equal(h.commits.length, 1);
+		assert.equal(h.emits.length, 1);
+		assert.equal(h.focusWrites.length, writesBeforeReplay);
+		assert.equal(h.getState().momentum?.lessonOpenCount, 1);
+
+		// 3. Fill ring buffer past MAX_MOMENTUM_SEEN_BATCH_IDS (128) -> 129th unique batch evicts oldest ("batch-fail-retry")
+		for (let i = 1; i <= MAX_MOMENTUM_SEEN_BATCH_IDS; i++) {
+			await h.engine.dispatchAction({
+				action: "record-telemetry",
+				batchId: `batch-${i}`,
+				lessonOpenDelta: 1,
+			});
+		}
+		const countAfterFill = h.getState().momentum?.lessonOpenCount ?? 0;
+		assert.equal(countAfterFill, 1 + MAX_MOMENTUM_SEEN_BATCH_IDS);
+
+		// "batch-1" is still in the 128-entry ring -> replay is still a no-op
+		const commitsBeforeDup = h.commits.length;
+		await h.engine.dispatchAction({
+			action: "record-telemetry",
+			batchId: "batch-1",
+			lessonOpenDelta: 3,
+		});
+		assert.equal(h.commits.length, commitsBeforeDup);
+		assert.equal(h.getState().momentum?.lessonOpenCount, countAfterFill);
+
+		// Oldest entry ("batch-fail-retry") was evicted FIFO -> replay IS accepted now
+		await h.engine.dispatchAction({
+			action: "record-telemetry",
+			batchId: "batch-fail-retry",
+			lessonOpenDelta: 2,
+		});
+		assert.equal(h.commits.length, commitsBeforeDup + 1);
+		assert.equal(h.getState().momentum?.lessonOpenCount, countAfterFill + 2);
+	});
+
+	it("EARS-ME-03: stale-day rollover, clock-backwards guard (read-only vs preference actions), and reset-today", async () => {
+		// 1. Stale-day rollover (prev.studyDay < todayKey)
+		const h = createHarness({
+			nowMs: localMs(2026, 5, 11, 10, 0),
+			initialState: makeState({
+				studyDay: "2026-05-10",
+				pauses: [{ startMs: localMs(2026, 5, 10, 10, 0), endMs: localMs(2026, 5, 10, 10, 15) }],
+				awayIntervals: [{ startMs: localMs(2026, 5, 10, 11, 0), endMs: localMs(2026, 5, 10, 11, 5) }],
+				microGlanceCount: 4,
+				appOpenCount: 2,
+				lessonOpenCount: 3,
+				soundEnabled: false,
+				pillHidden: true,
+				dailyMinutesBudget: 120,
+				dayStartReadinessPct: 30,
+			}),
+		});
+
+		await h.engine.dispatchAction({ action: "toggle-pause" });
+		const rolled = h.getState().momentum!;
+		assert.equal(rolled.studyDay, "2026-05-11");
+		assert.equal(rolled.soundEnabled, false);
+		assert.equal(rolled.pillHidden, true);
+		assert.equal(rolled.dailyMinutesBudget, 120);
+		assert.equal(rolled.dayStartReadinessPct, 40);
+		assert.equal(rolled.awayIntervals, undefined);
+		assert.equal(rolled.microGlanceCount, undefined);
+		assert.equal(rolled.appOpenCount, undefined);
+		assert.equal(rolled.lessonOpenCount, undefined);
+		assert.equal(rolled.pauses.length, 1);
+		assert.equal(rolled.pauses[0]?.endMs, null);
+		assert.ok((rolled.dailyHistory?.length ?? 0) >= 1);
+		assert.equal(rolled.dailyHistory?.[0]?.day, "2026-05-10");
+
+		// 2. Clock-backwards guard (prev.studyDay > todayKey): non-preference actions are strictly read-only
+		h.setNowMs(localMs(2026, 5, 10, 15, 0));
+		const commitsBeforeBackwards = h.commits.length;
+		const emitsBeforeBackwards = h.emits.length;
+		const writesBeforeBackwards = h.focusWrites.length;
+
+		await h.engine.dispatchAction({ action: "toggle-pause" });
+		await h.engine.dispatchAction({ action: "reset-today" });
+		await h.engine.dispatchAction({ action: "record-telemetry", lessonOpenDelta: 2 });
+		assert.equal(h.commits.length, commitsBeforeBackwards);
+		assert.equal(h.emits.length, emitsBeforeBackwards);
+		assert.equal(h.focusWrites.length, writesBeforeBackwards);
+		assert.equal(h.getState().momentum?.studyDay, "2026-05-11");
+
+		// Preference actions while clock-backwards commit while preserving newer studyDay & data
+		await h.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		await h.engine.dispatchAction({ action: "set-budget", dailyMinutesBudget: 150 });
+		await h.engine.dispatchAction({ action: "toggle-hidden", pillHidden: false });
+		assert.equal(h.commits.length, commitsBeforeBackwards + 3);
+		assert.equal(h.emits.length, emitsBeforeBackwards + 3);
+		assert.equal(h.getState().momentum?.studyDay, "2026-05-11");
+		assert.equal(h.getState().momentum?.soundEnabled, true);
+		assert.equal(h.getState().momentum?.dailyMinutesBudget, 150);
+		assert.equal(h.getState().momentum?.pillHidden, undefined);
+		assert.equal(h.getState().momentum?.pauses.length, 1);
+
+		// 3. reset-today on current day clears daily counters/pauses/away, sets resetAtMs, re-anchors readiness, keeps prefs & history
+		h.setNowMs(localMs(2026, 5, 11, 14, 30));
+		h.setRoadmap(makeRoadmap({ totalWorkTEU: 10, remainingWorkTEU: 3 })); // 70% readiness
+		await h.engine.dispatchAction({ action: "record-telemetry", lessonOpenDelta: 4, appOpenDelta: 1 });
+		assert.equal(h.getState().momentum?.lessonOpenCount, 4);
+
+		await h.engine.dispatchAction({ action: "reset-today" });
+		const resetState = h.getState().momentum!;
+		assert.equal(resetState.studyDay, "2026-05-11");
+		assert.equal(resetState.resetAtMs, localMs(2026, 5, 11, 14, 30));
+		assert.deepEqual(resetState.pauses, []);
+		assert.equal(resetState.awayIntervals, undefined);
+		assert.equal(resetState.microGlanceCount, undefined);
+		assert.equal(resetState.appOpenCount, undefined);
+		assert.equal(resetState.lessonOpenCount, undefined);
+		assert.equal(resetState.dayStartReadinessPct, 70);
+		assert.equal(resetState.dailyMinutesBudget, 150);
+		assert.equal(resetState.soundEnabled, true);
+		assert.equal(resetState.dailyHistory?.[0]?.day, "2026-05-10");
+	});
+
+	it("EARS-ME-04: captureDayStartReadinessBeforeMutation cases + focusReport fingerprint skip, external delete & write-error retry", async () => {
+		const now = localMs(2026, 5, 10, 12, 0);
+		const h = createHarness({ nowMs: now, roadmap: makeRoadmap({ totalWorkTEU: 10, remainingWorkTEU: 6 }) });
+
+		// 1. Missing baseline -> seeds dayStartReadinessPct = 40
+		const seeded = h.engine.captureDayStartReadinessBeforeMutation("2026-05-10", now);
+		assert.ok(seeded);
+		assert.equal(seeded.studyDay, "2026-05-10");
+		assert.equal(seeded.dayStartReadinessPct, 40);
+
+		// 2. Already anchored -> returns undefined
+		h.setState(makeState(seeded));
+		assert.equal(h.engine.captureDayStartReadinessBeforeMutation("2026-05-10", now), undefined);
+
+		// 3. Future studyDay (momentum.studyDay > studyDayKey) -> returns undefined
+		assert.equal(h.engine.captureDayStartReadinessBeforeMutation("2026-05-09", now), undefined);
+
+		// 4. Stale day (momentum.studyDay < studyDayKey) -> rolls over & anchors preReadiness
+		h.setState(
+			makeState({
+				studyDay: "2026-05-09",
+				pauses: [],
+				lessonOpenCount: 3,
+				soundEnabled: false,
+			}),
+		);
+		const rolledSeed = h.engine.captureDayStartReadinessBeforeMutation("2026-05-10", now);
+		assert.ok(rolledSeed);
+		assert.equal(rolledSeed.studyDay, "2026-05-10");
+		assert.equal(rolledSeed.dayStartReadinessPct, 40);
+		assert.equal(rolledSeed.soundEnabled, false);
+		assert.equal(rolledSeed.dailyHistory?.[0]?.day, "2026-05-09");
+
+		// 5. No active exams -> readiness is null -> returns undefined
+		h.setState(makeState());
+		h.setRoadmap(makeRoadmap({ noExams: true }));
+		assert.equal(h.engine.captureDayStartReadinessBeforeMutation("2026-05-10", now), undefined);
+
+		// 6. syncFocusReport via public dispatchAction seam: fingerprint skip, external delete recovery, write-error retry
+		h.setRoadmap(makeRoadmap({ totalWorkTEU: 10, remainingWorkTEU: 6 }));
+		h.setState(makeState({ studyDay: "2026-05-10", pauses: [], dayStartReadinessPct: 40 }));
+
+		// First write fails silently -> dispatchAction still succeeds and does NOT cache fingerprint
+		h.setFocusWriteShouldThrow(true);
+		await h.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(h.focusWrites.length, 0);
+
+		// Recover disk write -> same state/fingerprint retries and writes
+		h.setFocusWriteShouldThrow(false);
+		await h.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(h.focusWrites.length, 1);
+
+		// Identical fingerprint with focusReport.exists() === true -> skips write
+		await h.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(h.focusWrites.length, 1);
+
+		// Simulate external deletion of focus-report.json -> exists() === false forces rewrite even on identical fingerprint
+		h.setFocusExists(false);
+		await h.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(h.focusWrites.length, 2);
+	});
+
+	it("EARS-ME-05: scheduleEmit debounce coalescing, rollover/baseline enqueue, and dispose()/isAborted() cancellation", async () => {
+		// 1. Debounce coalescing + activeChatId tracking
+		const h = createHarness({
+			nowMs: localMs(2026, 5, 10, 12, 0),
+			debounceMs: 25,
+			initialState: makeState({ studyDay: "2026-05-10", pauses: [], dayStartReadinessPct: 40 }),
+		});
+
+		h.engine.scheduleEmit("chat-1");
+		h.engine.scheduleEmit("chat-2");
+		h.engine.scheduleEmit("  chat-3  ");
+		// Untrimmed > 200 chars is ignored
+		h.engine.scheduleEmit(` ${"x".repeat(200)} `);
+		assert.equal(h.engine.lastActiveChatId, "chat-3");
+
+		await new Promise((r) => setTimeout(r, 70));
+		assert.equal(h.emits.length, 1);
+		assert.equal(h.commits.length, 0);
+		assert.equal(h.focusWrites.length, 1);
+		assert.equal(h.contextRequests[h.contextRequests.length - 1]?.activeChatId, "chat-3");
+
+		// 2. Rollover via scheduleEmit enqueues commit + focus write + emit
+		h.setState(
+			makeState({
+				studyDay: "2026-05-09",
+				pauses: [],
+				lessonOpenCount: 2,
+				dailyMinutesBudget: 110,
+			}),
+		);
+		h.engine.scheduleEmit("chat-rollover");
+		await new Promise((r) => setTimeout(r, 70));
+		assert.equal(h.commits.length, 1);
+		assert.equal(h.getState().momentum?.studyDay, "2026-05-10");
+		assert.equal(h.getState().momentum?.dayStartReadinessPct, 40);
+		assert.equal(h.getState().momentum?.dailyHistory?.[0]?.day, "2026-05-09");
+		assert.equal(h.emits.length, 2);
+
+		// 3. Baseline seed via scheduleEmit when same-day momentum lacks dayStartReadinessPct
+		h.setState(makeState({ studyDay: "2026-05-10", pauses: [] }));
+		h.engine.scheduleEmit("chat-seed");
+		await new Promise((r) => setTimeout(r, 70));
+		assert.equal(h.commits.length, 2);
+		assert.equal(h.getState().momentum?.dayStartReadinessPct, 40);
+		assert.equal(h.emits.length, 3);
+
+		// 4. dispose() cancels pending debounced emit (0 emits/commits/writes)
+		const hDispose = createHarness({
+			nowMs: localMs(2026, 5, 10, 12, 0),
+			debounceMs: 30,
+			initialState: makeState({ studyDay: "2026-05-09", pauses: [] }),
+		});
+		hDispose.engine.scheduleEmit("chat-cancel");
+		hDispose.engine.dispose();
+		// Subsequent scheduleEmit after dispose is also ignored
+		hDispose.engine.scheduleEmit("chat-after-dispose");
+		await new Promise((r) => setTimeout(r, 80));
+		assert.equal(hDispose.emits.length, 0);
+		assert.equal(hDispose.commits.length, 0);
+		assert.equal(hDispose.focusWrites.length, 0);
+
+		// 5. isAborted() / AbortSignal cancellation (0 emits/commits/writes)
+		const ac = new AbortController();
+		const hAbort = createHarness({
+			nowMs: localMs(2026, 5, 10, 12, 0),
+			debounceMs: 30,
+			signal: ac.signal,
+			initialState: makeState({ studyDay: "2026-05-09", pauses: [] }),
+		});
+		hAbort.engine.scheduleEmit("chat-abort");
+		hAbort.setAborted(true);
+		ac.abort();
+		await new Promise((r) => setTimeout(r, 80));
+		assert.equal(hAbort.emits.length, 0);
+		assert.equal(hAbort.commits.length, 0);
+		assert.equal(hAbort.focusWrites.length, 0);
+	});
+
+	it("EARS-ME-06: readSound validation, .mp3 -> .wav -> .ogg priority, size limits, and real temp-dir FS adapters", async () => {
+		// 1. In-memory seam tests for readSound
+		const h = createHarness();
+
+		// Unknown cue / path traversal / non-object / __proto__ rejected without calling reader
+		assert.equal(h.engine.readSound({ cue: "unknown_cue" }), null);
+		assert.equal(h.engine.readSound({ cue: "../secret" }), null);
+		assert.equal(h.engine.readSound({ cue: "normal/../x" }), null);
+		assert.equal(h.engine.readSound("normal"), null);
+		assert.equal(h.engine.readSound(JSON.parse('{"cue":"normal","__proto__":{"polluted":true}}')), null);
+		assert.equal(h.soundCalls.length, 0);
+
+		// .mp3 -> .wav -> .ogg priority
+		const mp3Bytes = Buffer.from("MP3DATA");
+		const wavBytes = Buffer.from("WAVDATA");
+		const oggBytes = Buffer.from("OGGDATA");
+		h.soundFiles.set("normal.mp3", mp3Bytes);
+		h.soundFiles.set("normal.wav", wavBytes);
+		h.soundFiles.set("normal.ogg", oggBytes);
+
+		assert.deepEqual(h.engine.readSound({ cue: "normal" }), {
+			mime: "audio/mpeg",
+			base64: mp3Bytes.toString("base64"),
+		});
+
+		// 0-byte .mp3 and > 512 KiB .wav fall through to valid .ogg
+		h.soundFiles.set("normal.mp3", Buffer.alloc(0));
+		h.soundFiles.set("normal.wav", Buffer.alloc(512 * 1024 + 1, 1));
+		assert.deepEqual(h.engine.readSound({ cue: "normal" }), {
+			mime: "audio/ogg",
+			base64: oggBytes.toString("base64"),
+		});
+
+		// Exact 512 KiB boundary is accepted
+		const exactLimit = Buffer.alloc(512 * 1024, 7);
+		h.soundFiles.set("godlike.wav", exactLimit);
+		const limitRes = h.engine.readSound({ cue: "godlike" });
+		assert.ok(limitRes);
+		assert.equal(limitRes.mime, "audio/wav");
+		assert.equal(Buffer.from(limitRes.base64, "base64").byteLength, 512 * 1024);
+
+		// 2. Real temp-dir test for createFsSoundReader & createFsFocusReportAdapter
+		const tempDir = makeTempDir("momentum-engine-fs-");
+		const fsFocus = createFsFocusReportAdapter(tempDir);
+		const fsSound = createFsSoundReader(tempDir);
+		const fsHarness = createHarness({
+			nowMs: localMs(2026, 5, 10, 12, 0),
+			initialState: makeState({ studyDay: "2026-05-10", pauses: [], dayStartReadinessPct: 40 }),
+			focusReportAdapter: fsFocus,
+			readSoundFile: fsSound,
+		});
+
+		// Missing sounds/ dir returns null
+		assert.equal(fsHarness.engine.readSound({ cue: "ultra" }), null);
+
+		const soundsDir = path.join(tempDir, "sounds");
+		fs.mkdirSync(soundsDir, { recursive: true });
+		// 0-byte mp3 + >512KiB wav + valid ogg -> selects ogg
+		fs.writeFileSync(path.join(soundsDir, "ultra.mp3"), Buffer.alloc(0));
+		fs.writeFileSync(path.join(soundsDir, "ultra.wav"), Buffer.alloc(512 * 1024 + 1, 2));
+		fs.writeFileSync(path.join(soundsDir, "ultra.ogg"), oggBytes);
+		assert.deepEqual(fsHarness.engine.readSound({ cue: "ultra" }), {
+			mime: "audio/ogg",
+			base64: oggBytes.toString("base64"),
+		});
+
+		// Adding valid mp3 overrides wav/ogg
+		fs.writeFileSync(path.join(soundsDir, "ultra.mp3"), mp3Bytes);
+		assert.deepEqual(fsHarness.engine.readSound({ cue: "ultra" }), {
+			mime: "audio/mpeg",
+			base64: mp3Bytes.toString("base64"),
+		});
+
+		// Focus report FS adapter: write, verify file on disk, delete externally, recover on next action
+		const reportPath = path.join(tempDir, FOCUS_REPORT_FILENAME);
+		assert.equal(fsFocus.exists(), false);
+		await fsHarness.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(fsFocus.exists(), true);
+		assert.equal(fs.existsSync(reportPath), true);
+		const parsedReport = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+		assert.equal(parsedReport.studyDay, "2026-05-10");
+
+		// Delete report externally -> identical action recovers it on disk
+		fs.unlinkSync(reportPath);
+		assert.equal(fsFocus.exists(), false);
+		await fsHarness.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
+		assert.equal(fsFocus.exists(), true);
+		assert.equal(fs.existsSync(reportPath), true);
+	});
+});
