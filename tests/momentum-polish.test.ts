@@ -12,11 +12,13 @@ import type {
 	PluginDialogProps,
 	PluginFrontendContext,
 	PluginNotification,
+	PluginView,
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
 import {
 	MOMENTUM_MAX_PILL_CHARS,
 	MOMENTUM_MILESTONE_FLOOR_TEU,
+	MOMENTUM_PAUSED_LABEL,
 	classifyMomentumTier,
 	computeMomentumSnapshot,
 	computePacedVelocity,
@@ -26,7 +28,11 @@ import {
 } from "../src/momentum.ts";
 import {
 	MOMENTUM_SOUND_COOLDOWN_MS,
+	SPEEDOMETER_TICKS,
+	buildProgressRingSvg,
+	computeSpeedometerGaugeGeometry,
 	createFocusTelemetryTracker,
+	formatCompactScheduleLag,
 	formatFocusClockHuman,
 	formatScheduleConstraintLine,
 	formatTodayRealityLine,
@@ -2642,5 +2648,515 @@ describe("7. Dual Speedometer UI: formatScheduleConstraintLine, popover explaina
 				else (globalThis as { Audio?: unknown }).Audio = prevAudio;
 			}
 		});
+	});
+});
+
+describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix", () => {
+	function mountSidebarHarness(initialSnap: MomentumSnapshot, opts: {
+		onUpdateState?: (payload: Record<string, unknown>) => Promise<MomentumSnapshot> | MomentumSnapshot;
+	} = {}) {
+		let registeredWidget: PluginView | null = null;
+		const notifListeners: Array<(e: PluginNotification) => void> = [];
+		const updateCalls: Array<Record<string, unknown>> = [];
+		let openDialogCount = 0;
+		const abort = new AbortController();
+		const mountAbort = new AbortController();
+		const container = new StubElement("div");
+
+		const mockCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+			signal: abort.signal,
+			cleanup: () => undefined,
+			registerView: () => () => undefined,
+			registerAction: () => () => undefined,
+			placeAction: () => () => undefined,
+			refreshActions: () => undefined,
+			registerSidebarWidget: (widget: PluginView) => {
+				registeredWidget = widget;
+				return () => undefined;
+			},
+			registerSettings: () => () => undefined,
+			registerToolRenderer: () => () => undefined,
+			call: async (op: string, input?: unknown) => {
+				if (op === "get-momentum") return initialSnap;
+				if (op === "update-momentum-state") {
+					const payload = (input ?? {}) as Record<string, unknown>;
+					updateCalls.push(payload);
+					if (opts.onUpdateState) return await opts.onUpdateState(payload);
+					return initialSnap;
+				}
+				return initialSnap;
+			},
+			onNotification: (l: (e: PluginNotification) => void) => {
+				notifListeners.push(l);
+				return () => undefined;
+			},
+			onAppEvent: () => () => undefined,
+			onResync: () => () => undefined,
+			app: {
+				pathname: () => "/chat/c1",
+				openSession: () => undefined,
+				openHome: () => undefined,
+				openView: () => undefined,
+				openSettings: () => undefined,
+			},
+			ui: {
+				mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+				mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+				openDialog: () => {
+					openDialogCount += 1;
+					return { update: () => undefined, dispose: () => undefined };
+				},
+			},
+		} as unknown as PluginFrontendContext;
+
+		const ctrl = registerMomentumTopBar(mockCtx, {
+			liveTickMs: 0,
+			clockTickMs: 0,
+			awaySafetyFlushMs: 0,
+			routePollMs: 0,
+			bootTelemetryDelayMs: 0,
+			windowTarget: null,
+			documentTarget: null,
+		});
+
+		assert.ok(registeredWidget !== null, "sidebar widget must register");
+		(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+
+		return {
+			container,
+			ctrl,
+			updateCalls,
+			getOpenDialogCount: () => openDialogCount,
+			emitSnap: (snap: MomentumSnapshot) => {
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: snap });
+				}
+			},
+			dispose: () => {
+				mountAbort.abort();
+				ctrl.dispose();
+				abort.abort();
+			},
+		};
+	}
+
+	it("EARS-1: computeSpeedometerGaugeGeometry maps piecewise scale, clamps edge inputs, calibrates SPEEDOMETER_TICKS, and gates hasPaceArc", () => {
+		assert.equal(SPEEDOMETER_TICKS.length, 7);
+		assert.deepEqual(
+			SPEEDOMETER_TICKS.map((t) => [t.pace, t.deg, t.major]),
+			[
+				[0, -120, false],
+				[0.6, -48, false],
+				[0.85, -18, false],
+				[1.0, 0, true],
+				[1.2, 20, false],
+				[1.4, 40, false],
+				[2.0, 100, false],
+			],
+		);
+
+		const cases: Array<[number, number, number, boolean]> = [
+			[0.0, -120, 0, false],
+			[0.59, -49.2, 70.8, true],
+			[0.85, -18, 102, true],
+			[1.0, 0, 120, true],
+			[1.05, 5, 125, true],
+			[1.35, 35, 155, true],
+			[2.0, 100, 220, true],
+			[2.8, 116, 236, true],
+			[3.0, 120, 240, true],
+			[Number.NaN, -120, 0, false],
+			[-1, -120, 0, false],
+			[9.9, 120, 240, true],
+		];
+
+		for (const [paceMultiplier, expectedNeedle, expectedSweep, expectedArc] of cases) {
+			const geom = computeSpeedometerGaugeGeometry(
+				makeSnap({ paceMultiplier, paused: false, isWarmup: false, todayProgressPct: 49, todayRingPct: 49 }),
+			);
+			assert.equal(geom.needleDeg, expectedNeedle, `pace=${paceMultiplier} needleDeg`);
+			assert.equal(geom.paceSweepDeg, expectedSweep, `pace=${paceMultiplier} paceSweepDeg`);
+			assert.equal(geom.hasPaceArc, expectedArc, `pace=${paceMultiplier} hasPaceArc`);
+		}
+
+		// Paused suppresses pace arc, preserves needle angle, switches colors to muted & caption to Pihenő
+		const pausedGeom = computeSpeedometerGaugeGeometry(
+			makeSnap({ paceMultiplier: 1.35, paused: true, tierId: "godlike", todayProgressPct: 80, todayRingPct: 80 }),
+		);
+		assert.equal(pausedGeom.needleDeg, 35);
+		assert.equal(pausedGeom.paceSweepDeg, 155);
+		assert.equal(pausedGeom.hasPaceArc, false);
+		assert.equal(pausedGeom.paceColor, "var(--muted-foreground)");
+		assert.equal(pausedGeom.ringColor, "var(--muted-foreground)");
+		assert.equal(pausedGeom.subCaption, "Pihenő");
+
+		// Godlike & overcharge gold colors + warmup caption
+		const godlikeGeom = computeSpeedometerGaugeGeometry(
+			makeSnap({ paceMultiplier: 1.5, pacePct: 150, tierId: "godlike", todayProgressPct: 240, todayRingPct: 100, isOvercharged: true }),
+		);
+		assert.equal(godlikeGeom.paceColor, "#ca8a04");
+		assert.equal(godlikeGeom.ringColor, "#ca8a04");
+		assert.equal(godlikeGeom.todayRingPct, 100);
+		assert.equal(godlikeGeom.ringDeg, 360);
+		assert.equal(godlikeGeom.subCaption, "Ma 240%");
+
+		const warmupGeom = computeSpeedometerGaugeGeometry(makeSnap({ isWarmup: true, todayProgressPct: 0, todayRingPct: 0 }));
+		assert.equal(warmupGeom.subCaption, "Bemelegítés");
+
+		// Top-bar bare SVG ring retains no xmlns, exact friction dot, and adds 12-o'clock micro-tick
+		const topBarSvg = buildProgressRingSvg(50, "#16a34a", { hasFriction: true });
+		assert.equal(topBarSvg.includes("xmlns"), false);
+		assert.equal(topBarSvg.includes('cx="13.5" cy="2.5"'), true);
+		assert.equal(topBarSvg.includes('<line x1="8" y1="0.8" x2="8" y2="2.6"'), true);
+	});
+
+	it("EARS-2: mounted sidebar updates speedometer DOM in-place across 0.59x -> 1.05x -> 2.80x -> paused with 0 SVG nodes", async () => {
+		await withStubDocument(async () => {
+			const snap059 = makeSnap({
+				paceMultiplier: 0.59,
+				pacePct: 59,
+				tierId: "very_behind",
+				todayProgressPct: 49,
+				todayRingPct: 49,
+				isOvercharged: false,
+			});
+			const h = mountSidebarHarness(snap059);
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				assert.equal(h.container.findAll((el) => el.tagName === "SVG").length, 0, "sidebar must contain 0 SVG elements");
+
+				const card = h.container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
+				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
+				const paceArc = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pace-arc") === "true")!;
+				const needle = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true")!;
+				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const ticks = h.container.findAll((el) => el.className.includes("ep-mom-sb-tick") && !el.className.includes("ep-mom-sb-ticks"));
+
+				assert.ok(card && ring && paceArc && needle && clockEl, "all dial refs must exist");
+				assert.equal(ticks.length, 7, "7 calibrated tick marks rendered");
+				assert.equal(
+					ticks.filter((t) => t.className.includes("ep-mom-sb-tick-major")).length,
+					1,
+					"exactly 1 major 1.00x tick",
+				);
+
+				assert.equal(needle.style.transform, "rotate(-49.2deg)");
+				assert.equal(paceArc.style["--ep-pace-deg"], "70.8deg");
+				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
+
+				// Transition -> 1.05x
+				h.emitSnap(
+					makeSnap({
+						paceMultiplier: 1.05,
+						pacePct: 105,
+						tierId: "accelerated",
+						todayProgressPct: 65,
+						todayRingPct: 65,
+						isOvercharged: false,
+					}),
+				);
+				assert.equal(h.container.findOne((el) => el.className.includes("ep-mom-sb-card")), card);
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true"), needle);
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
+				assert.equal(needle.style.transform, "rotate(5deg)");
+				assert.equal(paceArc.style["--ep-pace-deg"], "125deg");
+				assert.equal(ring.style["--ep-ring-deg"], "234deg");
+
+				// Transition -> 2.80x godlike overcharged
+				h.emitSnap(
+					makeSnap({
+						paceMultiplier: 2.8,
+						pacePct: 280,
+						tierId: "godlike",
+						todayProgressPct: 140,
+						todayRingPct: 100,
+						isOvercharged: true,
+					}),
+				);
+				assert.equal(needle.style.transform, "rotate(116deg)");
+				assert.equal(paceArc.style["--ep-pace-deg"], "236deg");
+				assert.equal(paceArc.style["--ep-pace-color"], "#ca8a04");
+				assert.equal(ring.style["--ep-ring-deg"], "360deg");
+				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
+				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), true);
+				assert.equal(card.className.includes("ep-mom-sb-card-overcharged"), true);
+
+				// Transition -> paused: preserves needle angle (116deg), dims rotor, suppresses pace arc
+				h.emitSnap(
+					makeSnap({
+						paceMultiplier: 2.8,
+						pacePct: 280,
+						tierId: "godlike",
+						paused: true,
+						todayProgressPct: 140,
+						todayRingPct: 100,
+						isOvercharged: true,
+					}),
+				);
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true"), needle);
+				assert.equal(needle.style.transform, "rotate(116deg)", "paused rotor stays at current angle");
+				assert.equal(needle.style.opacity, "0.45", "paused rotor dimmed");
+				assert.equal(paceArc.style["--ep-pace-deg"], "0deg");
+				assert.equal(ring.style["--ep-ring-color"], "var(--muted-foreground)");
+				assert.equal(card.className.includes("ep-mom-sb-card-paused"), true);
+				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), false);
+				assert.equal(card.className.includes("ep-mom-sb-card-overcharged"), false);
+				assert.equal(h.container.findAll((el) => el.tagName === "SVG").length, 0);
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("EARS-3: break-ui edge matrix (paused, warmup, 0%/49%/100%/240% overcharge, friction, schedule-lag indicator & stealth glyph)", async () => {
+		await withStubDocument(async () => {
+			const h = mountSidebarHarness(makeSnap({ isWarmup: true, todayProgressPct: 0, todayRingPct: 0, isOvercharged: false }));
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				const multEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const subEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-sub") === "true")!;
+				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
+				const needle = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true")!;
+				const capStart = h.container.findOne((el) => el.className.includes("ep-mom-sb-cap-start"))!;
+				const capEnd = h.container.findOne((el) => el.className.includes("ep-mom-sb-cap-end"))!;
+				const frictionDot = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
+				const scheduleEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-schedule") === "true")!;
+				const cardsEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
+
+				// Warmup + 0%
+				assert.equal(subEl.textContent, "Bemelegítés");
+				assert.equal(ring.style["--ep-ring-deg"], "0deg");
+				assert.equal(scheduleEl.style.display, "none");
+
+				// Schedule-constrained 0.59x + 49% + friction active + external cards title
+				const constrainedSnap = makeSnap({
+					paceMultiplier: 0.59,
+					pacePct: 59,
+					tierId: "very_behind",
+					todayProgressPct: 49,
+					todayRingPct: 49,
+					isOvercharged: false,
+					isWarmup: false,
+					studyPaceMultiplier: 1.05,
+					schedulePaceMultiplier: 0.59,
+					scheduleElapsedPct: 83,
+					scheduleDonePct: 49,
+					helperFriction: { active: true, minutes: 7, message: "Rövid ismétlés javasolt" },
+					externalCardsToday: { reviewedCount: 12, dueCount: 5, relearningCount: 0, againCount: 1 },
+				});
+				assert.equal(formatCompactScheduleLag(constrainedSnap), "Nap 83% · kész 49%");
+				h.emitSnap(constrainedSnap);
+				assert.equal(subEl.textContent, "Ma 49%");
+				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
+				assert.equal(frictionDot.getAttribute("data-active"), "true");
+				assert.equal(frictionDot.style.display, "");
+				assert.equal(scheduleEl.style.display, "");
+				assert.equal(scheduleEl.textContent, "Nap 83% · kész 49%");
+				assert.equal(scheduleEl.title, formatScheduleConstraintLine(constrainedSnap));
+				assert.equal(cardsEl.title, "Kártyák ma: 12 átismételve · 5 esedékes · 1 újra");
+
+				// Unconstrained 100% & 240% overcharged -> clamped 360deg gold ring, schedule row hidden
+				const unconstrained240 = makeSnap({
+					paceMultiplier: 1.15,
+					pacePct: 115,
+					tierId: "accelerated",
+					todayProgressPct: 240,
+					todayRingPct: 100,
+					isOvercharged: true,
+					isWarmup: false,
+					studyPaceMultiplier: 1.15,
+					scheduleElapsedPct: 70,
+					scheduleDonePct: 100,
+				});
+				assert.equal(formatCompactScheduleLag(unconstrained240), null);
+				h.emitSnap(unconstrained240);
+				assert.equal(subEl.textContent, "Ma 240%");
+				assert.equal(ring.style["--ep-ring-deg"], "360deg");
+				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
+				assert.equal(scheduleEl.style.display, "none");
+				assert.equal(capStart.style.opacity, "1");
+				assert.equal(capEnd.style.opacity, "1");
+
+				// Paused state -> .ep-mom-sb-mult-paused, "Pihenő", dimmed needle 0.45, caps hidden
+				h.emitSnap(makeSnap({ paused: true, paceMultiplier: 1.15, todayProgressPct: 100, todayRingPct: 100 }));
+				assert.equal(multEl.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(multEl.className.includes("ep-mom-sb-mult-paused"), true);
+				assert.equal(subEl.textContent, "Pihenő");
+				assert.equal(needle.style.opacity, "0.45");
+				assert.equal(capStart.style.opacity, "0");
+				assert.equal(capEnd.style.opacity, "0");
+
+				// Stealth mode: 0 text, pure-CSS miniature dial arc + 12-o'clock notch + center pivot
+				h.emitSnap(makeSnap({ pillHidden: true }));
+				const stealthBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true")!;
+				assert.ok(stealthBtn);
+				assert.equal(stealthBtn.textContent, "");
+				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-ring")));
+				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-notch")));
+				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-dot")));
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("EARS-4: direct sibling pauseBtn toggles pause without opening popover, preserves card child invariants, and syncs disabled + aria-pressed", async () => {
+		await withStubDocument(async () => {
+			let resolveGate: (() => void) | null = null;
+			let currentSnap = makeSnap({ paused: false, paceMultiplier: 1.05, pacePct: 105, tierId: "accelerated" });
+
+			const h = mountSidebarHarness(currentSnap, {
+				onUpdateState: async (payload) => {
+					await new Promise<void>((r) => {
+						resolveGate = r;
+					});
+					if (payload.action === "toggle-pause") {
+						currentSnap = makeSnap({ ...currentSnap, paused: !currentSnap.paused });
+					}
+					return currentSnap;
+				},
+			});
+			try {
+				await new Promise((r) => setTimeout(r, 20));
+				const card = h.container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
+				const triggerBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
+				const pauseBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!;
+				const hideBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!;
+
+				assert.ok(pauseBtn, "pause button must be mounted");
+				assert.equal(pauseBtn.tagName, "BUTTON");
+				assert.equal(pauseBtn.getAttribute("type"), "button");
+				assert.equal(pauseBtn.parentNode, card, "pauseBtn must be direct sibling child of card");
+				assert.equal(hideBtn.parentNode, card, "hideBtn must be direct sibling child of card");
+				assert.equal(triggerBtn.parentNode, card, "triggerBtn must be direct sibling child of card");
+				assert.equal(card.children.length, 3, "card has exactly 3 direct sibling children: trigger, pause, hide");
+				assert.equal(
+					triggerBtn.findAll((el) => el !== triggerBtn && (el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT")).length,
+					0,
+					"0 interactive controls inside triggerBtn",
+				);
+
+				assert.equal(pauseBtn.getAttribute("aria-pressed"), "false");
+				assert.equal(pauseBtn.getAttribute("aria-label"), "Tempó szüneteltetése");
+				assert.equal(pauseBtn.title, "Tempó szüneteltetése");
+				assert.ok(pauseBtn.findOne((el) => el.className.includes("ep-mom-sb-pause-icon")));
+
+				// Click pauseBtn -> dispatches toggle-pause, disables controls while busy, NEVER opens popover
+				pauseBtn.click();
+				assert.equal(h.getOpenDialogCount(), 0, "pauseBtn click must NOT open popover");
+				assert.equal(pauseBtn.disabled, true, "pauseBtn disabled while actionBusy");
+				assert.equal(hideBtn.disabled, true, "hideBtn disabled while actionBusy");
+				assert.equal(triggerBtn.disabled, true, "triggerBtn disabled while actionBusy");
+				assert.equal(h.updateCalls.length, 1);
+				assert.equal(h.updateCalls[0]!.action, "toggle-pause");
+
+				// Resolve -> flips to paused state and re-enables controls
+				resolveGate!();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(pauseBtn.disabled, false);
+				assert.equal(hideBtn.disabled, false);
+				assert.equal(triggerBtn.disabled, false);
+				assert.equal(pauseBtn.getAttribute("aria-pressed"), "true");
+				assert.equal(pauseBtn.getAttribute("aria-label"), "Folytatás");
+				assert.equal(pauseBtn.title, "Folytatás");
+				assert.equal(h.getOpenDialogCount(), 0);
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("EARS-5: Emil Kowalski CSS hygiene audit on src/styles.css", () => {
+		const cssRaw = fs.readFileSync(path.resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
+		const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
+
+		// 1. Custom Emil easing tokens & @property --ep-pace-deg
+		assert.match(css, /--ep-ease-out:\s*cubic-bezier\(0\.23,\s*1,\s*0\.32,\s*1\)/);
+		assert.match(css, /--ep-ease-in-out:\s*cubic-bezier\(0\.77,\s*0,\s*0\.175,\s*1\)/);
+		const pacePropMatch = css.match(/@property\s+--ep-pace-deg\s*\{([^}]*)\}/);
+		assert.ok(pacePropMatch, "@property --ep-pace-deg must be declared");
+		assert.match(pacePropMatch![1]!, /syntax:\s*"<angle>"/);
+		assert.match(pacePropMatch![1]!, /inherits:\s*false/);
+		assert.match(pacePropMatch![1]!, /initial-value:\s*0deg/);
+
+		// 2. Both -webkit-mask-image and mask-image present on radial dial masks
+		assert.match(css, /-webkit-mask-image:\s*radial-gradient\(/);
+		assert.match(css, /(?<!-webkit-)mask-image:\s*radial-gradient\(/);
+
+		// 3. Parse top-level and @media-nested CSS rules to inspect every .ep-mom-sb-* rule
+		type RuleEntry = { selector: string; body: string; media: string | null };
+		const rules: RuleEntry[] = [];
+		const parseBlocks = (src: string, media: string | null) => {
+			let i = 0;
+			while (i < src.length) {
+				while (i < src.length && /\s/.test(src[i]!)) i += 1;
+				if (i >= src.length) break;
+				const open = src.indexOf("{", i);
+				if (open === -1) break;
+				const header = src.slice(i, open).trim();
+				let depth = 1;
+				let j = open + 1;
+				while (j < src.length && depth > 0) {
+					if (src[j] === "{") depth += 1;
+					else if (src[j] === "}") depth -= 1;
+					j += 1;
+				}
+				const body = src.slice(open + 1, j - 1);
+				if (header.startsWith("@media")) {
+					parseBlocks(body, header);
+				} else if (!header.startsWith("@")) {
+					rules.push({ selector: header, body, media });
+				}
+				i = j;
+			}
+		};
+		parseBlocks(css, null);
+
+		const sbRules = rules.filter((r) => r.selector.includes(".ep-mom-sb-"));
+		assert.ok(sbRules.length >= 15, "expected comprehensive .ep-mom-sb-* ruleset");
+
+		for (const r of sbRules) {
+			assert.equal(/transition\s*:\s*all\b/i.test(r.body), false, `transition: all forbidden in ${r.selector}`);
+			assert.equal(/\bease-in\b(?!-out)/i.test(r.body), false, `ease-in forbidden in ${r.selector}`);
+			assert.equal(/scale\(\s*0\s*\)/i.test(r.body), false, `scale(0) forbidden in ${r.selector}`);
+			if (r.selector.includes(":hover")) {
+				assert.ok(
+					r.media !== null &&
+						r.media.includes("hover: hover") &&
+						r.media.includes("pointer: fine"),
+					`Every .ep-mom-sb-*:hover rule must be gated under @media (hover: hover) and (pointer: fine), found: ${r.selector} in media=${r.media}`,
+				);
+			}
+		}
+
+		// 4. Tactile :active press scales present
+		const triggerActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-trigger:active"));
+		assert.ok(triggerActive && /scale\(0\.98\)/.test(triggerActive.body), ".ep-mom-sb-trigger:active scale(0.98) required");
+		const pauseActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-pause:active"));
+		const hideActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-hide:active"));
+		const stealthActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-stealth:active"));
+		assert.ok(pauseActive && /scale\(0\.95\)/.test(pauseActive.body), ".ep-mom-sb-pause:active scale(0.95) required");
+		assert.ok(hideActive && /scale\(0\.95\)/.test(hideActive.body), ".ep-mom-sb-hide:active scale(0.95) required");
+		assert.ok(stealthActive && /scale\(0\.95\)/.test(stealthActive.body), ".ep-mom-sb-stealth:active scale(0.95) required");
+
+		// 5. Nuanced prefers-reduced-motion: reduce disables transform/arc motion while preserving gentle opacity/color transitions
+		const reducedRules = rules.filter((r) => r.media !== null && r.media.includes("prefers-reduced-motion: reduce"));
+		const reducedSb = reducedRules.filter((r) => r.selector.includes(".ep-mom-sb-"));
+		assert.ok(reducedSb.length >= 2, "prefers-reduced-motion must include sidebar rules");
+		const reducedBodyJoined = reducedSb.map((r) => r.body).join("\n");
+		assert.match(reducedBodyJoined, /color\s+160ms\s+ease/);
+		assert.match(reducedBodyJoined, /opacity\s+160ms\s+ease/);
+		const reducedTransformDisable = reducedSb.find(
+			(r) =>
+				r.selector.includes(".ep-mom-sb-rotor") &&
+				r.selector.includes(".ep-mom-sb-pace-arc") &&
+				r.selector.includes(".ep-mom-sb-ring"),
+		);
+		assert.ok(
+			reducedTransformDisable && /transition:\s*none/.test(reducedTransformDisable.body),
+			"prefers-reduced-motion must disable arc/rotor/ring transitions",
+		);
 	});
 });
