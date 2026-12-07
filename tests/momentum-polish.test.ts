@@ -29,6 +29,7 @@ import {
 import {
 	MOMENTUM_SOUND_COOLDOWN_MS,
 	buildProgressRingSvg,
+	computeLiveFocusClockSeconds,
 	computeMomentumRingGeometry,
 	createFocusTelemetryTracker,
 	formatCompactScheduleLag,
@@ -3210,5 +3211,231 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 			reducedTransformDisable && /transition:\s*none/.test(reducedTransformDisable.body),
 			"prefers-reduced-motion must disable ring and bar transitions",
 		);
+	});
+});
+
+describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration guard & inactive-gap exclusion", () => {
+	it("EARS-4: computeLiveFocusClockSeconds ticks during warmup when active & not AI-thinking, and freezes on pause/AI-thinking/away", () => {
+		const t0 = 1_780_000_000_000;
+		const warmupSnap = makeSnap({
+			computedAtMs: t0,
+			isWarmup: true,
+			paused: false,
+			activeMinutes: 0,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+		});
+
+		const tick1 = computeLiveFocusClockSeconds(warmupSnap, t0 + 1_000, { isAiThinking: false, isActive: true });
+		const tick5 = computeLiveFocusClockSeconds(warmupSnap, t0 + 5_000, { isAiThinking: false, isActive: true });
+		assert.equal(tick1.isLiveTicking, true, "warmup clock must tick when active and not AI-thinking");
+		assert.equal(tick1.totalSeconds, 1);
+		assert.equal(tick5.isLiveTicking, true);
+		assert.equal(tick5.totalSeconds, 5);
+
+		// Still freezes cleanly on pause / AI-thinking / away
+		const pausedRes = computeLiveFocusClockSeconds({ ...warmupSnap, paused: true }, t0 + 10_000, {
+			isAiThinking: false,
+			isActive: true,
+		});
+		assert.equal(pausedRes.isLiveTicking, false);
+		assert.equal(pausedRes.totalSeconds, 0);
+
+		const aiRes = computeLiveFocusClockSeconds(warmupSnap, t0 + 10_000, { isAiThinking: true, isActive: true });
+		assert.equal(aiRes.isLiveTicking, false);
+		assert.equal(aiRes.totalSeconds, 0);
+
+		const awayRes = computeLiveFocusClockSeconds(warmupSnap, t0 + 10_000, { isAiThinking: false, isActive: false });
+		assert.equal(awayRes.isLiveTicking, false);
+		assert.equal(awayRes.totalSeconds, 0);
+	});
+
+	it("EARS-5: registerMomentumTopBar freezes pre-hydration placeholder, ticks warmup clock after hydration, and excludes inactive blur/away gaps from sidebar, popover & liveTickTimer", async () => {
+		await withStubDocument(async () => {
+			let fakeNow = 1_780_000_000_000;
+			let hasFocus = true;
+			let hydrated = false;
+			let resolveHydrate: ((snap: MomentumSnapshot) => void) | null = null;
+			let latestServerSnap: MomentumSnapshot | null = null;
+			const winListeners = new Map<string, Array<() => void>>();
+			const notifListeners: Array<(e: PluginNotification) => void> = [];
+			let registeredWidget: PluginView | null = null;
+			const container = new StubElement("div");
+			const dialogEl = new StubElement("div");
+			const abort = new AbortController();
+			const mountAbort = new AbortController();
+			let dialogAbort: AbortController | null = null;
+			const disposeDialog = () => {
+				dialogAbort?.abort();
+			};
+
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.5.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSidebarWidget: (widget: PluginView) => {
+					registeredWidget = widget;
+					return () => undefined;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: (op: string) => {
+					if (op === "get-momentum") {
+						if (!hydrated) {
+							return new Promise<MomentumSnapshot>((resolve) => {
+								resolveHydrate = (snap) => {
+									hydrated = true;
+									latestServerSnap = snap;
+									resolve(snap);
+								};
+							});
+						}
+						return Promise.resolve(latestServerSnap!);
+					}
+					return Promise.resolve(null);
+				},
+				onNotification: (l: (e: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/c1",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: (props: PluginDialogProps) => {
+						dialogAbort = new AbortController();
+						dialogEl.replaceChildren();
+						if (typeof props.content === "function") {
+							props.content(dialogEl as unknown as HTMLElement, dialogAbort.signal);
+						}
+						return {
+							update: () => undefined,
+							dispose: disposeDialog,
+						};
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 15,
+				clockTickMs: 15,
+				awayDebounceMs: 60_000,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => fakeNow,
+				windowTarget: {
+					addEventListener: (type, fn) => {
+						const list = winListeners.get(type) ?? [];
+						list.push(fn);
+						winListeners.set(type, list);
+					},
+				},
+				documentTarget: {
+					visibilityState: "visible",
+					hasFocus: () => hasFocus,
+					addEventListener: () => undefined,
+				},
+			});
+
+			try {
+				assert.ok(registeredWidget !== null);
+				(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+
+				const clockEl = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const liveDot = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!;
+				const triggerBtn = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
+
+				// 1. Pre-hydration guard: even with active route & advancing clock, placeholder MUST remain frozen at 00:00
+				fakeNow += 12_000;
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(clockEl().textContent, "00:00", "pre-hydration clock must stay at 00:00");
+				assert.equal(
+					liveDot().className.includes("ep-mom-live-dot-frozen"),
+					true,
+					"pre-hydration live dot must be frozen",
+				);
+
+				// 2. Hydrate with fresh post-reset warmup snapshot -> clock ticks live during warmup!
+				const hydratedAt = fakeNow;
+				const warmupSnap = makeSnap({
+					computedAtMs: hydratedAt,
+					isWarmup: true,
+					paused: false,
+					activeMinutes: 0,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+				});
+				resolveHydrate!(warmupSnap);
+				await new Promise((r) => setTimeout(r, 25));
+
+				// Advance 10s while active -> sidebar clock shows 00:10 with active dot
+				fakeNow = hydratedAt + 10_000;
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(clockEl().textContent, "00:10", "warmup sidebar clock must tick live after hydration");
+				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), false);
+
+				// 3. Blur window for 60s -> clock freezes while away
+				hasFocus = false;
+				for (const fn of winListeners.get("blur") ?? []) fn();
+				fakeNow = hydratedAt + 70_000; // 60s inactive gap
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), true);
+
+				// 4. Focus window again and study 5 more seconds (total active = 10s + 5s = 15s, NOT 75s!)
+				hasFocus = true;
+				for (const fn of winListeners.get("focus") ?? []) fn();
+				fakeNow = hydratedAt + 75_000;
+				await new Promise((r) => setTimeout(r, 40));
+
+				assert.equal(clockEl().textContent, "00:15", "sidebar clock must exclude the 60s inactive gap (10s+5s=15s, not 75s)");
+				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), false);
+
+				// Popover clock must also reflect 15 mp (excluding the 60s away gap)
+				triggerBtn().click();
+				const popClock = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!;
+				assert.equal(popClock.textContent, "15 mp", "popover clock must exclude the 60s inactive gap");
+
+				// liveTickTimer projection must also exclude the 60s away gap (15s = 0.25 min, NOT 1.25 min!)
+				const projected = ctrl.getLatestSnapshot();
+				assert.equal(projected.isWarmup, true);
+				assert.equal(projected.activeMinutes, 0.25, "liveTickTimer must pass excludedActiveMs to projectLiveMomentum");
+				assert.equal(projected.focus.currentFocusBlockMinutes, 0.25);
+
+				// 5. Fresh backend snapshot resets excludedInactiveMs cleanly
+				const freshAt = fakeNow;
+				const freshSnap = makeSnap({
+					computedAtMs: freshAt,
+					isWarmup: true,
+					paused: false,
+					activeMinutes: 1,
+					focus: { currentFocusBlockMinutes: 1, longestFocusBlockMinutes: 1, interruptionCount: 0, awayMinutes: 0 },
+				});
+				latestServerSnap = freshSnap;
+				for (const l of notifListeners) {
+					l({ pluginId: "exam-planner", topic: "momentum-updated", data: freshSnap });
+				}
+				fakeNow = freshAt + 4_000;
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(clockEl().textContent, "01:04", "fresh backend snapshot must reset excludedInactiveMs");
+				const popClockAfter = dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!;
+				assert.equal(popClockAfter.textContent, "1 p 04 mp");
+			} finally {
+				disposeDialog();
+				mountAbort.abort();
+				ctrl.dispose();
+				abort.abort();
+			}
+		});
 	});
 });

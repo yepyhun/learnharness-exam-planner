@@ -759,7 +759,7 @@ describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSession
 					timestamp: t0 + 4 * 60_000,
 					content: [{ type: "text", text: hugeBlob }, { type: "image", data: hugeBlob }],
 				},
-				// Diagnostic predict quiz -> excluded
+				// Post-probe predict quiz -> substantive turn (+0.04 TEU, 0 checks)
 				{
 					role: "assistant",
 					timestamp: t0 + 5 * 60_000,
@@ -776,6 +776,39 @@ describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSession
 					toolName: "quiz",
 					isError: false,
 					details: { kind: "quiz", questionType: "predict", correct: false, explanation: hugeBlob },
+				},
+				// Post-probe ask_user_question (answered -> +0.04 TEU; dismissed -> 0 TEU)
+				{
+					role: "assistant",
+					timestamp: t0 + 6.2 * 60_000,
+					stopReason: "stop",
+					content: [
+						{ type: "toolCall", id: "tc_ask_ok", name: "ask_user_question", arguments: { question: hugeBlob } },
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 6.4 * 60_000,
+					toolCallId: "tc_ask_ok",
+					toolName: "ask_user_question",
+					isError: false,
+					details: { kind: "ask", dismissed: false, answer: hugeBlob },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 6.6 * 60_000,
+					stopReason: "stop",
+					content: [
+						{ type: "toolCall", id: "tc_ask_dis", name: "ask_user_question", arguments: { question: hugeBlob } },
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 6.8 * 60_000,
+					toolCallId: "tc_ask_dis",
+					toolName: "ask_user_question",
+					isError: false,
+					details: { kind: "ask", dismissed: true, answer: hugeBlob },
 				},
 				// Graded check quiz -> counted (+0.12 TEU)
 				{
@@ -901,8 +934,11 @@ describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSession
 		});
 
 		assert.deepEqual(snapSlim, snapRaw, "slimmed sessions must produce byte-identical MomentumSnapshot");
-		// Double-check aborted probe_done was truly NOT counted as post-probe (only 1 user turn + 1 explain = 2 substantive turns, 1 check + 1 practice = 2 checks)
+		// Double-check aborted probe_done was truly NOT counted as post-probe:
+		// 1 user + 1 predict quiz + 1 answered ask_user_question (dismissed excluded) + 1 explain = 4 substantive turns (0.16 TEU),
+		// plus 1 check quiz (0.12 TEU) + 1 practice conclude (0.28 TEU) + 2 unconcluded practice turns (0.08 TEU) = 0.64 TEU, totalChecks = 2
 		assert.equal(snapSlim.totalChecks, 2);
+		assert.equal(snapSlim.todayProgressTEU, 0.64);
 		assert.equal(snapSlim.helperFriction.active, true);
 	});
 

@@ -767,7 +767,7 @@ describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", 
 		}
 	});
 
-	it("Prop 3 (220 cases): injecting arbitrary wrong probe/recall/predict turns NEVER lowers pacePct", () => {
+	it("Prop 3a (220 cases): injecting arbitrary wrong probe/recall/quiz(probe) turns NEVER lowers pacePct or alters activeMinutes/totalChecks/cleanStreak", () => {
 		const rng = makeRng(3003);
 		const todayKey = "2026-06-15";
 		const base = localMs(2026, 6, 15, 11, 0);
@@ -793,15 +793,11 @@ describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", 
 				injectedEvents.push({ kind: "probe_quiz", offsetMin: p, correct: false });
 			}
 			injectedEvents.push(...cleanEvents);
-			// Post-probe wrong predict / probe turns at arbitrary timestamps
+			// Post-probe wrong quiz(probe) turns at arbitrary timestamps
 			const postCount = 1 + Math.floor(rng() * 5);
 			for (let q = 0; q < postCount; q += 1) {
 				const offsetMin = 6 + Math.floor(rng() * 25);
-				if (rng() < 0.5) {
-					injectedEvents.push({ kind: "predict_quiz", offsetMin, correct: false, quotedType: rng() < 0.5 });
-				} else {
-					injectedEvents.push({ kind: "probe_quiz", offsetMin, correct: false });
-				}
+				injectedEvents.push({ kind: "probe_quiz", offsetMin, correct: false });
 			}
 
 			const baseSnap = computeMomentumSnapshot({
@@ -823,11 +819,75 @@ describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", 
 
 			assert.ok(
 				injectedSnap.pacePct >= baseSnap.pacePct,
-				`case ${i}: wrong probe/predict lowered pacePct (${injectedSnap.pacePct} < ${baseSnap.pacePct})`,
+				`case ${i}: wrong probe lowered pacePct (${injectedSnap.pacePct} < ${baseSnap.pacePct})`,
 			);
-			assert.equal(injectedSnap.activeMinutes, baseSnap.activeMinutes, `case ${i}: wrong probe/predict altered activeMinutes`);
-			assert.equal(injectedSnap.totalChecks, baseSnap.totalChecks, `case ${i}: wrong probe/predict altered totalChecks`);
-			assert.equal(injectedSnap.cleanStreak, baseSnap.cleanStreak, `case ${i}: wrong probe/predict altered cleanStreak`);
+			assert.equal(injectedSnap.activeMinutes, baseSnap.activeMinutes, `case ${i}: wrong probe altered activeMinutes`);
+			assert.equal(injectedSnap.totalChecks, baseSnap.totalChecks, `case ${i}: wrong probe altered totalChecks`);
+			assert.equal(injectedSnap.cleanStreak, baseSnap.cleanStreak, `case ${i}: wrong probe altered cleanStreak`);
+		}
+	});
+
+	it("Prop 3b (220 cases): post-probe predict_quiz (false vs true) has exact metric parity and ZERO impact on totalChecks/checkAccuracyFactor/cleanStreak", () => {
+		const rng = makeRng(3004);
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 7, bufferDays: 1, totalWorkTEU: 12, remainingWorkTEU: 6 }],
+		});
+
+		for (let i = 0; i < CASES; i += 1) {
+			const cleanEvents: Parameters<typeof makeTeachingMessages>[1] = [
+				{ kind: "probe_done", offsetMin: 5 },
+				{ kind: "user", offsetMin: 7 },
+				{ kind: "assistant", offsetMin: 9 },
+				{ kind: "check_quiz", offsetMin: 12, correct: true },
+				{ kind: "user", offsetMin: 15 },
+				{ kind: "check_quiz", offsetMin: 18, correct: rng() > 0.3 },
+			];
+
+			const predCount = 1 + Math.floor(rng() * 4);
+			const falseEvents: Parameters<typeof makeTeachingMessages>[1] = [...cleanEvents];
+			const trueEvents: Parameters<typeof makeTeachingMessages>[1] = [...cleanEvents];
+			for (let q = 0; q < predCount; q += 1) {
+				const offsetMin = 8 + Math.floor(rng() * 15);
+				const quotedType = rng() < 0.5;
+				falseEvents.push({ kind: "predict_quiz", offsetMin, correct: false, quotedType });
+				trueEvents.push({ kind: "predict_quiz", offsetMin, correct: true, quotedType });
+			}
+
+			const baseSnap = computeMomentumSnapshot({
+				nowMs: base + 40 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "t1", kind: "teach", messages: makeTeachingMessages(base, cleanEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			const snapFalse = computeMomentumSnapshot({
+				nowMs: base + 40 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "t1", kind: "teach", messages: makeTeachingMessages(base, falseEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			const snapTrue = computeMomentumSnapshot({
+				nowMs: base + 40 * 60_000,
+				todayKey,
+				sessions: [{ chatId: "t1", kind: "teach", messages: makeTeachingMessages(base, trueEvents) }],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+
+			assert.equal(snapFalse.pacePct, snapTrue.pacePct, `case ${i}: predict false vs true differed on pacePct`);
+			assert.equal(snapFalse.activeMinutes, snapTrue.activeMinutes, `case ${i}: predict false vs true differed on activeMinutes`);
+			assert.equal(snapFalse.todayProgressTEU, snapTrue.todayProgressTEU, `case ${i}: predict false vs true differed on TEU`);
+			assert.ok(snapFalse.todayProgressTEU > baseSnap.todayProgressTEU, `case ${i}: post-probe predict must credit substantive TEU`);
+			assert.equal(snapFalse.totalChecks, baseSnap.totalChecks, `case ${i}: predict altered totalChecks`);
+			assert.equal(snapFalse.checkAccuracyFactor, baseSnap.checkAccuracyFactor, `case ${i}: predict altered checkAccuracyFactor`);
+			assert.equal(snapFalse.cleanStreak, baseSnap.cleanStreak, `case ${i}: predict altered cleanStreak`);
 		}
 	});
 
@@ -1874,8 +1934,34 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 				mergedAway: effectiveAway,
 			});
 			const rawActiveMs = computeMomentumActiveMs(session, todayKey, { dayStartHour: 4 });
-			assert.ok(onScreenMs >= 0 && onScreenMs <= unpausedMs, `case ${i}: onScreen=${onScreenMs} > unpaused=${unpausedMs}`);
+			assert.ok(
+				onScreenMs >= 0 && onScreenMs <= unpausedMs + MOMENTUM_IDLE_GAP_MS * count,
+				`case ${i}: onScreen=${onScreenMs} exceeded away-bridged bound (unpaused=${unpausedMs})`,
+			);
 			assert.ok(unpausedMs <= rawActiveMs + MOMENTUM_IDLE_GAP_MS * count);
+
+			// Strict onScreenMs <= unpausedMs whenever all consecutive unpaused gaps are <= 10m
+			const denseEvs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			let denseCursor = 1;
+			for (let k = 0; k < count; k += 1) {
+				denseCursor += 2 + Math.floor(rng() * 6);
+				denseEvs.push(k % 2 === 0 ? { kind: "user", offsetMin: denseCursor } : { kind: "check_quiz", offsetMin: denseCursor, correct: true });
+			}
+			const denseSession: MomentumSessionInput = {
+				chatId: "p-nodouble-dense",
+				kind: "teach",
+				messages: makeTeachingMessages(base, denseEvs),
+			};
+			const denseUnpausedMs = computeMomentumActiveMs(denseSession, todayKey, { dayStartHour: 4, mergedPauses });
+			const denseOnScreenMs = computeMomentumActiveMs(denseSession, todayKey, {
+				dayStartHour: 4,
+				mergedPauses,
+				mergedAway: effectiveAway,
+			});
+			assert.ok(
+				denseOnScreenMs >= 0 && denseOnScreenMs <= denseUnpausedMs,
+				`case ${i}: dense onScreen=${denseOnScreenMs} > unpaused=${denseUnpausedMs}`,
+			);
 
 			// Passing rawAway directly vs effectiveAway must never double-subtract pause overlap
 			const dupOverlapMs = computeMomentumActiveMs(session, todayKey, {
@@ -2186,10 +2272,38 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 			const elapsedMs = Math.floor(rng() * 40 * 60_000); // 0..40m
 			const targetNow = snap.computedAtMs + elapsedMs;
 
-			// Frozen cases: paused/warmup freeze both clocks (exact same reference).
+			// Frozen cases: paused freezes both clocks; warmup freezes pace/schedule/tier/pill while advancing Clock 1 ONLY when active & non-neutral.
 			// Dual-clock split: isAiThinking/isActive:false freeze Clock 1 (activeMinutes/focus/studyPace) while Clock 2 (schedule) runs unless isNeutralRoute is true.
 			assert.equal(projectLiveMomentum({ ...snap, paused: true }, targetNow).activeMinutes, snap.activeMinutes);
-			assert.equal(projectLiveMomentum({ ...snap, isWarmup: true }, targetNow).activeMinutes, snap.activeMinutes);
+			const warmupSnap: MomentumSnapshot = { ...snap, isWarmup: true };
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isActive: false }), warmupSnap);
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isAiThinking: true }), warmupSnap);
+			assert.equal(projectLiveMomentum(warmupSnap, targetNow, { isNeutralRoute: true }), warmupSnap);
+			const warmupLive = projectLiveMomentum(warmupSnap, targetNow, { isAiThinking: false, isActive: true });
+			assert.equal(warmupLive.isWarmup, true);
+			assert.equal(warmupLive.paceMultiplier, warmupSnap.paceMultiplier);
+			assert.equal(warmupLive.pacePct, warmupSnap.pacePct);
+			assert.equal(warmupLive.studyPaceMultiplier, warmupSnap.studyPaceMultiplier);
+			assert.equal(warmupLive.schedulePaceMultiplier, warmupSnap.schedulePaceMultiplier);
+			assert.equal(warmupLive.scheduleElapsedMinutes, warmupSnap.scheduleElapsedMinutes);
+			assert.equal(warmupLive.tier, warmupSnap.tier);
+			assert.equal(warmupLive.pillLabel, warmupSnap.pillLabel);
+			assert.equal(warmupLive.todayProgressPct, warmupSnap.todayProgressPct);
+			assert.equal(warmupLive.todayRingPct, warmupSnap.todayRingPct);
+			assert.ok(
+				warmupLive.activeMinutes >= warmupSnap.activeMinutes &&
+					warmupLive.activeMinutes <= warmupSnap.activeMinutes + 10.01,
+				`case ${i}: warmup activeMinutes out of bounds (${warmupLive.activeMinutes} vs ${warmupSnap.activeMinutes})`,
+			);
+			assert.ok(
+				warmupLive.focus.currentFocusBlockMinutes >= 0 &&
+					warmupLive.focus.currentFocusBlockMinutes <= warmupLive.focus.longestFocusBlockMinutes &&
+					warmupLive.focus.longestFocusBlockMinutes <= warmupLive.activeMinutes,
+				`case ${i}: warmup focus invariant failed`,
+			);
+			if (elapsedMs >= 60_000 && warmupSnap.activeMinutes < 720) {
+				assert.ok(warmupLive.activeMinutes > warmupSnap.activeMinutes, `case ${i}: warmup Clock 1 must advance when active`);
+			}
 			const aiProj = projectLiveMomentum(snap, targetNow, { isAiThinking: true });
 			assert.equal(aiProj.activeMinutes, snap.activeMinutes);
 			assert.deepEqual(aiProj.focus, snap.focus);
@@ -2200,6 +2314,7 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 			assert.equal(awayProj.studyPaceMultiplier, snap.studyPaceMultiplier);
 			assert.equal(projectLiveMomentum(snap, targetNow, { isAiThinking: true, isNeutralRoute: true }), snap);
 			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: false, isNeutralRoute: true }), snap);
+			assert.equal(projectLiveMomentum(snap, targetNow, { isActive: true, isNeutralRoute: true }), snap);
 
 			// Live projection checks
 			const live = projectLiveMomentum(snap, targetNow, { isAiThinking: false, isActive: true });
@@ -7234,5 +7349,843 @@ describe("EARS-05b (A2b): update-momentum-state suppresses state-changed when di
 			dispose();
 			abort.abort();
 		}
+	});
+});
+
+describe("Momentum Reset-Clock Fix: plan_init exclusion, warmup-symmetric per-cluster human check, warmup Clock-1 & excludedActiveMs", () => {
+	const TODAY = "2026-06-15";
+
+	it("EARS-1 & EARS-2: excludes plan_init and AI-only tool clusters in teach & practice; keeps only clusters with true human interaction", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// 1. Teach session with ONLY post-probe AI setup / background tools (plan_init, read, grep, pdf_search, web_search, show_image, list_sessions, exam_planner_get_context)
+		const aiOnlyTeach: MomentumSessionInput = {
+			chatId: "teach-ai-only",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "c-plan", name: "plan_init", arguments: { title: "Terv" } }],
+				},
+				{ role: "toolResult", toolCallId: "c-plan", toolName: "plan_init", timestamp: t0 + 2 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [
+						{ type: "toolCall", id: "c-read", name: "read", arguments: { path: "notes.md" } },
+						{ type: "toolCall", id: "c-grep", name: "grep", arguments: { q: "x" } },
+						{ type: "toolCall", id: "c-pdf", name: "pdf_search", arguments: {} },
+						{ type: "toolCall", id: "c-web", name: "web_search", arguments: {} },
+						{ type: "toolCall", id: "c-img", name: "show_image", arguments: {} },
+						{ type: "toolCall", id: "c-ls", name: "list_sessions", arguments: {} },
+						{ type: "toolCall", id: "c-ep", name: "exam_planner_get_context", arguments: {} },
+					],
+				},
+				{ role: "toolResult", toolCallId: "c-read", toolName: "read", timestamp: t0 + 4 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-grep", toolName: "grep", timestamp: t0 + 4.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-pdf", toolName: "pdf_search", timestamp: t0 + 5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-web", toolName: "web_search", timestamp: t0 + 5.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-img", toolName: "show_image", timestamp: t0 + 6 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-ls", toolName: "list_sessions", timestamp: t0 + 6.5 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "c-ep", toolName: "exam_planner_get_context", timestamp: t0 + 7 * 60_000, isError: false },
+				{ role: "user", content: "   \n\t  ", timestamp: t0 + 7.5 * 60_000 }, // empty user content is NOT substantive
+				{
+					role: "toolResult",
+					toolCallId: "c-q-err",
+					toolName: "quiz",
+					timestamp: t0 + 8 * 60_000,
+					isError: true,
+					details: { kind: "quiz" },
+				},
+				{
+					role: "toolResult",
+					toolCallId: "c-q-dis",
+					toolName: "quiz",
+					timestamp: t0 + 8.5 * 60_000,
+					isError: false,
+					details: { kind: "quiz", dismissed: true },
+				},
+			],
+		};
+
+		assert.equal(computeMomentumActiveMs(aiOnlyTeach, TODAY), 0, "AI-only teach setup/tools/empty-user/error-or-dismissed-quiz must yield 0 active ms");
+		const aiOnlySnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [aiOnlyTeach],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(aiOnlySnap.activeMinutes, 0);
+		assert.equal(aiOnlySnap.isWarmup, true);
+		assert.equal(aiOnlySnap.focus.currentFocusBlockMinutes, 0);
+
+		// 2. Practice session with ONLY problem / read / error conclude / dismissed conclude / invalid outcome conclude -> 0 active ms
+		const aiOnlyPractice: MomentumSessionInput = {
+			chatId: "practice-ai-only",
+			kind: "practice",
+			messages: [
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "p-prob", name: "problem", arguments: { prompt: "Q1" } }],
+				},
+				{ role: "toolResult", toolCallId: "p-prob", toolName: "problem", timestamp: t0 + 2 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [
+						{ type: "toolCall", id: "p-bad-conclude", name: "conclude", arguments: { outcome: "invalid_outcome" } },
+						{ type: "toolCall", id: "p-err-conclude", name: "conclude", arguments: { outcome: "solved" } },
+						{ type: "toolCall", id: "p-dis-conclude", name: "conclude", arguments: { outcome: "solved" } },
+					],
+				},
+				{ role: "toolResult", toolCallId: "p-bad-conclude", toolName: "conclude", timestamp: t0 + 4 * 60_000, isError: false },
+				{ role: "toolResult", toolCallId: "p-err-conclude", toolName: "conclude", timestamp: t0 + 5 * 60_000, isError: true },
+				{
+					role: "toolResult",
+					toolCallId: "p-dis-conclude",
+					toolName: "conclude",
+					timestamp: t0 + 6 * 60_000,
+					isError: false,
+					details: { dismissed: true },
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(aiOnlyPractice, TODAY), 0, "practice session without valid human interaction must yield 0 active ms");
+
+		// 3. Practice session with valid conclude (toolName resolved via toolCallsById when omitted on toolResult) -> counted!
+		const validPracticeConclude: MomentumSessionInput = {
+			chatId: "practice-valid-conclude",
+			kind: "practice",
+			messages: [
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "p-ok", name: "conclude", arguments: { outcome: "solved" } }],
+				},
+				{ role: "toolResult", toolCallId: "p-ok", timestamp: t0 + 4 * 60_000, isError: false },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(validPracticeConclude, TODAY), 4 * 60_000);
+
+		// 4. Practice session with human custom type (practice-thinking) -> counted!
+		const validPracticeCustom: MomentumSessionInput = {
+			chatId: "practice-custom",
+			kind: "practice",
+			messages: [
+				{ role: "assistant", timestamp: t0, content: [{ type: "text", text: "Solve this" }] },
+				{ role: "custom", customType: "practice-thinking", timestamp: t0 + 3 * 60_000 },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(validPracticeCustom, TODAY), 3 * 60_000);
+
+		// 5. Per-cluster isolation:
+		//    Cluster A (10:00..10:04): AI-only plan_init + read (NO human)
+		//    15-minute gap (> 10m idle threshold)
+		//    Cluster B (10:19..10:25): human user + assistant + quiz (6 min)
+		//    15-minute gap (> 10m idle threshold)
+		//    Cluster C (10:40..10:45): AI-only grep/read burst (NO human)
+		const multiClusterTeach: MomentumSessionInput = {
+			chatId: "teach-clusters",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				// Cluster A: AI-only 10:00..10:04
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "a-plan", name: "plan_init", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "a-plan", toolName: "plan_init", timestamp: t0 + 1 * 60_000, isError: false },
+				{
+					role: "assistant",
+					timestamp: t0 + 2 * 60_000,
+					content: [{ type: "toolCall", id: "a-read", name: "read", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "a-read", toolName: "read", timestamp: t0 + 4 * 60_000, isError: false },
+				// Cluster B: human 10:19..10:25 (6m)
+				{ role: "user", content: "Kezdjük az első tételt!", timestamp: t0 + 19 * 60_000 },
+				{
+					role: "assistant",
+					timestamp: t0 + 21 * 60_000,
+					content: [{ type: "toolCall", id: "b-exp", name: "explain", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "b-exp",
+					toolName: "explain",
+					timestamp: t0 + 25 * 60_000,
+					isError: false,
+					details: { kind: "explain" },
+				},
+				// Cluster C: AI-only 10:40..10:45
+				{
+					role: "assistant",
+					timestamp: t0 + 40 * 60_000,
+					content: [{ type: "toolCall", id: "c-g", name: "grep", arguments: {} }],
+				},
+				{ role: "toolResult", toolCallId: "c-g", toolName: "grep", timestamp: t0 + 45 * 60_000, isError: false },
+			],
+		};
+
+		assert.equal(computeMomentumActiveMs(multiClusterTeach, TODAY), 6 * 60_000, "Only human Cluster B (6m) must count; AI-only Clusters A & C must be dropped");
+		const clusterSnap = computeMomentumSnapshot({
+			nowMs: t0 + 49 * 60_000, // 10:49 -> 30m after Cluster B start (10:19), NOT 49m after Cluster A (10:00)
+			todayKey: TODAY,
+			sessions: [multiClusterTeach],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(clusterSnap.activeMinutes, 6);
+		assert.equal(clusterSnap.scheduleElapsedMinutes, 30, "firstActivityMs must anchor to Cluster B (10:19), never AI-only Cluster A (10:00)");
+	});
+
+	it("EARS-3: projectLiveMomentum advances Clock 1 during warmup while freezing pace/schedule/tier, and subtracts excludedActiveMs from Clock 1 only", () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// Fresh post-reset warmup snapshot (0 active min, 0 focus)
+		const warmupSnap = computeMomentumSnapshot({
+			nowMs: t0,
+			todayKey: TODAY,
+			sessions: [],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [], resetAtMs: t0 },
+		});
+		assert.equal(warmupSnap.isWarmup, true);
+		assert.equal(warmupSnap.activeMinutes, 0);
+		assert.equal(warmupSnap.focus.currentFocusBlockMinutes, 0);
+
+		// Active during warmup (+4m): Clock 1 advances; pace/tier/pill/todayPct/schedule/isWarmup untouched
+		const w4 = projectLiveMomentum(warmupSnap, t0 + 4 * 60_000, { isActive: true, isAiThinking: false });
+		assert.equal(w4.activeMinutes, 4);
+		assert.equal(w4.focus.currentFocusBlockMinutes, 4);
+		assert.equal(w4.focus.longestFocusBlockMinutes, 4);
+		assert.equal(w4.isWarmup, true);
+		assert.equal(w4.paceMultiplier, warmupSnap.paceMultiplier);
+		assert.equal(w4.pacePct, warmupSnap.pacePct);
+		assert.equal(w4.tier, warmupSnap.tier);
+		assert.equal(w4.pillLabel, warmupSnap.pillLabel);
+		assert.equal(w4.todayProgressPct, warmupSnap.todayProgressPct);
+		assert.equal(w4.scheduleElapsedMinutes, warmupSnap.scheduleElapsedMinutes);
+
+		// 10m idle cap during warmup
+		const w25 = projectLiveMomentum(warmupSnap, t0 + 25 * 60_000, { isActive: true, isAiThinking: false });
+		assert.equal(w25.activeMinutes, 10);
+		assert.equal(w25.focus.currentFocusBlockMinutes, 10);
+
+		// excludedActiveMs subtracts inactive gap during warmup
+		const wExcl = projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, {
+			isActive: true,
+			isAiThinking: false,
+			excludedActiveMs: 3 * 60_000,
+		});
+		assert.equal(wExcl.activeMinutes, 2);
+		assert.equal(wExcl.focus.currentFocusBlockMinutes, 2);
+
+		// excludedActiveMs >= elapsed -> unchanged -> exact same snapshot reference
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isActive: true, excludedActiveMs: 6 * 60_000 }),
+			warmupSnap,
+		);
+		// Non-finite / negative excludedActiveMs treated as 0
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 3 * 60_000, { isActive: true, excludedActiveMs: Number.NaN }).activeMinutes,
+			3,
+		);
+		assert.equal(
+			projectLiveMomentum(warmupSnap, t0 + 3 * 60_000, { isActive: true, excludedActiveMs: -60_000 }).activeMinutes,
+			3,
+		);
+
+		// Frozen warmup guards return exact same reference
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isActive: false }), warmupSnap);
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isAiThinking: true }), warmupSnap);
+		assert.equal(projectLiveMomentum(warmupSnap, t0 + 5 * 60_000, { isNeutralRoute: true }), warmupSnap);
+		const pausedWarmup = { ...warmupSnap, paused: true };
+		assert.equal(projectLiveMomentum(pausedWarmup, t0 + 5 * 60_000, { isActive: true }), pausedWarmup);
+
+		// Non-warmup: excludedActiveMs reduces Clock 1 ONLY; Clock 2 (schedule) still advances by full raw elapsed!
+		const activeSnap = computeMomentumSnapshot({
+			nowMs: t0 + 20 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "nw-1",
+					kind: "teach",
+					messages: makeTeachingMessages(t0, [
+						{ kind: "probe_skip", offsetMin: 0 },
+						{ kind: "user", offsetMin: 2 },
+						{ kind: "check_quiz", offsetMin: 10, correct: true },
+						{ kind: "user", offsetMin: 15 },
+					]),
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(activeSnap.isWarmup, false);
+		const projExcl = projectLiveMomentum(activeSnap, activeSnap.computedAtMs + 5 * 60_000, {
+			isActive: true,
+			isAiThinking: false,
+			excludedActiveMs: 3 * 60_000,
+		});
+		assert.equal(projExcl.activeMinutes, Number((activeSnap.activeMinutes + 2).toFixed(2)), "Clock 1 must exclude 3m away gap and add only 2m");
+		assert.equal(
+			projExcl.focus.currentFocusBlockMinutes,
+			Number((activeSnap.focus.currentFocusBlockMinutes + 2).toFixed(2)),
+		);
+		assert.equal(
+			projExcl.scheduleElapsedMinutes,
+			Number((activeSnap.scheduleElapsedMinutes! + 5).toFixed(2)),
+			"Clock 2 (schedule) must still advance by full raw 5m despite excludedActiveMs",
+		);
+	});
+});
+
+describe("Momentum Part 2: Away-bridged spans + post-probe predict & ask_user_question (EARS-A..D)", () => {
+	const TODAY = "2026-06-15";
+
+	it("EARS-A: preserves away-bridged spans whose on-screen duration <= 10m and splits focus blocks accurately", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// Case 1: 11m span [0..11m] with 7m away [2.3m..9.3m] -> 2.3m before + 1.7m after = 4m active, cur=1.7, best=2.3
+		const away1 = { startMs: t0 + 2.3 * 60_000, endMs: t0 + 9.3 * 60_000 };
+		const sess1: MomentumSessionInput = {
+			chatId: "away-bridge-1",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "user", content: "Első kérdés", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Válasz" }], timestamp: t0 + 11 * 60_000 },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(sess1, TODAY, { mergedAway: [away1] }), 4 * 60_000);
+		const snap1 = computeMomentumSnapshot({
+			nowMs: t0 + 11 * 60_000,
+			todayKey: TODAY,
+			sessions: [sess1],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [], awayIntervals: [away1] },
+		});
+		assert.equal(snap1.activeMinutes, 4);
+		assert.equal(snap1.focus.currentFocusBlockMinutes, 1.7);
+		assert.equal(snap1.focus.longestFocusBlockMinutes, 2.3);
+
+		// Case 2: 1m + 45m away + 2m (total 48m span [0..48m], away [1m..46m]) -> activeMinutes=3, cur=2, best=2
+		const away2 = { startMs: t0 + 1 * 60_000, endMs: t0 + 46 * 60_000 };
+		const sess2: MomentumSessionInput = {
+			chatId: "away-bridge-2",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "user", content: "Start", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Back" }], timestamp: t0 + 48 * 60_000 },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(sess2, TODAY, { mergedAway: [away2] }), 3 * 60_000);
+		const snap2 = computeMomentumSnapshot({
+			nowMs: t0 + 48 * 60_000,
+			todayKey: TODAY,
+			sessions: [sess2],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [], awayIntervals: [away2] },
+		});
+		assert.equal(snap2.activeMinutes, 3);
+		assert.equal(snap2.focus.currentFocusBlockMinutes, 2);
+		assert.equal(snap2.focus.longestFocusBlockMinutes, 2);
+	});
+
+	it("EARS-B: drops >10m unfocused-free idle, prevents pause+away double-subtraction, and prevents 100%-away ghost spans/firstActivityMs anchoring", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// 1. 11m pure idle (no pause, no away) -> dropped (0)
+		const idleSess: MomentumSessionInput = {
+			chatId: "pure-idle",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "user", content: "Ping", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Late" }], timestamp: t0 + 11 * 60_000 },
+			],
+		};
+		assert.equal(computeMomentumActiveMs(idleSess, TODAY), 0);
+
+		// 2. Overlapping pause [1m..4m] + away [2m..15m] inside 15m span [0..15m] -> unpaused=12m (>10m!), union [1m..15m]=14m, onScreen=1m (0 double-subtraction!)
+		const overlapSess: MomentumSessionInput = {
+			chatId: "pause-away-overlap",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "user", content: "Start", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "End" }], timestamp: t0 + 15 * 60_000 },
+			],
+		};
+		const pauseInt = { startMs: t0 + 1 * 60_000, endMs: t0 + 4 * 60_000 };
+		const awayInt = { startMs: t0 + 2 * 60_000, endMs: t0 + 15 * 60_000 };
+		assert.equal(
+			computeMomentumActiveMs(overlapSess, TODAY, { mergedPauses: [pauseInt], mergedAway: [awayInt] }),
+			1 * 60_000,
+			"overlapping pause + away union must leave exactly 1m on-screen with 0 double-subtraction",
+		);
+		const overlapSnap = computeMomentumSnapshot({
+			nowMs: t0 + 15 * 60_000,
+			todayKey: TODAY,
+			sessions: [overlapSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [pauseInt], awayIntervals: [awayInt] },
+		});
+		assert.equal(overlapSnap.activeMinutes, 1);
+
+		// 3. 100%-away span [0..5m] covered fully by away [0..5m] -> NO ghost span & NO firstActivityMs anchor!
+		const ghostSess: MomentumSessionInput = {
+			chatId: "ghost-away",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Auto" }], timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Auto2" }], timestamp: t0 + 5 * 60_000 },
+				// Real study cluster at 10:20..10:25
+				{ role: "user", content: "Valódi tanulás", timestamp: t0 + 20 * 60_000 },
+				{ role: "assistant", content: [{ type: "text", text: "Válasz" }], timestamp: t0 + 25 * 60_000 },
+			],
+		};
+		const fullAway = { startMs: t0, endMs: t0 + 5 * 60_000 };
+		assert.equal(computeMomentumActiveMs(ghostSess, TODAY, { mergedAway: [fullAway] }), 5 * 60_000);
+		const ghostSnap = computeMomentumSnapshot({
+			nowMs: t0 + 30 * 60_000, // 10:30 -> 10m after 10:20 real start (NOT 30m after 10:00 away-only span!)
+			todayKey: TODAY,
+			sessions: [ghostSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+			persisted: { studyDay: TODAY, pauses: [], awayIntervals: [fullAway] },
+		});
+		assert.equal(ghostSnap.activeMinutes, 5);
+		assert.equal(ghostSnap.scheduleElapsedMinutes, 10, "100%-away span must never anchor firstActivityMs");
+
+		// Even if a human message falls inside a 100%-away span, onScreen===0 emits NO ghost span
+		const pureAwayHuman: MomentumSessionInput = {
+			chatId: "ghost-away-only",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{ role: "user", content: "Quick", timestamp: t0 },
+				{ role: "assistant", content: [{ type: "text", text: "Reply" }], timestamp: t0 + 4 * 60_000 },
+			],
+		};
+		assert.equal(
+			computeMomentumActiveMs(pureAwayHuman, TODAY, { mergedAway: [{ startMs: t0, endMs: t0 + 4 * 60_000 }] }),
+			0,
+		);
+	});
+
+	it("EARS-C: post-probe quiz(predict) & explain(predict) preserve spans, exit warmup, award +0.04 TEU (0.35 cap), leave checks/streak/friction untouched; dismissed/error/pending/probe remain excluded", () => {
+		const t0 = localMs(2026, 6, 15, 11, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// 1. Post-probe quiz(predict) with quoted '"predict"' and correct: false -> active span + exit warmup + +0.04 TEU, 0 checks, accuracy 1.0
+		const predictFalseSess: MomentumSessionInput = {
+			chatId: "pred-false",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "pf-1", name: "quiz", arguments: { type: '"predict"' } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pf-1",
+					toolName: "quiz",
+					timestamp: t0 + 4 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: '"predict"', correct: false },
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(predictFalseSess, TODAY), 3 * 60_000);
+		const snapPredFalse = computeMomentumSnapshot({
+			nowMs: t0 + 5 * 60_000,
+			todayKey: TODAY,
+			sessions: [predictFalseSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(snapPredFalse.activeMinutes, 3);
+		assert.equal(snapPredFalse.isWarmup, false);
+		assert.equal(snapPredFalse.todayProgressTEU, 0.04);
+		assert.equal(snapPredFalse.totalChecks, 0);
+		assert.equal(snapPredFalse.checkAccuracyFactor, 1);
+		assert.equal(snapPredFalse.cleanStreak, 0);
+
+		// 2. Post-probe quiz(predict) with correct: true + explain(predict) -> +0.08 TEU, 0 checks
+		const predictMixSess: MomentumSessionInput = {
+			chatId: "pred-mix",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "pm-1", name: "quiz", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pm-1",
+					toolName: "quiz",
+					timestamp: t0 + 3 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: "predict", correct: true },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 4 * 60_000,
+					content: [{ type: "toolCall", id: "pm-2", name: "explain", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pm-2",
+					toolName: "explain",
+					timestamp: t0 + 6 * 60_000,
+					isError: false,
+					details: { kind: "explain", questionType: "predict" },
+				},
+			],
+		};
+		const snapPredMix = computeMomentumSnapshot({
+			nowMs: t0 + 7 * 60_000,
+			todayKey: TODAY,
+			sessions: [predictMixSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(snapPredMix.activeMinutes, 5);
+		assert.equal(snapPredMix.isWarmup, false);
+		assert.equal(snapPredMix.todayProgressTEU, 0.08);
+		assert.equal(snapPredMix.totalChecks, 0);
+		assert.equal(snapPredMix.checkAccuracyFactor, 1);
+
+		// 3. Substantive session cap (0.35 TEU): 12 post-probe predict turns cap at 0.35 TEU
+		const capMsgs: unknown[] = [{ role: "custom", customType: "probe-skipped", timestamp: t0 }];
+		for (let k = 0; k < 12; k += 1) {
+			capMsgs.push({
+				role: "assistant",
+				timestamp: t0 + (k * 2 + 1) * 60_000,
+				content: [{ type: "toolCall", id: `cap-${k}`, name: "quiz", arguments: { type: "predict" } }],
+			});
+			capMsgs.push({
+				role: "toolResult",
+				toolCallId: `cap-${k}`,
+				toolName: "quiz",
+				timestamp: t0 + (k * 2 + 2) * 60_000,
+				isError: false,
+				details: { kind: "quiz", questionType: "predict", correct: false },
+			});
+		}
+		const snapCap = computeMomentumSnapshot({
+			nowMs: t0 + 26 * 60_000,
+			todayKey: TODAY,
+			sessions: [{ chatId: "pred-cap", kind: "teach", messages: capMsgs }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(snapCap.todayProgressTEU, 0.35, "predict turns must obey the 0.35 TEU substantive session cap");
+		assert.equal(snapCap.totalChecks, 0);
+
+		// 4. helperFriction & cleanStreak untouched by post-probe predict quiz
+		const frictionSess: MomentumSessionInput = {
+			chatId: "pred-friction",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "chk-1", name: "quiz", arguments: { type: "check" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "chk-1",
+					toolName: "quiz",
+					timestamp: t0 + 2 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: "check", correct: true },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 10 * 60_000,
+					content: [{ type: "toolCall", id: "pred-f", name: "quiz", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pred-f",
+					toolName: "quiz",
+					timestamp: t0 + 11 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: "predict", correct: false },
+				},
+			],
+			sideChats: [
+				{
+					messages: [
+						{ at: t0 + 3 * 60_000 },
+						{ at: t0 + 10 * 60_000 },
+						{ at: t0 + 17 * 60_000 },
+					],
+				},
+			],
+		};
+		const frictionSnap = computeMomentumSnapshot({
+			nowMs: t0 + 18 * 60_000,
+			todayKey: TODAY,
+			activeChatId: "pred-friction",
+			sessions: [frictionSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(frictionSnap.cleanStreak, 1, "wrong predict quiz must NOT break cleanStreak");
+		assert.equal(frictionSnap.helperFriction.active, true, "predict quiz must NOT reset helperFriction anchor");
+
+		// 5. Dismissed, isError, pending predict, and quiz(probe)/explain(probe) -> 0 active min & 0 TEU, stays in warmup
+		const invalidPredictSess: MomentumSessionInput = {
+			chatId: "pred-invalid",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "pi-1", name: "quiz", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pi-1",
+					toolName: "quiz",
+					timestamp: t0 + 2 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: "predict", dismissed: true },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [{ type: "toolCall", id: "pi-2", name: "quiz", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pi-2",
+					toolName: "quiz",
+					timestamp: t0 + 4 * 60_000,
+					isError: true,
+					details: { kind: "quiz", questionType: "predict" },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 5 * 60_000,
+					content: [{ type: "toolCall", id: "pi-3", name: "explain", arguments: { type: "predict" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pi-3",
+					toolName: "explain",
+					timestamp: t0 + 6 * 60_000,
+					isError: false,
+					details: { kind: "explain", questionType: "predict", dismissed: true },
+				},
+				// Pending predict (no toolResult)
+				{
+					role: "assistant",
+					timestamp: t0 + 7 * 60_000,
+					content: [{ type: "toolCall", id: "pi-4", name: "quiz", arguments: { type: "predict" } }],
+				},
+				// Probe quiz & probe explain remain excluded
+				{
+					role: "assistant",
+					timestamp: t0 + 8 * 60_000,
+					content: [{ type: "toolCall", id: "pi-5", name: "quiz", arguments: { type: "probe" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pi-5",
+					toolName: "quiz",
+					timestamp: t0 + 9 * 60_000,
+					isError: false,
+					details: { kind: "quiz", questionType: "probe", correct: true },
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(invalidPredictSess, TODAY), 0);
+		const invalidSnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [invalidPredictSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(invalidSnap.activeMinutes, 0);
+		assert.equal(invalidSnap.todayProgressTEU, 0);
+		assert.equal(invalidSnap.isWarmup, true);
+	});
+
+	it("EARS-D: post-probe ask_user_question (toolName or details.kind='ask') marks cluster human, exits warmup, awards +0.04 TEU; pre-probe/dismissed/error/pending yield 0", () => {
+		const t0 = localMs(2026, 6, 15, 12, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// 1. Answered post-probe ask_user_question (via toolName) + second via details.kind='ask' -> 2 * 0.04 = 0.08 TEU, 0 checks, exits warmup
+		const askSess: MomentumSessionInput = {
+			chatId: "ask-valid",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					content: [{ type: "toolCall", id: "ask-1", name: "ask_user_question", arguments: { question: "Melyik?" } }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "ask-1",
+					toolName: "ask_user_question",
+					timestamp: t0 + 3 * 60_000,
+					isError: false,
+					details: { kind: "ask", dismissed: false },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 4 * 60_000,
+					content: [{ type: "toolCall", id: "ask-2", name: "custom_ask", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "ask-2",
+					timestamp: t0 + 6 * 60_000,
+					isError: false,
+					details: { kind: "ask" },
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(askSess, TODAY), 5 * 60_000);
+		const askSnap = computeMomentumSnapshot({
+			nowMs: t0 + 7 * 60_000,
+			todayKey: TODAY,
+			sessions: [askSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(askSnap.activeMinutes, 5);
+		assert.equal(askSnap.isWarmup, false);
+		assert.equal(askSnap.todayProgressTEU, 0.08);
+		assert.equal(askSnap.totalChecks, 0);
+
+		// 2. Pre-probe ask_user_question + post-probe dismissed/error/pending -> 0 active min, 0 TEU, stays in warmup
+		const invalidAskSess: MomentumSessionInput = {
+			chatId: "ask-invalid",
+			kind: "teach",
+			messages: [
+				// Pre-probe answered ask_user_question -> excluded by probe boundary
+				{
+					role: "assistant",
+					timestamp: t0,
+					content: [{ type: "toolCall", id: "pre-ask", name: "ask_user_question", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "pre-ask",
+					toolName: "ask_user_question",
+					timestamp: t0 + 1 * 60_000,
+					isError: false,
+					details: { kind: "ask", dismissed: false },
+				},
+				{ role: "custom", customType: "probe-skipped", timestamp: t0 + 2 * 60_000 },
+				// Post-probe dismissed
+				{
+					role: "assistant",
+					timestamp: t0 + 3 * 60_000,
+					content: [{ type: "toolCall", id: "dis-ask", name: "ask_user_question", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "dis-ask",
+					toolName: "ask_user_question",
+					timestamp: t0 + 4 * 60_000,
+					isError: false,
+					details: { kind: "ask", dismissed: true },
+				},
+				// Post-probe isError
+				{
+					role: "assistant",
+					timestamp: t0 + 5 * 60_000,
+					content: [{ type: "toolCall", id: "err-ask", name: "ask_user_question", arguments: {} }],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "err-ask",
+					toolName: "ask_user_question",
+					timestamp: t0 + 6 * 60_000,
+					isError: true,
+					details: { kind: "ask" },
+				},
+				// Post-probe pending (no toolResult)
+				{
+					role: "assistant",
+					timestamp: t0 + 7 * 60_000,
+					content: [{ type: "toolCall", id: "pend-ask", name: "ask_user_question", arguments: {} }],
+				},
+			],
+		};
+		assert.equal(computeMomentumActiveMs(invalidAskSess, TODAY), 0);
+		const invalidAskSnap = computeMomentumSnapshot({
+			nowMs: t0 + 8 * 60_000,
+			todayKey: TODAY,
+			sessions: [invalidAskSess],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(invalidAskSnap.activeMinutes, 0);
+		assert.equal(invalidAskSnap.todayProgressTEU, 0);
+		assert.equal(invalidAskSnap.isWarmup, true);
 	});
 });
