@@ -4,14 +4,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+	MomentumSessionCache,
 	createFsFocusReportAdapter,
 	createFsSoundReader,
 	createMomentumEngine,
 	loadTodayMomentumSessions,
+	slimMomentumSessionRecord,
 	type MomentumEngine,
 	type MomentumRoadmapContextRequest,
 	type MomentumSoundFileReader,
 } from "../src/momentum-engine.ts";
+import { extractChatPracticeDigests } from "../src/practice-extractor.ts";
 import { computeMomentumSnapshot, type MomentumSessionInput } from "../src/momentum.ts";
 import { resolvePracticeSettings } from "../src/store.ts";
 import {
@@ -694,5 +697,365 @@ describe("MomentumEngine seam tests (EARS-ME-01..06)", () => {
 		await fsHarness.engine.dispatchAction({ action: "set-sound", soundEnabled: true });
 		assert.equal(fsFocus.exists(), true);
 		assert.equal(fs.existsSync(reportPath), true);
+	});
+});
+
+describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSessionCache invalidation", () => {
+	it("slimMomentumSessionRecord preserves aborted probe_done stopReason, practiceDigests, sideChats, and yields deepEqual MomentumSnapshot while stripping bulky payloads", () => {
+		const todayKey = "2026-05-10";
+		const t0 = localMs(2026, 5, 10, 10, 0);
+		const hugeBlob = "BASE64_IMAGE_PAYLOAD_".repeat(500);
+
+		const rawTeachRecord = {
+			id: "chat_teach_slim",
+			kind: "teach" as const,
+			updatedAt: new Date(t0 + 20 * 60_000).toISOString(),
+			messages: [
+				// Aborted probe_done MUST NOT unlock post-probe window
+				{
+					role: "assistant",
+					timestamp: t0,
+					stopReason: "aborted",
+					content: [
+						{ type: "thinking", thinking: hugeBlob },
+						{ type: "toolCall", id: "tc_probe_aborted", name: "probe_done", arguments: { summary: hugeBlob } },
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 10_000,
+					toolCallId: "tc_probe_aborted",
+					toolName: "probe_done",
+					isError: false,
+					content: [{ type: "text", text: hugeBlob }],
+					details: { ok: true, rawDump: hugeBlob },
+				},
+				// Pre-probe user turn (still excluded because previous probe_done was aborted!)
+				{
+					role: "user",
+					timestamp: t0 + 60_000,
+					content: [{ type: "image", data: hugeBlob }],
+				},
+				// Clean probe_done unlocks post-probe window
+				{
+					role: "assistant",
+					timestamp: t0 + 2 * 60_000,
+					stopReason: "stop",
+					content: [{ type: "toolCall", id: "tc_probe_ok", name: "probe_done", arguments: { note: hugeBlob } }],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 2 * 60_000 + 5_000,
+					toolCallId: "tc_probe_ok",
+					toolName: "probe_done",
+					isError: false,
+					details: { ok: true, huge: hugeBlob },
+				},
+				// Post-probe whitespace-only user message -> slimmed to "" (non-substantive)
+				{ role: "user", timestamp: t0 + 3 * 60_000, content: "   \n\t  " },
+				// Post-probe substantive user message with bulky image array -> slimmed to "x"
+				{
+					role: "user",
+					timestamp: t0 + 4 * 60_000,
+					content: [{ type: "text", text: hugeBlob }, { type: "image", data: hugeBlob }],
+				},
+				// Diagnostic predict quiz -> excluded
+				{
+					role: "assistant",
+					timestamp: t0 + 5 * 60_000,
+					stopReason: "stop",
+					content: [
+						{ type: "text", text: hugeBlob },
+						{ type: "toolCall", id: "tc_pred", name: "quiz", arguments: { type: "predict", question: hugeBlob } },
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 6 * 60_000,
+					toolCallId: "tc_pred",
+					toolName: "quiz",
+					isError: false,
+					details: { kind: "quiz", questionType: "predict", correct: false, explanation: hugeBlob },
+				},
+				// Graded check quiz -> counted (+0.12 TEU)
+				{
+					role: "assistant",
+					timestamp: t0 + 7 * 60_000,
+					stopReason: "stop",
+					content: [{ type: "toolCall", id: "tc_chk", name: "quiz", arguments: { type: "check", prompt: hugeBlob } }],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 8 * 60_000,
+					toolCallId: "tc_chk",
+					toolName: "quiz",
+					isError: false,
+					details: { ok: true, kind: "quiz", questionType: "check", dismissed: false, correct: true, extra: hugeBlob },
+				},
+				// Post-probe explain -> counted as substantive turn
+				{
+					role: "assistant",
+					timestamp: t0 + 9 * 60_000,
+					stopReason: "stop",
+					content: [{ type: "toolCall", id: "tc_exp", name: "explain", arguments: { type: "check", body: hugeBlob } }],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 10 * 60_000,
+					toolCallId: "tc_exp",
+					toolName: "explain",
+					isError: false,
+					details: { kind: "explain", dismissed: false, answer: hugeBlob },
+				},
+				// Custom non-substantive marker
+				{ role: "custom", customType: "plan-block", timestamp: t0 + 11 * 60_000, content: hugeBlob },
+			],
+			sideChats: [
+				{
+					id: "sc-1",
+					messages: [
+						{ at: t0 + 11 * 60_000, text: hugeBlob },
+						{ at: t0 + 18 * 60_000, text: hugeBlob },
+						{ at: t0 + 25 * 60_000, text: hugeBlob },
+					],
+				},
+			],
+		};
+
+		const rawPracticeRecord = {
+			id: "chat_practice_slim",
+			kind: "practice" as const,
+			updatedAt: new Date(t0 + 22 * 60_000).toISOString(),
+			messages: [
+				{ role: "user", timestamp: t0 + 1 * 60_000, content: hugeBlob },
+				{
+					role: "assistant",
+					timestamp: t0 + 2 * 60_000,
+					stopReason: "stop",
+					content: [
+						{ type: "toolCall", id: "tc_conclude_1", name: "conclude", arguments: { outcome: "solved", feedback: hugeBlob } },
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 3 * 60_000,
+					toolCallId: "tc_conclude_1",
+					toolName: "conclude",
+					isError: false,
+					details: { ok: true, huge: hugeBlob },
+				},
+				// Post-conclude unconcluded thinking turn
+				{ role: "custom", customType: "practice-thinking", timestamp: t0 + 5 * 60_000, content: hugeBlob },
+				{ role: "assistant", timestamp: t0 + 6 * 60_000, stopReason: "stop", content: [{ type: "text", text: hugeBlob }] },
+				{ role: "user", timestamp: t0 + 7 * 60_000, content: hugeBlob },
+			],
+		};
+
+		const slimTeach = slimMomentumSessionRecord(rawTeachRecord, 4);
+		const slimPractice = slimMomentumSessionRecord(rawPracticeRecord, 4);
+
+		// Verify bulky payloads are completely stripped from slimmed records
+		assert.equal(JSON.stringify(slimTeach).includes("BASE64_IMAGE_PAYLOAD_"), false);
+		assert.equal(JSON.stringify(slimPractice).includes("BASE64_IMAGE_PAYLOAD_"), false);
+		assert.equal((slimTeach.messages[0] as { stopReason?: string }).stopReason, "aborted");
+		assert.equal((slimTeach.messages[5] as { content?: string }).content, "");
+		assert.equal((slimTeach.messages[6] as { content?: string }).content, "x");
+		assert.equal(slimPractice.practiceDigests?.length, 1);
+
+		const rawTeachInput: MomentumSessionInput = {
+			chatId: rawTeachRecord.id,
+			kind: rawTeachRecord.kind,
+			updatedAt: rawTeachRecord.updatedAt,
+			messages: rawTeachRecord.messages,
+			sideChats: rawTeachRecord.sideChats,
+		};
+		const rawPracticeInput: MomentumSessionInput = {
+			chatId: rawPracticeRecord.id,
+			kind: rawPracticeRecord.kind,
+			updatedAt: rawPracticeRecord.updatedAt,
+			messages: rawPracticeRecord.messages,
+			practiceDigests: extractChatPracticeDigests(rawPracticeRecord.id, rawPracticeRecord.messages, 4),
+		};
+
+		const roadmap = makeRoadmap();
+		const nowMs = t0 + 26 * 60_000;
+		const snapRaw = computeMomentumSnapshot({
+			nowMs,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: rawTeachRecord.id,
+			sessions: [rawTeachInput, rawPracticeInput],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		const snapSlim = computeMomentumSnapshot({
+			nowMs,
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: rawTeachRecord.id,
+			sessions: [slimTeach, slimPractice],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+
+		assert.deepEqual(snapSlim, snapRaw, "slimmed sessions must produce byte-identical MomentumSnapshot");
+		// Double-check aborted probe_done was truly NOT counted as post-probe (only 1 user turn + 1 explain = 2 substantive turns, 1 check + 1 practice = 2 checks)
+		assert.equal(snapSlim.totalChecks, 2);
+		assert.equal(snapSlim.helperFriction.active, true);
+	});
+
+	it("MomentumSessionCache hits on identical meta+fileSig, invalidates on disk stat change without updatedAt bump, dayStartHour change, prune, and preferredActiveChatId absent from sessions", () => {
+		const learningDir = makeTempDir("momentum-cache-");
+		const chatsDir = path.join(learningDir, "chats");
+		fs.mkdirSync(chatsDir, { recursive: true });
+
+		const todayKey = "2026-05-10";
+		const t0 = localMs(2026, 5, 10, 10, 0);
+		const updatedIso = new Date(t0 + 10 * 60_000).toISOString();
+		const chatFile = path.join(chatsDir, "chat_disk.json");
+		fs.writeFileSync(chatFile, JSON.stringify({ id: "chat_disk", v: 1 }), "utf8");
+
+		let sideChatsVersion = 1;
+		let getSessionCalls = 0;
+		const getSession = (id: string) => {
+			getSessionCalls += 1;
+			if (id === "chat_disk" || id === "chat_unlisted" || id === "../evil") {
+				return {
+					id,
+					kind: "teach",
+					updatedAt: updatedIso,
+					messages: [
+						{ role: "custom", customType: "probe-skipped", timestamp: t0 },
+						{ role: "user", timestamp: t0 + 60_000, content: "hello" },
+					],
+					sideChats:
+						sideChatsVersion === 1
+							? []
+							: [{ messages: [{ at: t0 + 2 * 60_000 }, { at: t0 + 16 * 60_000 }] }],
+				};
+			}
+			return null;
+		};
+
+		const cache = new MomentumSessionCache(learningDir);
+		const baseSessions = [{ id: "chat_disk", updatedAt: updatedIso, messageCount: 2 }];
+
+		// 1. Cold load -> miss
+		const r1 = loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 4,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, 1);
+		assert.equal(r1.momentumSessions[0]?.sideChats?.length, 0);
+
+		// 2. Identical meta + unchanged disk file -> cache HIT (0 extra getSession calls)
+		const r2 = loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 4,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, 1);
+		assert.equal(r2.momentumSessions[0]?.sideChats?.length, 0);
+
+		// 3. Disk file mutated (different size & mtime) WITHOUT bumping updatedAt or messageCount -> cache MISS!
+		sideChatsVersion = 2;
+		fs.writeFileSync(chatFile, JSON.stringify({ id: "chat_disk", v: 2, padding: "extra-side-chat-bytes" }), "utf8");
+		const futureTime = new Date(Date.now() + 5000);
+		fs.utimesSync(chatFile, futureTime, futureTime);
+
+		const r3 = loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 4,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, 2, "disk stat change must invalidate cache even when updatedAt/messageCount unchanged");
+		assert.equal(r3.momentumSessions[0]?.sideChats?.length, 1);
+
+		// 4. dayStartHour change clears cache and reloads
+		loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, 3, "dayStartHour change must clear cache");
+
+		// 5. invalidateChat forces reload
+		cache.invalidateChat("chat_disk");
+		loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, 4, "invalidateChat must force reload");
+
+		// 6. preferredActiveChatId absent from req.sessions bypasses cache every time & deletes stale entry
+		const prevCalls = getSessionCalls;
+		loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: "chat_unlisted",
+			cache,
+		});
+		loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: "chat_unlisted",
+			cache,
+		});
+		assert.equal(getSessionCalls, prevCalls + 2, "unlisted preferredActiveChatId must bypass cache on every call");
+
+		// 7. Prune evicts sessions removed from req.sessions
+		loadTodayMomentumSessions({
+			sessions: [],
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: null,
+			cache,
+		});
+		const afterPruneCalls = getSessionCalls;
+		loadTodayMomentumSessions({
+			sessions: baseSessions,
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: "chat_disk",
+			cache,
+		});
+		assert.equal(getSessionCalls, afterPruneCalls + 1, "pruned chat must miss cache when re-added");
+
+		// 8. Unsafe chatId (path traversal) safely skips fs.statSync without throwing
+		const unsafeCallsBefore = getSessionCalls;
+		loadTodayMomentumSessions({
+			sessions: [{ id: "../evil", updatedAt: updatedIso, messageCount: 2 }],
+			getSession,
+			todayKey,
+			dayStartHour: 5,
+			preferredActiveChatId: null,
+			cache,
+		});
+		assert.equal(getSessionCalls, unsafeCallsBefore + 1);
 	});
 });

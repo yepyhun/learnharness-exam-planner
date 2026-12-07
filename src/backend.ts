@@ -20,6 +20,7 @@ import { ExamBundleService } from "./bundle-service.ts";
 import { ExternalCardSyncReader } from "./card-load-sync.ts";
 import { ExternalSyncReader } from "./external-sync.ts";
 import {
+	MomentumSessionCache,
 	createFsFocusReportAdapter,
 	createFsSoundReader,
 	createMomentumEngine,
@@ -447,6 +448,7 @@ function buildSnapshot(
 	todayIso: string,
 	digestCache: PracticeDigestCache,
 	telemetryCache: SessionTelemetryCache,
+	momentumSessionCache: MomentumSessionCache,
 	externalSync: ExternalSyncReader,
 	externalCardSync: ExternalCardSyncReader,
 	momentumOptions?: {
@@ -455,6 +457,7 @@ function buildSnapshot(
 		explicitTodayIso?: boolean;
 		persistedOverride?: MomentumPersistedState;
 		includeLaterUpdated?: boolean;
+		skipMomentum?: boolean;
 	},
 ) {
 	const { sessions, sessionMap, propositions, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
@@ -809,31 +812,35 @@ function buildSnapshot(
 		}
 	}
 
-	const momentumTodayKey = momentumOptions?.explicitTodayIso
-		? todayIso
-		: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
-	const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions({
-		sessions,
-		getSession: (id) => ctx.learning.getSession(id),
-		todayKey: momentumTodayKey,
-		dayStartHour: practiceSettings.dayStartHour,
-		preferredActiveChatId: momentumOptions?.activeChatId ?? null,
-		includeLaterUpdated: momentumOptions?.includeLaterUpdated === true,
-	});
-	const momentum = computeMomentumSnapshot({
-		nowMs: momentumNowMs,
-		todayKey: momentumTodayKey,
-		dayStartHour: practiceSettings.dayStartHour,
-		activeChatId: effectiveActiveChatId,
-		sessions: momentumSessions,
-		roadmap: adaptiveRoadmap,
-		dailyPracticeCap: practiceSettings.dailyPracticeCap,
-		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
-		topics: state.topics,
-		courseMockSessions: state.courseMockSessions,
-		persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
-		externalCardLoad: cardProjection.summary,
-	});
+	let momentum: MomentumSnapshot | undefined;
+	if (momentumOptions?.skipMomentum !== true) {
+		const momentumTodayKey = momentumOptions?.explicitTodayIso
+			? todayIso
+			: getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour);
+		const { momentumSessions, effectiveActiveChatId } = loadTodayMomentumSessions({
+			sessions,
+			getSession: (id) => ctx.learning.getSession(id),
+			todayKey: momentumTodayKey,
+			dayStartHour: practiceSettings.dayStartHour,
+			preferredActiveChatId: momentumOptions?.activeChatId ?? null,
+			includeLaterUpdated: momentumOptions?.includeLaterUpdated === true,
+			cache: momentumSessionCache,
+		});
+		momentum = computeMomentumSnapshot({
+			nowMs: momentumNowMs,
+			todayKey: momentumTodayKey,
+			dayStartHour: practiceSettings.dayStartHour,
+			activeChatId: effectiveActiveChatId,
+			sessions: momentumSessions,
+			roadmap: adaptiveRoadmap,
+			dailyPracticeCap: practiceSettings.dailyPracticeCap,
+			totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+			topics: state.topics,
+			courseMockSessions: state.courseMockSessions,
+			persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
+			externalCardLoad: cardProjection.summary,
+		});
+	}
 
 	const snapshot: PlannerSnapshot = {
 		todayIso,
@@ -858,6 +865,7 @@ function buildSnapshot(
 
 export function activate(ctx: PluginBackendContext): () => void {
 	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
+	const momentumSessionCache = new MomentumSessionCache(ctx.learning.directory);
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
 	const externalCardSync = new ExternalCardSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
@@ -927,6 +935,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			explicitTodayIso?: boolean;
 			persistedOverride?: MomentumPersistedState;
 			includeLaterUpdated?: boolean;
+			skipMomentum?: boolean;
 		},
 	) =>
 		buildSnapshot(
@@ -937,6 +946,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			todayIso,
 			digestCache,
 			telemetryCache,
+			momentumSessionCache,
 			externalSync,
 			externalCardSync,
 			momentumOptions ?? { activeChatId: momentumEngine.lastActiveChatId },
@@ -949,6 +959,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			explicitTodayIso?: boolean;
 			persistedOverride?: MomentumPersistedState;
 			includeLaterUpdated?: boolean;
+			skipMomentum?: boolean;
 		},
 	) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
 
@@ -959,7 +970,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		},
 		enqueue: (task) => store.transact(() => task()),
 		commitMomentum: (nextMomentum) => {
-			store.commit(withStatePreserved(store.getState(), { momentum: nextMomentum }));
+			store.commit(withStatePreserved(store.getState(), { momentum: nextMomentum }), { emitStateChanged: false });
 		},
 		getRoadmapContext: (req) => {
 			const snap = snapshotFor(req.todayIso, {
@@ -1010,8 +1021,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (event.type === "turn-settled" || event.type === "record-changed") {
 					digestCache.invalidateChat(event.chatId);
 					telemetryCache.invalidateChat(event.chatId);
+					momentumSessionCache.invalidateChat(event.chatId);
 					momentumEngine.scheduleEmit(event.chatId);
 				} else if (event.type === "side-chats-changed") {
+					momentumSessionCache.invalidateChat(event.chatId);
 					momentumEngine.scheduleEmit(event.chatId);
 				} else if (
 					event.type === "plugin-message" &&
@@ -1232,7 +1245,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 						getRoadmapContext: (todayIsoArg) => {
 							store.syncFromDisk({ strictOnInvalid: false });
 							const state = store.getState();
-							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
+							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso(), {
+								skipMomentum: true,
+							});
 							const gpsByContainer = new Map<
 								string,
 								{ status: string; marginDays: number | null; etaDate: string | null }
@@ -2794,5 +2809,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 		bundleService.dispose();
 		digestCache.dispose();
 		telemetryCache.dispose();
+		momentumSessionCache.clear();
 	};
 }

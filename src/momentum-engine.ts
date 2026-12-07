@@ -49,6 +49,7 @@ import {
 } from "./types.ts";
 
 const OPAQUE_ID_RE = /^[\x21-\x7e]{1,64}$/;
+const SAFE_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
 const ALLOWED_MOMENTUM_SOUND_CUES = new Set<MomentumSoundCue>([
 	"very_behind",
 	"normal",
@@ -65,19 +66,22 @@ const MOMENTUM_SOUND_EXTS: ReadonlyArray<{ ext: ".mp3" | ".wav" | ".ogg"; mime: 
 const MAX_MOMENTUM_SOUND_BYTES = 512 * 1024;
 const DEFAULT_DEBOUNCE_MS = 200;
 
+export interface MomentumRawSessionRecord {
+	id: string;
+	kind?: "teach" | "practice" | string;
+	updatedAt?: string;
+	messages?: readonly unknown[];
+	sideChats?: readonly MomentumSideChatThreadLike[];
+}
+
 export interface LoadMomentumSessionsRequest {
-	sessions: readonly { id: string; updatedAt: string }[];
-	getSession: (id: string) => {
-		id: string;
-		kind?: "teach" | "practice" | string;
-		updatedAt?: string;
-		messages?: readonly unknown[];
-		sideChats?: readonly MomentumSideChatThreadLike[];
-	} | null;
+	sessions: readonly { id: string; updatedAt: string; messageCount?: number }[];
+	getSession: (id: string) => MomentumRawSessionRecord | null;
 	todayKey: string;
 	dayStartHour: number;
 	preferredActiveChatId: string | null;
 	includeLaterUpdated?: boolean;
+	cache?: MomentumSessionCache;
 }
 
 export interface LoadMomentumSessionsResult {
@@ -202,9 +206,198 @@ function validateIntervalBatch(rawList: unknown, fieldLabel: string, minLen: num
 	return out;
 }
 
+function isRecordObj(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Slims a raw chat session record down to the exact allowlist of fields read by `src/momentum.ts`,
+ * extracting `practiceDigests` BEFORE slimming so multi-MB base64 images and message text are never retained.
+ */
+export function slimMomentumSessionRecord(
+	record: MomentumRawSessionRecord,
+	dayStartHour: number,
+): MomentumSessionInput {
+	const rawMessages = Array.isArray(record.messages) ? record.messages : [];
+	const kind = record.kind ?? "teach";
+	const practiceDigests =
+		kind === "practice" ? extractChatPracticeDigests(record.id, rawMessages, dayStartHour) : undefined;
+
+	const slimMessages: Record<string, unknown>[] = [];
+	for (const raw of rawMessages) {
+		if (!isRecordObj(raw)) continue;
+		const role = raw.role;
+		const slimMsg: Record<string, unknown> = {};
+		if (role !== undefined) slimMsg.role = role;
+		if (raw.timestamp !== undefined) slimMsg.timestamp = raw.timestamp;
+
+		if (role === "custom") {
+			if (raw.customType !== undefined) slimMsg.customType = raw.customType;
+		} else if (role === "user") {
+			const hasContent =
+				typeof raw.content === "string"
+					? raw.content.trim().length > 0
+					: Array.isArray(raw.content) && raw.content.length > 0;
+			slimMsg.content = hasContent ? "x" : "";
+		} else if (role === "assistant") {
+			if (raw.stopReason !== undefined) slimMsg.stopReason = raw.stopReason;
+			if (Array.isArray(raw.content)) {
+				const toolCalls: Record<string, unknown>[] = [];
+				for (const block of raw.content) {
+					if (!isRecordObj(block) || block.type !== "toolCall") continue;
+					const slimBlock: Record<string, unknown> = { type: "toolCall" };
+					if (block.id !== undefined) slimBlock.id = block.id;
+					if (block.name !== undefined) slimBlock.name = block.name;
+					if (isRecordObj(block.arguments)) {
+						const slimArgs: Record<string, unknown> = {};
+						if (block.arguments.type !== undefined) slimArgs.type = block.arguments.type;
+						if (block.arguments.outcome !== undefined) slimArgs.outcome = block.arguments.outcome;
+						slimBlock.arguments = slimArgs;
+					}
+					toolCalls.push(slimBlock);
+				}
+				slimMsg.content = toolCalls;
+			}
+		} else if (role === "toolResult") {
+			if (raw.isError !== undefined) slimMsg.isError = raw.isError;
+			if (raw.toolCallId !== undefined) slimMsg.toolCallId = raw.toolCallId;
+			if (raw.toolName !== undefined) slimMsg.toolName = raw.toolName;
+			if (isRecordObj(raw.details)) {
+				const slimDetails: Record<string, unknown> = {};
+				if (raw.details.ok !== undefined) slimDetails.ok = raw.details.ok;
+				if (raw.details.kind !== undefined) slimDetails.kind = raw.details.kind;
+				if (raw.details.questionType !== undefined) slimDetails.questionType = raw.details.questionType;
+				if (raw.details.dismissed !== undefined) slimDetails.dismissed = raw.details.dismissed;
+				if (raw.details.correct !== undefined) slimDetails.correct = raw.details.correct;
+				slimMsg.details = slimDetails;
+			}
+		}
+
+		slimMessages.push(slimMsg);
+	}
+
+	const sideChats = Array.isArray(record.sideChats)
+		? record.sideChats.map((t) => ({
+				messages: Array.isArray(t?.messages)
+					? t.messages.map((m: { at?: unknown }) => ({ at: m?.at }))
+					: [],
+			}))
+		: undefined;
+
+	return {
+		chatId: record.id,
+		kind,
+		updatedAt: record.updatedAt,
+		messages: slimMessages,
+		...(sideChats !== undefined ? { sideChats } : {}),
+		...(practiceDigests !== undefined ? { practiceDigests } : {}),
+	};
+}
+
+interface MomentumSessionCacheEntry {
+	updatedAt: string;
+	messageCount: number | undefined;
+	fileSig: string | null;
+	value: MomentumSessionInput;
+}
+
+export class MomentumSessionCache {
+	private readonly chatsDir: string | null;
+	private dayStartHour: number | null = null;
+	private readonly entries = new Map<string, MomentumSessionCacheEntry>();
+
+	constructor(learningDirectory?: string) {
+		this.chatsDir =
+			typeof learningDirectory === "string" && learningDirectory.trim().length > 0
+				? path.join(learningDirectory, "chats")
+				: null;
+	}
+
+	private readFileSig(chatId: string): string | null {
+		if (!this.chatsDir || !SAFE_CHAT_ID_RE.test(chatId)) return null;
+		try {
+			const stat = fs.statSync(path.join(this.chatsDir, `${chatId}.json`), {
+				throwIfNoEntry: false,
+				bigint: true,
+			});
+			if (!stat || !stat.isFile()) return null;
+			return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+		} catch {
+			return null;
+		}
+	}
+
+	getOrLoad(
+		meta: { id: string; updatedAt: string; messageCount?: number },
+		dayStartHour: number,
+		loader: () => MomentumRawSessionRecord | null,
+	): MomentumSessionInput | null {
+		if (this.dayStartHour !== null && this.dayStartHour !== dayStartHour) {
+			this.entries.clear();
+		}
+		this.dayStartHour = dayStartHour;
+
+		const fileSig = this.readFileSig(meta.id);
+		const cached = this.entries.get(meta.id);
+		if (
+			cached &&
+			cached.updatedAt === meta.updatedAt &&
+			cached.messageCount === meta.messageCount &&
+			cached.fileSig === fileSig
+		) {
+			return cached.value;
+		}
+
+		let record: MomentumRawSessionRecord | null = null;
+		try {
+			record = loader();
+		} catch {
+			record = null;
+		}
+		if (!record) {
+			this.entries.delete(meta.id);
+			return null;
+		}
+
+		const slim = slimMomentumSessionRecord(record, dayStartHour);
+		this.entries.set(meta.id, {
+			updatedAt: meta.updatedAt,
+			messageCount: meta.messageCount,
+			fileSig,
+			value: slim,
+		});
+		return slim;
+	}
+
+	invalidateChat(chatId: string): void {
+		this.entries.delete(chatId);
+	}
+
+	prune(liveIds: ReadonlySet<string>): void {
+		for (const id of this.entries.keys()) {
+			if (!liveIds.has(id)) {
+				this.entries.delete(id);
+			}
+		}
+	}
+
+	clear(): void {
+		this.entries.clear();
+		this.dayStartHour = null;
+	}
+}
+
 export function loadTodayMomentumSessions(req: LoadMomentumSessionsRequest): LoadMomentumSessionsResult {
 	const includeLaterUpdated = req.includeLaterUpdated === true;
 	const dayWindow = includeLaterUpdated ? studyDayWindowMs(req.todayKey, req.dayStartHour) : null;
+	const sessionMetaById = new Map<string, { id: string; updatedAt: string; messageCount?: number }>();
+	for (const s of req.sessions) {
+		sessionMetaById.set(s.id, s);
+	}
+	if (req.cache) {
+		req.cache.prune(new Set(sessionMetaById.keys()));
+	}
+
 	const todayList = req.sessions
 		.filter((s) => {
 			const updatedMs = Date.parse(s.updatedAt);
@@ -224,6 +417,18 @@ export function loadTodayMomentumSessions(req: LoadMomentumSessionsRequest): Loa
 	const momentumSessions: MomentumSessionInput[] = [];
 	const loadedIds = new Set<string>();
 	for (const id of idsToLoad) {
+		if (req.cache) {
+			const meta = sessionMetaById.get(id);
+			if (meta) {
+				const cachedInput = req.cache.getOrLoad(meta, req.dayStartHour, () => req.getSession(id));
+				if (!cachedInput) continue;
+				loadedIds.add(cachedInput.chatId);
+				momentumSessions.push(cachedInput);
+				continue;
+			}
+			// preferredActiveChatId absent from req.sessions: bypass cache and drop any stale entry
+			req.cache.invalidateChat(id);
+		}
 		let record = null;
 		try {
 			record = req.getSession(id);

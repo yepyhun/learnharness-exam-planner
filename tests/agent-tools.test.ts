@@ -821,4 +821,126 @@ describe("lh-bc4 exam focus in native tools", () => {
 			dispose();
 		}
 	});
+
+	it("EARS-01 (A1): shared rule #2 és statikus Aktív kötés hint kihagyja a felesleges Turn-1 exam_planner_get_context hívást, Hot cache stabil", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const sharedInstr = h.instructions.find((i) => i.agents.length === 3);
+			assert.ok(sharedInstr, "shared instruction registration missing");
+			// Rule #2 must instruct skipping Turn-1 call when opening prompt already has full launch context
+			assert.match(sharedInstr.text, /2\..*NE hívd.*exam_planner_get_context/i);
+			assert.match(sharedInstr.text, /\[truncated\]/);
+			assert.match(sharedInstr.text, /… \+N további/);
+			assert.match(sharedInstr.text, /sourceId/);
+			// Must NOT leak teacher-only forbidden words into shared instructions
+			assert.doesNotMatch(sharedInstr.text, /\bplan_init\b|\bask_user_question\b|\bvisual\b|\bdemo\b/i);
+
+			const c = await h.call("save-course", {
+				name: "Algoritmusok",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Dinamikus programozás",
+				status: "in_progress",
+				confidence: 4,
+				linkedSessionIds: ["chat-linked"],
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			const boundTurn1 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const boundTurn2 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const boundGetCtx1 = boundTurn1.find((tool) => tool.name === "exam_planner_get_context")!;
+			const boundGetCtx2 = boundTurn2.find((tool) => tool.name === "exam_planner_get_context")!;
+
+			// Keeps Aktív kötés + topicId intact AND appends static parenthetical skip hint
+			assert.match(boundGetCtx1.description, new RegExp(`Aktív kötés:.*topicId: "${topicId}"`));
+			assert.match(boundGetCtx1.description, /\([^)]*nyitó üzenet[^)]*kihagyható[^)]*\)\s*$/);
+			// Hot cache safety: byte-identical across turns
+			assert.equal(boundGetCtx1.description, boundGetCtx2.description);
+
+			// Unbound chat has neither Aktív kötés nor the static parenthetical hint
+			const unbound = h.toolFactories[0]!.create({ chatId: "chat-unbound", agent: "teacher" });
+			const unboundGetCtx = unbound.find((tool) => tool.name === "exam_planner_get_context")!;
+			assert.doesNotMatch(unboundGetCtx.description, /Aktív kötés:/);
+			assert.doesNotMatch(unboundGetCtx.description, /kihagyható/);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("EARS-03 (A2a): createExamPlannerTools és exam_planner_get_context 0 getSession hívást végez (skipMomentum: true)", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		let getSessionCalls = 0;
+		const todayNowIso = new Date().toISOString();
+		const todaySessions: ChatListItem[] = [
+			{
+				id: "chat-today-teach",
+				title: "Mai tanulás",
+				createdAt: todayNowIso,
+				updatedAt: todayNowIso,
+				kind: "teach",
+				messageCount: 12,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+		(h.ctx.learning as { listSessions: () => ChatListItem[] }).listSessions = () => todaySessions;
+		(h.ctx.learning as { getSession: (id: string) => unknown }).getSession = (id: string) => {
+			getSessionCalls += 1;
+			return {
+				id,
+				kind: "teach",
+				updatedAt: todayNowIso,
+				messages: [
+					{ role: "custom", customType: "probe-skipped", timestamp: Date.now() - 60_000 },
+					{ role: "user", timestamp: Date.now(), content: "kérdés" },
+				],
+			};
+		};
+
+		const dispose = activate(h.ctx);
+		try {
+			const c = await h.call("save-course", {
+				name: "Adatbázisok",
+				color: "#16a34a",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			await h.call("save-topic", {
+				courseId,
+				title: "Normalizálás",
+				status: "in_progress",
+				confidence: 3,
+				linkedSessionIds: ["chat-today-teach"],
+				todayIso: "2026-06-01",
+			});
+
+			// Reset spy after setup RPCs
+			getSessionCalls = 0;
+
+			// 1. Tool creation (createExamPlannerTools -> getRoadmapContext) MUST NOT read chat sessions for momentum
+			const tools = h.toolFactories[0]!.create({ chatId: "chat-today-teach", agent: "teacher" });
+			assert.equal(getSessionCalls, 0, "createExamPlannerTools must trigger 0 getSession calls");
+
+			// 2. Executing exam_planner_get_context MUST NOT read chat sessions for momentum
+			const getCtx = tools.find((tool) => tool.name === "exam_planner_get_context")!;
+			const res = await getCtx.execute("tc-skip-mom", { scope: "linked" }, new AbortController().signal);
+			assert.ok(res.content.length > 0);
+			assert.equal(getSessionCalls, 0, "exam_planner_get_context must trigger 0 getSession calls");
+		} finally {
+			dispose();
+		}
+	});
 });
