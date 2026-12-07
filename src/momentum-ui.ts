@@ -99,6 +99,85 @@ const EMPTY_FOCUS: MomentumFocusMetrics = {
 	awayMinutes: 0,
 };
 
+export interface SpeedometerTick {
+	readonly pace: number;
+	readonly deg: number;
+	readonly major: boolean;
+}
+
+export const SPEEDOMETER_TICKS: readonly SpeedometerTick[] = [
+	{ pace: 0, deg: -120, major: false },
+	{ pace: 0.6, deg: -48, major: false },
+	{ pace: 0.85, deg: -18, major: false },
+	{ pace: 1.0, deg: 0, major: true },
+	{ pace: 1.2, deg: 20, major: false },
+	{ pace: 1.4, deg: 40, major: false },
+	{ pace: 2.0, deg: 100, major: false },
+];
+
+export interface SpeedometerGaugeGeometry {
+	needleDeg: number;
+	paceSweepDeg: number;
+	hasPaceArc: boolean;
+	todayRingPct: number;
+	ringDeg: number;
+	paceColor: string;
+	ringColor: string;
+	subCaption: string;
+}
+
+function finiteOr(value: number, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function clampNum(value: number, min: number, max: number): number {
+	return Math.min(max, Math.max(min, value));
+}
+
+export function computeSpeedometerGaugeGeometry(snap: MomentumSnapshot): SpeedometerGaugeGeometry {
+	const m = clampNum(finiteOr(snap.paceMultiplier, 0), 0, 3.0);
+	let rawNeedleDeg: number;
+	if (m <= 1.0) {
+		rawNeedleDeg = -120 + m * 120;
+	} else if (m <= 2.0) {
+		rawNeedleDeg = (m - 1.0) * 100;
+	} else {
+		rawNeedleDeg = 100 + (m - 2.0) * 20;
+	}
+	const needleDeg = Math.round(rawNeedleDeg * 10) / 10 || 0;
+	const paceSweepDeg = Math.round((needleDeg + 120) * 10) / 10 || 0;
+	const hasPaceArc = !snap.paused && paceSweepDeg > 0.5;
+	const todayRingPct = clampNum(Math.round(finiteOr(snap.todayRingPct, 0)), 0, 100);
+	const ringDeg = Math.round(todayRingPct * 3.6 * 10) / 10 || 0;
+	const isGodlike = !snap.paused && snap.tier.id === "godlike";
+	const paceColor = snap.paused
+		? "var(--muted-foreground)"
+		: isGodlike
+			? GOLD_ACCENT
+			: snap.tier.accent;
+	const ringColor = snap.paused
+		? "var(--muted-foreground)"
+		: isGodlike || snap.isOvercharged
+			? GOLD_ACCENT
+			: snap.tier.accent;
+	const subCaption = snap.paused
+		? "Pihenő"
+		: snap.isWarmup
+			? "Bemelegítés"
+			: `Ma ${snap.todayProgressPct}%`;
+
+	return {
+		needleDeg,
+		paceSweepDeg,
+		hasPaceArc,
+		todayRingPct,
+		ringDeg,
+		paceColor,
+		ringColor,
+		subCaption,
+	};
+}
+
 export interface ProgressRingOptions {
 	isGodlike?: boolean;
 	isOvercharged?: boolean;
@@ -127,6 +206,7 @@ export function buildProgressRingSvg(
 	return (
 		`<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">` +
 		`<circle cx="8" cy="8" r="${RING_RADIUS}" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/>` +
+		`<line x1="8" y1="0.8" x2="8" y2="2.6" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2" stroke-linecap="round"/>` +
 		`<circle class="ep-mom-ring-arc" cx="8" cy="8" r="${RING_RADIUS}" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" ` +
 		`stroke-dasharray="${RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 8 8)"/>` +
 		frictionDot +
@@ -457,6 +537,11 @@ export function formatScheduleConstraintLine(snap: MomentumSnapshot): string | n
 		return null;
 	}
 	return `Nap ${snap.scheduleElapsedPct}%-a eltelt, ${snap.scheduleDonePct}% kész · aktív tempód: ${formatMultiplier(snap.studyPaceMultiplier)}`;
+}
+
+export function formatCompactScheduleLag(snap: MomentumSnapshot): string | null {
+	if (formatScheduleConstraintLine(snap) === null) return null;
+	return `Nap ${snap.scheduleElapsedPct}% · kész ${snap.scheduleDonePct}%`;
 }
 
 export function formatMomentumExternalCardsLine(
@@ -1215,15 +1300,23 @@ type FrontendContextWithSidebarWidget = PluginFrontendContext & {
 interface SidebarExpandedRefs {
 	card: HTMLDivElement;
 	triggerBtn: HTMLButtonElement;
+	pauseBtn: HTMLButtonElement;
 	hideBtn: HTMLButtonElement;
+	paceArc: HTMLSpanElement;
+	capStart: HTMLSpanElement;
+	rotor: HTMLSpanElement;
+	capEnd: HTMLSpanElement;
+	pointer: HTMLSpanElement;
 	ring: HTMLDivElement;
 	frictionDot: HTMLSpanElement;
 	multEl: HTMLSpanElement;
+	subEl: HTMLSpanElement;
 	tierBadge: HTMLSpanElement;
 	pctEl: HTMLSpanElement;
 	minutesEl: HTMLSpanElement;
 	barTrack: HTMLDivElement;
 	barFill: HTMLDivElement;
+	scheduleEl: HTMLDivElement;
 	liveDot: HTMLSpanElement;
 	clockEl: HTMLSpanElement;
 	interruptsEl: HTMLSpanElement;
@@ -1398,6 +1491,7 @@ export function registerMomentumTopBar(
 	function syncSidebarBusyState(): void {
 		if (sidebarRefs) {
 			sidebarRefs.triggerBtn.disabled = actionBusy;
+			sidebarRefs.pauseBtn.disabled = actionBusy;
 			sidebarRefs.hideBtn.disabled = actionBusy;
 		}
 		if (sidebarStealthBtn) {
@@ -1498,15 +1592,66 @@ export function registerMomentumTopBar(
 			{ signal },
 		);
 
-		const head = createEl("div", { className: "ep-mom-sb-head" });
+		// Hero Speedometer Dial (96x96px, pure CSS, 0 SVG)
+		const gauge = createEl("div", { className: "ep-mom-sb-gauge" });
+
+		const paceTrack = createEl("span", {
+			className: "ep-mom-sb-pace-track",
+			attrs: { "aria-hidden": "true" },
+		});
+		const paceArc = createEl("span", {
+			className: "ep-mom-sb-pace-arc",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-pace-arc": "true" },
+		});
+
+		const ticks = createEl("span", {
+			className: "ep-mom-sb-ticks",
+			attrs: { "aria-hidden": "true" },
+		});
+		for (const t of SPEEDOMETER_TICKS) {
+			const tickEl = createEl("span", {
+				className: `ep-mom-sb-tick${t.major ? " ep-mom-sb-tick-major" : ""}`,
+				attrs: { "aria-hidden": "true" },
+			});
+			tickEl.style.transform = `rotate(${t.deg}deg)`;
+			ticks.appendChild(tickEl);
+		}
+
+		const capStart = createEl("span", {
+			className: "ep-mom-sb-cap-start",
+			attrs: { "aria-hidden": "true" },
+		});
+
+		const rotor = createEl("span", {
+			className: "ep-mom-sb-rotor",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-needle": "true" },
+		});
+		const capEnd = createEl("span", {
+			className: "ep-mom-sb-cap-end",
+			attrs: { "aria-hidden": "true" },
+		});
+		const pointer = createEl("span", {
+			className: "ep-mom-sb-pointer",
+			attrs: { "aria-hidden": "true" },
+		});
+		rotor.append(capEnd, pointer);
+
 		const ring = createEl("div", {
 			className: "ep-mom-sb-ring",
 			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" },
 		});
-		const ringHole = createEl("span", {
-			className: "ep-mom-sb-ring-hole",
-			attrs: { "aria-hidden": "true" },
+
+		const center = createEl("div", { className: "ep-mom-sb-center" });
+		const multEl = createEl("span", {
+			className: "ep-mom-sb-mult ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-mult": "true" },
 		});
+		const subEl = createEl("span", {
+			className: "ep-mom-sb-sub ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-sub": "true" },
+		});
+		center.append(multEl, subEl);
+
 		const frictionDot = createEl("span", {
 			className: "ep-mom-sb-friction-dot",
 			attrs: {
@@ -1516,19 +1661,16 @@ export function registerMomentumTopBar(
 			},
 		});
 		frictionDot.style.display = "none";
-		ring.append(ringHole, frictionDot);
 
-		const idCol = createEl("div", { className: "ep-mom-sb-id" });
-		const multEl = createEl("span", {
-			className: "ep-mom-sb-mult ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-mult": "true" },
-		});
+		gauge.append(paceTrack, paceArc, ticks, capStart, rotor, ring, center, frictionDot);
+
+		// Stacked telemetry below dial (fits cleanly at 184px min width)
+		const tierRow = createEl("div", { className: "ep-mom-sb-tier-row" });
 		const tierBadge = createEl("span", {
 			className: "ep-mom-tier-badge ep-mom-sb-tier",
 			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
 		});
-		idCol.append(multEl, tierBadge);
-		head.append(ring, idCol);
+		tierRow.appendChild(tierBadge);
 
 		const progress = createEl("div", { className: "ep-mom-sb-progress" });
 		const stat = createEl("div", { className: "ep-mom-sb-stat ep-tabular" });
@@ -1540,7 +1682,7 @@ export function registerMomentumTopBar(
 		stat.append(pctEl, minutesEl);
 
 		const barTrack = createEl("div", {
-			className: "ep-mom-bar-track ep-mom-bar-track-compact",
+			className: "ep-mom-bar-track ep-mom-bar-track-compact ep-mom-sb-bar-track",
 			attrs: {
 				role: "progressbar",
 				"aria-valuemin": "0",
@@ -1552,6 +1694,12 @@ export function registerMomentumTopBar(
 		const barFill = createEl("div", { className: "ep-mom-bar-fill" });
 		barTrack.appendChild(barFill);
 		progress.append(stat, barTrack);
+
+		const scheduleEl = createEl("div", {
+			className: "ep-mom-sb-schedule ep-muted ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-schedule": "true" },
+		});
+		scheduleEl.style.display = "none";
 
 		const focusRow = createEl("div", {
 			className: "ep-mom-sb-focus ep-tabular",
@@ -1577,7 +1725,36 @@ export function registerMomentumTopBar(
 		});
 		cardsEl.style.display = "none";
 
-		triggerBtn.append(head, progress, focusRow, cardsEl);
+		triggerBtn.append(gauge, tierRow, progress, scheduleEl, focusRow, cardsEl);
+
+		const pauseBtn = createEl("button", {
+			className: "ep-mom-sb-pause",
+			title: "Tempó szüneteltetése",
+			attrs: {
+				type: "button",
+				"data-ep-momentum-sidebar-pause": "true",
+				"aria-pressed": "false",
+				"aria-label": "Tempó szüneteltetése",
+			},
+		});
+		pauseBtn.appendChild(
+			createEl("span", {
+				className: "ep-mom-sb-pause-icon",
+				attrs: { "aria-hidden": "true" },
+			}),
+		);
+		pauseBtn.addEventListener(
+			"click",
+			(e) => {
+				e?.stopPropagation?.();
+				if (actionBusy) return;
+				void runMomentumUpdate({
+					action: "toggle-pause",
+					activeChatId: resolveActiveChatId(ctx),
+				});
+			},
+			{ signal },
+		);
 
 		const hideBtn = createEl("button", {
 			className: "ep-mom-sb-hide",
@@ -1596,7 +1773,8 @@ export function registerMomentumTopBar(
 		);
 		hideBtn.addEventListener(
 			"click",
-			() => {
+			(e) => {
+				e?.stopPropagation?.();
 				if (actionBusy) return;
 				void runMomentumUpdate({
 					action: "toggle-hidden",
@@ -1607,20 +1785,28 @@ export function registerMomentumTopBar(
 			{ signal },
 		);
 
-		card.append(triggerBtn, hideBtn);
+		card.append(triggerBtn, pauseBtn, hideBtn);
 
 		return {
 			card,
 			triggerBtn,
+			pauseBtn,
 			hideBtn,
+			paceArc,
+			capStart,
+			rotor,
+			capEnd,
+			pointer,
 			ring,
 			frictionDot,
 			multEl,
+			subEl,
 			tierBadge,
 			pctEl,
 			minutesEl,
 			barTrack,
 			barFill,
+			scheduleEl,
 			liveDot,
 			clockEl,
 			interruptsEl,
@@ -1638,12 +1824,15 @@ export function registerMomentumTopBar(
 				"aria-label": "Tanulási tempó megjelenítése",
 			},
 		});
-		const ring = createEl("span", {
+		const dial = createEl("span", {
 			className: "ep-mom-sb-stealth-ring",
 			attrs: { "aria-hidden": "true" },
 		});
-		ring.appendChild(createEl("span", { className: "ep-mom-sb-stealth-dot" }));
-		btn.appendChild(ring);
+		dial.append(
+			createEl("span", { className: "ep-mom-sb-stealth-notch", attrs: { "aria-hidden": "true" } }),
+			createEl("span", { className: "ep-mom-sb-stealth-dot", attrs: { "aria-hidden": "true" } }),
+		);
+		btn.appendChild(dial);
 		btn.addEventListener(
 			"click",
 			() => {
@@ -1684,54 +1873,73 @@ export function registerMomentumTopBar(
 		}
 
 		const refs = sidebarRefs;
+		const geom = computeSpeedometerGaugeGeometry(snap);
 		const isGodlike = !snap.paused && snap.tier.id === "godlike";
-		const clampedRingPct = Math.min(
-			100,
-			Math.max(0, Number.isFinite(snap.todayRingPct) ? Math.round(snap.todayRingPct) : 0),
-		);
-		const ringColor = snap.paused
-			? "var(--muted-foreground)"
-			: isGodlike || snap.isOvercharged
-				? GOLD_ACCENT
-				: snap.tier.accent;
-		const ringDeg = `${Number((clampedRingPct * 3.6).toFixed(1))}deg`;
+		const isOvercharged = !snap.paused && snap.isOvercharged;
 
-		refs.card.className = `ep-mom-sb-card${isGodlike ? " ep-mom-sb-card-godlike" : ""}${snap.isOvercharged ? " ep-mom-sb-card-overcharge" : ""}${snap.paused ? " ep-mom-sb-card-paused" : ""}`;
-		setCssVar(refs.ring, "--ep-ring-deg", ringDeg);
-		setCssVar(refs.ring, "--ep-ring-color", ringColor);
+		refs.card.className = `ep-mom-sb-card${isGodlike ? " ep-mom-sb-card-godlike" : ""}${isOvercharged ? " ep-mom-sb-card-overcharged" : ""}${snap.paused ? " ep-mom-sb-card-paused" : ""}`;
+
+		setCssVar(refs.paceArc, "--ep-pace-deg", geom.hasPaceArc ? `${geom.paceSweepDeg}deg` : "0deg");
+		setCssVar(refs.paceArc, "--ep-pace-color", geom.paceColor);
+
+		refs.capStart.style.backgroundColor = geom.paceColor;
+		refs.capStart.style.opacity = geom.hasPaceArc ? "1" : "0";
+		refs.capEnd.style.backgroundColor = geom.paceColor;
+		refs.capEnd.style.opacity = geom.hasPaceArc ? "1" : "0";
+		refs.pointer.style.backgroundColor = geom.paceColor;
+		refs.rotor.style.transform = `rotate(${geom.needleDeg}deg)`;
+		refs.rotor.style.opacity = snap.paused ? "0.45" : "1";
+
+		setCssVar(refs.ring, "--ep-ring-deg", `${geom.ringDeg}deg`);
+		setCssVar(refs.ring, "--ep-ring-color", geom.ringColor);
 
 		refs.frictionDot.style.display = snap.helperFriction.active ? "" : "none";
 		refs.frictionDot.setAttribute("data-active", snap.helperFriction.active ? "true" : "false");
 
-		refs.multEl.className = `ep-mom-sb-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}`;
+		refs.multEl.className = `ep-mom-sb-mult ep-tabular${isGodlike ? " ep-mom-godlike-text" : ""}${snap.paused ? " ep-mom-sb-mult-paused" : ""}`;
 		refs.multEl.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier);
-		refs.multEl.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
+		refs.multEl.style.color = snap.paused ? "var(--muted-foreground)" : geom.paceColor;
+		refs.subEl.textContent = geom.subCaption;
 
 		refs.tierBadge.className = `ep-mom-tier-badge ep-mom-sb-tier${isGodlike ? " ep-mom-tier-godlike" : ""}`;
 		refs.tierBadge.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : snap.tier.fullLabel;
 		refs.tierBadge.setAttribute("data-ep-momentum-sidebar-tier", snap.tier.id);
-		refs.tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : snap.tier.accent;
-		refs.tierBadge.style.borderColor = snap.paused ? "var(--border)" : snap.tier.accent;
+		refs.tierBadge.style.color = snap.paused ? "var(--muted-foreground)" : geom.paceColor;
+		refs.tierBadge.style.borderColor = snap.paused ? "var(--border)" : geom.paceColor;
 
 		refs.pctEl.className = snap.isOvercharged ? "ep-mom-bonus-text" : "";
 		refs.pctEl.textContent = snap.isOvercharged ? `${snap.todayProgressPct}% · Bónusz` : `${snap.todayProgressPct}%`;
 		refs.minutesEl.textContent = ` · ${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`;
 
-		refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
-		refs.barTrack.setAttribute("aria-valuenow", String(clampedRingPct));
+		refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact ep-mom-sb-bar-track${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
+		refs.barTrack.setAttribute("aria-valuenow", String(geom.todayRingPct));
 		refs.barTrack.setAttribute("aria-label", `Mai cél haladás: ${snap.todayProgressPct}%`);
 		refs.barFill.className = `ep-mom-bar-fill${isGodlike ? " ep-mom-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
-		refs.barFill.style.width = `${clampedRingPct}%`;
-		refs.barFill.style.backgroundColor = ringColor;
+		refs.barFill.style.width = `${geom.todayRingPct}%`;
+		refs.barFill.style.backgroundColor = geom.ringColor;
+
+		const fullScheduleLine = formatScheduleConstraintLine(snap);
+		const compactScheduleLine = formatCompactScheduleLag(snap);
+		refs.scheduleEl.textContent = compactScheduleLine ?? "";
+		refs.scheduleEl.title = fullScheduleLine ?? "";
+		refs.scheduleEl.style.display = compactScheduleLine ? "" : "none";
 
 		const focus = snap.focus ?? EMPTY_FOCUS;
 		refs.interruptsEl.textContent = ` · ${focus.interruptionCount} ablakváltás`;
 
 		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
 		refs.cardsEl.textContent = externalCardsLine ?? "";
+		refs.cardsEl.title = externalCardsLine ?? "";
 		refs.cardsEl.style.display = externalCardsLine ? "" : "none";
 
+		const pauseLabel = snap.paused ? "Folytatás" : "Tempó szüneteltetése";
+		refs.pauseBtn.setAttribute("aria-pressed", snap.paused ? "true" : "false");
+		refs.pauseBtn.setAttribute("aria-label", pauseLabel);
+		refs.pauseBtn.title = pauseLabel;
+		refs.pauseBtn.className = `ep-mom-sb-pause${snap.paused ? " ep-mom-sb-pause-paused" : ""}`;
+
 		refs.triggerBtn.disabled = actionBusy;
+		refs.pauseBtn.disabled = actionBusy;
 		refs.hideBtn.disabled = actionBusy;
 
 		updateSidebarClockDom();
