@@ -103,19 +103,39 @@ const CONCEPT_STOPWORDS = new Set((
 	"a az egy és vagy hogy mit mi mik mikor mely melyik melyek hogyan miért milyen mennyi nem van volt lesz lehet kell "
 	+ "ezt azt ettől attól ebben abban ezek azok alapján esetén kérdés kérdések feladat adja írja sorolja határozza "
 	+ "magyarázza mutassa bizonyítsa számítsa definiálja nevezze meg be ki fel le két három négy vázolja hasonlítsa össze "
+	+ "pl vs nincs csak igaz hamis állítás történik kulcs válasz megoldás kivéve "
 	+ "the an and or to in of for on is are was were be been with by from as at it its their they these those that this "
 	+ "what which how why when where who can could may might must should would not all each any one two three following "
-	+ "question questions given let state show describe explain calculate determine define prove compare list name find"
+	+ "question questions given let state show describe explain calculate determine define prove compare list name find "
+	+ "true false statement key answer solution except only none"
 ).split(" "));
 
-export function extractTopTestedConcepts(questions: readonly ExamQuestionItem[]): TopicExamFocusSummary["topTestedConcepts"] {
+const BRACKET_LABEL_PREFIX_RE = /\[\s*[\p{L}][\p{L}\s-]{0,20}:\s*/gu;
+const CONCEPT_TOKEN_RE = /[\p{L}\p{N}][\p{L}\p{N}_/-]{1,39}/gu;
+const ORDINAL_TOKEN_RE = /^\d+-[\p{L}]+$/u;
+// ASCII uppercase avoids boosting accented all-caps emphasis words while preserving compact scientific codes.
+const COMPACT_CODE_RE = /^(?=[\p{L}\p{N}/-]{2,8}$)(?:[A-Z][A-Z\d/-]{1,5}|(?=.*\d)(?=.*[\p{L}])[\p{L}\p{N}/-]+)$/u;
+
+function tokenizeConceptTerms(text: string): Array<{ key: string; term: string }> {
+	const cleaned = sanitizeReferenceText(text).replace(BRACKET_LABEL_PREFIX_RE, " ");
+	const out: Array<{ key: string; term: string }> = [];
+	for (const token of cleaned.match(CONCEPT_TOKEN_RE) ?? []) {
+		const term = token.replace(/[/_-]+$/u, "");
+		const key = term.toLowerCase();
+		if (key.length < 2 || /^\d+$/.test(key) || ORDINAL_TOKEN_RE.test(key) || CONCEPT_STOPWORDS.has(key)) continue;
+		out.push({ key, term });
+	}
+	return out;
+}
+
+export function extractTopTestedConcepts(
+	questions: readonly ExamQuestionItem[],
+	corpusQuestions?: readonly ExamQuestionItem[],
+): TopicExamFocusSummary["topTestedConcepts"] {
 	const terms = new Map<string, { hits: number; forms: Map<string, number> }>();
 	for (const { text } of questions) {
 		const seen = new Set<string>();
-		for (const token of sanitizeReferenceText(text).match(/[\p{L}\p{N}][\p{L}\p{N}/-]{1,39}/gu) ?? []) {
-			const term = token.replace(/[/-]+$/u, "");
-			const key = term.toLowerCase();
-			if (key.length < 2 || /^\d+$/.test(key) || CONCEPT_STOPWORDS.has(key)) continue;
+		for (const { key, term } of tokenizeConceptTerms(text)) {
 			const stats = terms.get(key) ?? { hits: 0, forms: new Map<string, number>() };
 			if (!seen.has(key)) {
 				stats.hits += 1;
@@ -125,16 +145,46 @@ export function extractTopTestedConcepts(questions: readonly ExamQuestionItem[])
 			terms.set(key, stats);
 		}
 	}
-	const acronym = /^[\p{Lu}\p{N}/-]+$/u;
+
+	const useCorpusIdf = terms.size > 0 && corpusQuestions !== undefined && corpusQuestions.length > questions.length;
+	const corpusDocFreq = new Map<string, number>();
+	if (useCorpusIdf) {
+		for (const { text } of corpusQuestions) {
+			const seen = new Set<string>();
+			for (const { key } of tokenizeConceptTerms(text)) {
+				if (!seen.has(key)) {
+					seen.add(key);
+					corpusDocFreq.set(key, (corpusDocFreq.get(key) ?? 0) + 1);
+				}
+			}
+		}
+	}
+
 	return [...terms.entries()]
-		.sort(([a, x], [b, y]) => y.hits - x.hits || a.localeCompare(b, "en"))
+		.map(([key, { hits, forms }]) => {
+			const term = [...forms.entries()].sort(([a, x], [b, y]) =>
+				y - x || Number(COMPACT_CODE_RE.test(b)) - Number(COMPACT_CODE_RE.test(a)) || a.localeCompare(b, "en")
+			)[0]![0];
+			const df = corpusDocFreq.get(key) ?? 0;
+			const score = useCorpusIdf ? hits * (1 + Math.log((corpusQuestions.length + 1) / (df + 1))) : hits;
+			return {
+				key,
+				term,
+				hits,
+				score,
+				isCompactCode: COMPACT_CODE_RE.test(term),
+				startsWithDigit: /^\d/.test(key),
+			};
+		})
+		.sort((a, b) =>
+			b.score - a.score
+			|| b.hits - a.hits
+			|| Number(b.isCompactCode) - Number(a.isCompactCode)
+			|| Number(a.startsWithDigit) - Number(b.startsWithDigit)
+			|| a.key.localeCompare(b.key, "en")
+		)
 		.slice(0, 12)
-		.map(([, { hits, forms }]) => ({
-			term: [...forms.entries()].sort(([a, x], [b, y]) =>
-				y - x || Number(acronym.test(b)) - Number(acronym.test(a)) || a.localeCompare(b, "en")
-			)[0]![0],
-			hits,
-		}));
+		.map(({ term, hits }) => ({ term, hits }));
 }
 
 export function buildTopicExamFocusSummary(input: {
@@ -167,7 +217,7 @@ export function buildTopicExamFocusSummary(input: {
 		examYieldBoost: input.precomputedYieldBoost ?? computeTopicYieldBoost(matching.length, average),
 		styleProfile,
 		questionTypeCounts: Object.fromEntries(counts),
-		topTestedConcepts: extractTopTestedConcepts(matching),
+		topTestedConcepts: extractTopTestedConcepts(matching, linkedQuestions),
 	};
 }
 
