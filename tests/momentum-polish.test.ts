@@ -28,9 +28,8 @@ import {
 } from "../src/momentum.ts";
 import {
 	MOMENTUM_SOUND_COOLDOWN_MS,
-	SPEEDOMETER_TICKS,
 	buildProgressRingSvg,
-	computeSpeedometerGaugeGeometry,
+	computeMomentumRingGeometry,
 	createFocusTelemetryTracker,
 	formatCompactScheduleLag,
 	formatFocusClockHuman,
@@ -2651,7 +2650,7 @@ describe("7. Dual Speedometer UI: formatScheduleConstraintLine, popover explaina
 	});
 });
 
-describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix", () => {
+describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matrix", () => {
 	function mountSidebarHarness(initialSnap: MomentumSnapshot, opts: {
 		onUpdateState?: (payload: Record<string, unknown>) => Promise<MomentumSnapshot> | MomentumSnapshot;
 	} = {}) {
@@ -2741,77 +2740,70 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 		};
 	}
 
-	it("EARS-1: computeSpeedometerGaugeGeometry maps piecewise scale, clamps edge inputs, calibrates SPEEDOMETER_TICKS, and gates hasPaceArc", () => {
-		assert.equal(SPEEDOMETER_TICKS.length, 7);
-		assert.deepEqual(
-			SPEEDOMETER_TICKS.map((t) => [t.pace, t.deg, t.major]),
-			[
-				[0, -120, false],
-				[0.6, -48, false],
-				[0.85, -18, false],
-				[1.0, 0, true],
-				[1.2, 20, false],
-				[1.4, 40, false],
-				[2.0, 100, false],
-			],
-		);
-
-		const cases: Array<[number, number, number, boolean]> = [
-			[0.0, -120, 0, false],
-			[0.59, -49.2, 70.8, true],
-			[0.85, -18, 102, true],
-			[1.0, 0, 120, true],
-			[1.05, 5, 125, true],
-			[1.35, 35, 155, true],
-			[2.0, 100, 220, true],
-			[2.8, 116, 236, true],
-			[3.0, 120, 240, true],
-			[Number.NaN, -120, 0, false],
-			[-1, -120, 0, false],
-			[9.9, 120, 240, true],
+	it("EARS-1: computeMomentumRingGeometry clamps ring percentage, computes ringDeg, resolves semantic accent/ring colors, and gates godlike/overcharged/warmup flags", () => {
+		const cases: Array<[number, number, number]> = [
+			[0, 0, 0],
+			[49, 49, 176.4],
+			[65, 65, 234],
+			[100, 100, 360],
+			[150, 100, 360],
+			[-12, 0, 0],
+			[Number.NaN, 0, 0],
 		];
 
-		for (const [paceMultiplier, expectedNeedle, expectedSweep, expectedArc] of cases) {
-			const geom = computeSpeedometerGaugeGeometry(
-				makeSnap({ paceMultiplier, paused: false, isWarmup: false, todayProgressPct: 49, todayRingPct: 49 }),
+		for (const [todayRingPct, expectedPct, expectedDeg] of cases) {
+			const geom = computeMomentumRingGeometry(
+				makeSnap({ todayRingPct, paused: false, isWarmup: false, isOvercharged: false, tierId: "normal" }),
 			);
-			assert.equal(geom.needleDeg, expectedNeedle, `pace=${paceMultiplier} needleDeg`);
-			assert.equal(geom.paceSweepDeg, expectedSweep, `pace=${paceMultiplier} paceSweepDeg`);
-			assert.equal(geom.hasPaceArc, expectedArc, `pace=${paceMultiplier} hasPaceArc`);
+			assert.equal(geom.todayRingPct, expectedPct, `todayRingPct=${todayRingPct}`);
+			assert.equal(geom.ringDeg, expectedDeg, `ringDeg for ${todayRingPct}`);
+			assert.equal(geom.isGodlike, false);
+			assert.equal(geom.isOvercharged, false);
+			assert.equal(geom.isWarmup, false);
 		}
 
-		// Paused suppresses pace arc, preserves needle angle, switches colors to muted & caption to Pihenő
-		const pausedGeom = computeSpeedometerGaugeGeometry(
-			makeSnap({ paceMultiplier: 1.35, paused: true, tierId: "godlike", todayProgressPct: 80, todayRingPct: 80 }),
+		// Overcharged non-godlike keeps tier accentColor while ringColor upgrades to gold
+		const overchargedGeom = computeMomentumRingGeometry(
+			makeSnap({ tierId: "accelerated", todayProgressPct: 240, todayRingPct: 100, isOvercharged: true, paused: false }),
 		);
-		assert.equal(pausedGeom.needleDeg, 35);
-		assert.equal(pausedGeom.paceSweepDeg, 155);
-		assert.equal(pausedGeom.hasPaceArc, false);
-		assert.equal(pausedGeom.paceColor, "var(--muted-foreground)");
-		assert.equal(pausedGeom.ringColor, "var(--muted-foreground)");
-		assert.equal(pausedGeom.subCaption, "Pihenő");
+		assert.equal(overchargedGeom.accentColor, "#0d9488");
+		assert.equal(overchargedGeom.ringColor, "#ca8a04");
+		assert.equal(overchargedGeom.isOvercharged, true);
+		assert.equal(overchargedGeom.isGodlike, false);
+		assert.equal(overchargedGeom.ringDeg, 360);
 
-		// Godlike & overcharge gold colors + warmup caption
-		const godlikeGeom = computeSpeedometerGaugeGeometry(
-			makeSnap({ paceMultiplier: 1.5, pacePct: 150, tierId: "godlike", todayProgressPct: 240, todayRingPct: 100, isOvercharged: true }),
+		// Godlike upgrades both accentColor and ringColor to gold
+		const godlikeGeom = computeMomentumRingGeometry(
+			makeSnap({ tierId: "godlike", todayProgressPct: 140, todayRingPct: 100, isOvercharged: true, paused: false }),
 		);
-		assert.equal(godlikeGeom.paceColor, "#ca8a04");
+		assert.equal(godlikeGeom.accentColor, "#ca8a04");
 		assert.equal(godlikeGeom.ringColor, "#ca8a04");
-		assert.equal(godlikeGeom.todayRingPct, 100);
-		assert.equal(godlikeGeom.ringDeg, 360);
-		assert.equal(godlikeGeom.subCaption, "Ma 240%");
+		assert.equal(godlikeGeom.isGodlike, true);
+		assert.equal(godlikeGeom.isOvercharged, true);
 
-		const warmupGeom = computeSpeedometerGaugeGeometry(makeSnap({ isWarmup: true, todayProgressPct: 0, todayRingPct: 0 }));
-		assert.equal(warmupGeom.subCaption, "Bemelegítés");
+		// Paused switches both colors to muted and suppresses godlike/overcharged/warmup flags
+		const pausedGeom = computeMomentumRingGeometry(
+			makeSnap({ tierId: "godlike", paused: true, isWarmup: true, isOvercharged: true, todayRingPct: 80 }),
+		);
+		assert.equal(pausedGeom.accentColor, "var(--muted-foreground)");
+		assert.equal(pausedGeom.ringColor, "var(--muted-foreground)");
+		assert.equal(pausedGeom.isGodlike, false);
+		assert.equal(pausedGeom.isOvercharged, false);
+		assert.equal(pausedGeom.isWarmup, false);
+		assert.equal(pausedGeom.ringDeg, 288);
 
-		// Top-bar bare SVG ring retains no xmlns, exact friction dot, and adds 12-o'clock micro-tick
+		// Warmup flag
+		const warmupGeom = computeMomentumRingGeometry(makeSnap({ isWarmup: true, paused: false, todayRingPct: 0 }));
+		assert.equal(warmupGeom.isWarmup, true);
+		assert.equal(warmupGeom.ringDeg, 0);
+
+		// Top-bar bare SVG ring retains no xmlns & friction dot
 		const topBarSvg = buildProgressRingSvg(50, "#16a34a", { hasFriction: true });
 		assert.equal(topBarSvg.includes("xmlns"), false);
 		assert.equal(topBarSvg.includes('cx="13.5" cy="2.5"'), true);
-		assert.equal(topBarSvg.includes('<line x1="8" y1="0.8" x2="8" y2="2.6"'), true);
 	});
 
-	it("EARS-2: mounted sidebar updates speedometer DOM in-place across 0.59x -> 1.05x -> 2.80x -> paused with 0 SVG nodes", async () => {
+	it("EARS-2: mounted sidebar updates luminous ring DOM in-place across 0.59x -> 1.05x -> 2.80x -> paused with 0 SVGs, 0 legacy tachometer nodes, and clean centered tierEl", async () => {
 		await withStubDocument(async () => {
 			const snap059 = makeSnap({
 				paceMultiplier: 0.59,
@@ -2826,26 +2818,51 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 				await new Promise((r) => setTimeout(r, 20));
 				assert.equal(h.container.findAll((el) => el.tagName === "SVG").length, 0, "sidebar must contain 0 SVG elements");
 
+				// Zero legacy tachometer DOM nodes
+				const legacyClasses = [
+					"ep-mom-sb-gauge",
+					"ep-mom-sb-pace-track",
+					"ep-mom-sb-pace-arc",
+					"ep-mom-sb-ticks",
+					"ep-mom-sb-tick",
+					"ep-mom-sb-cap-start",
+					"ep-mom-sb-rotor",
+					"ep-mom-sb-cap-end",
+					"ep-mom-sb-pointer",
+					"ep-mom-sb-sub",
+					"ep-mom-sb-tier-row",
+				];
+				for (const cls of legacyClasses) {
+					assert.equal(
+						h.container.findOne((el) => el.className.split(/\s+/).includes(cls)),
+						null,
+						`legacy tachometer node .${cls} must not exist`,
+					);
+				}
+
 				const card = h.container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
+				const hero = h.container.findOne((el) => el.className.includes("ep-mom-sb-hero"))!;
+				const ringStage = h.container.findOne((el) => el.className.includes("ep-mom-sb-ring-stage"))!;
+				const glow = h.container.findOne((el) => el.className.includes("ep-mom-sb-glow"))!;
 				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
-				const paceArc = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pace-arc") === "true")!;
-				const needle = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true")!;
+				const center = h.container.findOne((el) => el.className.includes("ep-mom-sb-center"))!;
+				const multEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const tierEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
 				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
-				const ticks = h.container.findAll((el) => el.className.includes("ep-mom-sb-tick") && !el.className.includes("ep-mom-sb-ticks"));
 
-				assert.ok(card && ring && paceArc && needle && clockEl, "all dial refs must exist");
-				assert.equal(ticks.length, 7, "7 calibrated tick marks rendered");
-				assert.equal(
-					ticks.filter((t) => t.className.includes("ep-mom-sb-tick-major")).length,
-					1,
-					"exactly 1 major 1.00x tick",
-				);
-
-				assert.equal(needle.style.transform, "rotate(-49.2deg)");
-				assert.equal(paceArc.style["--ep-pace-deg"], "70.8deg");
+				assert.ok(card && hero && ringStage && glow && ring && center && multEl && tierEl && clockEl, "all luminous ring refs must exist");
+				assert.equal(center.children.length, 1, ".ep-mom-sb-center must contain ONLY multEl");
+				assert.equal(center.children[0], multEl, ".ep-mom-sb-center sole child must be multEl");
+				assert.equal(tierEl.parentNode, hero, "tierEl must sit directly inside .ep-mom-sb-hero below .ep-mom-sb-ring-stage");
+				assert.notEqual(tierEl.parentNode, center, "tierEl must NOT live inside .ep-mom-sb-center");
+				assert.equal(hero.children[0], ringStage, ".ep-mom-sb-hero child 0 must be .ep-mom-sb-ring-stage");
+				assert.equal(hero.children[1], tierEl, ".ep-mom-sb-hero child 1 must be tierEl");
+				assert.equal(tierEl.className.includes("ep-mom-tier-badge"), false, "tierEl must NOT carry .ep-mom-tier-badge pill class");
 				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
+				assert.equal(multEl.textContent, "0.59x");
+				assert.equal(tierEl.textContent, "Nagyon húzz bele!");
 
-				// Transition -> 1.05x
+				// Transition -> 1.05x accelerated (in-place DOM identity preserved)
 				h.emitSnap(
 					makeSnap({
 						paceMultiplier: 1.05,
@@ -2858,11 +2875,13 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 				);
 				assert.equal(h.container.findOne((el) => el.className.includes("ep-mom-sb-card")), card);
 				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
-				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true"), needle);
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null), tierEl);
 				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
-				assert.equal(needle.style.transform, "rotate(5deg)");
-				assert.equal(paceArc.style["--ep-pace-deg"], "125deg");
 				assert.equal(ring.style["--ep-ring-deg"], "234deg");
+				assert.equal(ring.style["--ep-ring-color"], "#0d9488");
+				assert.equal(card.style["--ep-ring-color"], "#0d9488");
+				assert.equal(multEl.textContent, "1.05x");
+				assert.equal(tierEl.textContent, "Gyorsított ↑");
 
 				// Transition -> 2.80x godlike overcharged
 				h.emitSnap(
@@ -2875,15 +2894,13 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 						isOvercharged: true,
 					}),
 				);
-				assert.equal(needle.style.transform, "rotate(116deg)");
-				assert.equal(paceArc.style["--ep-pace-deg"], "236deg");
-				assert.equal(paceArc.style["--ep-pace-color"], "#ca8a04");
 				assert.equal(ring.style["--ep-ring-deg"], "360deg");
 				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
 				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), true);
 				assert.equal(card.className.includes("ep-mom-sb-card-overcharged"), true);
+				assert.equal(tierEl.className.includes("ep-mom-tier-badge"), false);
 
-				// Transition -> paused: preserves needle angle (116deg), dims rotor, suppresses pace arc
+				// Transition -> paused
 				h.emitSnap(
 					makeSnap({
 						paceMultiplier: 2.8,
@@ -2895,10 +2912,7 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 						isOvercharged: true,
 					}),
 				);
-				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true"), needle);
-				assert.equal(needle.style.transform, "rotate(116deg)", "paused rotor stays at current angle");
-				assert.equal(needle.style.opacity, "0.45", "paused rotor dimmed");
-				assert.equal(paceArc.style["--ep-pace-deg"], "0deg");
+				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
 				assert.equal(ring.style["--ep-ring-color"], "var(--muted-foreground)");
 				assert.equal(card.className.includes("ep-mom-sb-card-paused"), true);
 				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), false);
@@ -2910,27 +2924,28 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 		});
 	});
 
-	it("EARS-3: break-ui edge matrix (paused, warmup, 0%/49%/100%/240% overcharge, friction, schedule-lag indicator & stealth glyph)", async () => {
+	it("EARS-3: break-ui edge matrix (warmup, schedule-lag Line-2 swap, friction dot, 240% overcharged gold, paused, stealth)", async () => {
 		await withStubDocument(async () => {
 			const h = mountSidebarHarness(makeSnap({ isWarmup: true, todayProgressPct: 0, todayRingPct: 0, isOvercharged: false }));
 			try {
 				await new Promise((r) => setTimeout(r, 20));
 				const multEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
-				const subEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-sub") === "true")!;
+				const tierEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
+				const pctEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pct") === "true")!;
 				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
-				const needle = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-needle") === "true")!;
-				const capStart = h.container.findOne((el) => el.className.includes("ep-mom-sb-cap-start"))!;
-				const capEnd = h.container.findOne((el) => el.className.includes("ep-mom-sb-cap-end"))!;
 				const frictionDot = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
+				const captionEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-caption") === "true")!;
 				const scheduleEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-schedule") === "true")!;
 				const cardsEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
 
 				// Warmup + 0%
-				assert.equal(subEl.textContent, "Bemelegítés");
+				assert.equal(tierEl.textContent, "Bemelegítés");
+				assert.equal(pctEl.textContent, "Ma 0%");
 				assert.equal(ring.style["--ep-ring-deg"], "0deg");
+				assert.equal(captionEl.style.display, "");
 				assert.equal(scheduleEl.style.display, "none");
 
-				// Schedule-constrained 0.59x + 49% + friction active + external cards title
+				// Schedule-constrained 0.59x + 49% -> mutually exclusive Line-2 swap (caption hidden, schedule shown) + friction dot + cards
 				const constrainedSnap = makeSnap({
 					paceMultiplier: 0.59,
 					pacePct: 59,
@@ -2948,16 +2963,17 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 				});
 				assert.equal(formatCompactScheduleLag(constrainedSnap), "Nap 83% · kész 49%");
 				h.emitSnap(constrainedSnap);
-				assert.equal(subEl.textContent, "Ma 49%");
+				assert.equal(pctEl.textContent, "Ma 49%");
 				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
 				assert.equal(frictionDot.getAttribute("data-active"), "true");
 				assert.equal(frictionDot.style.display, "");
-				assert.equal(scheduleEl.style.display, "");
+				assert.equal(captionEl.style.display, "none", "captionEl must hide when schedule lag occupies Line 2");
+				assert.equal(scheduleEl.style.display, "", "scheduleEl must show in Line 2 when constrained");
 				assert.equal(scheduleEl.textContent, "Nap 83% · kész 49%");
 				assert.equal(scheduleEl.title, formatScheduleConstraintLine(constrainedSnap));
 				assert.equal(cardsEl.title, "Kártyák ma: 12 átismételve · 5 esedékes · 1 újra");
 
-				// Unconstrained 100% & 240% overcharged -> clamped 360deg gold ring, schedule row hidden
+				// Unconstrained 240% overcharged -> clamped 360deg gold ring, Line-2 swaps back to captionEl
 				const unconstrained240 = makeSnap({
 					paceMultiplier: 1.15,
 					pacePct: 115,
@@ -2972,37 +2988,38 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 				});
 				assert.equal(formatCompactScheduleLag(unconstrained240), null);
 				h.emitSnap(unconstrained240);
-				assert.equal(subEl.textContent, "Ma 240%");
+				assert.equal(pctEl.textContent, "240% · Bónusz");
 				assert.equal(ring.style["--ep-ring-deg"], "360deg");
 				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
+				assert.equal(captionEl.style.display, "", "captionEl must restore when unconstrained");
 				assert.equal(scheduleEl.style.display, "none");
-				assert.equal(capStart.style.opacity, "1");
-				assert.equal(capEnd.style.opacity, "1");
 
-				// Paused state -> .ep-mom-sb-mult-paused, "Pihenő", dimmed needle 0.45, caps hidden
+				// Paused state -> .ep-mom-sb-mult-paused, muted ring
 				h.emitSnap(makeSnap({ paused: true, paceMultiplier: 1.15, todayProgressPct: 100, todayRingPct: 100 }));
 				assert.equal(multEl.textContent, MOMENTUM_PAUSED_LABEL);
 				assert.equal(multEl.className.includes("ep-mom-sb-mult-paused"), true);
-				assert.equal(subEl.textContent, "Pihenő");
-				assert.equal(needle.style.opacity, "0.45");
-				assert.equal(capStart.style.opacity, "0");
-				assert.equal(capEnd.style.opacity, "0");
+				assert.equal(tierEl.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(ring.style["--ep-ring-color"], "var(--muted-foreground)");
 
-				// Stealth mode: 0 text, pure-CSS miniature dial arc + 12-o'clock notch + center pivot
+				// Stealth mode: 0 text, smooth hollow ring + center dot, ZERO notch
 				h.emitSnap(makeSnap({ pillHidden: true }));
 				const stealthBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true")!;
 				assert.ok(stealthBtn);
 				assert.equal(stealthBtn.textContent, "");
 				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-ring")));
-				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-notch")));
 				assert.ok(stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-dot")));
+				assert.equal(
+					stealthBtn.findOne((el) => el.className.includes("ep-mom-sb-stealth-notch")),
+					null,
+					"stealth button must NOT contain legacy notch",
+				);
 			} finally {
 				h.dispose();
 			}
 		});
 	});
 
-	it("EARS-4: direct sibling pauseBtn toggles pause without opening popover, preserves card child invariants, and syncs disabled + aria-pressed", async () => {
+	it("EARS-4: direct sibling pauseBtn & hideBtn on card, 0 nested interactives, click toggles pause without popover, and busy sync", async () => {
 		await withStubDocument(async () => {
 			let resolveGate: (() => void) | null = null;
 			let currentSnap = makeSnap({ paused: false, paceMultiplier: 1.05, pacePct: 105, tierId: "accelerated" });
@@ -3068,20 +3085,38 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 		});
 	});
 
-	it("EARS-5: Emil Kowalski CSS hygiene audit on src/styles.css", () => {
+	it("EARS-5: Emil CSS hygiene audit, light theme overrides, ghost controls opacity: 0 at rest, and zero legacy tachometer CSS", () => {
 		const cssRaw = fs.readFileSync(path.resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
 		const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
 
-		// 1. Custom Emil easing tokens & @property --ep-pace-deg
+		// 1. Custom Emil easing tokens, @property --ep-ring-deg present, @property --ep-pace-deg ABSENT
 		assert.match(css, /--ep-ease-out:\s*cubic-bezier\(0\.23,\s*1,\s*0\.32,\s*1\)/);
 		assert.match(css, /--ep-ease-in-out:\s*cubic-bezier\(0\.77,\s*0,\s*0\.175,\s*1\)/);
-		const pacePropMatch = css.match(/@property\s+--ep-pace-deg\s*\{([^}]*)\}/);
-		assert.ok(pacePropMatch, "@property --ep-pace-deg must be declared");
-		assert.match(pacePropMatch![1]!, /syntax:\s*"<angle>"/);
-		assert.match(pacePropMatch![1]!, /inherits:\s*false/);
-		assert.match(pacePropMatch![1]!, /initial-value:\s*0deg/);
+		const ringPropMatch = css.match(/@property\s+--ep-ring-deg\s*\{([^}]*)\}/);
+		assert.ok(ringPropMatch, "@property --ep-ring-deg must be declared");
+		assert.match(ringPropMatch![1]!, /syntax:\s*"<angle>"/);
+		assert.equal(/@property\s+--ep-pace-deg\b/.test(css), false, "@property --ep-pace-deg must be deleted");
 
-		// 2. Both -webkit-mask-image and mask-image present on radial dial masks
+		// Zero legacy tachometer CSS tokens or classes
+		for (const legacy of [
+			"--ep-dial-track",
+			"--ep-dial-tick",
+			".ep-mom-sb-gauge",
+			".ep-mom-sb-pace-track",
+			".ep-mom-sb-pace-arc",
+			".ep-mom-sb-tick",
+			".ep-mom-sb-cap-start",
+			".ep-mom-sb-rotor",
+			".ep-mom-sb-cap-end",
+			".ep-mom-sb-pointer",
+			".ep-mom-sb-sub",
+			".ep-mom-sb-tier-row",
+			".ep-mom-sb-stealth-notch",
+		]) {
+			assert.equal(css.includes(legacy), false, `legacy tachometer CSS token/selector must be deleted: ${legacy}`);
+		}
+
+		// 2. Paired -webkit-mask-image and mask-image present on radial ring mask
 		assert.match(css, /-webkit-mask-image:\s*radial-gradient\(/);
 		assert.match(css, /(?<!-webkit-)mask-image:\s*radial-gradient\(/);
 
@@ -3131,9 +3166,27 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 			}
 		}
 
-		// 4. Tactile :active press scales present
+		// 4. Light theme overrides under .light .ep-mom-sb-card
+		const lightCard = sbRules.find((r) => r.selector.trim() === ".light .ep-mom-sb-card");
+		assert.ok(lightCard, ".light .ep-mom-sb-card override rule required");
+		assert.match(lightCard!.body, /--ep-glow-opacity:\s*0\.11/);
+
+		// 5. Ghost controls opacity: 0 at rest under @media (hover: hover) and (pointer: fine)
+		const ghostAtRest = sbRules.find(
+			(r) =>
+				r.media !== null &&
+				r.media.includes("hover: hover") &&
+				r.media.includes("pointer: fine") &&
+				r.selector.includes(".ep-mom-sb-pause") &&
+				r.selector.includes(".ep-mom-sb-hide") &&
+				!r.selector.includes(":hover") &&
+				!r.selector.includes(":focus-within"),
+		);
+		assert.ok(ghostAtRest && /opacity:\s*0\b/.test(ghostAtRest.body), "ghost controls must default to opacity: 0 at rest on hover-capable devices");
+
+		// 6. Tactile :active press scales present
 		const triggerActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-trigger:active"));
-		assert.ok(triggerActive && /scale\(0\.98\)/.test(triggerActive.body), ".ep-mom-sb-trigger:active scale(0.98) required");
+		assert.ok(triggerActive && /scale\(0\.985\)/.test(triggerActive.body), ".ep-mom-sb-trigger:active scale(0.985) required");
 		const pauseActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-pause:active"));
 		const hideActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-hide:active"));
 		const stealthActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-stealth:active"));
@@ -3141,7 +3194,7 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 		assert.ok(hideActive && /scale\(0\.95\)/.test(hideActive.body), ".ep-mom-sb-hide:active scale(0.95) required");
 		assert.ok(stealthActive && /scale\(0\.95\)/.test(stealthActive.body), ".ep-mom-sb-stealth:active scale(0.95) required");
 
-		// 5. Nuanced prefers-reduced-motion: reduce disables transform/arc motion while preserving gentle opacity/color transitions
+		// 7. Nuanced prefers-reduced-motion: reduce disables ring/bar transitions while preserving gentle opacity/color transitions
 		const reducedRules = rules.filter((r) => r.media !== null && r.media.includes("prefers-reduced-motion: reduce"));
 		const reducedSb = reducedRules.filter((r) => r.selector.includes(".ep-mom-sb-"));
 		assert.ok(reducedSb.length >= 2, "prefers-reduced-motion must include sidebar rules");
@@ -3150,13 +3203,12 @@ describe("Sidebar Speedometer Wheel Geometry, GPU Motion & Break-UI Edge Matrix"
 		assert.match(reducedBodyJoined, /opacity\s+160ms\s+ease/);
 		const reducedTransformDisable = reducedSb.find(
 			(r) =>
-				r.selector.includes(".ep-mom-sb-rotor") &&
-				r.selector.includes(".ep-mom-sb-pace-arc") &&
-				r.selector.includes(".ep-mom-sb-ring"),
+				r.selector.includes(".ep-mom-sb-ring") &&
+				r.selector.includes(".ep-mom-sb-bar-track"),
 		);
 		assert.ok(
 			reducedTransformDisable && /transition:\s*none/.test(reducedTransformDisable.body),
-			"prefers-reduced-motion must disable arc/rotor/ring transitions",
+			"prefers-reduced-motion must disable ring and bar transitions",
 		);
 	});
 });
