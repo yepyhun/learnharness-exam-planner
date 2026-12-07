@@ -32,12 +32,8 @@ import {
 	buildStudyPrompt,
 	buildTodayFocus,
 	calculateCourseMetrics,
-	computeDefaultBufferDays,
 	diffCalendarDays,
-	isValidCalendarDate,
 	localTodayIso,
-	parseBulkTopicLines,
-	resolveDefaultBufferDaysForExamDate,
 	resolveTodayIso,
 } from "./planner.ts";
 import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
@@ -87,33 +83,10 @@ import {
 	assertNoForbiddenKeys,
 	isForbiddenKey,
 	isPlainObject,
-	pruneCourseMockSessions,
-	pruneCourseMockSessionsForValidRefs,
-	pruneProposals,
-	pruneRoadmapOverlay,
 	resolveAiSettings,
 	resolvePracticeSettings,
-	validateBackupPayload,
-	validateBufferDays,
-	validateConfidence,
-	validateCourseName,
-	validateCourseNotes,
-	validateCoursesAndTopics,
-	validateDailyTarget,
-	validateHexColor,
-	validateIdArray,
-	validateLinkedPathId,
 	validateModelRef,
-	validatePathOverlayConfig,
-	validatePracticeSettings,
-	validateProposalNoteAppend,
-	validateProposalReason,
 	validateRoadmapOverlay,
-	validateSubjectAliases,
-	validateTopicNotes,
-	validateTopicSourceAnchors,
-	validateTopicStatus,
-	validateTopicTitle,
 	withStatePreserved,
 } from "./store.ts";
 import {
@@ -124,23 +97,16 @@ import {
 } from "./syllabus-extractor.ts";
 import {
 	BACKUP_FORMAT,
-	DEFAULT_BUFFER_DAYS,
-	DEFAULT_DAILY_TARGET,
 	EXAM_PLANNER_STATE_VERSION,
 	MAX_ASSET_BATCH_ITEMS,
-	MAX_COURSE_MOCK_SESSIONS,
-	MAX_COURSES,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_GRAPH_CONTEXT_PICKS,
-	MAX_PATH_CONFIGS,
 	MAX_QUESTIONS_PER_CONTAINER,
 	MAX_RAW_SOURCE_READ_BYTES,
 	MAX_SOURCE_RAW_BYTES,
 	MAX_SOURCES_PER_COURSE,
 	MAX_STYLE_PROFILE_LEN,
-	MAX_SYLLABUS_IMPORT_TOPICS,
-	MAX_TOPICS,
 	QUESTION_BANK_BACKUP_FORMAT,
 	type AdaptiveRoadmapSnapshot,
 	type ApplyProgressProposalResult,
@@ -156,7 +122,6 @@ import {
 	type CourseMockMistakeWindow,
 	type CourseMockMode,
 	type CourseMockQuestionCount,
-	type CourseMockSessionLink,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExamPlannerAiSettings,
@@ -171,7 +136,6 @@ import {
 	type ListAiModelsResult,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
-	type PathOverlayConfig,
 	type PlannerSnapshot,
 	type PracticeTarget,
 	type PrepareCourseMockLaunchResult,
@@ -892,16 +856,7 @@ function buildSnapshot(
 	return { snapshot, dashboard: dashInternal };
 }
 
-function mergeTopicNotes(existingNotes: string, noteAppend: string): string {
-	const trimmedAppend = noteAppend.trim();
-	if (!trimmedAppend) return existingNotes;
-	const trimmedExisting = existingNotes.trimEnd();
-	if (!trimmedExisting) return trimmedAppend;
-	return `${trimmedExisting}\n\n${trimmedAppend}`;
-}
-
 export function activate(ctx: PluginBackendContext): () => void {
-	const store = new ExamPlannerStore(ctx.dataDirectory);
 	const digestCache = new PracticeDigestCache(ctx.dataDirectory);
 	const externalSync = new ExternalSyncReader(ctx.learning.directory);
 	const externalCardSync = new ExternalCardSyncReader(ctx.learning.directory);
@@ -909,20 +864,39 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
 	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
-	const loaded = store.load();
-	let state: ExamPlannerState = loaded.state;
-	let stateRecoveryWarning: RecoveryWarning | null = loaded.recoveryWarning;
 
 	const qBankLoaded = questionBankStore.load();
 	let qBankState: QuestionBankState = qBankLoaded.state;
 	let qBankRecoveryWarning: RecoveryWarning | null = qBankLoaded.recoveryWarning;
-	const currentRecoveryWarning = (): RecoveryWarning | null => stateRecoveryWarning ?? qBankRecoveryWarning;
+
+	const store = new ExamPlannerStore(ctx.dataDirectory, {
+		signal: ctx.signal,
+		onStateChanged: (revision) => {
+			ctx.events.emit("state-changed", { revision });
+		},
+		syncCompanion: () => {
+			const qBankReload = questionBankStore.reloadIfChangedOnDisk();
+			if (!qBankReload.changed) {
+				return { adopted: false };
+			}
+			if ("result" in qBankReload) {
+				qBankState = qBankReload.result.state;
+				if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
+					qBankRecoveryWarning = qBankReload.result.recoveryWarning;
+				}
+				return { adopted: true };
+			}
+			return { adopted: false, error: qBankReload.error };
+		},
+	});
+	store.load();
+	const currentRecoveryWarning = (): RecoveryWarning | null => store.getRecoveryWarning() ?? qBankRecoveryWarning;
 
 	const telemetryCache = new SessionTelemetryCache(ctx.dataDirectory, {
 		signal: ctx.signal,
 		onHydrated: () => {
 			if (!ctx.signal.aborted) {
-				ctx.events.emit("state-changed", { revision: state.revision });
+				ctx.events.emit("state-changed", { revision: store.getState().revision });
 			}
 		},
 	});
@@ -957,7 +931,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	) =>
 		buildSnapshot(
 			ctx,
-			state,
+			store.getState(),
 			qBankState,
 			currentRecoveryWarning(),
 			todayIso,
@@ -978,78 +952,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 		},
 	) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
 
-	const syncFromDiskIfChanged = (opts: { strictOnInvalid: boolean }): void => {
-		const stateReload = store.reloadIfChangedOnDisk();
-		const qBankReload = questionBankStore.reloadIfChangedOnDisk();
-
-		let adoptedAny = false;
-		if (stateReload.changed && "result" in stateReload) {
-			state = stateReload.result.state;
-			if (!stateRecoveryWarning || stateRecoveryWarning.corruptBackupFile === "") {
-				stateRecoveryWarning = stateReload.result.recoveryWarning;
-			}
-			adoptedAny = true;
-		}
-		if (qBankReload.changed && "result" in qBankReload) {
-			qBankState = qBankReload.result.state;
-			if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
-				qBankRecoveryWarning = qBankReload.result.recoveryWarning;
-			}
-			adoptedAny = true;
-		}
-		if (adoptedAny && !ctx.signal.aborted) {
-			ctx.events.emit("state-changed", { revision: state.revision });
-		}
-
-		if (stateReload.changed && "error" in stateReload && opts.strictOnInvalid) {
-			throw new Error(
-				`Külső állapotfájl-változás nem olvasható biztonságosan, a mentés megszakítva: ${stateReload.error}`,
-			);
-		}
-		if (qBankReload.changed && "error" in qBankReload && opts.strictOnInvalid) {
-			throw new Error(
-				`Külső kérdésbank-változás nem olvasható biztonságosan, a mentés megszakítva: ${qBankReload.error}`,
-			);
-		}
-	};
-
-	let queue: Promise<unknown> = Promise.resolve();
-	function enqueue<T>(task: () => T | Promise<T>): Promise<T> {
-		const next = queue.then(async () => {
-			if (ctx.signal.aborted) {
-				throw new Error("A plugin deaktiválva lett, a művelet megszakítva.");
-			}
-			syncFromDiskIfChanged({ strictOnInvalid: true });
-			return await task();
-		});
-		queue = next.then(
-			() => undefined,
-			() => undefined,
-		);
-		return next;
-	}
-
-	function commit(nextState: ExamPlannerState): void {
-		if (ctx.signal.aborted) {
-			throw new Error("A plugin deaktiválva lett, a mentés megszakítva.");
-		}
-		if (store.hasExternalDiskChange()) {
-			throw new Error(
-				"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
-			);
-		}
-		store.save(nextState);
-		state = nextState;
-		ctx.events.emit("state-changed", { revision: state.revision });
-	}
-
 	const momentumEngine = createMomentumEngine({
-		getState: () => state,
-		syncFromDiskIfChanged,
-		enqueue,
+		getState: () => store.getState(),
+		syncFromDiskIfChanged: (opts) => {
+			store.syncFromDisk(opts);
+		},
+		enqueue: (task) => store.transact(() => task()),
 		commitMomentum: (nextMomentum) => {
-			const nextState = withStatePreserved(state, { momentum: nextMomentum });
-			commit(nextState);
+			store.commit(withStatePreserved(store.getState(), { momentum: nextMomentum }));
 		},
 		getRoadmapContext: (req) => {
 			const snap = snapshotFor(req.todayIso, {
@@ -1084,50 +994,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}
 		questionBankStore.save(nextQBank);
 		qBankState = nextQBank;
-		ctx.events.emit("state-changed", { revision: state.revision });
+		ctx.events.emit("state-changed", { revision: store.getState().revision });
 	}
 
 	const createProposal = (req: CreateProposalRequest): Promise<TopicProgressProposal> =>
-		enqueue(() => {
-			const topic = state.topics.find((t) => t.id === req.topicId);
-			if (!topic) {
-				throw new Error(`Nem található tétel: "${req.topicId}".`);
-			}
-			const course = state.courses.find((c) => c.id === topic.courseId);
-			if (!course) {
-				throw new Error(`Nem található a tételhez tartozó tantárgy: "${topic.courseId}".`);
-			}
-			const proposedStatus = validateTopicStatus(req.proposedStatus);
-			const proposedConfidence = validateConfidence(req.proposedConfidence);
-			const reason = validateProposalReason(req.reason);
-			const noteAppend = validateProposalNoteAppend(req.noteAppend);
-			const nowIso = new Date().toISOString();
-
-			const proposal: TopicProgressProposal = {
-				id: `prop_${randomUUID()}`,
-				status: "pending",
-				chatId: req.chatId,
-				toolCallId: req.toolCallId,
-				topicId: topic.id,
-				courseId: course.id,
-				topicTitleSnapshot: topic.title,
-				courseNameSnapshot: course.name,
-				beforeStatus: topic.status,
-				beforeConfidence: topic.confidence,
-				proposedStatus,
-				proposedConfidence,
-				noteAppend,
-				reason,
-				linkCurrentSession: Boolean(req.linkCurrentSession),
-				createdAt: nowIso,
-				updatedAt: nowIso,
-			};
-
-			const nextProposals = pruneProposals([...(state.proposals ?? []), proposal]);
-			const nextState = withStatePreserved(state, { proposals: nextProposals });
-			commit(nextState);
-			return proposal;
-		});
+		store.transact((tx) => tx.createProposal(req));
 
 	const unregisters: Array<() => void> = [];
 
@@ -1149,7 +1020,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						event.pluginId === "image-occlusion" ||
 						event.pluginId === "flashcards")
 				) {
-					ctx.events.emit("state-changed", { revision: state.revision });
+					ctx.events.emit("state-changed", { revision: store.getState().revision });
 					if (event.pluginId === "image-occlusion" || event.pluginId === "flashcards") {
 						momentumEngine.scheduleEmit();
 					}
@@ -1184,13 +1055,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 				createExamPlannerTools(
 					{
 						getState: () => {
-							syncFromDiskIfChanged({ strictOnInvalid: false });
-							return state;
+							store.syncFromDisk({ strictOnInvalid: false });
+							return store.getState();
 						},
 						learning: ctx.learning,
 						createProposal,
 						sampleQuestions: (req) => {
-							syncFromDiskIfChanged({ strictOnInvalid: false });
+							store.syncFromDisk({ strictOnInvalid: false });
+							const state = store.getState();
 							const excludeSet = new Set(req.excludeIds ?? []);
 							const wantedType = req.questionType ? req.questionType.trim().toLowerCase() : null;
 							const matching = qBankState.questions.filter((q) => {
@@ -1232,7 +1104,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						searchSource: (req) => {
-							syncFromDiskIfChanged({ strictOnInvalid: false });
+							store.syncFromDisk({ strictOnInvalid: false });
+							const state = store.getState();
 							const candidates: Array<{ course: Course; source: CourseSourceRef }> = [];
 							if (req.sourceId) {
 								for (const c of state.courses) {
@@ -1314,7 +1187,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						readSection: (req) => {
-							syncFromDiskIfChanged({ strictOnInvalid: false });
+							store.syncFromDisk({ strictOnInvalid: false });
+							const state = store.getState();
 							let foundCourse: Course | null = null;
 							let foundSource: CourseSourceRef | null = null;
 							for (const c of state.courses) {
@@ -1356,7 +1230,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 							};
 						},
 						getRoadmapContext: (todayIsoArg) => {
-							syncFromDiskIfChanged({ strictOnInvalid: false });
+							store.syncFromDisk({ strictOnInvalid: false });
+							const state = store.getState();
 							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso());
 							const gpsByContainer = new Map<
 								string,
@@ -1410,7 +1285,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-state", (rawInput) => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			const hasExplicitToday = input.todayIso !== undefined;
 			const todayIso = resolveTodayIso(input.todayIso);
@@ -1438,101 +1313,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-course", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				const name = validateCourseName(input.name);
-				const color = validateHexColor(input.color);
-				if (!isValidCalendarDate(input.examDate)) {
-					throw new Error("Érvénytelen vizsgadátum (valós YYYY-MM-DD szükséges).");
-				}
-				const dailyTarget =
-					input.dailyTarget === undefined ? DEFAULT_DAILY_TARGET : validateDailyTarget(input.dailyTarget);
-
-				const nowIso = new Date().toISOString();
-				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
-				const hasCourseNotesInput = "courseNotes" in input;
-				const parsedCourseNotes = hasCourseNotesInput ? validateCourseNotes(input.courseNotes) : undefined;
-				const hasLinkedPathInput = "linkedPathId" in input;
-				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
-				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
-				const parsedAliases = hasAliasesInput ? validateSubjectAliases(input.subjectAliases) : undefined;
-
-				if (parsedLinkedPathId) {
-					const conflict = state.courses.find(
-						(c) => c.id !== existingId && c.linkedPathId === parsedLinkedPathId,
-					);
-					if (conflict) {
-						throw new Error(
-							`Ez a Learning Path már össze van kapcsolva a(z) „${conflict.name}” tantárggyal.`,
-						);
-					}
-				}
-
-				let nextCourses: Course[];
-				if (existingId) {
-					const idx = state.courses.findIndex((c) => c.id === existingId);
-					if (idx === -1) {
-						throw new Error(`Nem található tantárgy: "${existingId}".`);
-					}
-					const prev = state.courses[idx]!;
-					const bufferDays =
-						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
-					const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
-					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
-					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
-					const updated: Course = {
-						...prev,
-						name,
-						color,
-						examDate: input.examDate,
-						bufferDays,
-						dailyTarget,
-						updatedAt: nowIso,
-					};
-					if (nextCourseNotes !== undefined) {
-						updated.courseNotes = nextCourseNotes;
-					} else {
-						delete updated.courseNotes;
-					}
-					if (nextLinkedPathId !== undefined) {
-						updated.linkedPathId = nextLinkedPathId;
-					} else {
-						delete updated.linkedPathId;
-					}
-					if (nextAliases && nextAliases.length > 0) {
-						updated.subjectAliases = nextAliases;
-					} else {
-						delete updated.subjectAliases;
-					}
-					nextCourses = [...state.courses];
-					nextCourses[idx] = updated;
-				} else {
-					if (state.courses.length >= MAX_COURSES) {
-						throw new Error(`Elérted a maximális tantárgyszámot (${MAX_COURSES}).`);
-					}
-					const bufferDays =
-						input.bufferDays === undefined
-							? computeDefaultBufferDays(diffCalendarDays(todayIso, input.examDate))
-							: validateBufferDays(input.bufferDays);
-					const created: Course = {
-						id: `course_${randomUUID()}`,
-						name,
-						color,
-						examDate: input.examDate,
-						bufferDays,
-						dailyTarget,
-						...(parsedCourseNotes !== undefined ? { courseNotes: parsedCourseNotes } : {}),
-						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
-						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
-						createdAt: nowIso,
-						updatedAt: nowIso,
-					};
-					nextCourses = [...state.courses, created];
-				}
-
-				const nextState = withStatePreserved(state, { courses: nextCourses });
-				commit(nextState);
+				tx.upsertCourse(input, todayIso);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -1540,40 +1324,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("delete-course", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.id !== "string" || !input.id.trim()) {
-					throw new Error("Hiányzó tantárgy azonosító.");
-				}
-				const id = input.id.trim();
-				if (!state.courses.some((c) => c.id === id)) {
-					throw new Error(`Nem található tantárgy: "${id}".`);
-				}
-				const nextCourses = state.courses.filter((c) => c.id !== id);
-				const nextTopics = state.topics.filter((t) => t.courseId !== id);
-				const nextProposals =
-					state.proposals !== undefined ? state.proposals.filter((p) => p.courseId !== id) : undefined;
-				const validCourseIds = new Set(nextCourses.map((c) => c.id));
-				const validTopicIds = new Set(nextTopics.map((t) => t.id));
-				const prunedMocks =
-					state.courseMockSessions !== undefined
-						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
-						: undefined;
-				const baseNext = withStatePreserved(state, {
-					courses: nextCourses,
-					topics: nextTopics,
-					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
-					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
-				});
-				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
-				const nextState =
-					prunedOverlay !== undefined
-						? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
-						: baseNext;
-				commit(nextState);
-				sourceStore.deleteCourseDirectories(id);
-				const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, id);
+				const deletedId = tx.deleteCourse(input.id, { collectValidTargetKeys: collectCurrentValidTargetKeys });
+				sourceStore.deleteCourseDirectories(deletedId);
+				const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
 				}
@@ -1584,150 +1340,19 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-topic", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
-					throw new Error("Hiányzó courseId.");
-				}
-				const courseId = input.courseId.trim();
-				if (!state.courses.some((c) => c.id === courseId)) {
-					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
-				}
-
-				const title = validateTopicTitle(input.title);
-				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
-				const nowIso = new Date().toISOString();
-
-				let nextTopics: Topic[];
-				let seededMomentum: MomentumPersistedState | undefined;
-				if (existingId) {
-					const idx = state.topics.findIndex((t) => t.id === existingId);
-					if (idx === -1) {
-						throw new Error(`Nem található tétel: "${existingId}".`);
-					}
-					const prev = state.topics[idx]!;
-					const status = input.status === undefined ? prev.status : validateTopicStatus(input.status);
-					const confidence =
-						input.confidence === undefined ? prev.confidence : validateConfidence(input.confidence);
-					const notes = input.notes === undefined ? prev.notes : validateTopicNotes(input.notes);
-					const order =
-						input.order === undefined
-							? prev.order
-							: (() => {
-									if (typeof input.order !== "number" || !Number.isInteger(input.order) || input.order < 0) {
-										throw new Error("A tétel sorrendje nemnegatív egész szám legyen.");
-									}
-									return input.order;
-								})();
-
-					let lastReviewedAt = prev.lastReviewedAt;
-					if (input.lastReviewedAt !== undefined) {
-						if (input.lastReviewedAt === null || input.lastReviewedAt === "") {
-							lastReviewedAt = null;
-						} else if (isValidCalendarDate(input.lastReviewedAt)) {
-							lastReviewedAt = input.lastReviewedAt;
-						} else {
-							throw new Error("Érvénytelen lastReviewedAt dátum.");
-						}
-					} else if (status !== prev.status && status !== "not_started") {
-						lastReviewedAt = todayIso;
-					}
-
-					const linkedSessionIds =
-						input.linkedSessionIds === undefined
-							? prev.linkedSessionIds
-							: validateIdArray(input.linkedSessionIds, "linkedSessionIds");
-					const linkedNodeIds =
-						input.linkedNodeIds === undefined
-							? prev.linkedNodeIds
-							: validateIdArray(input.linkedNodeIds, "linkedNodeIds");
-					const sourceAnchors =
-						input.sourceAnchors === undefined
-							? prev.sourceAnchors
-							: validateTopicSourceAnchors(input.sourceAnchors);
-
-					const updated: Topic = {
-						...prev,
-						courseId,
-						order,
-						title,
-						status,
-						confidence,
-						notes,
-						lastReviewedAt,
-						linkedSessionIds,
-						linkedNodeIds,
-						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
-						updatedAt: nowIso,
-					};
-					const nowMs = Date.now();
-					const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
-					const studyDayKey = hasExplicitToday
-						? todayIso
-						: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
-					seededMomentum = momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
-					nextTopics = [...state.topics];
-					nextTopics[idx] = updated;
-				} else {
-					if (state.topics.length >= MAX_TOPICS) {
-						throw new Error(`Elérted a maximális tételszámot (${MAX_TOPICS}).`);
-					}
-					const courseTopics = state.topics.filter((t) => t.courseId === courseId);
-					const maxOrder = courseTopics.reduce((acc, t) => Math.max(acc, t.order), -1);
-					const order =
-						input.order === undefined
-							? maxOrder + 1
-							: (() => {
-									if (typeof input.order !== "number" || !Number.isInteger(input.order) || input.order < 0) {
-										throw new Error("A tétel sorrendje nemnegatív egész szám legyen.");
-									}
-									return input.order;
-								})();
-					const status = input.status === undefined ? "not_started" : validateTopicStatus(input.status);
-					const confidence = input.confidence === undefined ? 1 : validateConfidence(input.confidence);
-					const notes = input.notes === undefined ? "" : validateTopicNotes(input.notes);
-					let lastReviewedAt: string | null = null;
-					if (input.lastReviewedAt !== undefined && input.lastReviewedAt !== null && input.lastReviewedAt !== "") {
-						if (!isValidCalendarDate(input.lastReviewedAt)) {
-							throw new Error("Érvénytelen lastReviewedAt dátum.");
-						}
-						lastReviewedAt = input.lastReviewedAt;
-					} else if (status !== "not_started") {
-						lastReviewedAt = todayIso;
-					}
-					const linkedSessionIds =
-						input.linkedSessionIds === undefined
-							? []
-							: validateIdArray(input.linkedSessionIds, "linkedSessionIds");
-					const linkedNodeIds =
-						input.linkedNodeIds === undefined ? [] : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
-					const sourceAnchors =
-						input.sourceAnchors === undefined ? undefined : validateTopicSourceAnchors(input.sourceAnchors);
-
-					const created: Topic = {
-						id: `topic_${randomUUID()}`,
-						courseId,
-						order,
-						title,
-						status,
-						confidence,
-						notes,
-						lastReviewedAt,
-						linkedSessionIds,
-						linkedNodeIds,
-						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
-						createdAt: nowIso,
-						updatedAt: nowIso,
-					};
-					nextTopics = [...state.topics, created];
-				}
-
-				const nextState = withStatePreserved(state, {
-					topics: nextTopics,
-					...(seededMomentum ? { momentum: seededMomentum } : {}),
+				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
+				tx.upsertTopic(input, todayIso, {
+					beforeUpdateCommit: (prevState) => {
+						const nowMs = Date.now();
+						const studyDayKey = hasExplicitToday
+							? todayIso
+							: getStudyDayKey(nowMs, resolvePracticeSettings(prevState).dayStartHour);
+						return momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
+					},
 				});
-				commit(nextState);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -1735,48 +1360,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("bulk-add-topics", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
-					throw new Error("Hiányzó courseId.");
-				}
-				const courseId = input.courseId.trim();
-				if (!state.courses.some((c) => c.id === courseId)) {
-					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
-				}
-				const titles = parseBulkTopicLines(input.text as string);
-				if (titles.length === 0) {
-					throw new Error("Nem található egyetlen hozzáadható tétel sem a megadott szövegben.");
-				}
-				if (state.topics.length + titles.length > MAX_TOPICS) {
-					throw new Error(
-						`Túl sok tétel keletkezne (${state.topics.length + titles.length} > ${MAX_TOPICS}).`,
-					);
-				}
-
-				const maxOrder = state.topics
-					.filter((t) => t.courseId === courseId)
-					.reduce((acc, t) => Math.max(acc, t.order), -1);
-				const nowIso = new Date().toISOString();
-
-				const created: Topic[] = titles.map((title, idx) => ({
-					id: `topic_${randomUUID()}`,
-					courseId,
-					order: maxOrder + 1 + idx,
-					title,
-					status: "not_started",
-					confidence: 1,
-					notes: "",
-					lastReviewedAt: null,
-					linkedSessionIds: [],
-					linkedNodeIds: [],
-					createdAt: nowIso,
-					updatedAt: nowIso,
-				}));
-
-				const nextState = withStatePreserved(state, { topics: [...state.topics, ...created] });
-				commit(nextState);
+				tx.bulkAddTopics(input.courseId, input.text);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -1784,60 +1371,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("bulk-add-topics-structured", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
-					throw new Error("Hiányzó courseId.");
-				}
-				const courseId = input.courseId.trim();
-				if (!state.courses.some((c) => c.id === courseId)) {
-					throw new Error(`Nem létező tantárgy hivatkozás: "${courseId}".`);
-				}
-				if (!Array.isArray(input.items) || input.items.length === 0) {
-					throw new Error("Legalább egy hozzáadható tétel szükséges.");
-				}
-				if (input.items.length > MAX_SYLLABUS_IMPORT_TOPICS) {
-					throw new Error(`Egyszerre legfeljebb ${MAX_SYLLABUS_IMPORT_TOPICS} tétel menthető.`);
-				}
-				if (state.topics.length + input.items.length > MAX_TOPICS) {
-					throw new Error(
-						`Túl sok tétel keletkezne (${state.topics.length + input.items.length} > ${MAX_TOPICS}).`,
-					);
-				}
-
-				const validatedItems: Array<{ title: string; notes: string }> = [];
-				for (const item of input.items) {
-					if (!isPlainObject(item)) {
-						throw new Error("Minden importált tétel objektum kell legyen ({ title, notes? }).");
-					}
-					const title = validateTopicTitle(item.title);
-					const notes = item.notes === undefined ? "" : validateTopicNotes(item.notes);
-					validatedItems.push({ title, notes });
-				}
-
-				const maxOrder = state.topics
-					.filter((t) => t.courseId === courseId)
-					.reduce((acc, t) => Math.max(acc, t.order), -1);
-				const nowIso = new Date().toISOString();
-
-				const created: Topic[] = validatedItems.map((item, idx) => ({
-					id: `topic_${randomUUID()}`,
-					courseId,
-					order: maxOrder + 1 + idx,
-					title: item.title,
-					status: "not_started",
-					confidence: 1,
-					notes: item.notes,
-					lastReviewedAt: null,
-					linkedSessionIds: [],
-					linkedNodeIds: [],
-					createdAt: nowIso,
-					updatedAt: nowIso,
-				}));
-
-				const nextState = withStatePreserved(state, { topics: [...state.topics, ...created] });
-				commit(nextState);
+				tx.bulkAddTopicsStructured(input.courseId, input.items);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -1845,37 +1382,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("delete-topic", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.id !== "string" || !input.id.trim()) {
-					throw new Error("Hiányzó tétel azonosító.");
-				}
-				const id = input.id.trim();
-				if (!state.topics.some((t) => t.id === id)) {
-					throw new Error(`Nem található tétel: "${id}".`);
-				}
-				const nextTopics = state.topics.filter((t) => t.id !== id);
-				const nextProposals =
-					state.proposals !== undefined ? state.proposals.filter((p) => p.topicId !== id) : undefined;
-				const validCourseIds = new Set(state.courses.map((c) => c.id));
-				const validTopicIds = new Set(nextTopics.map((t) => t.id));
-				const prunedMocks =
-					state.courseMockSessions !== undefined
-						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
-						: undefined;
-				const baseNext = withStatePreserved(state, {
-					topics: nextTopics,
-					...(nextProposals !== undefined ? { proposals: nextProposals } : {}),
-					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
-				});
-				const prunedOverlay = pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext));
-				const nextState =
-					prunedOverlay !== undefined
-						? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
-						: baseNext;
-				commit(nextState);
-				const prunedQBank = pruneQuestionBankForDeletedTopic(qBankState, id);
+				const deletedId = tx.deleteTopic(input.id, { collectValidTargetKeys: collectCurrentValidTargetKeys });
+				const prunedQBank = pruneQuestionBankForDeletedTopic(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
 				}
@@ -1886,7 +1397,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("prepare-session-launch", (rawInput): PrepareSessionLaunchResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			if (typeof input.topicId !== "string" || !input.topicId.trim()) {
@@ -1965,40 +1477,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("link-topic-session", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.topicId !== "string" || !input.topicId.trim()) {
-					throw new Error("Hiányzó topicId.");
-				}
-				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
-					throw new Error("Érvénytelen chatId.");
-				}
-				const topicId = input.topicId.trim();
-				const chatId = input.chatId.trim();
-				const idx = state.topics.findIndex((t) => t.id === topicId);
-				if (idx === -1) {
-					throw new Error(`Nem található tétel: "${topicId}".`);
-				}
-				const prev = state.topics[idx]!;
-				const aiSettings = resolveAiSettings(state);
-				const linkedSessionIds = prev.linkedSessionIds.includes(chatId)
-					? prev.linkedSessionIds
-					: [...prev.linkedSessionIds, chatId];
-
-				const shouldAutoStart = aiSettings.autoStatusOnLaunch && prev.status === "not_started";
-				const updated: Topic = {
-					...prev,
-					linkedSessionIds,
-					status: shouldAutoStart ? "in_progress" : prev.status,
-					lastReviewedAt: shouldAutoStart ? todayIso : prev.lastReviewedAt,
-					updatedAt: new Date().toISOString(),
-				};
-
-				const nextTopics = [...state.topics];
-				nextTopics[idx] = updated;
-				const nextState = withStatePreserved(state, { topics: nextTopics });
-				commit(nextState);
+				tx.linkTopicSession(input.topicId, input.chatId, todayIso);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2006,9 +1488,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("list-ai-models", async (): Promise<ListAiModelsResult> => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
 			const catalog = await ctx.inference.catalog();
-			const aiSettings = resolveAiSettings(state);
+			const aiSettings = resolveAiSettings(store.getState());
 			const models = listSelectableModels(catalog);
 			let effectiveDefault: { provider: string; id: string; label: string } | null = null;
 			try {
@@ -2027,10 +1509,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-ai-settings", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				const current = resolveAiSettings(state);
+				const current = resolveAiSettings(tx.state);
 
 				let extractorModel = current.extractorModel;
 				if (input.extractorModel !== undefined) {
@@ -2057,8 +1539,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					extractorModel,
 					autoStatusOnLaunch,
 				};
-				const nextState = withStatePreserved(state, { aiSettings: nextAiSettings });
-				commit(nextState);
+				tx.commit(withStatePreserved(tx.state, { aiSettings: nextAiSettings }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2066,7 +1547,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("extract-syllabus-topics", async (rawInput) => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -2099,7 +1581,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-progress-proposal", (rawInput): GetProgressProposalResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
 				throw new Error("Hiányzó proposalId.");
@@ -2122,107 +1605,23 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("apply-progress-proposal", (rawInput): Promise<ApplyProgressProposalResult> =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
-					throw new Error("Hiányzó proposalId.");
-				}
-				const proposalId = input.proposalId.trim();
-				const proposals = state.proposals ?? [];
-				const propIdx = proposals.findIndex((p) => p.id === proposalId);
-				if (propIdx === -1) {
-					throw new Error(`Nem található javaslat: "${proposalId}".`);
-				}
-				const proposal = proposals[propIdx]!;
-
-				// 1. Idempotens no-op, ha már alkalmazva lett (0 dupla noteAppend, 0 új mentés)
-				if (proposal.status === "applied") {
-					return {
-						snapshot: snapshotFor(todayIso),
-						proposal,
-						idempotentNoOp: true,
-					};
-				}
-
-				// 2. Elvetett javaslat nem alkalmazható
-				if (proposal.status === "dismissed") {
-					throw new Error("Ez a javaslat már elvetett (dismissed), ezért nem alkalmazható.");
-				}
-
-				// 3. Pending: teljes validáció (beleértve validateTopicNotes <= MAX_TOPIC_NOTES_LEN) a státuszátmenet ELŐTT!
-				const topicIdx = state.topics.findIndex((t) => t.id === proposal.topicId);
-				if (topicIdx === -1) {
-					throw new Error("A javaslathoz tartozó tétel már nem létezik.");
-				}
-				const prevTopic = state.topics[topicIdx]!;
-
-				const targetStatus =
-					input.status !== undefined ? validateTopicStatus(input.status) : proposal.proposedStatus;
-				const targetConfidence =
-					input.confidence !== undefined ? validateConfidence(input.confidence) : proposal.proposedConfidence;
-				const rawNoteAppend =
-					input.noteAppend !== undefined
-						? validateProposalNoteAppend(input.noteAppend)
-						: proposal.noteAppend;
-				const linkCurrentSession =
-					input.linkCurrentSession !== undefined
-						? Boolean(input.linkCurrentSession)
-						: proposal.linkCurrentSession;
-
-				const mergedNotes = mergeTopicNotes(prevTopic.notes, rawNoteAppend);
-				// Túlcsordulásnál itt dob, 0 írás, a proposal marad pending!
-				validateTopicNotes(mergedNotes);
-
-				const isCourseMockChat = Boolean(state.courseMockSessions?.[proposal.chatId]);
-				const linkedSessionIds =
-					linkCurrentSession && !isCourseMockChat && !prevTopic.linkedSessionIds.includes(proposal.chatId)
-						? [...prevTopic.linkedSessionIds, proposal.chatId]
-						: prevTopic.linkedSessionIds;
-
-				const nowIso = new Date().toISOString();
-				const updatedTopic: Topic = {
-					...prevTopic,
-					status: targetStatus,
-					confidence: targetConfidence,
-					notes: mergedNotes,
-					lastReviewedAt: targetStatus !== "not_started" ? todayIso : prevTopic.lastReviewedAt,
-					linkedSessionIds,
-					updatedAt: nowIso,
-				};
-
-				const updatedProposal: TopicProgressProposal = {
-					...proposal,
-					status: "applied",
-					appliedStatus: targetStatus,
-					appliedConfidence: targetConfidence,
-					updatedAt: nowIso,
-				};
-
-				// 4. Atomikus mentés
-				const nowMs = Date.now();
 				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
-				const studyDayKey = hasExplicitToday
-					? todayIso
-					: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour);
-				const seededMomentum = momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
-
-				const nextTopics = [...state.topics];
-				nextTopics[topicIdx] = updatedTopic;
-				const nextProposals = [...proposals];
-				nextProposals[propIdx] = updatedProposal;
-
-				const nextState = withStatePreserved(state, {
-					topics: nextTopics,
-					proposals: pruneProposals(nextProposals),
-					...(seededMomentum ? { momentum: seededMomentum } : {}),
+				const { proposal, idempotentNoOp } = tx.applyProposal(input, todayIso, {
+					beforeCommit: (prevState) => {
+						const nowMs = Date.now();
+						const studyDayKey = hasExplicitToday
+							? todayIso
+							: getStudyDayKey(nowMs, resolvePracticeSettings(prevState).dayStartHour);
+						return momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
+					},
 				});
-				commit(nextState);
-
 				return {
 					snapshot: snapshotFor(todayIso),
-					proposal: updatedProposal,
-					idempotentNoOp: false,
+					proposal,
+					idempotentNoOp,
 				};
 			}),
 		),
@@ -2230,44 +1629,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("dismiss-progress-proposal", (rawInput): Promise<DismissProgressProposalResult> =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
-					throw new Error("Hiányzó proposalId.");
-				}
-				const proposalId = input.proposalId.trim();
-				const proposals = state.proposals ?? [];
-				const propIdx = proposals.findIndex((p) => p.id === proposalId);
-				if (propIdx === -1) {
-					throw new Error(`Nem található javaslat: "${proposalId}".`);
-				}
-				const proposal = proposals[propIdx]!;
-				if (proposal.status === "applied") {
-					throw new Error("A már jóváhagyott javaslat nem vethető el.");
-				}
-				if (proposal.status === "dismissed") {
-					return {
-						snapshot: snapshotFor(todayIso),
-						proposal,
-					};
-				}
-
-				const updatedProposal: TopicProgressProposal = {
-					...proposal,
-					status: "dismissed",
-					updatedAt: new Date().toISOString(),
-				};
-				const nextProposals = [...proposals];
-				nextProposals[propIdx] = updatedProposal;
-				const nextState = withStatePreserved(state, {
-					proposals: pruneProposals(nextProposals),
-				});
-				commit(nextState);
-
+				const { proposal } = tx.dismissProposal(input.proposalId);
 				return {
 					snapshot: snapshotFor(todayIso),
-					proposal: updatedProposal,
+					proposal,
 				};
 			}),
 		),
@@ -2275,48 +1643,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("set-path-config", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
-					throw new Error("Érvénytelen pathId.");
-				}
-				const pathId = input.pathId.trim();
-				const existingMap = state.pathConfigs ?? {};
-				const prev = existingMap[pathId];
-				if (!prev && Object.keys(existingMap).length >= MAX_PATH_CONFIGS) {
-					throw new Error(`Elérted a maximális Learning Path konfigurációszámot (${MAX_PATH_CONFIGS}).`);
-				}
-
-				const examDate =
-					input.examDate === undefined
-						? (prev?.examDate ?? null)
-						: input.examDate === null || input.examDate === ""
-							? null
-							: input.examDate;
-				const bufferDays =
-					input.bufferDays === undefined
-						? (prev?.bufferDays ?? resolveDefaultBufferDaysForExamDate(typeof examDate === "string" ? examDate : null, todayIso))
-						: input.bufferDays;
-				const dailyTarget =
-					input.dailyTarget === undefined ? (prev?.dailyTarget ?? DEFAULT_DAILY_TARGET) : input.dailyTarget;
-				const hidden = input.hidden === undefined ? (prev?.hidden ?? false) : input.hidden;
-				const color = input.color === undefined ? prev?.color : input.color;
-
-				const validated = validatePathOverlayConfig({
-					examDate,
-					bufferDays,
-					dailyTarget,
-					hidden,
-					...(color !== undefined ? { color } : {}),
-				});
-
-				const nextPathConfigs: Record<string, PathOverlayConfig> = {
-					...existingMap,
-					[pathId]: validated,
-				};
-				const nextState = withStatePreserved(state, { pathConfigs: nextPathConfigs });
-				commit(nextState);
+				tx.updatePathConfig(input, todayIso);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2324,17 +1654,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-practice-settings", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				const current = resolvePracticeSettings(state);
-				const validated = validatePracticeSettings({
-					dailyPracticeCap: input.dailyPracticeCap ?? current.dailyPracticeCap,
-					targetRetention: input.targetRetention ?? current.targetRetention,
-					dayStartHour: input.dayStartHour ?? current.dayStartHour,
-				});
-				const nextState = withStatePreserved(state, { practiceSettings: validated });
-				commit(nextState);
+				tx.updatePracticeSettings(input);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2342,7 +1665,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("link-path-node-session", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
@@ -2359,7 +1682,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const chatId = input.chatId.trim();
 				const key = targetKeyOf({ kind: "path-node", pathId, nodeId });
 
-				const existingMap = state.externalSessionLinks ?? {};
+				const existingMap = tx.state.externalSessionLinks ?? {};
 				if (!(key in existingMap) && Object.keys(existingMap).length >= MAX_EXTERNAL_LINK_KEYS) {
 					throw new Error(`Elérted a maximális csomópont-hivatkozási korlátot (${MAX_EXTERNAL_LINK_KEYS}).`);
 				}
@@ -2372,8 +1695,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...existingMap,
 					[key]: nextList,
 				};
-				const nextState = withStatePreserved(state, { externalSessionLinks: nextLinks });
-				commit(nextState);
+				tx.commit(withStatePreserved(tx.state, { externalSessionLinks: nextLinks }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2381,7 +1703,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("prepare-smart-practice-launch", (rawInput): PrepareSmartPracticeLaunchResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			const sessionKind = input.sessionKind;
@@ -2470,7 +1793,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("get-course-mock-metadata", (rawInput): CourseMockMetadataResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
@@ -2510,7 +1834,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("prepare-course-mock-launch", (rawInput): PrepareCourseMockLaunchResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			const todayIso = resolveTodayIso(input.todayIso);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
@@ -2592,74 +1917,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("link-course-mock-session", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
-					throw new Error("Hiányzó courseId.");
-				}
-				const courseId = input.courseId.trim();
-				if (!state.courses.some((c) => c.id === courseId)) {
-					throw new Error(`Nem található tantárgy: "${courseId}".`);
-				}
-				if (typeof input.chatId !== "string" || !input.chatId.trim() || input.chatId.trim().length > 200) {
-					throw new Error("Érvénytelen chatId.");
-				}
-				const chatId = input.chatId.trim();
-				if (isForbiddenKey(chatId)) {
-					throw new Error("Tiltott chatId kulcs.");
-				}
-				if (!Array.isArray(input.topicIds) || input.topicIds.some((id) => typeof id !== "string")) {
-					throw new Error("A topicIds mező szöveges tétel-azonosítók tömbje kell legyen.");
-				}
-				const validCourseTopicIds = new Set(
-					state.topics.filter((t) => t.courseId === courseId).map((t) => t.id),
-				);
-				const dedupedTopicIds: string[] = [];
-				const seenTopicIds = new Set<string>();
-				for (const rawTid of input.topicIds as string[]) {
-					const tid = rawTid.trim();
-					if (!tid || !validCourseTopicIds.has(tid)) {
-						throw new Error(`Érvénytelen vagy más tantárgyhoz tartozó tétel: "${rawTid}".`);
-					}
-					if (!seenTopicIds.has(tid)) {
-						seenTopicIds.add(tid);
-						dedupedTopicIds.push(tid);
-					}
-				}
-				if (dedupedTopicIds.length === 0) {
-					throw new Error("Legalább 1 érvényes tételt meg kell adni a topicIds listában.");
-				}
-				if (input.mode !== "learner" && input.mode !== "strict") {
-					throw new Error('Érvénytelen mode (elvárt: "learner" vagy "strict").');
-				}
-				if (input.questionCount !== 5 && input.questionCount !== 8 && input.questionCount !== 12) {
-					throw new Error("Érvénytelen questionCount (elvárt: 5, 8 vagy 12).");
-				}
-				if (
-					input.mistakeWindow !== "active_14d" &&
-					input.mistakeWindow !== "active_only" &&
-					input.mistakeWindow !== "off"
-				) {
-					throw new Error('Érvénytelen mistakeWindow (elvárt: "active_14d", "active_only" vagy "off").');
-				}
-
-				const link: CourseMockSessionLink = {
-					chatId,
-					courseId,
-					topicIds: dedupedTopicIds,
-					mode: input.mode,
-					questionCount: input.questionCount,
-					mistakeWindow: input.mistakeWindow,
-					createdAt: new Date().toISOString(),
-				};
-				const merged: Record<string, CourseMockSessionLink> = {
-					...(state.courseMockSessions ?? {}),
-					[chatId]: link,
-				};
-				const pruned = pruneCourseMockSessions(merged, MAX_COURSE_MOCK_SESSIONS);
-				const nextState = withStatePreserved(state, { courseMockSessions: pruned ?? null });
-				commit(nextState);
+				tx.linkCourseMockSession(input);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2667,7 +1928,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("export-backup", (): ExportBackupResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const backup: ExamPlannerBackupPayload = {
 				format: BACKUP_FORMAT,
 				version: EXAM_PLANNER_STATE_VERSION,
@@ -2689,110 +1951,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("import-backup", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				const mode = input.mode;
-				if (mode !== "replace" && mode !== "merge") {
-					throw new Error('Érvénytelen import mód (elvárt: "replace" vagy "merge").');
-				}
-				if (typeof input.rawJson !== "string") {
-					throw new Error("Hiányzó rawJson backup tartalom.");
-				}
-
-				const payload = validateBackupPayload(input.rawJson);
-
-				let nextCourses: Course[];
-				let nextTopics: Topic[];
-				let nextPathConfigs: Record<string, PathOverlayConfig> | undefined;
-				let nextExternalLinks: Record<string, string[]> | undefined;
-				let nextPracticeSettings = payload.practiceSettings ?? state.practiceSettings;
-
-				if (mode === "replace") {
-					nextCourses = payload.courses;
-					nextTopics = payload.topics;
-					nextPathConfigs = payload.pathConfigs ?? state.pathConfigs;
-					nextExternalLinks = payload.externalSessionLinks ?? state.externalSessionLinks;
-				} else {
-					const courseMap = new Map<string, Course>();
-					for (const c of state.courses) courseMap.set(c.id, c);
-					for (const c of payload.courses) courseMap.set(c.id, c);
-
-					const topicMap = new Map<string, Topic>();
-					for (const t of state.topics) topicMap.set(t.id, t);
-					for (const t of payload.topics) topicMap.set(t.id, t);
-
-					nextCourses = [...courseMap.values()];
-					nextTopics = [...topicMap.values()];
-
-					if (nextCourses.length > MAX_COURSES) {
-						throw new Error(
-							`Az összevont tantárgyszám meghaladja a plafont (${nextCourses.length} > ${MAX_COURSES}).`,
-						);
-					}
-					if (nextTopics.length > MAX_TOPICS) {
-						throw new Error(
-							`Az összevont tételszám meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`,
-						);
-					}
-					// BLOCKER-1: összevont linkedPathId egyediség és hivatkozási épség ellenőrzése commit() előtt!
-					validateCoursesAndTopics(nextCourses, nextTopics, { allowOversizedNotes: true });
-
-					if (state.pathConfigs !== undefined || payload.pathConfigs !== undefined) {
-						const mergedPaths: Record<string, PathOverlayConfig> = {
-							...(state.pathConfigs ?? {}),
-							...(payload.pathConfigs ?? {}),
-						};
-						if (Object.keys(mergedPaths).length > MAX_PATH_CONFIGS) {
-							throw new Error(`Az összevont pathConfigs meghaladja a plafont (${MAX_PATH_CONFIGS}).`);
-						}
-						nextPathConfigs = mergedPaths;
-					}
-
-					if (state.externalSessionLinks !== undefined || payload.externalSessionLinks !== undefined) {
-						const mergedLinks: Record<string, string[]> = { ...(state.externalSessionLinks ?? {}) };
-						for (const [key, ids] of Object.entries(payload.externalSessionLinks ?? {})) {
-							const seen = new Set<string>(mergedLinks[key] ?? []);
-							for (const id of ids) seen.add(id);
-							mergedLinks[key] = [...seen].slice(-MAX_EXTERNAL_SESSION_LINKS_PER_KEY);
-						}
-						if (Object.keys(mergedLinks).length > MAX_EXTERNAL_LINK_KEYS) {
-							throw new Error(`Az összevont externalSessionLinks meghaladja a plafont (${MAX_EXTERNAL_LINK_KEYS}).`);
-						}
-						nextExternalLinks = mergedLinks;
-					}
-				}
-
-				// Megőrzi aiSettings/pathConfigs/externalSessionLinks/practiceSettings-t, és kiszűri az árva proposalokat!
-				const validCourseIds = new Set(nextCourses.map((c) => c.id));
-				const validTopicIds = new Set(nextTopics.map((t) => t.id));
-				const filteredProposals =
-					state.proposals !== undefined
-						? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
-						: undefined;
-				const prunedMocks =
-					state.courseMockSessions !== undefined
-						? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
-						: undefined;
-
-				const baseNext = withStatePreserved(state, {
-					courses: nextCourses,
-					topics: nextTopics,
-					...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
-					...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
-					...(nextPathConfigs !== undefined ? { pathConfigs: nextPathConfigs } : {}),
-					...(nextExternalLinks !== undefined ? { externalSessionLinks: nextExternalLinks } : {}),
-					...(nextPracticeSettings !== undefined ? { practiceSettings: nextPracticeSettings } : {}),
-				});
-				const prunedOverlay =
-					mode === "replace" && baseNext.roadmapOverlay
-						? pruneRoadmapOverlay(baseNext.roadmapOverlay, collectCurrentValidTargetKeys(baseNext))
-						: undefined;
-				const nextState =
-					prunedOverlay !== undefined
-						? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
-						: baseNext;
-				commit(nextState);
+				tx.importBackup(
+					{ mode: input.mode, rawJson: input.rawJson },
+					{ collectValidTargetKeys: collectCurrentValidTargetKeys },
+				);
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2806,7 +1971,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 			}
 			strategyInFlight = true;
 			try {
-				syncFromDiskIfChanged({ strictOnInvalid: false });
+				store.syncFromDisk({ strictOnInvalid: false });
+				const state = store.getState();
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				const baseRevision = state.revision;
@@ -2893,7 +2059,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("apply-strategy-plan", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
+				const state = tx.state;
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.baseRevision !== "number" || !Number.isInteger(input.baseRevision)) {
@@ -2941,8 +2108,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						: {}),
 				});
 
-				const nextState = withStatePreserved(state, { roadmapOverlay: overlay });
-				commit(nextState);
+				tx.commit(withStatePreserved(state, { roadmapOverlay: overlay }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2950,11 +2116,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("reset-strategy-overlay", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				const nextState = withStatePreserved(state, { roadmapOverlay: null });
-				commit(nextState);
+				tx.commit(withStatePreserved(tx.state, { roadmapOverlay: null }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2962,13 +2127,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("dismiss-strategy-trigger", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.triggerKey !== "string" || !input.triggerKey.trim()) {
 					throw new Error("Hiányzó triggerKey.");
 				}
-				const prev = state.roadmapOverlay;
+				const prev = tx.state.roadmapOverlay;
 				const overlay = validateRoadmapOverlay({
 					appliedAt: prev?.appliedAt ?? new Date().toISOString(),
 					summaryHu: prev?.summaryHu ?? "",
@@ -2976,8 +2141,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					effortWeights: prev?.effortWeights ?? {},
 					dismissedTriggerKey: input.triggerKey.trim(),
 				});
-				const nextState = withStatePreserved(state, { roadmapOverlay: overlay });
-				commit(nextState);
+				tx.commit(withStatePreserved(tx.state, { roadmapOverlay: overlay }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -2986,7 +2150,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// --- v4.1 Karcsú Vizsgakérdés-Bank RPC-k (külön question-bank.json tároló, 0 ai_variant!) ---
 	unregisters.push(
 		ctx.handle("get-question-bank", (rawInput): GetQuestionBankResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
 			if (typeof input.containerId !== "string" || !input.containerId.trim()) {
 				throw new Error("Hiányzó containerId.");
@@ -3003,7 +2167,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("extract-exam-questions", async (rawInput) => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.containerId !== "string" || !input.containerId.trim()) {
 				throw new Error("Hiányzó containerId.");
@@ -3054,7 +2219,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-exam-questions", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (
@@ -3076,7 +2241,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					);
 				}
 
-				const validKeys = collectCurrentValidTargetKeys(state);
+				const validKeys = collectCurrentValidTargetKeys(tx.state);
 				const nowIso = new Date().toISOString();
 				const sourceName =
 					typeof input.sourceName === "string" && input.sourceName.trim() ? input.sourceName.trim() : null;
@@ -3121,7 +2286,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("update-style-profile", (rawInput) =>
-			enqueue(() => {
+			store.transact(() => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (
@@ -3159,7 +2324,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("delete-exam-question", (rawInput) =>
-			enqueue(() => {
+			store.transact(() => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.questionId !== "string" || !input.questionId.trim()) {
@@ -3182,7 +2347,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("export-question-bank", (): ExportQuestionBankResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
 			const payload = {
 				format: QUESTION_BANK_BACKUP_FORMAT,
 				version: 1,
@@ -3199,7 +2364,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("import-question-bank", (rawInput) =>
-			enqueue(() => {
+			store.transact(() => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				const mode = input.mode;
@@ -3241,12 +2406,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("dismiss-recovery-warning", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
-				stateRecoveryWarning = null;
+				store.dismissRecoveryWarning();
 				qBankRecoveryWarning = null;
-				ctx.events.emit("state-changed", { revision: state.revision });
+				ctx.events.emit("state-changed", { revision: tx.state.revision });
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -3255,7 +2420,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// --- Fázis 3: Kanonikus forrás-tárolás & Heading/Oldal Index RPC-k ---
 	unregisters.push(
 		ctx.handle("save-course-source", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
+				const state = tx.state;
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
@@ -3317,8 +2483,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					sources: nextSources,
 					updatedAt: new Date().toISOString(),
 				};
-				const nextState = withStatePreserved(state, { courses: nextCourses });
-				commit(nextState);
+				tx.commit(withStatePreserved(state, { courses: nextCourses }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -3326,7 +2491,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("save-course-source-index", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
+				const state = tx.state;
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
@@ -3360,8 +2526,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					sources: nextSources,
 					updatedAt: new Date().toISOString(),
 				};
-				const nextState = withStatePreserved(state, { courses: nextCourses });
-				commit(nextState);
+				tx.commit(withStatePreserved(state, { courses: nextCourses }));
 				return snapshotFor(todayIso);
 			}),
 		),
@@ -3369,7 +2534,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("delete-course-source", (rawInput) =>
-			enqueue(() => {
+			store.transact((tx) => {
+				const state = tx.state;
 				const input = asInputObject(rawInput);
 				const todayIso = resolveTodayIso(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
@@ -3417,8 +2583,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					return updatedTopic;
 				});
 
-				const nextState = withStatePreserved(state, { courses: nextCourses, topics: nextTopics });
-				commit(nextState);
+				tx.commit(withStatePreserved(state, { courses: nextCourses, topics: nextTopics }));
 				sourceStore.deleteSourceFiles(courseId, targetSource);
 				return snapshotFor(todayIso);
 			}),
@@ -3427,7 +2592,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("read-course-source-raw", (rawInput): ReadCourseSourceRawResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -3494,7 +2660,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("bundle-import-commit", (rawInput): Promise<BundleImportCommitResult> =>
-			enqueue(() => {
+			store.transact((tx) => {
 				const input = asInputObject(rawInput);
 				if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
 					throw new Error("Hiányzó uploadId.");
@@ -3503,12 +2669,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const commitResult = bundleService.commitUpload(input.uploadId.trim());
 				const applied = bundleService.applyImportedBundle({
 					commitResult,
-					state,
+					state: tx.state,
 					qBankState,
 					todayIso,
 					collectValidTargetKeys: collectCurrentValidTargetKeys,
 				});
-				commit(applied.nextState);
+				tx.commit(applied.nextState);
 				if (applied.qBankChanged) {
 					commitQuestionBank(applied.nextQBankState);
 				}
@@ -3519,7 +2685,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("bundle-export-begin", (rawInput): BundleExportBeginResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
@@ -3561,7 +2728,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("read-course-assets-batch", (rawInput): ReadCourseAssetsBatchResult => {
-			syncFromDiskIfChanged({ strictOnInvalid: false });
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
 			const input = asInputObject(rawInput);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");

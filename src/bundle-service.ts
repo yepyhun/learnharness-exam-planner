@@ -22,10 +22,9 @@ import { validateQuestionImageRef, validateQuestionItem } from "./question-bank.
 import { SourceStore, isPdfBuffer } from "./source-store.ts";
 import {
 	assertNotSymlinkDirectory,
+	buildPrunedStateAfterRefChange,
 	isForbiddenKey,
 	isPlainObject,
-	pruneCourseMockSessionsForValidRefs,
-	pruneRoadmapOverlay,
 	renameWithRetrySync,
 	resolveConfidenceForScale,
 	validateBufferDays,
@@ -38,7 +37,6 @@ import {
 	validateTopicSourceAnchors,
 	validateTopicStatus,
 	validateTopicTitle,
-	withStatePreserved,
 } from "./store.ts";
 import {
 	COURSE_COLOR_PALETTE,
@@ -717,32 +715,15 @@ export class ExamBundleService {
 			? state.courses.map((c) => (c.id === courseId ? nextCourse : c))
 			: [...state.courses, nextCourse];
 
-		// Árva proposalok szűrése (csak ha replace törölt topicot)
-		const validCourseIds = new Set(nextCourses.map((c) => c.id));
-		const validTopicIds = new Set(nextTopics.map((t) => t.id));
-		const filteredProposals =
-			state.proposals !== undefined
-				? state.proposals.filter((p) => validCourseIds.has(p.courseId) && validTopicIds.has(p.topicId))
-				: undefined;
-		const prunedMocks =
-			state.courseMockSessions !== undefined
-				? (pruneCourseMockSessionsForValidRefs(state.courseMockSessions, validCourseIds, validTopicIds) ?? null)
-				: undefined;
-
-		const baseNext = withStatePreserved(state, {
-			courses: nextCourses,
-			topics: nextTopics,
-			...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
-			...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
-		});
-		const prunedOverlay =
-			mode === "replace" && baseNext.roadmapOverlay
-				? pruneRoadmapOverlay(baseNext.roadmapOverlay, opts.collectValidTargetKeys(baseNext))
-				: undefined;
-		const nextState =
-			prunedOverlay !== undefined
-				? withStatePreserved(baseNext, { revision: baseNext.revision, roadmapOverlay: prunedOverlay })
-				: baseNext;
+		// Árva proposalok, mock sessionök és (replace módban) roadmapOverlay tisztítása
+		const nextState = buildPrunedStateAfterRefChange(
+			state,
+			{ courses: nextCourses, topics: nextTopics },
+			{
+				collectValidTargetKeys: mode === "replace" ? opts.collectValidTargetKeys : undefined,
+				pruneOverlay: mode === "replace",
+			},
+		);
 
 		const nextProfiles = { ...qBankState.styleProfileByContainer };
 		if (effectiveStyleProfile !== undefined) {
