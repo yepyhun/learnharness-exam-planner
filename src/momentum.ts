@@ -545,7 +545,7 @@ function isExcludedDiagnosticToolCall(block: Record<string, unknown>): boolean {
 	if (name === "quiz" || name === "explain") {
 		const args = isRecord(block.arguments) ? block.arguments : null;
 		const qType = normalizeQuizType(args?.type);
-		if (qType === "predict" || qType === "probe") return true;
+		if (qType === "probe") return true;
 	}
 	return false;
 }
@@ -590,7 +590,7 @@ function isExcludedTeachingMessage(
 			details?.kind === "explain"
 		) {
 			const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
-			if (qType === "predict" || qType === "probe") {
+			if (qType === "probe") {
 				return true;
 			}
 		}
@@ -619,8 +619,10 @@ function isHumanInteractiveMessage(
 			return (
 				toolName === "quiz" ||
 				toolName === "explain" ||
+				toolName === "ask_user_question" ||
 				details?.kind === "quiz" ||
-				details?.kind === "explain"
+				details?.kind === "explain" ||
+				details?.kind === "ask"
 			);
 		}
 		if (toolName !== "conclude") return false;
@@ -685,7 +687,7 @@ function collectSessionEligibleSpans(
 	session: Pick<MomentumSessionInput, "kind" | "messages">,
 	todayKey: string,
 	safeHour: number,
-	mergedPauses: readonly NormalizedPauseInterval[],
+	mergedExcluded: readonly NormalizedPauseInterval[],
 	resetAtMs: number | null = null,
 ): NormalizedPauseInterval[] {
 	const messages = session.messages;
@@ -727,8 +729,8 @@ function collectSessionEligibleSpans(
 		const prev = points[i - 1]!;
 		const curr = points[i]!;
 		const rawDelta = curr.ts - prev.ts;
-		const unpaused = rawDelta > 0 ? rawDelta - intervalOverlapMs(mergedPauses, prev.ts, curr.ts) : 0;
-		if (unpaused > MOMENTUM_IDLE_GAP_MS) {
+		const onScreen = rawDelta > 0 ? Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, prev.ts, curr.ts)) : 0;
+		if (onScreen > MOMENTUM_IDLE_GAP_MS) {
 			if (clusterHasHuman && clusterSpans.length > 0) {
 				spans.push(...clusterSpans);
 			}
@@ -738,7 +740,7 @@ function collectSessionEligibleSpans(
 			if (curr.isHuman) {
 				clusterHasHuman = true;
 			}
-			if (unpaused > 0) {
+			if (onScreen > 0) {
 				clusterSpans.push({ startMs: prev.ts, endMs: curr.ts });
 			}
 		}
@@ -751,7 +753,7 @@ function collectSessionEligibleSpans(
 
 /**
  * Computes on-screen active milliseconds for a single session on `todayKey` with `>10m` idle drop,
- * pause + away subtraction (0 double-subtraction), and pre-probe / probe / recall / predict exclusion.
+ * pause + away subtraction (0 double-subtraction), and pre-probe / probe / recall / plan_init exclusion.
  */
 export function computeMomentumActiveMs(
 	session: Pick<MomentumSessionInput, "kind" | "messages">,
@@ -770,11 +772,10 @@ export function computeMomentumActiveMs(
 		typeof options.resetAtMs === "number" && Number.isFinite(options.resetAtMs) && options.resetAtMs > 0
 			? options.resetAtMs
 			: null;
-	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, resetAtMs);
-	if (spans.length === 0) return 0;
-
 	const mergedExcluded =
 		mergedAway.length > 0 ? mergeIntervals([...mergedPauses, ...mergedAway]) : mergedPauses;
+	const spans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedExcluded, resetAtMs);
+	if (spans.length === 0) return 0;
 	let activeMs = 0;
 	for (const span of spans) {
 		const rawDelta = span.endMs - span.startMs;
@@ -1384,7 +1385,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
-		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedPauses, activeResetAtMs);
+		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedExcluded, activeResetAtMs);
 		let sessionActiveMs = 0;
 		for (const span of sessionSpans) {
 			allEligibleSpans.push(span);
@@ -1490,34 +1491,53 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 			const toolName = typeof raw.toolName === "string" ? raw.toolName : matched?.name ?? "";
 			const details = isRecord(raw.details) ? raw.details : null;
 
-			if (toolName === "probe" || toolName === "recall" || toolName === "probe_done") {
+			if (toolName === "probe" || toolName === "recall" || toolName === "probe_done" || toolName === "plan_init") {
 				continue;
 			}
 
-			// Graded teaching check (quiz, excluding predict/probe)
-			if (toolName === "quiz" && details?.dismissed !== true && typeof details?.correct === "boolean") {
-				const qType = normalizeQuizType(details.questionType) ?? normalizeQuizType(matched?.arguments?.type);
-				if (qType === "predict" || qType === "probe") {
+			// Teaching quiz: probe excluded; predict -> substantive turn (+0.04 TEU, 0 check/streak/friction impact); graded check -> pass/fail
+			if (toolName === "quiz" || details?.kind === "quiz") {
+				const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
+				if (qType === "probe" || details?.dismissed === true) {
 					continue;
 				}
-				recordFirstActivity(ts);
-				totalChecks += 1;
-				chatsWithTodayEvents.add(session.chatId);
-				if (details.correct === true) {
-					passedChecks += 1;
-					chatProgressTEU += MOMENTUM_CHECK_PASS_TEU;
-					streakEvents.push({ timestamp: ts, clean: true, seq: streakSeq++ });
-				} else {
-					chatProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
-					streakEvents.push({ timestamp: ts, clean: false, seq: streakSeq++ });
+				if (qType === "predict") {
+					recordFirstActivity(ts);
+					sessionSubstantiveTurns += 1;
+					postProbeSubstantiveTurns += 1;
+					chatsWithTodayEvents.add(session.chatId);
+					continue;
+				}
+				if (typeof details?.correct === "boolean") {
+					recordFirstActivity(ts);
+					totalChecks += 1;
+					chatsWithTodayEvents.add(session.chatId);
+					if (details.correct === true) {
+						passedChecks += 1;
+						chatProgressTEU += MOMENTUM_CHECK_PASS_TEU;
+						streakEvents.push({ timestamp: ts, clean: true, seq: streakSeq++ });
+					} else {
+						chatProgressTEU += MOMENTUM_CHECK_FAIL_TEU;
+						streakEvents.push({ timestamp: ts, clean: false, seq: streakSeq++ });
+					}
 				}
 				continue;
 			}
 
-			// Post-probe explain: substantive turn (+0.04 TEU), NEVER a failed check, NEVER breaks cleanStreak
+			// Post-probe explain (including predict): substantive turn (+0.04 TEU), NEVER a failed check, NEVER breaks cleanStreak
 			if (toolName === "explain" || details?.kind === "explain") {
 				const qType = normalizeQuizType(details?.questionType) ?? normalizeQuizType(matched?.arguments?.type);
-				if (qType === "predict" || qType === "probe") continue;
+				if (qType === "probe") continue;
+				if (details?.dismissed === true) continue;
+				recordFirstActivity(ts);
+				sessionSubstantiveTurns += 1;
+				postProbeSubstantiveTurns += 1;
+				chatsWithTodayEvents.add(session.chatId);
+				continue;
+			}
+
+			// Post-probe ask_user_question: substantive turn (+0.04 TEU), 0 checks
+			if (toolName === "ask_user_question" || details?.kind === "ask") {
 				if (details?.dismissed === true) continue;
 				recordFirstActivity(ts);
 				sessionSubstantiveTurns += 1;
