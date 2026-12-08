@@ -1083,3 +1083,194 @@ describe("C-03 E2E buildSmartDashboard: target-provenance mistake & retest resol
 		assert.equal(projTwoDays.activeMistakeCount, 0, "Two later clean days must resolve untagged Teach-origin mistake");
 	});
 });
+
+describe("EARS-07: Single-topic Smart Practice prompt surfaces rung in openRetests and recent digests fallback", () => {
+	function makeConcludeMessages(opts: {
+		id: string;
+		timestampMs: number;
+		outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+		rung: "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
+		missClass: "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
+		retest: boolean;
+		verdict: string;
+	}): ChatRecord["messages"] {
+		return [
+			{
+				id: `msg_pose_${opts.id}`,
+				role: "assistant",
+				timestamp: opts.timestampMs - 2000,
+				content: [
+					{
+						type: "toolCall",
+						id: `pose_${opts.id}`,
+						name: "problem",
+						arguments: { statement: "Recall prompt", mode: "recall" },
+					},
+				],
+			},
+			{
+				id: `msg_pose_res_${opts.id}`,
+				role: "toolResult",
+				toolCallId: `pose_${opts.id}`,
+				toolName: "problem",
+				isError: false,
+				timestamp: opts.timestampMs - 1500,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: `msg_conc_${opts.id}`,
+				role: "assistant",
+				timestamp: opts.timestampMs,
+				content: [
+					{
+						type: "toolCall",
+						id: `conc_${opts.id}`,
+						name: "conclude",
+						arguments: {
+							outcome: opts.outcome,
+							rung: opts.rung,
+							missClass: opts.missClass,
+							retest: opts.retest,
+							verdict: opts.verdict,
+						},
+					},
+				],
+			},
+			{
+				id: `msg_conc_res_${opts.id}`,
+				role: "toolResult",
+				toolCallId: `conc_${opts.id}`,
+				toolName: "conclude",
+				isError: false,
+				timestamp: opts.timestampMs,
+				content: [{ type: "text", text: "concluded" }],
+			},
+		] as unknown as ChatRecord["messages"];
+	}
+
+	it("surfaces rung: R3 in openRetests even when missClass and verdictSnippet are empty", async () => {
+		const dataDir = makeTempDir();
+		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const msgs = makeConcludeMessages({
+			id: "rt-r3",
+			timestampMs: ts,
+			outcome: "solvedWithHints",
+			rung: "R3",
+			missClass: null,
+			retest: true,
+			verdict: "",
+		});
+		const chatId = "chat-prac-rt-r3";
+		const h = createSmartHarness({
+			dataDirectory: dataDir,
+			learningDirectory: dataDir,
+			sessions: [
+				{
+					id: chatId,
+					title: "Practice session",
+					createdAt: "2026-06-01T13:00:00.000Z",
+					updatedAt: "2026-06-01T14:00:00.000Z",
+					kind: "practice",
+					messageCount: msgs.length,
+					phase: "teach",
+					pendingQuestion: false,
+					pendingProblem: false,
+					busy: false,
+					compacting: false,
+				},
+			],
+			records: new Map([
+				[
+					chatId,
+					{
+						id: chatId,
+						title: "Practice session",
+						createdAt: "2026-06-01T13:00:00.000Z",
+						updatedAt: "2026-06-01T14:00:00.000Z",
+						kind: "practice",
+						messages: msgs,
+					},
+				],
+			]),
+		});
+		const dispose = activate(h.ctx);
+		try {
+			const course = (await h.call("save-course", { name: "Algorithms", color: "#3b82f6", examDate: "2026-06-25" }))
+				.state.courses[0]!;
+			const topic = (await h.call("save-topic", { courseId: course.id, title: "Shortest Paths" })).state.topics[0]!;
+			await h.call("link-topic-session", { topicId: topic.id, chatId, todayIso: "2026-06-01" });
+
+			const launch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.match(launch.prompt, /solvedWithHints.*rung: R3/);
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("surfaces rung: R3 in recent digests fallback even when openRetests, missClass, and verdictSnippet are empty", async () => {
+		const dataDir = makeTempDir();
+		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const msgs = makeConcludeMessages({
+			id: "recent-r3",
+			timestampMs: ts,
+			outcome: "solvedWithHints",
+			rung: "R3",
+			missClass: null,
+			retest: false,
+			verdict: "",
+		});
+		const chatId = "chat-prac-recent-r3";
+		const h = createSmartHarness({
+			dataDirectory: dataDir,
+			learningDirectory: dataDir,
+			sessions: [
+				{
+					id: chatId,
+					title: "Practice recent",
+					createdAt: "2026-06-01T13:00:00.000Z",
+					updatedAt: "2026-06-01T14:00:00.000Z",
+					kind: "practice",
+					messageCount: msgs.length,
+					phase: "teach",
+					pendingQuestion: false,
+					pendingProblem: false,
+					busy: false,
+					compacting: false,
+				},
+			],
+			records: new Map([
+				[
+					chatId,
+					{
+						id: chatId,
+						title: "Practice recent",
+						createdAt: "2026-06-01T13:00:00.000Z",
+						updatedAt: "2026-06-01T14:00:00.000Z",
+						kind: "practice",
+						messages: msgs,
+					},
+				],
+			]),
+		});
+		const dispose = activate(h.ctx);
+		try {
+			const course = (await h.call("save-course", { name: "Algorithms", color: "#3b82f6", examDate: "2026-06-25" }))
+				.state.courses[0]!;
+			const topic = (await h.call("save-topic", { courseId: course.id, title: "Graph Traversal" })).state.topics[0]!;
+			await h.call("link-topic-session", { topicId: topic.id, chatId, todayIso: "2026-06-01" });
+
+			const launch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.match(launch.prompt, /- solvedWithHints · rung: R3/);
+		} finally {
+			dispose?.();
+		}
+	});
+});

@@ -11,6 +11,71 @@ import {
 	type PracticeReasonTag,
 } from "./types.ts";
 
+export type PracticeOutcome = "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+export type PracticeRung = "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
+export type PracticeMissClass = "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
+export type ProblemGrade = 1 | 2 | 3; // 1=FAIL, 2=HARD, 3=CLEAN
+
+export interface ProblemDigestGradeInput {
+	outcome: PracticeOutcome;
+	rung?: PracticeRung;
+	missClass?: PracticeMissClass;
+	retest?: boolean;
+}
+
+export const VALID_PRACTICE_OUTCOMES: ReadonlySet<string> = new Set([
+	"solved",
+	"solvedWithHints",
+	"movedOn",
+	"surrendered",
+]);
+export const VALID_PRACTICE_RUNGS: ReadonlySet<string> = new Set(["R0", "R1", "R2", "R3", "R4", "R5"]);
+export const VALID_PRACTICE_MISS_CLASSES: ReadonlySet<string> = new Set([
+	"cue",
+	"discrimination",
+	"execution",
+	"careless",
+	"structural",
+]);
+
+export function classifyProblemDigest(d: ProblemDigestGradeInput): ProblemGrade {
+	const rung: PracticeRung =
+		typeof d.rung === "string" && VALID_PRACTICE_RUNGS.has(d.rung) ? (d.rung as PracticeRung) : null;
+	const missClass: PracticeMissClass =
+		typeof d.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(d.missClass)
+			? (d.missClass as PracticeMissClass)
+			: null;
+	const retest = d.retest === true;
+
+	if (
+		d.outcome === "surrendered" ||
+		d.outcome === "movedOn" ||
+		rung === "R3" ||
+		rung === "R4" ||
+		rung === "R5" ||
+		missClass === "structural"
+	) {
+		return 1;
+	}
+	if (
+		d.outcome === "solvedWithHints" ||
+		missClass === "cue" ||
+		missClass === "discrimination" ||
+		missClass === "execution"
+	) {
+		return 2;
+	}
+	if (
+		d.outcome === "solved" &&
+		(rung === null || rung === "R0") &&
+		(missClass === null || missClass === "careless") &&
+		retest === false
+	) {
+		return 3;
+	}
+	return 2;
+}
+
 export const FSRS_W = Object.freeze([
 	0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194,
 	0.001, 1.8722, 0.1666, 0.796, 1.4835, 0.0614, 0.2629,

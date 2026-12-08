@@ -942,6 +942,135 @@ describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSession
 		assert.equal(snapSlim.helperFriction.active, true);
 	});
 
+	it("slimMomentumSessionRecord preserves rung, missClass, and retest in slimArgs for conclude tool calls and keeps fallback snapshots identical", () => {
+		const todayKey = "2026-05-10";
+		const t0 = localMs(2026, 5, 10, 10, 0);
+		const hugeBlob = "BULKY_VERDICT_BLOB_".repeat(400);
+
+		const rawPracticeRecord = {
+			id: "chat_practice_rung_slim",
+			kind: "practice" as const,
+			updatedAt: new Date(t0 + 10 * 60_000).toISOString(),
+			messages: [
+				{
+					role: "assistant",
+					timestamp: t0 + 1 * 60_000,
+					stopReason: "stop",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_conc_r3",
+							name: "conclude",
+							arguments: {
+								outcome: "solvedWithHints",
+								rung: "R3",
+								missClass: "structural",
+								retest: true,
+								verdict: hugeBlob,
+							},
+						},
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 2 * 60_000,
+					toolCallId: "tc_conc_r3",
+					toolName: "conclude",
+					isError: false,
+					details: { ok: true, huge: hugeBlob },
+				},
+				{
+					role: "assistant",
+					timestamp: t0 + 4 * 60_000,
+					stopReason: "stop",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_conc_retest",
+							name: "conclude",
+							arguments: {
+								outcome: "solved",
+								rung: null,
+								missClass: null,
+								retest: true,
+								verdict: hugeBlob,
+							},
+						},
+					],
+				},
+				{
+					role: "toolResult",
+					timestamp: t0 + 5 * 60_000,
+					toolCallId: "tc_conc_retest",
+					toolName: "conclude",
+					isError: false,
+					details: { ok: true, huge: hugeBlob },
+				},
+			],
+		};
+
+		const slim = slimMomentumSessionRecord(rawPracticeRecord, 4);
+		assert.equal(JSON.stringify(slim.messages).includes("BULKY_VERDICT_BLOB_"), false);
+		assert.equal(JSON.stringify(slim).includes(hugeBlob), false);
+
+		const msg0Block = ((slim.messages[0] as { content?: Array<{ arguments?: Record<string, unknown> }> }).content ?? [])[0];
+		const msg2Block = ((slim.messages[2] as { content?: Array<{ arguments?: Record<string, unknown> }> }).content ?? [])[0];
+		assert.deepEqual(msg0Block?.arguments, {
+			outcome: "solvedWithHints",
+			rung: "R3",
+			missClass: "structural",
+			retest: true,
+		});
+		assert.deepEqual(msg2Block?.arguments, {
+			outcome: "solved",
+			rung: null,
+			missClass: null,
+			retest: true,
+		});
+
+		// Force fallback message extraction by omitting practiceDigests on both raw and slimmed sessions
+		const roadmap = makeRoadmap();
+		const nowMs = t0 + 8 * 60_000;
+		const snapRawFallback = computeMomentumSnapshot({
+			nowMs,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [
+				{
+					chatId: rawPracticeRecord.id,
+					kind: rawPracticeRecord.kind,
+					updatedAt: rawPracticeRecord.updatedAt,
+					messages: rawPracticeRecord.messages,
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		const snapSlimFallback = computeMomentumSnapshot({
+			nowMs,
+			todayKey,
+			dayStartHour: 4,
+			sessions: [
+				{
+					chatId: slim.chatId,
+					kind: slim.kind,
+					updatedAt: slim.updatedAt,
+					messages: slim.messages,
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+
+		assert.deepEqual(snapSlimFallback, snapRawFallback);
+		assert.equal(snapSlimFallback.totalChecks, 2);
+		assert.equal(snapSlimFallback.passedChecks, 0.65);
+		assert.equal(snapSlimFallback.todayProgressTEU, 0.28);
+		assert.equal(snapSlimFallback.cleanStreak, 0);
+	});
+
 	it("MomentumSessionCache hits on identical meta+fileSig, invalidates on disk stat change without updatedAt bump, dayStartHour change, prune, and preferredActiveChatId absent from sessions", () => {
 		const learningDir = makeTempDir("momentum-cache-");
 		const chatsDir = path.join(learningDir, "chats");

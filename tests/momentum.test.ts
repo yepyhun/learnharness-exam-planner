@@ -8189,3 +8189,370 @@ describe("Momentum Part 2: Away-bridged spans + post-probe predict & ask_user_qu
 		assert.equal(invalidAskSnap.isWarmup, true);
 	});
 });
+
+describe("Practice grading granularity & rung visibility (EARS-06)", () => {
+	const TODAY = "2026-06-15";
+
+	it("grades R3/R4/R5 and structural missClass as Grade 1 FAIL (0 passedChecks, +0.06 TEU, clean: false)", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		for (const rung of ["R3", "R4", "R5"] as const) {
+			const snap = computeMomentumSnapshot({
+				nowMs: t0 + 10 * 60_000,
+				todayKey: TODAY,
+				sessions: [
+					{
+						chatId: `prac-${rung}`,
+						kind: "practice",
+						messages: [],
+						practiceDigests: [
+							{
+								concludeCallId: `c-${rung}`,
+								chatId: `prac-${rung}`,
+								timestamp: t0 + 5 * 60_000,
+								studyDay: TODAY,
+								outcome: "solvedWithHints",
+								rung,
+								missClass: "cue",
+								retest: true,
+							},
+						],
+					},
+				],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			assert.equal(snap.totalChecks, 1, `${rung}: totalChecks`);
+			assert.equal(snap.passedChecks, 0, `${rung}: Grade 1 FAIL must credit 0 passedChecks`);
+			assert.equal(snap.todayProgressTEU, MOMENTUM_PRACTICE_OTHER_TEU, `${rung}: Grade 1 FAIL TEU`);
+			assert.equal(snap.cleanStreak, 0, `${rung}: cleanStreak must remain 0`);
+		}
+
+		// solvedWithHints + R1 + structural -> Grade 1 FAIL
+		const structuralSnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-structural",
+					kind: "practice",
+					messages: [],
+					practiceDigests: [
+						{
+							concludeCallId: "c-struct",
+							chatId: "prac-structural",
+							timestamp: t0 + 5 * 60_000,
+							studyDay: TODAY,
+							outcome: "solvedWithHints",
+							rung: "R1",
+							missClass: "structural",
+							retest: true,
+						},
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(structuralSnap.totalChecks, 1);
+		assert.equal(structuralSnap.passedChecks, 0);
+		assert.equal(structuralSnap.todayProgressTEU, MOMENTUM_PRACTICE_OTHER_TEU);
+		assert.equal(structuralSnap.cleanStreak, 0);
+
+		// Contradictory solved + R3 -> Grade 1 FAIL
+		const solvedR3Snap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-solved-r3",
+					kind: "practice",
+					messages: [],
+					practiceDigests: [
+						{
+							concludeCallId: "c-sr3",
+							chatId: "prac-solved-r3",
+							timestamp: t0 + 5 * 60_000,
+							studyDay: TODAY,
+							outcome: "solved",
+							rung: "R3",
+							missClass: null,
+							retest: false,
+						},
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(solvedR3Snap.totalChecks, 1);
+		assert.equal(solvedR3Snap.passedChecks, 0);
+		assert.equal(solvedR3Snap.todayProgressTEU, MOMENTUM_PRACTICE_OTHER_TEU);
+		assert.equal(solvedR3Snap.cleanStreak, 0);
+	});
+
+	it("grades solved+R2/retest and solvedWithHints+R0..R2 as Grade 2 HARD while preserving legacy bare digests", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		const hardCases: Array<{
+			label: string;
+			digest: {
+				outcome: "solved" | "solvedWithHints";
+				rung?: "R0" | "R1" | "R2" | null;
+				missClass?: "cue" | "careless" | null;
+				retest?: boolean;
+			};
+		}> = [
+			{ label: "solved+R2", digest: { outcome: "solved", rung: "R2", missClass: null, retest: false } },
+			{ label: "solved+retest", digest: { outcome: "solved", rung: null, missClass: null, retest: true } },
+			{ label: "hints+R0", digest: { outcome: "solvedWithHints", rung: "R0", missClass: null, retest: false } },
+			{ label: "hints+R1", digest: { outcome: "solvedWithHints", rung: "R1", missClass: "cue", retest: false } },
+			{ label: "hints+R2", digest: { outcome: "solvedWithHints", rung: "R2", missClass: "cue", retest: true } },
+			{ label: "legacy bare solvedWithHints", digest: { outcome: "solvedWithHints" } },
+		];
+
+		for (const tc of hardCases) {
+			const snap = computeMomentumSnapshot({
+				nowMs: t0 + 10 * 60_000,
+				todayKey: TODAY,
+				sessions: [
+					{
+						chatId: `prac-${tc.label}`,
+						kind: "practice",
+						messages: [],
+						practiceDigests: [
+							{
+								concludeCallId: `c-${tc.label}`,
+								chatId: `prac-${tc.label}`,
+								timestamp: t0 + 5 * 60_000,
+								studyDay: TODAY,
+								...tc.digest,
+							},
+						],
+					},
+				],
+				roadmap,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 1,
+			});
+			assert.equal(snap.totalChecks, 1, `${tc.label}: totalChecks`);
+			assert.equal(snap.passedChecks, 0.65, `${tc.label}: Grade 2 HARD passedChecks`);
+			assert.equal(snap.todayProgressTEU, MOMENTUM_PRACTICE_HINTS_TEU, `${tc.label}: Grade 2 HARD TEU`);
+			assert.equal(snap.cleanStreak, 0, `${tc.label}: cleanStreak must be 0`);
+		}
+
+		// Legacy bare solved (omitted rung/missClass/retest) stays Grade 3 CLEAN
+		const legacySolvedSnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-legacy-solved",
+					kind: "practice",
+					messages: [],
+					practiceDigests: [
+						{
+							concludeCallId: "c-legacy-solved",
+							chatId: "prac-legacy-solved",
+							timestamp: t0 + 5 * 60_000,
+							studyDay: TODAY,
+							outcome: "solved",
+						},
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(legacySolvedSnap.totalChecks, 1);
+		assert.equal(legacySolvedSnap.passedChecks, 1);
+		assert.equal(legacySolvedSnap.todayProgressTEU, MOMENTUM_PRACTICE_SOLVED_TEU);
+		assert.equal(legacySolvedSnap.cleanStreak, 1);
+	});
+
+	it("ignores invalid outcomes (mystery, dismissed) in direct practiceDigests before mutating counts, TEU, warmup, or latestConcludeTs", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		// Case A: only invalid outcomes -> zero checks, zero TEU, stays in warmup (todayPracticeDigestsCount === 0)
+		const dirtyOnlySnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-dirty-only",
+					kind: "practice",
+					messages: [],
+					practiceDigests: [
+						{
+							concludeCallId: "c-mystery",
+							chatId: "prac-dirty-only",
+							timestamp: t0 + 3 * 60_000,
+							studyDay: TODAY,
+							outcome: "mystery" as never,
+							rung: "R3",
+						},
+						{
+							concludeCallId: "c-dismissed",
+							chatId: "prac-dirty-only",
+							timestamp: t0 + 4 * 60_000,
+							studyDay: TODAY,
+							outcome: "dismissed" as never,
+							rung: "R3",
+						},
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(dirtyOnlySnap.totalChecks, 0);
+		assert.equal(dirtyOnlySnap.passedChecks, 0);
+		assert.equal(dirtyOnlySnap.todayProgressTEU, 0);
+		assert.equal(dirtyOnlySnap.isWarmup, true);
+		assert.equal(dirtyOnlySnap.cleanStreak, 0);
+
+		// Case B: later invalid digest must NOT bump latestConcludeTs and erase an earlier unconcluded thinking turn
+		const cutoffSnap = computeMomentumSnapshot({
+			nowMs: t0 + 10 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-dirty-cutoff",
+					kind: "practice",
+					messages: [
+						{ role: "custom", customType: "practice-thinking", timestamp: t0 + 2 * 60_000 },
+					],
+					practiceDigests: [
+						{
+							concludeCallId: "c-dismissed-late",
+							chatId: "prac-dirty-cutoff",
+							timestamp: t0 + 6 * 60_000,
+							studyDay: TODAY,
+							outcome: "dismissed" as never,
+							rung: "R3",
+						},
+						{
+							concludeCallId: "c-mystery-late",
+							chatId: "prac-dirty-cutoff",
+							timestamp: t0 + 7 * 60_000,
+							studyDay: TODAY,
+							outcome: "mystery" as never,
+							rung: "R4",
+						},
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.equal(cutoffSnap.totalChecks, 0);
+		assert.equal(cutoffSnap.passedChecks, 0);
+		assert.equal(cutoffSnap.todayProgressTEU, MOMENTUM_PRACTICE_THINKING_TURN_TEU);
+		assert.equal(cutoffSnap.isWarmup, false);
+	});
+
+	it("extractFallbackPracticeDigests preserves rung, missClass, and retest identically to practiceDigests", () => {
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: TODAY,
+			exams: [{ daysUntilExam: 8, bufferDays: 1, totalWorkTEU: 14, remainingWorkTEU: 7 }],
+		});
+
+		const messages = [
+			{
+				role: "assistant",
+				timestamp: t0 + 1 * 60_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "fb-1",
+						name: "conclude",
+						arguments: { outcome: "solvedWithHints", rung: "R3", missClass: "cue", retest: true },
+					},
+				],
+			},
+			{ role: "toolResult", toolCallId: "fb-1", toolName: "conclude", isError: false, timestamp: t0 + 2 * 60_000 },
+			{
+				role: "assistant",
+				timestamp: t0 + 3 * 60_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "fb-2",
+						name: "conclude",
+						arguments: { outcome: "solvedWithHints", rung: "R1", missClass: "structural", retest: true },
+					},
+				],
+			},
+			{ role: "toolResult", toolCallId: "fb-2", toolName: "conclude", isError: false, timestamp: t0 + 4 * 60_000 },
+			{
+				role: "assistant",
+				timestamp: t0 + 5 * 60_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "fb-3",
+						name: "conclude",
+						arguments: { outcome: "solved", rung: null, missClass: null, retest: true },
+					},
+				],
+			},
+			{ role: "toolResult", toolCallId: "fb-3", toolName: "conclude", isError: false, timestamp: t0 + 6 * 60_000 },
+		];
+
+		const fallbackSnap = computeMomentumSnapshot({
+			nowMs: t0 + 8 * 60_000,
+			todayKey: TODAY,
+			sessions: [{ chatId: "prac-fb", kind: "practice", messages }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		const directSnap = computeMomentumSnapshot({
+			nowMs: t0 + 8 * 60_000,
+			todayKey: TODAY,
+			sessions: [
+				{
+					chatId: "prac-fb",
+					kind: "practice",
+					messages,
+					practiceDigests: [
+						{ concludeCallId: "fb-1", chatId: "prac-fb", timestamp: t0 + 2 * 60_000, studyDay: TODAY, outcome: "solvedWithHints", rung: "R3", missClass: "cue", retest: true },
+						{ concludeCallId: "fb-2", chatId: "prac-fb", timestamp: t0 + 4 * 60_000, studyDay: TODAY, outcome: "solvedWithHints", rung: "R1", missClass: "structural", retest: true },
+						{ concludeCallId: "fb-3", chatId: "prac-fb", timestamp: t0 + 6 * 60_000, studyDay: TODAY, outcome: "solved", rung: null, missClass: null, retest: true },
+					],
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+
+		assert.deepEqual(fallbackSnap, directSnap);
+		assert.equal(fallbackSnap.totalChecks, 3);
+		assert.equal(fallbackSnap.passedChecks, 0.65);
+		assert.equal(
+			fallbackSnap.todayProgressTEU,
+			Number((MOMENTUM_PRACTICE_OTHER_TEU * 2 + MOMENTUM_PRACTICE_HINTS_TEU).toFixed(2)),
+		);
+		assert.equal(fallbackSnap.cleanStreak, 0);
+	});
+});
