@@ -2,14 +2,33 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ChatListItem, ChatRecord } from "learnharness-plugin-api";
-import { studyDay, type DailyPracticeRating } from "./fsrs-practice.ts";
+import {
+	VALID_PRACTICE_MISS_CLASSES,
+	VALID_PRACTICE_OUTCOMES,
+	VALID_PRACTICE_RUNGS,
+	classifyProblemDigest,
+	studyDay,
+	type DailyPracticeRating,
+	type PracticeMissClass,
+	type PracticeOutcome,
+	type PracticeRung,
+	type ProblemDigestGradeInput,
+	type ProblemGrade,
+} from "./fsrs-practice.ts";
 import { assertNoForbiddenKeys, isPlainObject, renameWithRetrySync } from "./store.ts";
 import { DEFAULT_DAY_START_HOUR, type PracticeRating } from "./types.ts";
 
-export type PracticeOutcome = "solved" | "solvedWithHints" | "movedOn" | "surrendered";
-export type PracticeRung = "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
-export type PracticeMissClass = "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
-export type ProblemGrade = 1 | 2 | 3; // 1=FAIL, 2=HARD, 3=CLEAN
+export {
+	VALID_PRACTICE_MISS_CLASSES,
+	VALID_PRACTICE_OUTCOMES,
+	VALID_PRACTICE_RUNGS,
+	classifyProblemDigest,
+	type PracticeMissClass,
+	type PracticeOutcome,
+	type PracticeRung,
+	type ProblemDigestGradeInput,
+	type ProblemGrade,
+};
 
 export interface PracticeProblemDigest {
 	concludeCallId: string;
@@ -59,9 +78,6 @@ const NON_MISTAKE_TOOL_NAMES = new Set([
 ]);
 const MAX_TARGET_IDS_PER_DIGEST = 64;
 const MAX_RELATED_CALL_IDS_PER_DIGEST = 16;
-const VALID_OUTCOMES = new Set<string>(["solved", "solvedWithHints", "movedOn", "surrendered"]);
-const VALID_RUNGS = new Set<string>(["R0", "R1", "R2", "R3", "R4", "R5"]);
-const VALID_MISS_CLASSES = new Set<string>(["cue", "discrimination", "execution", "careless", "structural"]);
 const RUNG_ORDER: Record<string, number> = { R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5 };
 
 function parseFiniteTimestamp(raw: unknown): number | null {
@@ -199,7 +215,7 @@ export function extractChatPracticeDigests(
 			if (b.isConclude) {
 				const rawOutcome = typeof b.args?.outcome === "string" ? b.args.outcome : "";
 				// dismissed and unknown outcomes reset active problem state
-				if (!VALID_OUTCOMES.has(rawOutcome)) {
+				if (!VALID_PRACTICE_OUTCOMES.has(rawOutcome)) {
 					lastPoseMode = null;
 					lastPoseTargetIds = [];
 					pendingRelatedCallIds = [];
@@ -209,9 +225,9 @@ export function extractChatPracticeDigests(
 				}
 				const outcome = rawOutcome as PracticeOutcome;
 				const rung: PracticeRung =
-					typeof b.args?.rung === "string" && VALID_RUNGS.has(b.args.rung) ? (b.args.rung as PracticeRung) : null;
+					typeof b.args?.rung === "string" && VALID_PRACTICE_RUNGS.has(b.args.rung) ? (b.args.rung as PracticeRung) : null;
 				const missClass: PracticeMissClass =
-					typeof b.args?.missClass === "string" && VALID_MISS_CLASSES.has(b.args.missClass)
+					typeof b.args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(b.args.missClass)
 						? (b.args.missClass as PracticeMissClass)
 						: null;
 				const retest = b.args?.retest === true;
@@ -273,36 +289,6 @@ export function extractChatPracticeDigests(
 	}
 
 	return digests;
-}
-
-export function classifyProblemDigest(d: PracticeProblemDigest): ProblemGrade {
-	if (
-		d.outcome === "surrendered" ||
-		d.outcome === "movedOn" ||
-		d.rung === "R3" ||
-		d.rung === "R4" ||
-		d.rung === "R5" ||
-		d.missClass === "structural"
-	) {
-		return 1;
-	}
-	if (
-		d.outcome === "solvedWithHints" ||
-		d.missClass === "cue" ||
-		d.missClass === "discrimination" ||
-		d.missClass === "execution"
-	) {
-		return 2;
-	}
-	if (
-		d.outcome === "solved" &&
-		(d.rung === null || d.rung === "R0") &&
-		(d.missClass === null || d.missClass === "careless") &&
-		d.retest === false
-	) {
-		return 3;
-	}
-	return 2;
 }
 
 function collectResolvedCallIds(digests: readonly PracticeProblemDigest[]): Set<string> {
@@ -496,18 +482,18 @@ function validateDigestRecord(raw: unknown): PracticeProblemDigest | null {
 		!Number.isFinite(raw.timestamp) ||
 		typeof raw.studyDay !== "string" ||
 		typeof raw.outcome !== "string" ||
-		!VALID_OUTCOMES.has(raw.outcome) ||
+		!VALID_PRACTICE_OUTCOMES.has(raw.outcome) ||
 		typeof raw.retest !== "boolean" ||
 		typeof raw.verdictSnippet !== "string"
 	) {
 		return null;
 	}
 	const rung: PracticeRung =
-		raw.rung === null ? null : typeof raw.rung === "string" && VALID_RUNGS.has(raw.rung) ? (raw.rung as PracticeRung) : null;
+		raw.rung === null ? null : typeof raw.rung === "string" && VALID_PRACTICE_RUNGS.has(raw.rung) ? (raw.rung as PracticeRung) : null;
 	const missClass: PracticeMissClass =
 		raw.missClass === null
 			? null
-			: typeof raw.missClass === "string" && VALID_MISS_CLASSES.has(raw.missClass)
+			: typeof raw.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(raw.missClass)
 				? (raw.missClass as PracticeMissClass)
 				: null;
 	const mode = raw.mode === null ? null : typeof raw.mode === "string" ? raw.mode : null;

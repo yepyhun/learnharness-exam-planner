@@ -4,10 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ChatListItem, ChatRecord } from "learnharness-plugin-api";
+import { classifyProblemDigest as classifyProblemDigestFsrs } from "../src/fsrs-practice.ts";
 import {
 	PRACTICE_DIGEST_CACHE_VERSION,
 	PracticeDigestCache,
 	aggregateDailyRatings,
+	classifyProblemDigest,
 	extractChatPracticeDigests,
 	getOpenRetestDigests,
 	requiredProvenTargetCount,
@@ -893,5 +895,53 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 			assert.equal(mapBad.get("chat-v2")?.[0]?.concludeCallId, "c-v2");
 			cacheBad.dispose();
 		}
+	});
+});
+
+describe("classifyProblemDigest shared export & defensive sanitization (EARS-06)", () => {
+	it("re-exports the identical browser-safe classifyProblemDigest from fsrs-practice and handles omitted + dirty fields", () => {
+		assert.strictEqual(classifyProblemDigest, classifyProblemDigestFsrs);
+
+		// Omitted optional fields preserve legacy defaults
+		assert.equal(classifyProblemDigest({ outcome: "solved" }), 3);
+		assert.equal(classifyProblemDigest({ outcome: "solvedWithHints" }), 2);
+		assert.equal(classifyProblemDigest({ outcome: "surrendered" }), 1);
+		assert.equal(classifyProblemDigest({ outcome: "movedOn" }), 1);
+
+		// Dirty invalid values sanitize safely to null/null/false
+		assert.equal(
+			classifyProblemDigest({
+				outcome: "solvedWithHints",
+				rung: "R9" as never,
+				missClass: "bogus" as never,
+				retest: "yes" as never,
+			}),
+			2,
+		);
+		assert.equal(
+			classifyProblemDigest({
+				outcome: "solved",
+				rung: "R9" as never,
+				missClass: "bogus" as never,
+				retest: "yes" as never,
+			}),
+			3,
+		);
+		assert.equal(
+			classifyProblemDigest({
+				outcome: "solved",
+				rung: "   " as never,
+				missClass: "   " as never,
+			}),
+			3,
+		);
+
+		// Valid rung, missClass, and retest boundaries
+		assert.equal(classifyProblemDigest({ outcome: "solvedWithHints", rung: "R3", missClass: "cue", retest: true }), 1);
+		assert.equal(classifyProblemDigest({ outcome: "solvedWithHints", rung: "R1", missClass: "structural", retest: true }), 1);
+		assert.equal(classifyProblemDigest({ outcome: "solved", rung: "R2", missClass: null, retest: false }), 2);
+		assert.equal(classifyProblemDigest({ outcome: "solved", rung: null, missClass: null, retest: true }), 2);
+		assert.equal(classifyProblemDigest({ outcome: "solved", rung: "R3", missClass: null, retest: false }), 1);
+		assert.equal(classifyProblemDigest({ outcome: "solved", rung: "R0", missClass: "careless", retest: false }), 3);
 	});
 });

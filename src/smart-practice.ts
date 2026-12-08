@@ -1222,6 +1222,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 	if (detailCtx) {
 		for (const rt of detailCtx.openRetests.slice(0, 2)) {
 			const parts = [`nyitott retest (${rt.outcome})`];
+			if (rt.rung) parts.push(`rung: ${rt.rung}`);
 			if (rt.missClass) parts.push(`missClass: ${rt.missClass}`);
 			if (rt.verdictSnippet) parts.push(`verdict: ${rt.verdictSnippet}`);
 			diagnosticItems.push(`- ${parts.join(" · ")}`);
@@ -1229,8 +1230,9 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (diagnosticItems.length === 0 && detailCtx.digests.length > 0) {
 			const recent = detailCtx.digests.slice(-2);
 			for (const d of recent) {
-				if (!d.missClass && !d.verdictSnippet) continue;
+				if (!d.rung && !d.missClass && !d.verdictSnippet) continue;
 				const parts: string[] = [d.outcome];
+				if (d.rung) parts.push(`rung: ${d.rung}`);
 				if (d.missClass) parts.push(`missClass: ${d.missClass}`);
 				if (d.verdictSnippet) parts.push(`verdict: ${d.verdictSnippet}`);
 				diagnosticItems.push(`- ${parts.join(" · ")}`);

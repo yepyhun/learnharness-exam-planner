@@ -252,6 +252,11 @@ export function slimMomentumSessionRecord(
 						const slimArgs: Record<string, unknown> = {};
 						if (block.arguments.type !== undefined) slimArgs.type = block.arguments.type;
 						if (block.arguments.outcome !== undefined) slimArgs.outcome = block.arguments.outcome;
+						if (block.name === "conclude") {
+							if (block.arguments.rung !== undefined) slimArgs.rung = block.arguments.rung;
+							if (block.arguments.missClass !== undefined) slimArgs.missClass = block.arguments.missClass;
+							if (block.arguments.retest !== undefined) slimArgs.retest = block.arguments.retest;
+						}
 						slimBlock.arguments = slimArgs;
 					}
 					toolCalls.push(slimBlock);

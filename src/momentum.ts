@@ -1,5 +1,14 @@
 import { PRACTICE_UNIT_TEU } from "./adaptive-roadmap.ts";
-import { studyDay } from "./fsrs-practice.ts";
+import {
+	VALID_PRACTICE_MISS_CLASSES,
+	VALID_PRACTICE_OUTCOMES,
+	VALID_PRACTICE_RUNGS,
+	classifyProblemDigest,
+	studyDay,
+	type PracticeMissClass,
+	type PracticeOutcome,
+	type PracticeRung,
+} from "./fsrs-practice.ts";
 import { parseCalendarDate } from "./planner.ts";
 import {
 	DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES,
@@ -107,7 +116,10 @@ export interface MomentumPracticeDigestLike {
 	chatId?: string;
 	timestamp: number;
 	studyDay: string;
-	outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+	outcome: PracticeOutcome;
+	rung?: PracticeRung;
+	missClass?: PracticeMissClass;
+	retest?: boolean;
 }
 
 export interface MomentumSideChatThreadLike {
@@ -149,7 +161,6 @@ export interface ComputeMomentumInput {
 	externalCardLoad?: ExternalCardLoadSummary;
 }
 
-const VALID_PRACTICE_OUTCOMES = new Set(["solved", "solvedWithHints", "movedOn", "surrendered"]);
 const HUMAN_CUSTOM_TYPES = new Set(["practice-thinking", "plugin-problem-submission"]);
 const NON_SUBSTANTIVE_CUSTOM_TYPES = new Set([
 	"probe-handoff",
@@ -671,12 +682,22 @@ function extractFallbackPracticeDigests(
 			if (!VALID_PRACTICE_OUTCOMES.has(outcome)) continue;
 			const ts = tsById.get(callId) ?? msgTs;
 			if (ts === null) continue;
+			const rung: PracticeRung =
+				typeof args?.rung === "string" && VALID_PRACTICE_RUNGS.has(args.rung) ? (args.rung as PracticeRung) : null;
+			const missClass: PracticeMissClass =
+				typeof args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(args.missClass)
+					? (args.missClass as PracticeMissClass)
+					: null;
+			const retest = args?.retest === true;
 			digests.push({
 				concludeCallId: callId,
 				chatId,
 				timestamp: ts,
 				studyDay: getStudyDayKey(ts, dayStartHour),
-				outcome: outcome as MomentumPracticeDigestLike["outcome"],
+				outcome: outcome as PracticeOutcome,
+				rung,
+				missClass,
+				retest,
 			});
 		}
 	}
@@ -1403,6 +1424,9 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 					: extractFallbackPracticeDigests(session.chatId, session.messages, safeHour);
 			let latestConcludeTs = Number.NEGATIVE_INFINITY;
 			for (const d of digests) {
+				if (typeof d.outcome !== "string" || !VALID_PRACTICE_OUTCOMES.has(d.outcome)) {
+					continue;
+				}
 				if (activeResetAtMs !== null && (!Number.isFinite(d.timestamp) || d.timestamp < activeResetAtMs)) {
 					continue;
 				}
@@ -1414,11 +1438,12 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				todayPracticeDigestsCount += 1;
 				totalChecks += 1;
 				chatsWithTodayEvents.add(session.chatId);
-				if (d.outcome === "solved") {
+				const grade = classifyProblemDigest(d);
+				if (grade === 3) {
 					passedChecks += 1;
 					chatProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: true, seq: streakSeq++ });
-				} else if (d.outcome === "solvedWithHints") {
+				} else if (grade === 2) {
 					passedChecks += 0.65;
 					chatProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
