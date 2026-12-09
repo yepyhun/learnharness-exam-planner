@@ -1,7 +1,6 @@
 import type { PluginFrontendContext, PluginToolRenderProps } from "learnharness-plugin-api";
 import { formatConfidenceOption, isConfidenceLevel } from "./confidence.ts";
 import { createConfidenceSelectWidget } from "./confidence-ui.ts";
-import { localTodayIso } from "./planner.ts";
 import {
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_TOPIC_NOTES_LEN,
@@ -331,7 +330,6 @@ function mountProposeProgressCard(
 								confidence: draftConfidence,
 								noteAppend: draftNoteAppend,
 								linkCurrentSession: draftLinkSession,
-								todayIso: localTodayIso(),
 							});
 							if (!signal.aborted) {
 								loaded = {
@@ -370,7 +368,6 @@ function mountProposeProgressCard(
 						try {
 							const res = await ctx.call<DismissProgressProposalResult>("dismiss-progress-proposal", {
 								proposalId,
-								todayIso: localTodayIso(),
 							});
 							if (!signal.aborted) {
 								loaded = {

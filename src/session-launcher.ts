@@ -1,4 +1,3 @@
-import { localTodayIso } from "./planner.ts";
 import type {
 	CourseMockMistakeWindow,
 	CourseMockMode,
@@ -81,11 +80,11 @@ export async function launchTopicSession(
 	deps: LaunchTopicSessionDeps,
 	input: LaunchTopicSessionInput,
 ): Promise<{ chatId: string; title: string }> {
-	const todayIso = deps.todayIso ?? localTodayIso();
+	const todayParam = deps.todayIso !== undefined ? { todayIso: deps.todayIso } : {};
 	const prepared = await deps.call<PrepareSessionLaunchResult>("prepare-session-launch", {
 		topicId: input.topicId,
 		kind: input.kind,
-		todayIso,
+		...todayParam,
 	});
 
 	if (deps.signal?.aborted) {
@@ -140,7 +139,7 @@ export async function launchTopicSession(
 		await deps.call("link-topic-session", {
 			topicId: input.topicId,
 			chatId,
-			todayIso,
+			...todayParam,
 		});
 	} catch (error) {
 		clearOpeningPromptKey(chatId, storage);
@@ -178,11 +177,11 @@ export async function launchSmartSession(
 	deps: LaunchTopicSessionDeps,
 	input: LaunchSmartSessionInput,
 ): Promise<{ chatId: string; title: string; learningPathLinked: boolean }> {
-	const todayIso = deps.todayIso ?? localTodayIso();
+	const todayParam = deps.todayIso !== undefined ? { todayIso: deps.todayIso } : {};
 	const prepared = await deps.call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
 		target: input.target,
 		sessionKind: input.sessionKind,
-		todayIso,
+		...todayParam,
 	});
 
 	if (deps.signal?.aborted) {
@@ -236,14 +235,14 @@ export async function launchSmartSession(
 			await deps.call("link-topic-session", {
 				topicId: input.target.topicId,
 				chatId,
-				todayIso,
+				...todayParam,
 			});
 		} else {
 			await deps.call("link-path-node-session", {
 				pathId: input.target.pathId,
 				nodeId: input.target.nodeId,
 				chatId,
-				todayIso,
+				...todayParam,
 			});
 		}
 	} catch (error) {
@@ -311,7 +310,7 @@ export async function launchCourseMockSession(
 	deps: LaunchTopicSessionDeps,
 	input: LaunchCourseMockInput,
 ): Promise<{ chatId: string; title: string; selectedTopicIds: string[] }> {
-	const todayIso = deps.todayIso ?? localTodayIso();
+	const todayParam = deps.todayIso !== undefined ? { todayIso: deps.todayIso } : {};
 	const prepared = await deps.call<PrepareCourseMockLaunchResult>("prepare-course-mock-launch", {
 		courseId: input.courseId,
 		...(input.topicIds !== undefined ? { topicIds: input.topicIds } : {}),
@@ -319,7 +318,7 @@ export async function launchCourseMockSession(
 		...(input.mode !== undefined ? { mode: input.mode } : {}),
 		...(input.mistakeWindow !== undefined ? { mistakeWindow: input.mistakeWindow } : {}),
 		recordUsage: true,
-		todayIso,
+		...todayParam,
 	});
 
 	if (deps.signal?.aborted) {
@@ -380,7 +379,7 @@ export async function launchCourseMockSession(
 			mode: prepared.mode,
 			questionCount: prepared.questionCount,
 			mistakeWindow: prepared.mistakeWindow,
-			todayIso,
+			...todayParam,
 		});
 	} catch (error) {
 		clearOpeningPromptKey(chatId, storage);

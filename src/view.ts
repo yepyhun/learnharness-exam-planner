@@ -305,7 +305,7 @@ export async function uploadExamBundleZip(
 		});
 		const result = await deps.call<BundleImportCommitResult>("bundle-import-commit", {
 			uploadId,
-			todayIso: deps.todayIso ?? localTodayIso(),
+			...(deps.todayIso !== undefined ? { todayIso: deps.todayIso } : {}),
 		});
 		committed = true;
 		return result;
@@ -606,7 +606,6 @@ export function mountPlannerView(
 					kind: "pdf",
 					markdown: converted.markdown,
 					...(dataBase64 ? { dataBase64 } : {}),
-					todayIso: localTodayIso(),
 				});
 				if (!mountSignal.aborted) {
 					adoptSnapshot(next);
@@ -620,7 +619,6 @@ export function mountPlannerView(
 					title: stem,
 					kind: "md",
 					text,
-					todayIso: localTodayIso(),
 				});
 				if (!mountSignal.aborted) {
 					adoptSnapshot(next);
@@ -658,7 +656,6 @@ export function mountPlannerView(
 				courseId,
 				sourceId: source.id,
 				markdown: converted.markdown,
-				todayIso: localTodayIso(),
 			});
 			if (!mountSignal.aborted) {
 				adoptSnapshot(next);
@@ -836,7 +833,6 @@ export function mountPlannerView(
 												{
 													call: (op, inp) => ctx.call(op, inp),
 													signal: activeUploadAbort.signal,
-													todayIso: localTodayIso(),
 												},
 												{
 													bytes: new Uint8Array(ab),
@@ -1205,9 +1201,7 @@ export function mountPlannerView(
 		errorBanner = null;
 		render();
 		try {
-			const prev = await ctx.call<StrategyPlanPreview>("generate-strategy-plan", {
-				todayIso: localTodayIso(),
-			});
+			const prev = await ctx.call<StrategyPlanPreview>("generate-strategy-plan", {});
 			if (!mountSignal.aborted) {
 				strategyPreview = prev;
 			}
@@ -1230,7 +1224,6 @@ export function mountPlannerView(
 				effortWeights: prev.effortWeights,
 				summaryHu: prev.summaryHu,
 				triageAdvice: prev.triageAdvice,
-				todayIso: localTodayIso(),
 			});
 			if (!mountSignal.aborted) {
 				strategyPreview = null;
@@ -1287,7 +1280,6 @@ export function mountPlannerView(
 				{
 					call: (op, input) => ctx.call(op, input),
 					openSession: (id) => ctx.app.openSession(id),
-					todayIso: localTodayIso(),
 					signal: mountSignal,
 				},
 				{ target, sessionKind },
@@ -1312,7 +1304,6 @@ export function mountPlannerView(
 			if (action === "apply") {
 				const res = await ctx.call<ApplyProgressProposalResult>("apply-progress-proposal", {
 					proposalId: proposal.id,
-					todayIso: localTodayIso(),
 				});
 				if (!mountSignal.aborted) {
 					adoptSnapshot(res.snapshot);
@@ -1321,7 +1312,6 @@ export function mountPlannerView(
 			} else {
 				const res = await ctx.call<DismissProgressProposalResult>("dismiss-progress-proposal", {
 					proposalId: proposal.id,
-					todayIso: localTodayIso(),
 				});
 				if (!mountSignal.aborted) {
 					adoptSnapshot(res.snapshot);
@@ -1379,7 +1369,7 @@ export function mountPlannerView(
 		if (mountSignal.aborted) return;
 		const seq = ++requestSeq;
 		try {
-			const next = await ctx.call<PlannerSnapshot>("get-state", { todayIso: localTodayIso() });
+			const next = await ctx.call<PlannerSnapshot>("get-state", {});
 			if (mountSignal.aborted || seq !== requestSeq) return;
 			errorBanner = null;
 			adoptSnapshot(next);
@@ -1398,7 +1388,7 @@ export function mountPlannerView(
 		if (mountSignal.aborted) return false;
 		const seq = ++requestSeq;
 		try {
-			const result = await ctx.call<T>(operation, { ...payload, todayIso: localTodayIso() });
+			const result = await ctx.call<T>(operation, payload);
 			if (mountSignal.aborted || seq !== requestSeq) return false;
 			errorBanner = null;
 			if (onSuccess) {
@@ -1438,14 +1428,15 @@ export function mountPlannerView(
 						className: "ep-input",
 						attrs: { type: "date" },
 					});
-					dateInput.value = editing?.examDate ?? localTodayIso();
+					const dialogTodayIso = snapshot?.todayIso ?? localTodayIso();
+					dateInput.value = editing?.examDate ?? dialogTodayIso;
 
 					const bufferInput = createEl("input", {
 						className: "ep-input",
 						attrs: { type: "number", min: "0", max: "365", step: "1" },
 					});
 					bindAdaptiveBufferDaysInputs(dateInput, bufferInput, {
-						todayIso: localTodayIso(),
+						todayIso: dialogTodayIso,
 						...(editing ? { editingBufferDays: editing.bufferDays } : {}),
 						signal: dialogSignal,
 					});
@@ -1662,7 +1653,6 @@ export function mountPlannerView(
 										courseNotes: courseNotesInput.value,
 										linkedPathId: linkedPathVal || null,
 										subjectAliases: parsedAliases,
-										todayIso: localTodayIso(),
 									});
 									if (!mountSignal.aborted) {
 										if (!editing && next.state.courses.length > 0) {
@@ -2067,7 +2057,6 @@ export function mountPlannerView(
 												const next = await ctx.call<PlannerSnapshot>("bulk-add-topics-structured", {
 													courseId: course.id,
 													items,
-													todayIso: localTodayIso(),
 												});
 												if (!mountSignal.aborted) {
 													adoptSnapshot(next);
@@ -2155,7 +2144,6 @@ export function mountPlannerView(
 											const next = await ctx.call<PlannerSnapshot>("bulk-add-topics", {
 												courseId: course.id,
 												text: manualText,
-												todayIso: localTodayIso(),
 											});
 											if (!mountSignal.aborted) {
 												adoptSnapshot(next);
@@ -2385,7 +2373,6 @@ export function mountPlannerView(
 										lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
 										linkedSessionIds: [...selectedSessions],
 										linkedNodeIds: selectedNodeIds,
-										todayIso: localTodayIso(),
 									});
 									if (!mountSignal.aborted) adoptSnapshot(next);
 									dialogHandle.dispose();
@@ -2621,7 +2608,6 @@ export function mountPlannerView(
 									const next = await ctx.call<PlannerSnapshot>("import-backup", {
 										mode: modeSelect.value as "merge" | "replace",
 										rawJson: textarea.value,
-										todayIso: localTodayIso(),
 									});
 									if (!mountSignal.aborted) {
 										adoptSnapshot(next);
@@ -2780,7 +2766,6 @@ export function mountPlannerView(
 										dailyTarget: autoPathTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10),
 										hidden: hiddenCheckbox.checked,
 										...(sp.config.color ? { color: sp.config.color } : {}),
-										todayIso: localTodayIso(),
 									});
 									if (!mountSignal.aborted) {
 										adoptSnapshot(next);
@@ -2987,7 +2972,6 @@ export function mountPlannerView(
 											const prepared = await ctx.call<PrepareSessionLaunchResult>("prepare-session-launch", {
 												topicId: topic.id,
 												kind: "practice",
-												todayIso: localTodayIso(),
 											});
 											prompt = prepared.prompt;
 										} catch {

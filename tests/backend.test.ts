@@ -3,9 +3,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import type { ChatListItem, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
+import type {
+	ChatListItem,
+	ChatRecord,
+	GraphNode,
+	GraphSnapshot,
+	PluginBackendContext,
+	PluginFrontendContext,
+	PluginManifest,
+	PluginToolContext,
+	PluginTools,
+} from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
-import { BACKUP_FORMAT, type PlannerSnapshot } from "../src/types.ts";
+import { openCourseMockDialog } from "../src/course-mock-dialog.ts";
+import { launchTopicSession, type StorageLike } from "../src/session-launcher.ts";
+import { registerExamPlannerSettings } from "../src/settings.ts";
+import { BACKUP_FORMAT, type MomentumSnapshot, type PlannerSnapshot } from "../src/types.ts";
+import { mountPlannerView } from "../src/view.ts";
 
 const tempDirs: string[] = [];
 
@@ -22,21 +36,26 @@ afterEach(() => {
 	}
 });
 
+type RegisteredTool = ReturnType<PluginTools["create"]>[number];
+
 interface MockHarness {
 	ctx: PluginBackendContext;
 	handlers: Map<string, (input: unknown) => unknown | Promise<unknown>>;
 	emitted: Array<{ topic: string; data: unknown }>;
 	abortController: AbortController;
 	call<T = PlannerSnapshot>(name: string, input?: unknown): Promise<T>;
+	createTools(toolCtx: PluginToolContext): RegisteredTool[];
 }
 
 function createBackendHarness(options: {
 	dataDirectory: string;
 	sessions?: ChatListItem[];
+	sessionRecords?: Record<string, ChatRecord>;
 	graph?: GraphSnapshot;
 }): MockHarness {
 	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
 	const emitted: Array<{ topic: string; data: unknown }> = [];
+	const toolFactories: Array<PluginTools["create"]> = [];
 	const abortController = new AbortController();
 
 	const defaultProp: GraphNode = {
@@ -108,7 +127,7 @@ function createBackendHarness(options: {
 		learning: {
 			directory: options.dataDirectory,
 			listSessions: () => sessions,
-			getSession: () => null,
+			getSession: (id: string) => options.sessionRecords?.[id] ?? null,
 			graph: () => graph,
 			readGraphFile: () => {
 				throw new Error("unused");
@@ -130,7 +149,13 @@ function createBackendHarness(options: {
 			},
 		},
 		registerInstructions: () => () => undefined,
-		registerTools: () => () => undefined,
+		registerTools(reg: PluginTools) {
+			toolFactories.push(reg.create);
+			return () => {
+				const idx = toolFactories.indexOf(reg.create);
+				if (idx !== -1) toolFactories.splice(idx, 1);
+			};
+		},
 		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>) {
 			if (handlers.has(name)) throw new Error(`Duplicate handler ${name}`);
 			handlers.set(name, handler);
@@ -156,6 +181,9 @@ function createBackendHarness(options: {
 			const h = handlers.get(name);
 			if (!h) throw new Error(`Missing handler: ${name}`);
 			return (await h(input)) as T;
+		},
+		createTools(toolCtx: PluginToolContext): RegisteredTool[] {
+			return toolFactories.flatMap((factory) => factory(toolCtx));
 		},
 	};
 }
@@ -682,5 +710,413 @@ describe("EARS-3, EARS-4, EARS-5: Backend RPC, enqueue sorosítás, propositions
 		} finally {
 			dispose?.();
 		}
+	});
+});
+
+async function withPinnedLocalClock<T>(fixedDate: Date, fn: () => Promise<T>): Promise<T> {
+	const RealDate = globalThis.Date;
+	const fixedMs = fixedDate.getTime();
+	class PinnedDate extends RealDate {
+		constructor(...args: unknown[]) {
+			if (args.length === 0) {
+				super(fixedMs);
+			} else {
+				// @ts-expect-error forwarding variable constructor arguments to Date
+				super(...args);
+			}
+		}
+		static override now(): number {
+			return fixedMs;
+		}
+	}
+	globalThis.Date = PinnedDate as unknown as DateConstructor;
+	try {
+		return await fn();
+	} finally {
+		globalThis.Date = RealDate;
+	}
+}
+
+class MinimalDomNode {
+	tagName: string;
+	className = "";
+	textContent = "";
+	value = "";
+	hidden = false;
+	disabled = false;
+	checked = false;
+	title = "";
+	dataset: Record<string, string> = {};
+	style: Record<string, string> = {};
+	attrs: Record<string, string> = {};
+	children: MinimalDomNode[] = [];
+	parentNode: MinimalDomNode | null = null;
+
+	constructor(tag: string) {
+		this.tagName = tag.toLowerCase();
+	}
+	setAttribute(name: string, val: string): void {
+		this.attrs[name] = String(val);
+	}
+	getAttribute(name: string): string | null {
+		return this.attrs[name] ?? null;
+	}
+	appendChild(child: MinimalDomNode): MinimalDomNode {
+		child.parentNode = this;
+		this.children.push(child);
+		return child;
+	}
+	append(...nodes: Array<MinimalDomNode | string>): void {
+		for (const n of nodes) {
+			if (typeof n === "string") {
+				const txt = new MinimalDomNode("#text");
+				txt.textContent = n;
+				this.appendChild(txt);
+			} else {
+				this.appendChild(n);
+			}
+		}
+	}
+	replaceChildren(...nodes: Array<MinimalDomNode | string>): void {
+		this.children = [];
+		this.append(...nodes);
+	}
+	addEventListener(): void {
+		// no-op for mount smoke
+	}
+	removeEventListener(): void {
+		// no-op for mount smoke
+	}
+	querySelector(): null {
+		return null;
+	}
+	querySelectorAll(): MinimalDomNode[] {
+		return [];
+	}
+}
+
+async function withMinimalDocument<T>(fn: () => Promise<T>): Promise<T> {
+	const g = globalThis as Record<string, unknown>;
+	const prevDoc = g.document;
+	const prevInput = g.HTMLInputElement;
+	g.HTMLInputElement = class FakeHTMLInputElement {};
+	g.document = {
+		createElement: (tag: string) => new MinimalDomNode(tag),
+		createTextNode: (text: string) => {
+			const node = new MinimalDomNode("#text");
+			node.textContent = text;
+			return node;
+		},
+		createDocumentFragment: () => new MinimalDomNode("#fragment"),
+		activeElement: null,
+	};
+	try {
+		return await fn();
+	} finally {
+		if (prevDoc === undefined) {
+			delete g.document;
+		} else {
+			g.document = prevDoc;
+		}
+		if (prevInput === undefined) {
+			delete g.HTMLInputElement;
+		} else {
+			g.HTMLInputElement = prevInput;
+		}
+	}
+}
+
+describe("P1-E1: early-morning dayStartHour study-day alignment (00:00-03:59)", () => {
+	it("aligns get-momentum, get-state, and mutations on the previous study day at 01:30 with dayStartHour=4", async () => {
+		const lateNight = new Date(2026, 11, 9, 1, 30, 0); // 2026-12-09 01:30 local -> studyDay 2026-12-08
+		const m0 = new Date(2026, 11, 9, 0, 48, 0).getTime();
+		const m1 = new Date(2026, 11, 9, 0, 50, 0).getTime();
+		const m2 = new Date(2026, 11, 9, 0, 55, 0).getTime();
+		const m3 = new Date(2026, 11, 9, 1, 2, 0).getTime();
+		const m4 = new Date(2026, 11, 9, 1, 10, 0).getTime();
+
+		const lateSession: ChatRecord = {
+			id: "chat-late",
+			title: "Late night study",
+			kind: "teach",
+			createdAt: new Date(m0).toISOString(),
+			updatedAt: new Date(m4).toISOString(),
+			messages: [
+				{ id: "lm-0", role: "custom", customType: "probe-skipped", timestamp: m0 },
+				{ id: "lm-1", role: "user", timestamp: m1, content: [{ type: "text", text: "Explain eigenvalues" }] },
+				{ id: "lm-2", role: "assistant", timestamp: m2, content: [{ type: "text", text: "Let us derive them" }] },
+				{ id: "lm-3", role: "user", timestamp: m3, content: [{ type: "text", text: "Got it, next step?" }] },
+				{ id: "lm-4", role: "assistant", timestamp: m4, content: [{ type: "text", text: "Characteristic polynomial" }] },
+			],
+		} as unknown as ChatRecord;
+
+		const lateSessionList: ChatListItem[] = [
+			{
+				id: "chat-late",
+				title: "Late night study",
+				createdAt: new Date(m1).toISOString(),
+				updatedAt: new Date(m4).toISOString(),
+				kind: "teach",
+				messageCount: 4,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+
+		await withPinnedLocalClock(lateNight, async () => {
+			const dir = makeTempDir();
+			const harness = createBackendHarness({
+				dataDirectory: dir,
+				sessions: lateSessionList,
+				sessionRecords: { "chat-late": lateSession },
+			});
+			const dispose = activate(harness.ctx);
+			try {
+				const courseSnap = await harness.call<PlannerSnapshot>("save-course", {
+					name: "Linear Algebra",
+					color: "#3b82f6",
+					examDate: "2026-12-09",
+				});
+				const courseId = courseSnap.state.courses[0]!.id;
+				assert.equal(courseSnap.todayIso, "2026-12-08");
+				assert.equal(courseSnap.momentum?.studyDay, "2026-12-08");
+
+				const topicSnap = await harness.call<PlannerSnapshot>("save-topic", {
+					courseId,
+					title: "Eigenvalues",
+					status: "in_progress",
+					confidence: 5,
+				});
+				assert.equal(topicSnap.todayIso, "2026-12-08");
+				assert.equal(topicSnap.momentum?.studyDay, "2026-12-08");
+				assert.equal(topicSnap.state.topics[0]!.lastReviewedAt, "2026-12-08");
+
+				const mom = await harness.call<MomentumSnapshot>("get-momentum", { activeChatId: "chat-late" });
+				const stateSnap = await harness.call<PlannerSnapshot>("get-state", {});
+
+				assert.equal(mom.studyDay, "2026-12-08");
+				assert.ok(mom.activeMinutes > 0, `expected activeMinutes > 0 on studyDay 2026-12-08, got ${mom.activeMinutes}`);
+
+				assert.equal(stateSnap.todayIso, "2026-12-08");
+				assert.equal(stateSnap.momentum?.studyDay, "2026-12-08");
+				assert.equal(stateSnap.momentum?.activeMinutes, mom.activeMinutes);
+				assert.equal(stateSnap.adaptiveRoadmap.todayIso, "2026-12-08");
+				assert.equal(stateSnap.metricsByCourse[courseId]!.daysUntilExam, 1);
+
+				// Agent tool exam_planner_get_context must also resolve the 01:30 study day (2026-12-08)
+				const tools = harness.createTools({ agent: "teacher", chatId: "chat-late" } as PluginToolContext);
+				const getContextTool = tools.find((t) => t.name === "exam_planner_get_context");
+				assert.ok(getContextTool, "exam_planner_get_context tool must be registered");
+				const toolRes = await getContextTool.execute("tc-late-studyday", { scope: "overview" });
+				const toolText = (toolRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "{}";
+				const toolPayload = JSON.parse(toolText) as {
+					todayIso?: string;
+					courses?: Array<{ courseId: string; daysUntilExam: number }>;
+				};
+				assert.equal(toolPayload.todayIso, "2026-12-08");
+				assert.equal(toolPayload.courses?.[0]?.daysUntilExam, 1);
+
+				// Changing dayStartHour to 0 immediately moves live studyDay to calendar date 2026-12-09
+				const midnightModeSnap = await harness.call<PlannerSnapshot>("save-practice-settings", {
+					dayStartHour: 0,
+				});
+				assert.equal(midnightModeSnap.todayIso, "2026-12-09");
+				assert.equal(midnightModeSnap.momentum?.studyDay, "2026-12-09");
+
+				// Explicit todayIso override continues to work for simulations and tests
+				const explicitSnap = await harness.call<PlannerSnapshot>("get-state", { todayIso: "2026-12-10" });
+				assert.equal(explicitSnap.todayIso, "2026-12-10");
+				assert.equal(explicitSnap.momentum?.studyDay, "2026-12-10");
+			} finally {
+				dispose?.();
+			}
+		});
+	});
+
+	it("frontend callers (view, settings, course-mock-dialog, session-launcher) omit midnight todayIso so backend dayStartHour governs live calls", async () => {
+		const lateNight = new Date(2026, 11, 9, 1, 30, 0); // 2026-12-09 01:30 local -> studyDay 2026-12-08
+		const m0 = new Date(2026, 11, 9, 0, 48, 0).getTime();
+		const m1 = new Date(2026, 11, 9, 0, 50, 0).getTime();
+		const m2 = new Date(2026, 11, 9, 0, 58, 0).getTime();
+
+		const lateSession: ChatRecord = {
+			id: "chat-late-ui",
+			title: "Late night UI session",
+			kind: "teach",
+			createdAt: new Date(m0).toISOString(),
+			updatedAt: new Date(m2).toISOString(),
+			messages: [
+				{ id: "p0", role: "custom", customType: "probe-skipped", timestamp: m0 },
+				{ id: "u1", role: "user", timestamp: m1, content: [{ type: "text", text: "Start review" }] },
+				{ id: "a1", role: "assistant", timestamp: m2, content: [{ type: "text", text: "Reviewing topic" }] },
+			],
+		} as unknown as ChatRecord;
+
+		await withPinnedLocalClock(lateNight, async () => {
+			await withMinimalDocument(async () => {
+				const dir = makeTempDir();
+				const harness = createBackendHarness({
+					dataDirectory: dir,
+					sessions: [
+						{
+							id: "chat-late-ui",
+							title: "Late night UI session",
+							createdAt: new Date(m1).toISOString(),
+							updatedAt: new Date(m2).toISOString(),
+							kind: "teach",
+							messageCount: 2,
+							phase: "teach",
+							pendingQuestion: false,
+							pendingProblem: false,
+							busy: false,
+							compacting: false,
+						},
+					],
+					sessionRecords: { "chat-late-ui": lateSession },
+				});
+				const dispose = activate(harness.ctx);
+				const rpcLog: Array<{ op: string; input: unknown; result: unknown }> = [];
+				const ac = new AbortController();
+				try {
+					const created = await harness.call<PlannerSnapshot>("save-course", {
+						name: "Calculus",
+						color: "#22c55e",
+						examDate: "2026-12-09",
+					});
+					const courseId = created.state.courses[0]!.id;
+					const withTopic = await harness.call<PlannerSnapshot>("save-topic", {
+						courseId,
+						title: "Integrals",
+						status: "in_progress",
+						confidence: 6,
+					});
+					const topicId = withTopic.state.topics[0]!.id;
+
+					let settingsMountFn: ((el: HTMLElement, signal: AbortSignal) => void) | null = null;
+					const frontendCtx = {
+						call: async <T = unknown>(op: string, input?: unknown): Promise<T> => {
+							const result = await harness.call<T>(op, input);
+							rpcLog.push({ op, input, result });
+							return result;
+						},
+						onNotification: () => () => undefined,
+						onResync: () => () => undefined,
+						onAppEvent: () => () => undefined,
+						registerSettings: (mount: (el: HTMLElement, signal: AbortSignal) => void) => {
+							settingsMountFn = mount;
+							return () => undefined;
+						},
+						app: { openSession: () => undefined, navigate: () => undefined, openSettings: () => undefined },
+						ui: {
+							mountBadge: () => ({ dispose: () => undefined, update: () => undefined }),
+							mountButton: () => ({ dispose: () => undefined, update: () => undefined }),
+							mountSettingsRows: () => ({ dispose: () => undefined, update: () => undefined }),
+							openDialog: (opts: { content: (el: HTMLElement, signal: AbortSignal) => void }) => {
+								const dlg = new MinimalDomNode("div");
+								const dAc = new AbortController();
+								opts.content(dlg as unknown as HTMLElement, dAc.signal);
+								return { dispose: () => dAc.abort() };
+							},
+						},
+					} as unknown as PluginFrontendContext;
+
+					// 1. mountPlannerView -> get-state must match studyDay 2026-12-08
+					const viewHost = new MinimalDomNode("div");
+					const unmountView = mountPlannerView(frontendCtx, viewHost as unknown as HTMLElement, ac.signal);
+					await new Promise((r) => setTimeout(r, 20));
+					const viewStateCall = rpcLog.find((c) => c.op === "get-state");
+					assert.ok(viewStateCall, "mountPlannerView must call get-state");
+					assert.equal(
+						(viewStateCall.input as Record<string, unknown> | undefined)?.todayIso,
+						undefined,
+						"mountPlannerView must omit todayIso so backend dayStartHour applies",
+					);
+					const viewSnap = viewStateCall.result as PlannerSnapshot;
+					assert.equal(viewSnap.todayIso, "2026-12-08");
+					assert.equal(viewSnap.momentum?.studyDay, "2026-12-08");
+					assert.ok(
+						(viewSnap.momentum?.activeMinutes ?? 0) > 0,
+						`expected activeMinutes > 0 from view get-state, got ${String(viewSnap.momentum?.activeMinutes)}`,
+					);
+					assert.equal(viewSnap.metricsByCourse[courseId]!.daysUntilExam, 1);
+
+					// 2. registerExamPlannerSettings -> get-state must omit todayIso
+					rpcLog.length = 0;
+					const disposeSettings = registerExamPlannerSettings(frontendCtx);
+					assert.ok(settingsMountFn, "settings mount registered");
+					const settingsHost = new MinimalDomNode("div");
+					(settingsMountFn as (el: HTMLElement, signal: AbortSignal) => void)(
+						settingsHost as unknown as HTMLElement,
+						ac.signal,
+					);
+					await new Promise((r) => setTimeout(r, 20));
+					const settingsStateCall = rpcLog.find((c) => c.op === "get-state");
+					assert.ok(settingsStateCall, "settings panel must call get-state");
+					assert.equal(
+						(settingsStateCall.input as Record<string, unknown> | undefined)?.todayIso,
+						undefined,
+						"settings panel must omit todayIso",
+					);
+					disposeSettings();
+
+					// 3. openCourseMockDialog -> get-course-mock-metadata must omit todayIso
+					rpcLog.length = 0;
+					openCourseMockDialog(frontendCtx, {
+						snapshot: viewSnap,
+						initialCourseId: courseId,
+						signal: ac.signal,
+						onShowInfo: () => undefined,
+						onError: () => undefined,
+					});
+					await new Promise((r) => setTimeout(r, 20));
+					const mockMetaCall = rpcLog.find((c) => c.op === "get-course-mock-metadata");
+					assert.ok(mockMetaCall, "course mock dialog must call get-course-mock-metadata");
+					assert.equal(
+						(mockMetaCall.input as Record<string, unknown> | undefined)?.todayIso,
+						undefined,
+						"course mock dialog must omit todayIso",
+					);
+
+					// 4. launchTopicSession without deps.todayIso omits todayIso on RPC calls
+					rpcLog.length = 0;
+					const memStore = new Map<string, string>();
+					const storage: StorageLike = {
+						getItem: (k) => memStore.get(k) ?? null,
+						setItem: (k, v) => {
+							memStore.set(k, v);
+						},
+						removeItem: (k) => {
+							memStore.delete(k);
+						},
+					};
+					await launchTopicSession(
+						{
+							call: (op, inp) => frontendCtx.call(op, inp),
+							openSession: () => undefined,
+							fetchFn: async () => ({
+								ok: true,
+								status: 200,
+								json: async () => ({ id: "chat-launched-1", title: "Launched" }),
+							}),
+							storage,
+						},
+						{ topicId, kind: "teach" },
+					);
+					const prepCall = rpcLog.find((c) => c.op === "prepare-session-launch");
+					const linkCall = rpcLog.find((c) => c.op === "link-topic-session");
+					assert.ok(prepCall && linkCall, "launchTopicSession must call prepare and link");
+					assert.equal((prepCall.input as Record<string, unknown>).todayIso, undefined);
+					assert.equal((linkCall.input as Record<string, unknown>).todayIso, undefined);
+
+					unmountView();
+				} finally {
+					ac.abort();
+					dispose?.();
+				}
+			});
+		});
 	});
 });

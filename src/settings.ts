@@ -1,5 +1,4 @@
 import type { PluginFrontendContext, PluginSettingsSchema } from "learnharness-plugin-api";
-import { localTodayIso } from "./planner.ts";
 import {
 	DEFAULT_PRACTICE_SETTINGS,
 	MAX_DAILY_PRACTICE_CAP,
@@ -188,7 +187,7 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			try {
 				const [modelsRes, snap] = await Promise.all([
 					ctx.call<ListAiModelsResult>("list-ai-models", {}),
-					ctx.call<PlannerSnapshot>("get-state", { todayIso: localTodayIso() }),
+					ctx.call<PlannerSnapshot>("get-state", {}),
 				]);
 				if (signal.aborted) return;
 				data = modelsRes;
@@ -207,7 +206,6 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			try {
 				const snap = await ctx.call<PlannerSnapshot>("save-practice-settings", {
 					...patch,
-					todayIso: localTodayIso(),
 				});
 				if (signal.aborted) return;
 				practiceSettings = snap.practiceSettings;
@@ -227,7 +225,6 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			try {
 				const snap = await ctx.call<PlannerSnapshot>("save-ai-settings", {
 					...patch,
-					todayIso: localTodayIso(),
 				});
 				if (signal.aborted) return;
 				if (data) {

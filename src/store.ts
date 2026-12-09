@@ -1793,6 +1793,35 @@ export function writeFileAtomicSync(dataDirectory: string, targetPath: string, s
 	}
 }
 
+const STALE_TMP_MAX_AGE_MS = 5 * 60 * 1000;
+const STALE_TEMP_FILE_RE = /^\.exam-planner\.[^/\\]+\.tmp$/;
+
+/** Best-effort sweep of orphaned .exam-planner.*.tmp files older than maxAgeMs; never throws. */
+export function sweepStaleTempFilesSync(
+	dataDirectory: string,
+	maxAgeMs = STALE_TMP_MAX_AGE_MS,
+	nowMs = Date.now(),
+): void {
+	try {
+		assertNotSymlinkDirectory(dataDirectory);
+		const entries = fs.readdirSync(dataDirectory);
+		for (const entry of entries) {
+			if (!STALE_TEMP_FILE_RE.test(entry)) continue;
+			const candidatePath = path.join(dataDirectory, entry);
+			try {
+				const stat = fs.lstatSync(candidatePath, { throwIfNoEntry: false });
+				if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+				if (nowMs - stat.mtimeMs < maxAgeMs) continue;
+				fs.unlinkSync(candidatePath);
+			} catch {
+				// best-effort per-file sweep (ignore locked or already-removed temp files)
+			}
+		}
+	} catch {
+		// best-effort sweep (ignore missing directory or transient I/O errors)
+	}
+}
+
 function mergeTopicNotes(existingNotes: string, noteAppend: string): string {
 	const trimmedAppend = noteAppend.trim();
 	if (!trimmedAppend) return existingNotes;
@@ -2862,6 +2891,7 @@ export class ExamPlannerStore {
 
 		const stat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
 		if (!stat) {
+			sweepStaleTempFilesSync(this.dataDirectory);
 			const empty = createEmptyState();
 			this.lastFingerprint = missingFileFingerprint();
 			this.currentState = empty;
@@ -2917,6 +2947,7 @@ export class ExamPlannerStore {
 			detailed.oversizedNoteCount > 0 ? buildOversizedNotesWarning(detailed.oversizedNoteCount) : null;
 		this.currentState = detailed.state;
 		this.recoveryWarning = recoveryWarning;
+		sweepStaleTempFilesSync(this.dataDirectory);
 		return { state: detailed.state, recoveryWarning };
 	}
 
@@ -3023,5 +3054,6 @@ export class ExamPlannerStore {
 		// 4. Fingerprint frissítés szigorúan a .bak írás SIKERE után
 		const savedStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });
 		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
+		sweepStaleTempFilesSync(this.dataDirectory);
 	}
 }

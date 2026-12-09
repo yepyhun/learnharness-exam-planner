@@ -1,5 +1,4 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { localTodayIso } from "./planner.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
 import {
 	MAX_STYLE_PROFILE_LEN,
@@ -170,7 +169,6 @@ export function renderQuestionBankPanel(
 												...(imageRefInput.value.trim() ? { imageRef: imageRefInput.value.trim() } : {}),
 											},
 										],
-										todayIso: localTodayIso(),
 									});
 									handle.dispose();
 									callbacks.onSnapshotUpdated(next, "Vizsgakérdés elmentve.");
@@ -228,7 +226,6 @@ export function renderQuestionBankPanel(
 									const next = await ctx.call<PlannerSnapshot>("import-question-bank", {
 										mode: "merge",
 										rawJson: area.value,
-										todayIso: localTodayIso(),
 									});
 									handle.dispose();
 									callbacks.onSnapshotUpdated(next, "Kérdésbank sikeresen importálva.");
@@ -470,7 +467,6 @@ export function renderQuestionBankPanel(
 								items: chosen,
 								styleProfile: preview.styleProfile,
 								sourceName,
-								todayIso: localTodayIso(),
 							});
 							if (signal.aborted) return;
 							preview = null;
@@ -553,7 +549,6 @@ export function renderQuestionBankPanel(
 						const next = await ctx.call<PlannerSnapshot>("update-style-profile", {
 							containerId,
 							styleProfile: styleProfileDraft,
-							todayIso: localTodayIso(),
 						});
 						if (signal.aborted) return;
 						savingStyleProfile = false;
@@ -640,7 +635,6 @@ export function renderQuestionBankPanel(
 						try {
 							const next = await ctx.call<PlannerSnapshot>("delete-exam-question", {
 								questionId: q.id,
-								todayIso: localTodayIso(),
 							});
 							callbacks.onSnapshotUpdated(next, "Vizsgakérdés törölve.");
 							await loadQuestions();

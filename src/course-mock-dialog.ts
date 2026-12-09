@@ -1,5 +1,4 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { localTodayIso } from "./planner.ts";
 import { launchCourseMockSession } from "./session-launcher.ts";
 import {
 	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
@@ -227,7 +226,6 @@ export function openCourseMockDialog(
 					try {
 						const fetched = await ctx.call<CourseMockMetadataResult>("get-course-mock-metadata", {
 							courseId,
-							todayIso: localTodayIso(),
 						});
 						if (dialogSignal.aborted || seq !== requestSeq) return;
 						meta = fetched;
@@ -261,7 +259,6 @@ export function openCourseMockDialog(
 							mode,
 							mistakeWindow,
 							recordUsage: false,
-							todayIso: localTodayIso(),
 						});
 						if (dialogSignal.aborted) return;
 						const res = await copyTextWithDialogFallback(
@@ -293,7 +290,6 @@ export function openCourseMockDialog(
 							{
 								call: (op, input) => ctx.call(op, input),
 								openSession: (id) => ctx.app.openSession(id),
-								todayIso: localTodayIso(),
 								signal: dialogSignal,
 							},
 							{

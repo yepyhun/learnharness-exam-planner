@@ -34,7 +34,6 @@ import {
 	buildTodayFocus,
 	calculateCourseMetrics,
 	diffCalendarDays,
-	localTodayIso,
 	resolveTodayIso,
 } from "./planner.ts";
 import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
@@ -784,7 +783,8 @@ function buildSnapshot(
 	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
 	// Read-only FSRS-6 kártyaterhelés + tétel/tantárgy kártyaegészség (image-occlusion + core flashcards, 0 írás!)
 	const cardLoadNow =
-		momentumOptions?.explicitTodayIso === true && todayIso !== localTodayIso()
+		momentumOptions?.explicitTodayIso === true &&
+		todayIso !== getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour)
 			? new Date(`${todayIso}T12:00:00`)
 			: new Date(momentumNowMs);
 	const cardProjection = externalCardSync.readSnapshotProjection({
@@ -963,6 +963,29 @@ export function activate(ctx: PluginBackendContext): () => void {
 		},
 	) => snapshotWithDashboardFor(todayIso, momentumOptions).snapshot;
 
+	// Use study-day key (dayStartHour) for live calls; keep explicit YYYY-MM-DD overrides for simulations/tests.
+	const resolveRequestToday = (
+		clientTodayIso: unknown,
+		state: ExamPlannerState = store.getState(),
+		nowMs: number = Date.now(),
+	): { todayIso: string; explicitTodayIso: boolean } => {
+		if (clientTodayIso === undefined || clientTodayIso === null || clientTodayIso === "") {
+			return {
+				todayIso: getStudyDayKey(nowMs, resolvePracticeSettings(state).dayStartHour),
+				explicitTodayIso: false,
+			};
+		}
+		return {
+			todayIso: resolveTodayIso(clientTodayIso),
+			explicitTodayIso: true,
+		};
+	};
+	const snapshotForRequest = (resolved: { todayIso: string; explicitTodayIso: boolean }) =>
+		snapshotFor(resolved.todayIso, {
+			activeChatId: momentumEngine.lastActiveChatId,
+			explicitTodayIso: resolved.explicitTodayIso,
+		});
+
 	const momentumEngine = createMomentumEngine({
 		getState: () => store.getState(),
 		syncFromDiskIfChanged: (opts) => {
@@ -1071,6 +1094,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							store.syncFromDisk({ strictOnInvalid: false });
 							return store.getState();
 						},
+						getTodayIso: () => resolveRequestToday(undefined).todayIso,
 						learning: ctx.learning,
 						createProposal,
 						sampleQuestions: (req) => {
@@ -1245,7 +1269,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 						getRoadmapContext: (todayIsoArg) => {
 							store.syncFromDisk({ strictOnInvalid: false });
 							const state = store.getState();
-							const { snapshot, dashboard } = snapshotWithDashboardFor(todayIsoArg ?? localTodayIso(), {
+							const resolved = resolveRequestToday(todayIsoArg, state);
+							const { snapshot, dashboard } = snapshotWithDashboardFor(resolved.todayIso, {
+								explicitTodayIso: resolved.explicitTodayIso,
 								skipMomentum: true,
 							});
 							const gpsByContainer = new Map<
@@ -1302,12 +1328,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("get-state", (rawInput) => {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const input = asInputObject(rawInput);
-			const hasExplicitToday = input.todayIso !== undefined;
-			const todayIso = resolveTodayIso(input.todayIso);
-			return snapshotFor(todayIso, {
-				activeChatId: momentumEngine.lastActiveChatId,
-				explicitTodayIso: hasExplicitToday,
-			});
+			return snapshotForRequest(resolveRequestToday(input.todayIso));
 		}),
 	);
 
@@ -1330,9 +1351,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("save-course", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
-				tx.upsertCourse(input, todayIso);
-				return snapshotFor(todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
+				tx.upsertCourse(input, resolved.todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1341,14 +1362,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("delete-course", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				const deletedId = tx.deleteCourse(input.id, { collectValidTargetKeys: collectCurrentValidTargetKeys });
 				sourceStore.deleteCourseDirectories(deletedId);
 				const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
 				}
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1357,18 +1378,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("save-topic", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
-				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
-				tx.upsertTopic(input, todayIso, {
+				const resolved = resolveRequestToday(input.todayIso);
+				tx.upsertTopic(input, resolved.todayIso, {
 					beforeUpdateCommit: (prevState) => {
 						const nowMs = Date.now();
-						const studyDayKey = hasExplicitToday
-							? todayIso
+						const studyDayKey = resolved.explicitTodayIso
+							? resolved.todayIso
 							: getStudyDayKey(nowMs, resolvePracticeSettings(prevState).dayStartHour);
 						return momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
 					},
 				});
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1377,9 +1397,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("bulk-add-topics", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.bulkAddTopics(input.courseId, input.text);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1388,9 +1408,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("bulk-add-topics-structured", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.bulkAddTopicsStructured(input.courseId, input.items);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1399,13 +1419,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("delete-topic", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				const deletedId = tx.deleteTopic(input.id, { collectValidTargetKeys: collectCurrentValidTargetKeys });
 				const prunedQBank = pruneQuestionBankForDeletedTopic(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
 				}
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1415,7 +1435,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const state = store.getState();
 			const input = asInputObject(rawInput);
-			const todayIso = resolveTodayIso(input.todayIso);
+			const { todayIso } = resolveRequestToday(input.todayIso, state);
 			if (typeof input.topicId !== "string" || !input.topicId.trim()) {
 				throw new Error("Hiányzó topicId.");
 			}
@@ -1494,9 +1514,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("link-topic-session", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
-				tx.linkTopicSession(input.topicId, input.chatId, todayIso);
-				return snapshotFor(todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
+				tx.linkTopicSession(input.topicId, input.chatId, resolved.todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1526,7 +1546,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("save-ai-settings", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				const current = resolveAiSettings(tx.state);
 
 				let extractorModel = current.extractorModel;
@@ -1555,7 +1575,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					autoStatusOnLaunch,
 				};
 				tx.commit(withStatePreserved(tx.state, { aiSettings: nextAiSettings }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1622,19 +1642,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("apply-progress-proposal", (rawInput): Promise<ApplyProgressProposalResult> =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
-				const hasExplicitToday = typeof input.todayIso === "string" && input.todayIso.trim().length > 0;
-				const { proposal, idempotentNoOp } = tx.applyProposal(input, todayIso, {
+				const resolved = resolveRequestToday(input.todayIso);
+				const { proposal, idempotentNoOp } = tx.applyProposal(input, resolved.todayIso, {
 					beforeCommit: (prevState) => {
 						const nowMs = Date.now();
-						const studyDayKey = hasExplicitToday
-							? todayIso
+						const studyDayKey = resolved.explicitTodayIso
+							? resolved.todayIso
 							: getStudyDayKey(nowMs, resolvePracticeSettings(prevState).dayStartHour);
 						return momentumEngine.captureDayStartReadinessBeforeMutation(studyDayKey, nowMs);
 					},
 				});
 				return {
-					snapshot: snapshotFor(todayIso),
+					snapshot: snapshotForRequest(resolved),
 					proposal,
 					idempotentNoOp,
 				};
@@ -1646,10 +1665,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("dismiss-progress-proposal", (rawInput): Promise<DismissProgressProposalResult> =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				const { proposal } = tx.dismissProposal(input.proposalId);
 				return {
-					snapshot: snapshotFor(todayIso),
+					snapshot: snapshotForRequest(resolved),
 					proposal,
 				};
 			}),
@@ -1660,9 +1679,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("set-path-config", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
-				tx.updatePathConfig(input, todayIso);
-				return snapshotFor(todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
+				tx.updatePathConfig(input, resolved.todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1671,9 +1690,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("save-practice-settings", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.updatePracticeSettings(input);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved.explicitTodayIso ? resolved : resolveRequestToday(undefined));
 			}),
 		),
 	);
@@ -1682,7 +1701,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("link-path-node-session", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.pathId !== "string" || !input.pathId.trim() || input.pathId.trim().length > 128) {
 					throw new Error("Érvénytelen pathId.");
 				}
@@ -1711,7 +1730,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					[key]: nextList,
 				};
 				tx.commit(withStatePreserved(tx.state, { externalSessionLinks: nextLinks }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1721,7 +1740,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const state = store.getState();
 			const input = asInputObject(rawInput);
-			const todayIso = resolveTodayIso(input.todayIso);
+			const { todayIso } = resolveRequestToday(input.todayIso, state);
 			const sessionKind = input.sessionKind;
 			if (sessionKind !== "practice" && sessionKind !== "teach") {
 				throw new Error('Érvénytelen sessionKind (elvárt: "practice" vagy "teach").');
@@ -1811,7 +1830,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const state = store.getState();
 			const input = asInputObject(rawInput);
-			const todayIso = resolveTodayIso(input.todayIso);
+			const { todayIso } = resolveRequestToday(input.todayIso, state);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
 			}
@@ -1852,7 +1871,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const state = store.getState();
 			const input = asInputObject(rawInput);
-			const todayIso = resolveTodayIso(input.todayIso);
+			const { todayIso } = resolveRequestToday(input.todayIso, state);
 			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 				throw new Error("Hiányzó courseId.");
 			}
@@ -1934,9 +1953,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("link-course-mock-session", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.linkCourseMockSession(input);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -1968,12 +1987,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("import-backup", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.importBackup(
 					{ mode: input.mode, rawJson: input.rawJson },
 					{ collectValidTargetKeys: collectCurrentValidTargetKeys },
 				);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved.explicitTodayIso ? resolved : resolveRequestToday(undefined));
 			}),
 		),
 	);
@@ -1989,7 +2008,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				store.syncFromDisk({ strictOnInvalid: false });
 				const state = store.getState();
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const { todayIso } = resolveRequestToday(input.todayIso, state);
 				const baseRevision = state.revision;
 				const practiceSettings = resolvePracticeSettings(state);
 				const { sessions, sessionMap } = buildGraphIndexes(ctx);
@@ -2077,7 +2096,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.transact((tx) => {
 				const state = tx.state;
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.baseRevision !== "number" || !Number.isInteger(input.baseRevision)) {
 					throw new Error("Hiányzó vagy érvénytelen baseRevision.");
 				}
@@ -2124,7 +2143,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				});
 
 				tx.commit(withStatePreserved(state, { roadmapOverlay: overlay }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2133,9 +2152,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("reset-strategy-overlay", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				tx.commit(withStatePreserved(tx.state, { roadmapOverlay: null }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2144,7 +2163,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("dismiss-strategy-trigger", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.triggerKey !== "string" || !input.triggerKey.trim()) {
 					throw new Error("Hiányzó triggerKey.");
 				}
@@ -2157,7 +2176,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					dismissedTriggerKey: input.triggerKey.trim(),
 				});
 				tx.commit(withStatePreserved(tx.state, { roadmapOverlay: overlay }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2236,7 +2255,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("save-exam-questions", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (
 					typeof input.containerId !== "string" ||
 					!input.containerId.trim() ||
@@ -2294,7 +2313,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					styleProfileByContainer: nextProfiles,
 				};
 				commitQuestionBank(nextQBank);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2303,7 +2322,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("update-style-profile", (rawInput) =>
 			store.transact(() => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (
 					typeof input.containerId !== "string" ||
 					!input.containerId.trim() ||
@@ -2332,7 +2351,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					questions: qBankState.questions,
 					styleProfileByContainer: nextProfiles,
 				});
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2341,7 +2360,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("delete-exam-question", (rawInput) =>
 			store.transact(() => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.questionId !== "string" || !input.questionId.trim()) {
 					throw new Error("Hiányzó questionId.");
 				}
@@ -2355,7 +2374,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					revision: qBankState.revision + 1,
 					questions: nextQuestions,
 				});
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2381,7 +2400,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("import-question-bank", (rawInput) =>
 			store.transact(() => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				const mode = input.mode;
 				if (mode !== "replace" && mode !== "merge") {
 					throw new Error('Érvénytelen import mód (elvárt: "replace" vagy "merge").');
@@ -2414,7 +2433,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					questions: nextQuestions,
 					styleProfileByContainer: nextProfiles,
 				});
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2423,11 +2442,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.handle("dismiss-recovery-warning", (rawInput) =>
 			store.transact((tx) => {
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				store.dismissRecoveryWarning();
 				qBankRecoveryWarning = null;
 				ctx.events.emit("state-changed", { revision: tx.state.revision });
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2438,7 +2457,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.transact((tx) => {
 				const state = tx.state;
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 					throw new Error("Hiányzó courseId.");
 				}
@@ -2499,7 +2518,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					updatedAt: new Date().toISOString(),
 				};
 				tx.commit(withStatePreserved(state, { courses: nextCourses }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2509,7 +2528,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.transact((tx) => {
 				const state = tx.state;
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 					throw new Error("Hiányzó courseId.");
 				}
@@ -2542,7 +2561,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					updatedAt: new Date().toISOString(),
 				};
 				tx.commit(withStatePreserved(state, { courses: nextCourses }));
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2552,7 +2571,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			store.transact((tx) => {
 				const state = tx.state;
 				const input = asInputObject(rawInput);
-				const todayIso = resolveTodayIso(input.todayIso);
+				const resolved = resolveRequestToday(input.todayIso);
 				if (typeof input.courseId !== "string" || !input.courseId.trim()) {
 					throw new Error("Hiányzó courseId.");
 				}
@@ -2600,7 +2619,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				tx.commit(withStatePreserved(state, { courses: nextCourses, topics: nextTopics }));
 				sourceStore.deleteSourceFiles(courseId, targetSource);
-				return snapshotFor(todayIso);
+				return snapshotForRequest(resolved);
 			}),
 		),
 	);
@@ -2680,7 +2699,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
 					throw new Error("Hiányzó uploadId.");
 				}
-				const todayIso = resolveTodayIso(input.todayIso);
+				const { todayIso } = resolveRequestToday(input.todayIso);
 				const commitResult = bundleService.commitUpload(input.uploadId.trim());
 				const applied = bundleService.applyImportedBundle({
 					commitResult,
