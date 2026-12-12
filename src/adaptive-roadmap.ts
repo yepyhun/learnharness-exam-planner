@@ -542,16 +542,24 @@ function buildFinalProjection(
 	todayNewSlots: number,
 ): RoadmapExamProjection {
 	const mode: "auto" | "manual" = s.input.dailyTarget >= 1 ? "manual" : "auto";
-	const bottlenecks = s.input.items
-		.filter((item) => item.isBottleneck && !item.isSecure)
-		.sort((a, b) => b.stuckness - a.stuckness || b.openRetestCount - a.openRetestCount || a.title.localeCompare(b.title, "hu"));
-	const remainingItems = s.input.items
-		.filter((item) => !item.isSecure)
+	const indexed = s.input.items.map((item, idx) => ({ item, idx }));
+	const bottlenecks = indexed
+		.filter(({ item }) => item.isBottleneck && !item.isSecure)
+		.sort(
+			(a, b) =>
+				b.item.stuckness - a.item.stuckness ||
+				b.item.openRetestCount - a.item.openRetestCount ||
+				a.idx - b.idx,
+		)
+		.map(({ item }) => item);
+	const remainingItems = indexed
+		.filter(({ item }) => !item.isSecure)
 		.sort((a, b) => {
-			if (a.isBottleneck !== b.isBottleneck) return a.isBottleneck ? -1 : 1;
-			if (a.dueToday !== b.dueToday) return a.dueToday ? -1 : 1;
-			return b.remainingWorkTEU - a.remainingWorkTEU || a.title.localeCompare(b.title, "hu");
-		});
+			if (a.item.isBottleneck !== b.item.isBottleneck) return a.item.isBottleneck ? -1 : 1;
+			if (a.item.dueToday !== b.item.dueToday) return a.item.dueToday ? -1 : 1;
+			return b.item.remainingWorkTEU - a.item.remainingWorkTEU || a.idx - b.idx;
+		})
+		.map(({ item }) => item);
 
 	const completedPct =
 		s.totalWorkTEU <= 0

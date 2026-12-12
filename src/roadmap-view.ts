@@ -1,11 +1,13 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { buildClientWhatIfInputs, simulateMultiExamRoadmap } from "./adaptive-roadmap.ts";
-import { diffCalendarDays } from "./planner.ts";
+import { addCalendarDays } from "./fsrs-practice.ts";
+import { diffCalendarDays, parseCalendarDate } from "./planner.ts";
 import type {
 	AdaptiveRoadmapSnapshot,
 	PlannerSnapshot,
 	PracticeTarget,
 	RoadmapExamProjection,
+	RoadmapTopicItem,
 	StrategyPlanPreview,
 } from "./types.ts";
 import {
@@ -17,12 +19,99 @@ import {
 	formatDaysUntilExam,
 } from "./ui-helpers.ts";
 
+export const EXAM_YIELD_BADGE_THRESHOLD = 1.15;
+
+export interface RoadmapDayBuckets {
+	today: RoadmapTopicItem[];
+	tomorrow: RoadmapTopicItem[];
+	later: RoadmapTopicItem[];
+}
+
+export function partitionRoadmapItemsByDay(
+	exam: RoadmapExamProjection,
+	todayIso: string,
+): RoadmapDayBuckets {
+	const items = exam.remainingItems;
+	if (items.length === 0) {
+		return { today: [], tomorrow: [], later: [] };
+	}
+
+	const tomorrowIso = parseCalendarDate(todayIso) ? addCalendarDays(todayIso, 1) : null;
+
+	let todayNewQuota: number;
+	let tomorrowNewQuota: number;
+	if (exam.mode === "auto") {
+		todayNewQuota = Number.isFinite(exam.todayNewSlots) ? Math.max(0, Math.round(exam.todayNewSlots)) : 0;
+		tomorrowNewQuota =
+			todayNewQuota > 0
+				? todayNewQuota
+				: Number.isFinite(exam.todayAllocTEU) && exam.todayAllocTEU > 0
+					? Math.max(1, Math.round(exam.todayAllocTEU))
+					: 1;
+	} else {
+		const safeDailyTarget =
+			Number.isFinite(exam.dailyTarget) && exam.dailyTarget >= 1 ? Math.round(exam.dailyTarget) : 1;
+		todayNewQuota =
+			Number.isFinite(exam.todayNewSlots) && exam.todayNewSlots > 0
+				? Math.round(exam.todayNewSlots)
+				: safeDailyTarget;
+		tomorrowNewQuota = safeDailyTarget;
+	}
+
+	const assigned = new Set<number>();
+	const todayIdx: number[] = [];
+	const tomorrowIdx: number[] = [];
+	const laterIdx: number[] = [];
+
+	// 1. fázis: ma esedékes tételek
+	for (let i = 0; i < items.length; i += 1) {
+		if (items[i]!.dueToday === true) {
+			todayIdx.push(i);
+			assigned.add(i);
+		}
+	}
+
+	// 2. fázis: holnap esedékes tételek (lefoglalva holnapra, ne csússzanak fel a mai kvótába)
+	if (tomorrowIso !== null) {
+		for (let i = 0; i < items.length; i += 1) {
+			if (!assigned.has(i) && items[i]!.dueDay === tomorrowIso) {
+				tomorrowIdx.push(i);
+				assigned.add(i);
+			}
+		}
+	}
+
+	// 3. fázis: fennmaradó tételek eredeti bemeneti sorrendben
+	let remToday = todayNewQuota;
+	let remTomorrow = tomorrowNewQuota;
+	for (let i = 0; i < items.length; i += 1) {
+		if (assigned.has(i)) continue;
+		assigned.add(i);
+		if (remToday > 0) {
+			todayIdx.push(i);
+			remToday -= 1;
+		} else if (remTomorrow > 0) {
+			tomorrowIdx.push(i);
+			remTomorrow -= 1;
+		} else {
+			laterIdx.push(i);
+		}
+	}
+
+	return {
+		today: todayIdx.map((i) => items[i]!),
+		tomorrow: tomorrowIdx.map((i) => items[i]!),
+		later: laterIdx.map((i) => items[i]!),
+	};
+}
+
 export interface RoadmapViewState {
 	selectedContainerId: string | null;
 	whatIfMinutes: number | null;
 	strategyPreview: StrategyPlanPreview | null;
 	generatingStrategy: boolean;
 	applyingStrategy: boolean;
+	laterExpandedIds?: ReadonlySet<string>;
 }
 
 export interface RoadmapViewCallbacks {
@@ -35,6 +124,7 @@ export interface RoadmapViewCallbacks {
 	onResetOverlay: () => void;
 	onLaunchSmart: (target: PracticeTarget, sessionKind: "practice" | "teach", targetKey: string) => void;
 	onOpenNewCourse: () => void;
+	onToggleLaterExpanded?: (containerId: string, expanded: boolean) => void;
 }
 
 function formatGpsBadge(ex: RoadmapExamProjection): { text: string; color: string } {
@@ -104,6 +194,7 @@ export function renderRoadmapView(
 	);
 	let currentWhatIfMinutes: number | null = viewState.whatIfMinutes;
 	let currentSelectedId: string | null = viewState.selectedContainerId;
+	const localLaterExpandedIds = new Set<string>(viewState.laterExpandedIds ?? []);
 
 	const computeActiveRoadmap = (): AdaptiveRoadmapSnapshot => {
 		if (currentWhatIfMinutes === null) return baseRoadmap;
@@ -540,16 +631,29 @@ export function renderRoadmapView(
 		if (selectedExam.remainingItems.length === 0) {
 			remBox.appendChild(createEl("div", { className: "ep-small ep-muted", text: "Minden téma biztos állapotban van." }));
 		} else {
-			const remList = createEl("div", { className: "ep-compact-list" });
-			for (const item of selectedExam.remainingItems.slice(0, 12)) {
-				const row = createEl("div", { className: "ep-compact-row" });
+			const buckets = partitionRoadmapItemsByDay(selectedExam, activeRoadmap.todayIso || snap.todayIso);
+
+			const renderRoadmapTopicRow = (item: RoadmapTopicItem, isPrimaryNext: boolean): HTMLElement => {
+				const row = createEl("div", {
+					className: isPrimaryNext ? "ep-compact-row ep-compact-row-next" : "ep-compact-row",
+				});
 				row.style.borderLeftColor = selectedExam.containerColor;
 				const info = createEl("div", { className: "ep-compact-row-info" });
-				info.appendChild(createEl("span", { className: "ep-small", text: item.title }));
+				const hasQuietYield =
+					item.examYieldBoost > 1.01 && item.examYieldBoost < EXAM_YIELD_BADGE_THRESHOLD;
+				info.appendChild(
+					createEl("span", {
+						className: "ep-small",
+						text: item.title,
+						title: hasQuietYield
+							? `${item.title} · vizsgasúly ×${item.examYieldBoost.toFixed(2)}`
+							: item.title,
+					}),
+				);
 				if (item.effortWeight !== 1) {
 					info.appendChild(createEl("span", { className: "ep-reason-pill", text: `${item.effortWeight}× súly` }));
 				}
-				if (item.examYieldBoost > 1.01) {
+				if (item.examYieldBoost >= EXAM_YIELD_BADGE_THRESHOLD) {
 					info.appendChild(
 						createEl("span", {
 							className: "ep-reason-pill",
@@ -565,7 +669,7 @@ export function renderRoadmapView(
 					{
 						label: isLaunching ? "Indítás..." : kind === "teach" ? "Tanulás" : "Gyakorlás",
 						icon: kind === "teach" ? STATIC_PLAY_SVG : STATIC_TARGET_SVG,
-						variant: "secondary",
+						variant: isPrimaryNext ? "default" : "secondary",
 						size: "xs",
 						disabled: isLaunching,
 						onClick: () => callbacks.onLaunchSmart(item.target, kind, item.targetKey),
@@ -573,9 +677,91 @@ export function renderRoadmapView(
 					{ signal: dynSignal },
 				);
 				row.append(info, btnSlot);
-				remList.appendChild(row);
+				return row;
+			};
+
+			// 1. Ma (N tétel)
+			const todayBucket = createEl("div", {
+				className: "ep-roadmap-bucket ep-roadmap-bucket-today",
+				attrs: { "data-ep-roadmap-bucket": "today" },
+			});
+			todayBucket.appendChild(
+				createEl("div", {
+					className: "ep-roadmap-bucket-heading",
+					text: `Ma (${buckets.today.length} tétel)`,
+				}),
+			);
+			if (buckets.today.length === 0) {
+				todayBucket.appendChild(
+					createEl("div", {
+						className: "ep-roadmap-bucket-empty ep-small ep-muted",
+						text: "Ma más vizsgára jut a kapacitás · Holnap folytatódik",
+					}),
+				);
+			} else {
+				const todayList = createEl("div", { className: "ep-compact-list" });
+				buckets.today.forEach((item, idx) => {
+					todayList.appendChild(renderRoadmapTopicRow(item, idx === 0));
+				});
+				todayBucket.appendChild(todayList);
 			}
-			remBox.appendChild(remList);
+			remBox.appendChild(todayBucket);
+
+			// 2. Holnap (M tétel)
+			if (buckets.tomorrow.length > 0) {
+				const tomorrowBucket = createEl("div", {
+					className: "ep-roadmap-bucket",
+					attrs: { "data-ep-roadmap-bucket": "tomorrow" },
+				});
+				tomorrowBucket.appendChild(
+					createEl("div", {
+						className: "ep-roadmap-bucket-heading ep-muted",
+						text: `Holnap (${buckets.tomorrow.length} tétel)`,
+					}),
+				);
+				const tomorrowList = createEl("div", { className: "ep-compact-list" });
+				for (const item of buckets.tomorrow) {
+					tomorrowList.appendChild(renderRoadmapTopicRow(item, false));
+				}
+				tomorrowBucket.appendChild(tomorrowList);
+				remBox.appendChild(tomorrowBucket);
+			}
+
+			// 3. További napok (K tétel) — 0 csonkolás, állapot-megőrző <details>
+			if (buckets.later.length > 0) {
+				const laterDetails = createEl("details", {
+					className: "ep-roadmap-later-details",
+					attrs: {
+						"data-ep-roadmap-later": "true",
+						"data-ep-roadmap-bucket": "later",
+					},
+				});
+				laterDetails.open = localLaterExpandedIds.has(selectedExam.containerId);
+				laterDetails.addEventListener(
+					"toggle",
+					() => {
+						if (laterDetails.open) {
+							localLaterExpandedIds.add(selectedExam.containerId);
+						} else {
+							localLaterExpandedIds.delete(selectedExam.containerId);
+						}
+						callbacks.onToggleLaterExpanded?.(selectedExam.containerId, laterDetails.open);
+					},
+					{ signal: dynSignal },
+				);
+				laterDetails.appendChild(
+					createEl("summary", {
+						className: "ep-roadmap-later-summary ep-small ep-muted",
+						text: `További napok (${buckets.later.length} tétel)`,
+					}),
+				);
+				const laterList = createEl("div", { className: "ep-compact-list ep-roadmap-later-list" });
+				for (const item of buckets.later) {
+					laterList.appendChild(renderRoadmapTopicRow(item, false));
+				}
+				laterDetails.appendChild(laterList);
+				remBox.appendChild(laterDetails);
+			}
 		}
 		detailCard.appendChild(remBox);
 

@@ -14,6 +14,7 @@ import type {
 import { activate } from "../src/backend.ts";
 import {
 	describePracticeRowUrgency,
+	filterRedundantTriggerReasons,
 	formatCleanPracticeTitle,
 	renderTodayView,
 	type TodayViewCallbacks,
@@ -280,10 +281,12 @@ function makeMockFrontendCtx(onMountBtn?: () => void) {
 				el.textContent = o.text;
 				return { dispose: () => undefined, update: () => undefined };
 			},
-			mountButton: (el: FakeDomNode, o: { label: string; onClick?: () => void }) => {
+			mountButton: (el: FakeDomNode, o: { label: string; variant?: string; size?: string; onClick?: () => void }) => {
 				onMountBtn?.();
 				const btn = new FakeDomNode("button");
 				btn.textContent = o.label;
+				if (o.variant) btn.setAttribute("data-variant", o.variant);
+				if (o.size) btn.setAttribute("data-size", o.size);
 				if (o.onClick) btn.addEventListener("click", o.onClick);
 				el.appendChild(btn);
 				return { dispose: () => undefined, update: () => undefined };
@@ -561,6 +564,178 @@ describe("Today Practice UI — E2 & E4 (D4, D5, W3): renderTodayView kompakt k�
 				toggle.click();
 				assert.equal(overflowList.hidden, true);
 				assert.equal(mountBtnCount, mountsBeforeToggle);
+				ac.abort();
+			});
+		} finally {
+			h.dispose();
+		}
+	});
+});
+
+describe("v4.7.0 D2 / EARS-02 & EARS-03: Ma fókusz-fordítás (due === 0) & trigger-sáv dedup", () => {
+	it("filterRedundantTriggerReasons: hasHeaderPulse=true kiszűri a csúszás okot, gócot és új vizsgát megtartja", () => {
+		const reasons = [
+			"1 vizsga 2 napnál nagyobb csúszásban van",
+			"2 elakadási góc azonosítva",
+			"Új, még nem súlyozott vizsga jelent meg",
+		];
+		assert.deepEqual(filterRedundantTriggerReasons(reasons, true), [
+			"2 elakadási góc azonosítva",
+			"Új, még nem súlyozott vizsga jelent meg",
+		]);
+		assert.deepEqual(filterRedundantTriggerReasons(reasons, false), reasons);
+		assert.deepEqual(
+			filterRedundantTriggerReasons(["1 vizsga 2 napnál nagyobb csúszásban van"], true),
+			[],
+		);
+	});
+
+	it("D2 new-material mód: Új anyag tanulása 1. kártya (1. sor default Tanulás), alatta kompakt státusz-sáv (Rendben + Vizsga-főpróba + Holnap), csúszás-only trigger-sáv=0", async () => {
+		const dataDir = makeTempDir();
+		const h = createBackendHarness({ dataDirectory: dataDir });
+		try {
+			const c = await h.call<PlannerSnapshot>("save-course", {
+				name: "Algoritmusok",
+				color: "#3b82f6",
+				examDate: "2026-06-11",
+				bufferDays: 0,
+				dailyTarget: 3,
+				todayIso: "2026-06-10",
+			});
+			const courseId = c.state.courses[0]!.id;
+			for (let i = 1; i <= 3; i += 1) {
+				await h.call("save-topic", {
+					courseId,
+					title: `A${i} Tétel`,
+					status: "not_started",
+					confidence: 1,
+					todayIso: "2026-06-10",
+				});
+			}
+			const baseSnap = await h.call<PlannerSnapshot>("get-state", { todayIso: "2026-06-10" });
+			const tomorrowRow = makeRow({
+				targetKey: "topic:tmr-1",
+				title: "Holnapi gyakorló tétel",
+				badge: "tomorrow",
+				projection: makeProjection({
+					targetKey: "topic:tmr-1",
+					title: "Holnapi gyakorló tétel",
+					badge: "tomorrow",
+					dueToday: false,
+					dueDay: "2026-06-11",
+				}),
+			});
+
+			const snapPureSlip: PlannerSnapshot = {
+				...baseSnap,
+				smartDashboard: {
+					...baseSnap.smartDashboard,
+					heroPracticeRows: [],
+					overflowPracticeRows: [],
+					totalDuePracticeCount: 0,
+					tomorrowRows: [tomorrowRow],
+					summary: {
+						...baseSnap.smartDashboard.summary,
+						gpsPulseText: "Algoritmusok: 3 nap csúszás (+80 perc/nap)",
+					},
+				},
+				adaptiveRoadmap: {
+					...baseSnap.adaptiveRoadmap,
+					trigger: {
+						triggerKey: "slip-only-1",
+						reasons: ["1 vizsga 2 napnál nagyobb csúszásban van"],
+						dismissed: false,
+					},
+				},
+			};
+
+			await withFakeDocument(() => {
+				const ac = new AbortController();
+				const mockedCourses: string[] = [];
+				const root = renderTodayView(makeMockFrontendCtx(), snapPureSlip, ac.signal, {
+					launchingKeys: new Set(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+					onOpenCourseMock: (cid) => mockedCourses.push(cid),
+					onOpenRoadmapStrategy: () => undefined,
+					onDismissStrategyTrigger: () => undefined,
+				}) as unknown as FakeDomNode;
+
+				// Pure slip trigger suppressed on Ma tab when header pulse covers slip
+				assert.equal(
+					root.findAll((n) => n.className.includes("ep-strategy-trigger-bar")).length,
+					0,
+					"Csúszás-only trigger-sáv nem duplázódhat a Ma fülön",
+				);
+
+				// Focus-mode inversion: new-material hero card comes BEFORE practice status strip
+				const newHero = root.findAll((n) => n.getAttribute("data-ep-focus-mode") === "new-material")[0];
+				const statusStrip = root.findAll((n) => n.getAttribute("data-ep-practice-status-strip") === "true")[0];
+				assert.ok(newHero, "Új anyag tanulása fő kártya (data-ep-focus-mode='new-material') létezzen");
+				assert.ok(statusStrip, "Kompakt .ep-practice-status-strip létezzen");
+				assert.ok(
+					root.children.indexOf(newHero) < root.children.indexOf(statusStrip),
+					"Új anyag tanulása a státusz-sáv ELŐTT jelenjen meg",
+				);
+
+				// 1st new-material row is primary (variant="default", .ep-compact-row-next), rest are secondary
+				const newRows = newHero.findAll((n) => n.className.split(" ").includes("ep-compact-row"));
+				assert.equal(newRows.length, 3);
+				assert.ok(newRows[0]!.className.split(" ").includes("ep-compact-row-next"));
+				assert.equal(newRows[1]!.className.split(" ").includes("ep-compact-row-next"), false);
+
+				const teachBtns = newHero.findAll((n) => n.tagName === "button" && n.textContent === "Tanulás");
+				assert.equal(teachBtns.length, 3);
+				assert.equal(teachBtns[0]!.getAttribute("data-variant"), "default");
+				assert.equal(teachBtns[1]!.getAttribute("data-variant"), "secondary");
+				assert.equal(teachBtns[2]!.getAttribute("data-variant"), "secondary");
+
+				// Status strip contains Rendben + Vizsga-főpróba + Holnap <details>
+				assert.ok(statusStrip.fullText.includes("Rendben"));
+				assert.ok(statusStrip.fullText.includes("Mára nincs esedékes gyakorlás"));
+				const mockBtn = statusStrip.findAll((n) => n.tagName === "button" && n.textContent.startsWith("Vizsga-főpróba:"))[0];
+				assert.ok(mockBtn, "Vizsga-főpróba gomb megmarad new-material módban is");
+				mockBtn.click();
+				assert.deepEqual(mockedCourses, [courseId]);
+
+				const tomorrowDetails = statusStrip.findAll((n) => n.tagName === "details" && n.className.includes("ep-subtle-inline"))[0];
+				assert.ok(tomorrowDetails, "Holnap esedékes (1) kompakt kibontó a státusz-sávban");
+				assert.ok(tomorrowDetails.fullText.includes("Holnap esedékes (1)"));
+				ac.abort();
+			});
+
+			// Mixed trigger (slip + bottleneck): trigger bar renders ONLY bottleneck reason!
+			const snapMixed: PlannerSnapshot = {
+				...snapPureSlip,
+				adaptiveRoadmap: {
+					...snapPureSlip.adaptiveRoadmap,
+					trigger: {
+						triggerKey: "mixed-1",
+						reasons: [
+							"1 vizsga 2 napnál nagyobb csúszásban van",
+							"2 elakadási góc azonosítva",
+						],
+						dismissed: false,
+					},
+				},
+			};
+
+			await withFakeDocument(() => {
+				const ac = new AbortController();
+				const root = renderTodayView(makeMockFrontendCtx(), snapMixed, ac.signal, {
+					launchingKeys: new Set(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+					onOpenRoadmapStrategy: () => undefined,
+					onDismissStrategyTrigger: () => undefined,
+				}) as unknown as FakeDomNode;
+
+				const bars = root.findAll((n) => n.className.includes("ep-strategy-trigger-bar"));
+				assert.equal(bars.length, 1);
+				assert.ok(bars[0]!.fullText.includes("2 elakadási góc azonosítva"));
+				assert.equal(bars[0]!.fullText.includes("csúszásban van"), false);
 				ac.abort();
 			});
 		} finally {

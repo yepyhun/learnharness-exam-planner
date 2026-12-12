@@ -269,14 +269,53 @@ function renderPracticeRow(
 	return el;
 }
 
+const SLIP_TRIGGER_REASON_RE = /csúszásban van/i;
+
+/**
+ * Kiszűri a fejléc GPS-pulzus által már jelzett csúszás-okot, hogy a Ma fülön ne duplázódjon a csúszás-figyelmeztetés.
+ */
+export function filterRedundantTriggerReasons(
+	reasons: readonly string[],
+	hasHeaderPulse: boolean,
+): string[] {
+	if (!hasHeaderPulse) return [...reasons];
+	return reasons.filter((reason) => !SLIP_TRIGGER_REASON_RE.test(reason));
+}
+
+function findNearestUpcomingCourse(snap: PlannerSnapshot): {
+	course: PlannerSnapshot["state"]["courses"][number];
+	metrics: NonNullable<PlannerSnapshot["metricsByCourse"][string]>;
+} | null {
+	return (
+		snap.state.courses
+			.map((c) => ({ course: c, metrics: snap.metricsByCourse[c.id] }))
+			.filter(
+				(
+					item,
+				): item is {
+					course: PlannerSnapshot["state"]["courses"][number];
+					metrics: NonNullable<PlannerSnapshot["metricsByCourse"][string]>;
+				} => Boolean(item.metrics && item.metrics.daysUntilExam >= 0 && item.metrics.totalTopics > 0),
+			)
+			.sort(
+				(a, b) =>
+					a.metrics.daysUntilExam - b.metrics.daysUntilExam ||
+					a.course.name.localeCompare(b.course.name, "hu"),
+			)[0] ?? null
+	);
+}
+
 function renderNewMaterialRow(
 	ctx: PluginFrontendContext,
 	row: NewMaterialRow,
 	signal: AbortSignal,
 	callbacks: TodayViewCallbacks,
+	isNextPrimary = false,
 ): HTMLElement {
 	const { displayTitle } = formatCleanPracticeTitle(row.title);
-	const el = createEl("div", { className: "ep-compact-row" });
+	const el = createEl("div", {
+		className: isNextPrimary ? "ep-compact-row ep-compact-row-next" : "ep-compact-row",
+	});
 	el.style.borderLeftColor = row.containerColor;
 
 	const info = createEl("div", { className: "ep-compact-row-info" });
@@ -297,7 +336,7 @@ function renderNewMaterialRow(
 		{
 			label: isLaunching ? "Indítás..." : "Tanulás",
 			icon: STATIC_PLAY_SVG,
-			variant: "secondary",
+			variant: isNextPrimary ? "default" : "secondary",
 			size: "xs",
 			disabled: isLaunching,
 			onClick: () => callbacks.onLaunchSmart(row.target, "teach", row.targetKey),
@@ -348,14 +387,17 @@ export function renderTodayView(
 		section.appendChild(renderMomentumCompactBar(snap.momentum));
 	}
 
-	// Opcionális, max 1-soros elrejthető AI Stratéga trigger-sáv (ha csúszás / góc aktív)
+	// Opcionális, max 1-soros elrejthető AI Stratéga trigger-sáv (csak a fejléc GPS-pulzus által NEM fedett okoknál!)
+	const hasHeaderPulse = Boolean(dash.summary.gpsPulseText?.includes("csúszás"));
 	const trigger = snap.adaptiveRoadmap?.trigger;
-	if (trigger && !trigger.dismissed && callbacks.onOpenRoadmapStrategy) {
+	const visibleTriggerReasons =
+		trigger && !trigger.dismissed ? filterRedundantTriggerReasons(trigger.reasons, hasHeaderPulse) : [];
+	if (trigger && !trigger.dismissed && visibleTriggerReasons.length > 0 && callbacks.onOpenRoadmapStrategy) {
 		const bar = createEl("div", { className: "ep-strategy-trigger-bar" });
 		bar.appendChild(
 			createEl("span", {
 				className: "ep-small",
-				text: `Ütemterv jelzés: ${trigger.reasons.join(" · ")}`,
+				text: `Ütemterv jelzés: ${visibleTriggerReasons.join(" · ")}`,
 			}),
 		);
 		const acts = createEl("div", { className: "ep-action-group" });
@@ -447,35 +489,126 @@ export function renderTodayView(
 		}
 	}
 
-	// 1. Hero kártya — Ma javasolt gyakorlások (kompakt 2-soros kártya + 0ms lenyitható maradék)
-	const heroCard = createEl("div", { className: "ep-hero-card" });
-	const heroHead = createEl("div", { className: "ep-hero-head" });
-	heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorlások" }));
-	if (dash.heroPracticeRows.length > 0) {
-		const totalDue = Math.max(dash.totalDuePracticeCount, dash.heroPracticeRows.length);
-		heroHead.appendChild(
-			createEl("span", {
-				className: "ep-muted ep-small ep-tabular",
-				text: `${dash.heroPracticeRows.length} / ${totalDue} esedékes · prioritás szerint`,
-				title: dash.triageActive
-					? "A legnagyobb vizsganyereséget adó tételek elöl: nyitott hibák és újratesztek, csúszás, vizsgaközelség és FSRS felejtési kockázat szerint."
-					: "Prioritás szerint rendezve: nyitott hibák, csúszás, vizsgaközelség és FSRS felejtési kockázat alapján.",
+	const nearestUpcoming = callbacks.onOpenCourseMock ? findNearestUpcomingCourse(snap) : null;
+	const hasPractice = dash.heroPracticeRows.length > 0;
+	const hasNewMaterial = dash.newMaterialRows.length > 0;
+
+	const renderTomorrowDetails = (className: string): HTMLElement => {
+		const tomorrowBox = createEl("details", { className });
+		tomorrowBox.appendChild(
+			createEl("summary", {
+				className: "ep-subtle-summary",
+				text: `Holnap esedékes (${dash.tomorrowRows.length}) — bármikor elindítható ma is`,
 			}),
 		);
-	}
-	if (callbacks.onOpenCourseMock) {
-		const nearestUpcoming = snap.state.courses
-			.map((c) => ({ course: c, metrics: snap.metricsByCourse[c.id] }))
-			.filter(
-				(item): item is { course: (typeof snap.state.courses)[number]; metrics: NonNullable<(typeof item)["metrics"]> } =>
-					Boolean(item.metrics && item.metrics.daysUntilExam >= 0 && item.metrics.totalTopics > 0),
-			)
-			.sort(
-				(a, b) =>
-					a.metrics.daysUntilExam - b.metrics.daysUntilExam ||
-					a.course.name.localeCompare(b.course.name, "hu"),
-			)[0];
-		if (nearestUpcoming) {
+		const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
+		for (const row of dash.tomorrowRows.slice(0, 6)) {
+			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+		}
+		tomorrowBox.appendChild(tList);
+		return tomorrowBox;
+	};
+
+	if (!hasPractice && hasNewMaterial) {
+		// Mód "new-material": 1. fő akciókártya = Új anyag tanulása (1. sor primary Tanulás), alatta kompakt státusz-sáv
+		const newHero = createEl("div", {
+			className: "ep-hero-card ep-new-material-hero",
+			attrs: { "data-ep-focus-mode": "new-material" },
+		});
+		const head = createEl("div", { className: "ep-hero-head" });
+		const headLeft = createEl("div", { className: "ep-hero-head-left" });
+		headLeft.append(
+			createEl("h2", { className: "ep-hero-title", text: "Új anyag tanulása" }),
+			createEl("span", { className: "ep-muted ep-small", text: "Következő lépés" }),
+		);
+		head.appendChild(headLeft);
+		const moreBtnSlot = createEl("span");
+		ctx.ui.mountButton(
+			moreBtnSlot,
+			{
+				label: "Összes tantárgy",
+				variant: "ghost",
+				size: "xs",
+				onClick: callbacks.onOpenCoursesTab,
+			},
+			{ signal },
+		);
+		head.appendChild(moreBtnSlot);
+		newHero.appendChild(head);
+
+		const list = createEl("div", { className: "ep-compact-list" });
+		dash.newMaterialRows.forEach((row, idx) => {
+			list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, idx === 0));
+		});
+		newHero.appendChild(list);
+		section.appendChild(newHero);
+
+		// Kompakt 1-soros státusz-sáv (Rendben + Vizsga-főpróba + opcionális Holnap kibontó)
+		const statusStrip = createEl("div", {
+			className: "ep-practice-status-strip",
+			attrs: { "data-ep-practice-status-strip": "true" },
+		});
+		const statusTop = createEl("div", { className: "ep-practice-status-strip-row" });
+		const statusLeft = createEl("div", { className: "ep-practice-status-strip-left" });
+		const okBadgeSlot = createEl("span");
+		ctx.ui.mountBadge(
+			okBadgeSlot,
+			{ text: PRACTICE_BADGE_META.ok.label, color: PRACTICE_BADGE_META.ok.color },
+			{ signal },
+		);
+		statusLeft.append(
+			okBadgeSlot,
+			createEl("span", {
+				className: "ep-muted ep-small",
+				text: "Mára nincs esedékes gyakorlás",
+			}),
+		);
+		statusTop.appendChild(statusLeft);
+
+		if (nearestUpcoming && callbacks.onOpenCourseMock) {
+			const mockSlot = createEl("span", {
+				className: "ep-hero-mock-trigger",
+				title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
+			});
+			statusTop.appendChild(mockSlot);
+			ctx.ui.mountButton(
+				mockSlot,
+				{
+					label: `Vizsga-főpróba: ${nearestUpcoming.course.name}`,
+					icon: STATIC_TARGET_SVG,
+					variant: "secondary",
+					size: "xs",
+					onClick: () => callbacks.onOpenCourseMock?.(nearestUpcoming.course.id),
+				},
+				{ signal },
+			);
+		}
+		statusStrip.appendChild(statusTop);
+		if (dash.tomorrowRows.length > 0) {
+			statusStrip.appendChild(renderTomorrowDetails("ep-subtle-inline"));
+		}
+		section.appendChild(statusStrip);
+	} else {
+		// Mód "practice" vagy "empty": 1. Ma javasolt gyakorlások, 2. Új anyag tanulása, 3. Holnap esedékes
+		const heroCard = createEl("div", {
+			className: "ep-hero-card",
+			attrs: { "data-ep-focus-mode": hasPractice ? "practice" : "empty" },
+		});
+		const heroHead = createEl("div", { className: "ep-hero-head" });
+		heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorlások" }));
+		if (hasPractice) {
+			const totalDue = Math.max(dash.totalDuePracticeCount, dash.heroPracticeRows.length);
+			heroHead.appendChild(
+				createEl("span", {
+					className: "ep-muted ep-small ep-tabular",
+					text: `${dash.heroPracticeRows.length} / ${totalDue} esedékes · prioritás szerint`,
+					title: dash.triageActive
+						? "A legnagyobb vizsganyereséget adó tételek elöl: nyitott hibák és újratesztek, csúszás, vizsgaközelség és FSRS felejtési kockázat szerint."
+						: "Prioritás szerint rendezve: nyitott hibák, csúszás, vizsgaközelség és FSRS felejtési kockázat alapján.",
+				}),
+			);
+		}
+		if (nearestUpcoming && callbacks.onOpenCourseMock) {
 			const mockSlot = createEl("span", {
 				className: "ep-hero-mock-trigger",
 				title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
@@ -493,122 +626,110 @@ export function renderTodayView(
 				{ signal },
 			);
 		}
-	}
-	heroCard.appendChild(heroHead);
+		heroCard.appendChild(heroHead);
 
-	const overflowRows = dash.overflowPracticeRows ?? [];
-	if (dash.heroPracticeRows.length === 0) {
-		const okBox = createEl("div", { className: "ep-hero-empty" });
-		const okBadgeSlot = createEl("span");
-		ctx.ui.mountBadge(
-			okBadgeSlot,
-			{ text: PRACTICE_BADGE_META.ok.label, color: PRACTICE_BADGE_META.ok.color },
-			{ signal },
-		);
-		okBox.append(
-			okBadgeSlot,
-			createEl("span", {
-				className: "ep-muted ep-small",
-				text: "Mára nincs esedékes gyakorlás. Ha szeretnél, a Tantárgyak fülön bármelyik tételt gyakorolhatod.",
-			}),
-		);
-		heroCard.appendChild(okBox);
-	} else {
-		const heroList = createEl("div", { className: "ep-hero-list" });
-		for (const row of dash.heroPracticeRows) {
-			heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary"));
-		}
-		heroCard.appendChild(heroList);
-
-		if (overflowRows.length > 0) {
-			let expanded = Boolean(callbacks.overflowExpanded);
-			const labelFor = (isOpen: boolean): string =>
-				isOpen
-					? `További ${overflowRows.length} esedékes tétel elrejtése`
-					: `További ${overflowRows.length} esedékes tétel mutatása`;
-
-			const toggleBtn = createEl("button", {
-				className: "ep-overflow-toggle",
-				text: labelFor(expanded),
-				attrs: {
-					type: "button",
-					"aria-expanded": String(expanded),
-					"data-ep-overflow-toggle": "true",
-				},
-			});
-
-			// W3: pre-render overflow list ONCE so local fallback toggle never re-mounts buttons or leaks listeners!
-			const overflowList = createEl("div", {
-				className: "ep-hero-list ep-overflow-list",
-				attrs: { "data-ep-overflow-list": "true" },
-			});
-			for (const row of overflowRows) {
-				overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+		const overflowRows = dash.overflowPracticeRows ?? [];
+		if (!hasPractice) {
+			const okBox = createEl("div", { className: "ep-hero-empty" });
+			const okBadgeSlot = createEl("span");
+			ctx.ui.mountBadge(
+				okBadgeSlot,
+				{ text: PRACTICE_BADGE_META.ok.label, color: PRACTICE_BADGE_META.ok.color },
+				{ signal },
+			);
+			okBox.append(
+				okBadgeSlot,
+				createEl("span", {
+					className: "ep-muted ep-small",
+					text: "Mára nincs esedékes gyakorlás. Ha szeretnél, a Tantárgyak fülön bármelyik tételt gyakorolhatod.",
+				}),
+			);
+			heroCard.appendChild(okBox);
+		} else {
+			const heroList = createEl("div", { className: "ep-hero-list" });
+			for (const row of dash.heroPracticeRows) {
+				heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary"));
 			}
-			overflowList.hidden = !expanded;
+			heroCard.appendChild(heroList);
 
-			toggleBtn.addEventListener(
-				"click",
-				() => {
-					if (callbacks.onToggleOverflow) {
-						callbacks.onToggleOverflow();
-					} else {
-						expanded = !expanded;
-						overflowList.hidden = !expanded;
-						toggleBtn.setAttribute("aria-expanded", String(expanded));
-						toggleBtn.textContent = labelFor(expanded);
-					}
+			if (overflowRows.length > 0) {
+				let expanded = Boolean(callbacks.overflowExpanded);
+				const labelFor = (isOpen: boolean): string =>
+					isOpen
+						? `További ${overflowRows.length} esedékes tétel elrejtése`
+						: `További ${overflowRows.length} esedékes tétel mutatása`;
+
+				const toggleBtn = createEl("button", {
+					className: "ep-overflow-toggle",
+					text: labelFor(expanded),
+					attrs: {
+						type: "button",
+						"aria-expanded": String(expanded),
+						"data-ep-overflow-toggle": "true",
+					},
+				});
+
+				// W3: pre-render overflow list ONCE so local fallback toggle never re-mounts buttons or leaks listeners!
+				const overflowList = createEl("div", {
+					className: "ep-hero-list ep-overflow-list",
+					attrs: { "data-ep-overflow-list": "true" },
+				});
+				for (const row of overflowRows) {
+					overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+				}
+				overflowList.hidden = !expanded;
+
+				toggleBtn.addEventListener(
+					"click",
+					() => {
+						if (callbacks.onToggleOverflow) {
+							callbacks.onToggleOverflow();
+						} else {
+							expanded = !expanded;
+							overflowList.hidden = !expanded;
+							toggleBtn.setAttribute("aria-expanded", String(expanded));
+							toggleBtn.textContent = labelFor(expanded);
+						}
+					},
+					{ signal },
+				);
+
+				heroCard.append(toggleBtn, overflowList);
+			}
+		}
+		section.appendChild(heroCard);
+
+		// 2. Kompakt „Új anyag tanulása” (kizárólag unstarted elemek a vizsgakvóta alapján)
+		if (hasNewMaterial) {
+			const newPanel = createEl("div", { className: "ep-new-material-panel" });
+			const head = createEl("div", { className: "ep-hero-head" });
+			head.appendChild(createEl("h3", { className: "ep-sub-title", text: "Új anyag tanulása" }));
+			const moreBtnSlot = createEl("span");
+			ctx.ui.mountButton(
+				moreBtnSlot,
+				{
+					label: "Összes tantárgy",
+					variant: "ghost",
+					size: "xs",
+					onClick: callbacks.onOpenCoursesTab,
 				},
 				{ signal },
 			);
+			head.appendChild(moreBtnSlot);
+			newPanel.appendChild(head);
 
-			heroCard.append(toggleBtn, overflowList);
+			const list = createEl("div", { className: "ep-compact-list" });
+			for (const row of dash.newMaterialRows) {
+				list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks));
+			}
+			newPanel.appendChild(list);
+			section.appendChild(newPanel);
 		}
-	}
-	section.appendChild(heroCard);
 
-	// 2. Holnap (friss Teach utáni 1 napos hűlés vagy holnap esedékes — diszkrét másodlagos Gyakorlás gombbal!)
-	if (dash.tomorrowRows.length > 0) {
-		const tomorrowBox = createEl("details", { className: "ep-subtle-panel" });
-		tomorrowBox.appendChild(
-			createEl("summary", {
-				className: "ep-subtle-summary",
-				text: `Holnap esedékes (${dash.tomorrowRows.length}) — bármikor elindítható ma is`,
-			}),
-		);
-		const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
-		for (const row of dash.tomorrowRows.slice(0, 6)) {
-			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+		// 3. Holnap (friss Teach utáni 1 napos hűlés vagy holnap esedékes — diszkrét másodlagos Gyakorlás gombbal!)
+		if (dash.tomorrowRows.length > 0) {
+			section.appendChild(renderTomorrowDetails("ep-subtle-panel"));
 		}
-		tomorrowBox.appendChild(tList);
-		section.appendChild(tomorrowBox);
-	}
-
-	// 3. Kompakt „Új anyag tanulása” (kizárólag unstarted elemek a vizsgakvóta alapján)
-	if (dash.newMaterialRows.length > 0) {
-		const newPanel = createEl("div", { className: "ep-new-material-panel" });
-		const head = createEl("div", { className: "ep-hero-head" });
-		head.appendChild(createEl("h3", { className: "ep-sub-title", text: "Új anyag tanulása" }));
-		const moreBtnSlot = createEl("span");
-		ctx.ui.mountButton(
-			moreBtnSlot,
-			{
-				label: "Összes tantárgy",
-				variant: "ghost",
-				size: "xs",
-				onClick: callbacks.onOpenCoursesTab,
-			},
-			{ signal },
-		);
-		head.appendChild(moreBtnSlot);
-		newPanel.appendChild(head);
-
-		const list = createEl("div", { className: "ep-compact-list" });
-		for (const row of dash.newMaterialRows) {
-			list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks));
-		}
-		newPanel.appendChild(list);
-		section.appendChild(newPanel);
 	}
 
 	// 4. Nem kötött Mistracker hibák — max 1-soros, alapból összecsukott kompakt sáv (0 router-hack!)

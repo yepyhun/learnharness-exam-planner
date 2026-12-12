@@ -980,13 +980,15 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		}
 	}
 
-	const secureCount = allProjections.filter((p) => p.isSecure).length;
+	const summaryProjections =
+		activePracticeProjections.length > 0 ? activePracticeProjections : allProjections;
+	const secureCount = summaryProjections.filter((p) => p.isSecure).length;
 	const summary = buildSummaryLine(
 		nearestExamDays,
 		nearestExamName,
 		triage.totalDueCount,
 		secureCount,
-		allProjections.length,
+		summaryProjections.length,
 	);
 	if (input.gpsPulseText) {
 		summary.gpsPulseText = input.gpsPulseText;

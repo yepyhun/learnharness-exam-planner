@@ -317,9 +317,10 @@
 	margin-top: 0.2rem;
 	white-space: pre-line;
 	display: -webkit-box;
-	-webkit-line-clamp: 2;
+	-webkit-line-clamp: 1;
 	-webkit-box-orient: vertical;
 	overflow: hidden;
+	overflow-wrap: anywhere;
 }
 
 .ep-topic-controls {
@@ -1544,11 +1545,11 @@
 	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: 0.6rem;
-	padding: 0.55rem 0.85rem;
+	gap: 0.5rem;
+	padding: 0.4rem 0.75rem;
 	background: var(--card);
-	border: 1px solid var(--lh-warning, #f59e0b);
-	border-left: 3px solid var(--lh-warning, #f59e0b);
+	border: 1px solid var(--border);
+	border-left: 2px solid color-mix(in srgb, var(--lh-warning, #f59e0b) 60%, var(--border));
 	border-radius: var(--radius, 8px);
 }
 
@@ -3127,4 +3128,306 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 
 .ep-budget-overflow-item {
 	overflow-wrap: anywhere;
+}
+
+/* v4.7.0 — UI/IA Átláthatósági Redesign (Impeccable + Emil Design Eng) */
+.ep-gps-pulse-group {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem;
+	min-width: 0;
+	max-width: 100%;
+}
+
+.ep-gps-pulse-btn {
+	cursor: pointer;
+	font-family: inherit;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-gps-pulse-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-gps-dismiss-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 1.45rem;
+	height: 1.45rem;
+	padding: 0;
+	border: 1px solid transparent;
+	border-radius: var(--radius, 6px);
+	background: transparent;
+	color: var(--muted-foreground);
+	font-size: 0.95rem;
+	line-height: 1;
+	cursor: pointer;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-gps-dismiss-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-hero-head-left {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.5rem;
+	min-width: 0;
+}
+
+.ep-compact-row-next {
+	border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
+	background: var(--card);
+}
+
+.ep-practice-status-strip {
+	display: flex;
+	flex-direction: column;
+	gap: 0.45rem;
+	padding: 0.55rem 0.85rem;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius, 8px);
+}
+
+.ep-practice-status-strip-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	min-width: 0;
+}
+
+.ep-practice-status-strip-left {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.45rem;
+	min-width: 0;
+}
+
+.ep-subtle-inline {
+	border-top: 1px dashed var(--border);
+	padding-top: 0.4rem;
+}
+
+.ep-roadmap-bucket {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+	margin-top: 0.45rem;
+	min-width: 0;
+}
+
+.ep-roadmap-bucket-heading {
+	font-size: 0.8rem;
+	font-weight: 600;
+	color: var(--foreground);
+}
+
+.ep-roadmap-bucket-empty {
+	padding: 0.35rem 0.6rem;
+	border: 1px dashed var(--border);
+	border-radius: var(--radius, 6px);
+	background: var(--background);
+}
+
+.ep-roadmap-later-details {
+	margin-top: 0.5rem;
+	border-top: 1px dashed var(--border);
+	padding-top: 0.45rem;
+}
+
+.ep-roadmap-later-summary {
+	cursor: pointer;
+	user-select: none;
+	border-radius: var(--radius, 6px);
+	padding: 0.2rem 0.35rem;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-roadmap-later-list {
+	margin-top: 0.4rem;
+}
+
+.ep-expired-courses-group {
+	margin-top: 0.35rem;
+	border-top: 1px dashed var(--border);
+	padding-top: 0.45rem;
+	min-width: 0;
+}
+
+.ep-expired-courses-summary {
+	cursor: pointer;
+	user-select: none;
+	padding: 0.25rem 0.4rem;
+	border-radius: var(--radius, 6px);
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-expired-courses-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	margin-top: 0.45rem;
+	opacity: 0.82;
+}
+
+.ep-sources-collapsible-wrap {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: start;
+	gap: 0.45rem 0.65rem;
+}
+
+.ep-sources-collapsible {
+	min-width: 0;
+}
+
+.ep-sources-collapsible[open] {
+	grid-column: 1 / -1;
+}
+
+.ep-sources-summary {
+	font-size: 0.84rem;
+	font-weight: 500;
+	color: var(--foreground);
+	cursor: pointer;
+	user-select: none;
+	padding: 0.2rem 0.35rem;
+	border-radius: var(--radius, 6px);
+	overflow-wrap: anywhere;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-sources-collapsible[open] .ep-sources-list {
+	margin-top: 0.45rem;
+}
+
+.ep-sources-attach-btn {
+	justify-self: end;
+	white-space: nowrap;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-sources-attach-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-topic-details {
+	margin-top: 0.35rem;
+	border-top: 1px dashed var(--border);
+	padding-top: 0.3rem;
+	min-width: 0;
+}
+
+.ep-topic-details-summary {
+	cursor: pointer;
+	user-select: none;
+	padding: 0.15rem 0.3rem;
+	border-radius: var(--radius, 6px);
+	overflow-wrap: anywhere;
+	transition:
+		background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+		border-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.ep-topic-details-body {
+	display: flex;
+	flex-direction: column;
+	gap: 0.45rem;
+	margin-top: 0.4rem;
+	min-width: 0;
+}
+
+.ep-topic-notes-full {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--muted-foreground);
+	padding: 0.4rem 0.55rem;
+	background: var(--background);
+	border: 1px solid var(--border);
+	border-radius: calc(var(--radius, 8px) - 2px);
+}
+
+.ep-topic-details-chips {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem;
+	min-width: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+	.ep-gps-pulse-btn:hover {
+		background: var(--accent);
+		border-color: var(--foreground);
+		color: var(--foreground);
+	}
+
+	.ep-gps-dismiss-btn:hover {
+		background: var(--accent);
+		border-color: var(--border);
+		color: var(--foreground);
+	}
+
+	.ep-sources-summary:hover,
+	.ep-topic-details-summary:hover,
+	.ep-expired-courses-summary:hover,
+	.ep-roadmap-later-summary:hover {
+		background: var(--accent);
+	}
+}
+
+@media (max-width: 480px) {
+	.ep-sources-collapsible-wrap {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.ep-sources-attach-btn {
+		justify-self: start;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ep-gps-pulse-btn,
+	.ep-gps-dismiss-btn,
+	.ep-sources-attach-btn,
+	.ep-sources-summary,
+	.ep-topic-details-summary,
+	.ep-expired-courses-summary,
+	.ep-roadmap-later-summary {
+		transition-duration: 0ms;
+		transform: none;
+	}
+
+	.ep-gps-pulse-btn:active,
+	.ep-gps-dismiss-btn:active,
+	.ep-sources-attach-btn:active {
+		transform: none;
+	}
 }

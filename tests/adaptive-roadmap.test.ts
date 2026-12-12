@@ -11,7 +11,11 @@ import {
 	type RoadmapExamInput,
 	type RoadmapTopicItem,
 } from "../src/adaptive-roadmap.ts";
-import { renderRoadmapView } from "../src/roadmap-view.ts";
+import {
+	EXAM_YIELD_BADGE_THRESHOLD,
+	partitionRoadmapItemsByDay,
+	renderRoadmapView,
+} from "../src/roadmap-view.ts";
 import { generateStrategyPlan } from "../src/roadmap-strategist.ts";
 import { computeUserPaceCalibration } from "../src/session-telemetry.ts";
 import type { PlannerSnapshot } from "../src/types.ts";
@@ -989,6 +993,378 @@ describe("EARS-02 & EARS-05: Multi-Exam GPS Waterfall, Anti-Starvation, Virtuál
 			assert.equal(doneText.includes("Infinity"), false, `Infinity nem jelenhet meg: ${doneText}`);
 			assert.equal(doneText.includes("NaN"), false, `NaN nem jelenhet meg: ${doneText}`);
 			assert.ok(doneText.includes("45 perc/tétel"), `Done fallback 45 perc/tétel elvárt: ${doneText}`);
+		} finally {
+			(globalThis as { document?: unknown }).document = prevDocument;
+		}
+	});
+});
+
+describe("v4.7.0 D3 & D6 / EARS-04: Ütemterv bemeneti sorrend, 3-fázisú napi partíció, 0 csonkolás & 1.15 küszöb", () => {
+	it("D3 + D6: A1..A26 megőrzi a bemeneti sorrendet (0 ABC A10 ugrás), duplikált kulcsoknál is determinisztikus", () => {
+		const items: RoadmapTopicItem[] = Array.from({ length: 26 }, (_, i) => ({
+			targetKey: i === 25 ? "topic:dup" : i === 24 ? "topic:dup" : `topic:a_${i + 1}`,
+			target: { kind: "topic" as const, topicId: `a_${i + 1}` },
+			title: `A${i + 1} Téma`,
+			containerId: "c-ord",
+			lifecycle: "unstarted",
+			isSecure: false,
+			effortWeight: 1,
+			remainingWorkTEU: 1,
+			activeMinutes: 0,
+			stuckness: 0,
+			isBottleneck: false,
+			dueDay: null,
+			dueToday: false,
+			openRetestCount: 0,
+			activeMistakeCount: 0,
+			examYieldBoost: i === 2 ? 1.07 : i === 3 ? 1.22 : 1.0,
+			lastTeachDay: null,
+		}));
+		const rm = simulateMultiExamRoadmap({
+			todayIso: "2026-06-10",
+			exams: [
+				{
+					containerId: "c-ord",
+					containerName: "Algoritmusok",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-20",
+					bufferDays: 1,
+					dailyTarget: 0,
+					items,
+				},
+			],
+			calibration: defaultCalibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		const exam = rm.exams[0]!;
+		assert.deepEqual(
+			exam.remainingItems.slice(0, 10).map((it) => it.title),
+			Array.from({ length: 10 }, (_, i) => `A${i + 1} Téma`),
+		);
+		assert.equal(exam.remainingItems.length, 26);
+
+		// Bottlenecks with equal stuckness & openRetestCount preserve input order (A1, A2, A10 -> not A1, A10, A2)
+		const bnItems: RoadmapTopicItem[] = ["A1", "A2", "A10"].map((title, i) => ({
+			...items[0]!,
+			targetKey: `topic:bn_${i}`,
+			title,
+			isBottleneck: true,
+			stuckness: 0.75,
+			openRetestCount: 1,
+		}));
+		const rmBn = simulateMultiExamRoadmap({
+			todayIso: "2026-06-10",
+			exams: [
+				{
+					containerId: "c-bn",
+					containerName: "Algoritmusok",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-20",
+					bufferDays: 1,
+					dailyTarget: 0,
+					items: bnItems,
+				},
+			],
+			calibration: defaultCalibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.deepEqual(
+			rmBn.exams[0]!.bottlenecks.map((b) => b.title),
+			["A1", "A2", "A10"],
+		);
+	});
+
+	it("D3 + D6: partitionRoadmapItemsByDay 3-fázisú, veszteségmentes, holnapi dueDay nem csúszik ma-ba, auto 0-slot, hibás todayIso & NaN/-1 guard", () => {
+		const items: RoadmapTopicItem[] = Array.from({ length: 26 }, (_, i) => ({
+			targetKey: `topic:p_${i + 1}`,
+			target: { kind: "topic" as const, topicId: `p_${i + 1}` },
+			title: `A${i + 1}`,
+			containerId: "c-part",
+			lifecycle: i === 1 ? "practiced" : "unstarted",
+			isSecure: false,
+			effortWeight: 1,
+			remainingWorkTEU: 1,
+			activeMinutes: 0,
+			stuckness: 0,
+			isBottleneck: false,
+			dueDay: i === 1 ? "2026-06-11" : null, // A2 holnap esedékes!
+			dueToday: false,
+			openRetestCount: 0,
+			activeMistakeCount: 0,
+			examYieldBoost: 1,
+			lastTeachDay: null,
+		}));
+		const rm = simulateMultiExamRoadmap({
+			todayIso: "2026-06-10",
+			exams: [
+				{
+					containerId: "c-part",
+					containerName: "Algoritmusok",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-20",
+					bufferDays: 1,
+					dailyTarget: 0,
+					items,
+				},
+			],
+			calibration: defaultCalibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		const exam = { ...rm.exams[0]!, mode: "auto" as const, todayNewSlots: 2, todayAllocTEU: 2 };
+		const buckets = partitionRoadmapItemsByDay(exam, "2026-06-10");
+		assert.equal(buckets.today.length + buckets.tomorrow.length + buckets.later.length, 26);
+		assert.equal(
+			buckets.today.some((x) => x.title === "A2"),
+			false,
+			"Holnapi dueDay (A2) nem csúszhat fel a mai kvótába!",
+		);
+		assert.equal(
+			buckets.tomorrow.some((x) => x.title === "A2"),
+			true,
+			"Holnapi dueDay (A2) a 2. fázisban a tomorrow vödörbe kerül!",
+		);
+
+		// auto + todayNewSlots === 0 -> today üres!
+		const zeroSlot = partitionRoadmapItemsByDay(
+			{ ...exam, mode: "auto", todayNewSlots: 0, todayAllocTEU: 0 },
+			"2026-06-10",
+		);
+		assert.equal(zeroSlot.today.length, 0);
+		assert.ok(zeroSlot.tomorrow.length >= 1);
+		assert.equal(zeroSlot.today.length + zeroSlot.tomorrow.length + zeroSlot.later.length, 26);
+
+		// Hibás todayIso -> 0 kivétel
+		const badDate = partitionRoadmapItemsByDay(exam, "");
+		assert.equal(badDate.today.length + badDate.tomorrow.length + badDate.later.length, 26);
+
+		// Koszos kvóták (NaN / -1) -> 0 NaN/Infinity, veszteségmentes
+		const dirtyAuto = partitionRoadmapItemsByDay(
+			{ ...exam, mode: "auto", todayNewSlots: Number.NaN, todayAllocTEU: Number.NaN },
+			"2026-06-10",
+		);
+		assert.equal(dirtyAuto.today.length + dirtyAuto.tomorrow.length + dirtyAuto.later.length, 26);
+		const dirtyManual = partitionRoadmapItemsByDay(
+			{ ...exam, mode: "manual", dailyTarget: -1, todayNewSlots: -5 },
+			"2026-06-10",
+		);
+		assert.equal(dirtyManual.today.length + dirtyManual.tomorrow.length + dirtyManual.later.length, 26);
+		assert.equal(dirtyManual.today.length, 1);
+	});
+
+	it("D3 DOM: mind a 26 tétel kirenderelődik (0 slice(0,12)), 1.15 küszöb, auto 0-slot üzenet & További napok <details> nyitva marad What-If drag után is", () => {
+		assert.equal(EXAM_YIELD_BADGE_THRESHOLD, 1.15);
+
+		class D3Node {
+			tagName: string;
+			className = "";
+			textContent = "";
+			title = "";
+			value = "";
+			hidden = false;
+			open = false;
+			style: Record<string, string> = {};
+			attrs = new Map<string, string>();
+			children: D3Node[] = [];
+			listeners = new Map<string, Array<() => void>>();
+			constructor(tagName: string) {
+				this.tagName = tagName.toLowerCase();
+			}
+			setAttribute(k: string, v: string) {
+				this.attrs.set(k, v);
+			}
+			getAttribute(k: string): string | null {
+				return this.attrs.get(k) ?? null;
+			}
+			appendChild(child: D3Node) {
+				this.children.push(child);
+				return child;
+			}
+			append(...nodes: D3Node[]) {
+				for (const n of nodes) this.children.push(n);
+			}
+			replaceChildren(...nodes: D3Node[]) {
+				this.children = [...nodes];
+			}
+			addEventListener(type: string, fn: () => void) {
+				const list = this.listeners.get(type) ?? [];
+				list.push(fn);
+				this.listeners.set(type, list);
+			}
+			dispatch(type: string) {
+				for (const fn of this.listeners.get(type) ?? []) fn();
+			}
+			findAll(pred: (n: D3Node) => boolean, out: D3Node[] = []): D3Node[] {
+				if (pred(this)) out.push(this);
+				for (const c of this.children) c.findAll(pred, out);
+				return out;
+			}
+			collectText(): string {
+				return [this.textContent, ...this.children.map((c) => c.collectText())].filter(Boolean).join(" | ");
+			}
+		}
+
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		(globalThis as { document?: unknown }).document = {
+			createElement: (tag: string) => new D3Node(tag),
+		};
+
+		try {
+			const items: RoadmapTopicItem[] = Array.from({ length: 26 }, (_, i) => ({
+				targetKey: `topic:dom_${i + 1}`,
+				target: { kind: "topic" as const, topicId: `dom_${i + 1}` },
+				title: `A${i + 1} Téma`,
+				containerId: "c-dom",
+				lifecycle: "unstarted",
+				isSecure: false,
+				effortWeight: 1,
+				remainingWorkTEU: 1,
+				activeMinutes: 0,
+				stuckness: 0,
+				isBottleneck: false,
+				dueDay: null,
+				dueToday: false,
+				openRetestCount: 0,
+				activeMistakeCount: 0,
+				examYieldBoost: i === 2 ? 1.07 : i === 3 ? 1.22 : 1.0,
+				lastTeachDay: null,
+			}));
+			const rm = simulateMultiExamRoadmap({
+				todayIso: "2026-06-10",
+				exams: [
+					{
+						containerId: "c-dom",
+						containerName: "Algoritmusok",
+						containerColor: "#3b82f6",
+						sourceKind: "manual",
+						examDate: "2026-06-25",
+						bufferDays: 1,
+						dailyTarget: 0,
+						items,
+					},
+				],
+				calibration: defaultCalibration,
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+			});
+
+			const fakeCtx = {
+				ui: {
+					mountBadge: (el: D3Node, o: { text: string }) => {
+						el.textContent = o.text;
+						return { dispose: () => undefined, update: () => undefined };
+					},
+					mountButton: (el: D3Node, o: { label: string; variant?: string }) => {
+						const b = new D3Node("button");
+						b.textContent = o.label;
+						if (o.variant) b.setAttribute("data-variant", o.variant);
+						el.appendChild(b);
+						return { dispose: () => undefined, update: () => undefined };
+					},
+				},
+			} as unknown as PluginFrontendContext;
+
+			const snap = {
+				todayIso: "2026-06-10",
+				practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+				smartDashboard: { totalDuePracticeCount: 0 },
+				adaptiveRoadmap: rm,
+			} as unknown as PlannerSnapshot;
+
+			const toggled: Array<{ id: string; open: boolean }> = [];
+			const ac = new AbortController();
+			const root = renderRoadmapView(
+				fakeCtx,
+				snap,
+				{
+					selectedContainerId: "c-dom",
+					whatIfMinutes: null,
+					strategyPreview: null,
+					generatingStrategy: false,
+					applyingStrategy: false,
+				},
+				ac.signal,
+				{
+					launchingKeys: new Set(),
+					onSelectContainer: () => undefined,
+					onChangeWhatIfMinutes: () => undefined,
+					onGenerateStrategy: () => undefined,
+					onApplyStrategy: () => undefined,
+					onDismissPreview: () => undefined,
+					onResetOverlay: () => undefined,
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onToggleLaterExpanded: (id, open) => toggled.push({ id, open }),
+				},
+			) as unknown as D3Node;
+
+			// All 26 items present across buckets (0 truncation!)
+			const allRows = root.findAll((n) => n.className.split(" ").includes("ep-compact-row"));
+			assert.equal(allRows.length, 26, "Mind a 26 tétel kirenderelődött, 0 slice(0,12) csonkolás");
+
+			// Yield pill threshold: 1.07 hidden, 1.22 shown
+			const pills = root.findAll((n) => n.className.includes("ep-reason-pill")).map((n) => n.textContent);
+			assert.equal(pills.some((t) => t.includes("×1.07")), false, "1.07 zaj nem kaphat pillt");
+			assert.equal(pills.some((t) => t.includes("×1.22")), true, "1.22 >= 1.15 kapjon vizsgasúly pillt");
+
+			// Later <details> starts closed, stays open after What-If drag!
+			const laterBefore = root.findAll((n) => n.getAttribute("data-ep-roadmap-later") === "true")[0];
+			assert.ok(laterBefore);
+			assert.equal(laterBefore.open, false);
+			laterBefore.open = true;
+			laterBefore.dispatch("toggle");
+			assert.deepEqual(toggled, [{ id: "c-dom", open: true }]);
+
+			const slider = root.findAll((n) => n.className.includes("ep-whatif-slider"))[0];
+			assert.ok(slider);
+			slider.value = "120";
+			slider.dispatch("input");
+
+			const laterAfterDrag = root.findAll((n) => n.getAttribute("data-ep-roadmap-later") === "true")[0];
+			assert.ok(laterAfterDrag);
+			assert.equal(laterAfterDrag.open, true, "További napok <details> nyitva marad What-If drag után is");
+
+			// Zero-slot auto exam message check
+			const zeroSnap = {
+				...snap,
+				adaptiveRoadmap: {
+					...rm,
+					exams: [{ ...rm.exams[0]!, mode: "auto" as const, todayNewSlots: 0, todayAllocTEU: 0 }],
+				},
+			} as unknown as PlannerSnapshot;
+			const zeroRoot = renderRoadmapView(
+				fakeCtx,
+				zeroSnap,
+				{
+					selectedContainerId: "c-dom",
+					whatIfMinutes: null,
+					strategyPreview: null,
+					generatingStrategy: false,
+					applyingStrategy: false,
+					laterExpandedIds: new Set(["c-dom"]),
+				},
+				ac.signal,
+				{
+					launchingKeys: new Set(),
+					onSelectContainer: () => undefined,
+					onChangeWhatIfMinutes: () => undefined,
+					onGenerateStrategy: () => undefined,
+					onApplyStrategy: () => undefined,
+					onDismissPreview: () => undefined,
+					onResetOverlay: () => undefined,
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+				},
+			) as unknown as D3Node;
+			assert.ok(zeroRoot.collectText().includes("Ma más vizsgára jut a kapacitás"));
+			const persistedLater = zeroRoot.findAll((n) => n.getAttribute("data-ep-roadmap-later") === "true")[0];
+			assert.equal(persistedLater?.open, true, "viewState.laterExpandedIds megőrzi a nyitott állapotot");
+			ac.abort();
 		} finally {
 			(globalThis as { document?: unknown }).document = prevDocument;
 		}

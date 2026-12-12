@@ -1655,3 +1655,121 @@ describe("v4.6.5 D1..D4 & EARS-03/04: resolveFreshAppliedProposalReason, 2 openR
 		}
 	});
 });
+
+describe("v4.7.0 D1 / EARS-01: Fejléc X/Y biztos számláló aktív vizsgákból + csak-lejárt fallback", () => {
+	function makeCourseAndTopics(opts: {
+		id: string;
+		name: string;
+		examDate: string;
+		topicCount: number;
+		secureCount?: number;
+	}): { course: Course; topics: Topic[] } {
+		const course: Course = {
+			id: opts.id,
+			name: opts.name,
+			color: "#3b82f6",
+			examDate: opts.examDate,
+			bufferDays: 1,
+			dailyTarget: 0,
+			courseNotes: "",
+			createdAt: "2026-05-01T08:00:00.000Z",
+			updatedAt: "2026-05-01T08:00:00.000Z",
+		};
+		const secureN = opts.secureCount ?? 0;
+		const topics: Topic[] = Array.from({ length: opts.topicCount }, (_, i) => ({
+			id: `${opts.id}-t${i + 1}`,
+			courseId: opts.id,
+			title: `${opts.name} tétel ${i + 1}`,
+			status: i < secureN ? "understood" : "not_started",
+			confidence: i < secureN ? 9 : 1,
+			notes: "",
+			linkedSessionIds: [],
+			linkedNodeIds: [],
+			lastReviewedAt: null,
+			order: i,
+			createdAt: "2026-05-01T08:00:00.000Z",
+			updatedAt: "2026-05-01T08:00:00.000Z",
+		}));
+		return { course, topics };
+	}
+
+	it("D1 vegyes: 17 lejárt + 26 aktív -> summary 0/26 biztos, miközben projectionsByKey 43 elemet megőriz", async () => {
+		const todayIso = "2026-06-15";
+		const expired = makeCourseAndTopics({
+			id: "c-exp",
+			name: "Fizika I",
+			examDate: "2026-06-05",
+			topicCount: 17,
+		});
+		const active = makeCourseAndTopics({
+			id: "c-act",
+			name: "Algoritmusok",
+			examDate: "2026-06-19",
+			topicCount: 26,
+		});
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [expired.course, active.course],
+			topics: [...expired.topics, ...active.topics],
+			proposals: [],
+			practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+		};
+		const metricsByCourse = {
+			[expired.course.id]: calculateCourseMetrics(expired.course, expired.topics, todayIso),
+			[active.course.id]: calculateCourseMetrics(active.course, active.topics, todayIso),
+		};
+		const dir = makeTempDir();
+		const res = buildSmartDashboard({
+			todayIso,
+			state,
+			metricsByCourse,
+			sessions: [],
+			sessionMap: new Map(),
+			getSession: () => null,
+			digestCache: new PracticeDigestCache(dir),
+			externalSync: new ExternalSyncReader(dir),
+		});
+
+		assert.equal(res.summary.secureCount, 0);
+		assert.equal(res.summary.totalTrackableCount, 26);
+		assert.match(res.summary.text, /0\/26 biztos/);
+		assert.equal(Object.keys(res.projectionsByKey).length, 43, "projectionsByKey megőrzi a lejárt tételeket is");
+	});
+
+	it("D1 csak-lejárt fallback: ha nincs aktív vizsga, allProjections-ből számolja (0/17 biztos)", async () => {
+		const todayIso = "2026-06-15";
+		const expired = makeCourseAndTopics({
+			id: "c-exp-only",
+			name: "Fizika I",
+			examDate: "2026-06-05",
+			topicCount: 17,
+		});
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [expired.course],
+			topics: [...expired.topics],
+			proposals: [],
+			practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+		};
+		const metricsByCourse = {
+			[expired.course.id]: calculateCourseMetrics(expired.course, expired.topics, todayIso),
+		};
+		const dir = makeTempDir();
+		const res = buildSmartDashboard({
+			todayIso,
+			state,
+			metricsByCourse,
+			sessions: [],
+			sessionMap: new Map(),
+			getSession: () => null,
+			digestCache: new PracticeDigestCache(dir),
+			externalSync: new ExternalSyncReader(dir),
+		});
+
+		assert.equal(res.summary.secureCount, 0);
+		assert.equal(res.summary.totalTrackableCount, 17);
+		assert.match(res.summary.text, /0\/17 biztos/);
+	});
+});
