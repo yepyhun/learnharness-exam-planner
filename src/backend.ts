@@ -58,6 +58,7 @@ import { QuestionUsageStore } from "./question-usage.ts";
 import { generateStrategyPlan, roundEffortWeight } from "./roadmap-strategist.ts";
 import {
 	SessionTelemetryCache,
+	computeCourseMinutesPerTEU,
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
 	computeUserPaceCalibration,
@@ -265,9 +266,13 @@ function buildRoadmapInputsFromDashboard(opts: {
 		}
 	}
 
-	// 2. Tétel-szintű aktív percek és lezárt témák perc-listája
+	// 2. Tétel-szintű aktív percek és konténer-szintű lezárt témák perc-listája (lejárt kizárva a globális kalibrációból)
 	const activeMinutesByKey = new Map<string, number>();
-	const completedTopicMinutes: number[] = [];
+	const completedMinutesByContainer = new Map<string, number[]>();
+	const nonExpiredCompletedTopicMinutes: number[] = [];
+	const understoodTopicIds = new Set(
+		state.topics.filter((t) => t.status === "understood").map((t) => t.id),
+	);
 	for (const [key, ctx] of dashInternal.contextsByKey.entries()) {
 		let sum = 0;
 		for (const sid of ctx.projection.linkedSessionIds) {
@@ -276,20 +281,35 @@ function buildRoadmapInputsFromDashboard(opts: {
 		activeMinutesByKey.set(key, sum);
 		const isCompleted =
 			ctx.projection.lifecycle === "practiced" ||
-			(ctx.projection.target.kind === "topic" &&
-				state.topics.some(
-					(t) => t.id === (ctx.projection.target as { kind: "topic"; topicId: string }).topicId && t.status === "understood",
-				));
+			(ctx.projection.target.kind === "topic" && understoodTopicIds.has(ctx.projection.target.topicId));
 		if (isCompleted && sum >= 5) {
-			completedTopicMinutes.push(sum);
+			const cid = ctx.projection.containerId;
+			let list = completedMinutesByContainer.get(cid);
+			if (!list) {
+				list = [];
+				completedMinutesByContainer.set(cid, list);
+			}
+			list.push(sum);
+			if (ctx.projection.daysUntilExam === null || ctx.projection.daysUntilExam >= 0) {
+				nonExpiredCompletedTopicMinutes.push(sum);
+			}
 		}
 	}
 
 	const calibration = computeUserPaceCalibration({
 		dailyActiveMinutes,
-		completedTopicMinutes,
+		completedTopicMinutes: nonExpiredCompletedTopicMinutes,
 		todayIso,
 	});
+
+	const resolveCoursePace = (containerId: string): { minutesPerTEU: number; isEstimated: boolean } => {
+		const raw = completedMinutesByContainer.get(containerId) ?? [];
+		const valid = raw.filter((v) => Number.isFinite(v) && v >= 5 && v <= 480);
+		return {
+			minutesPerTEU: computeCourseMinutesPerTEU(valid),
+			isEstimated: valid.length === 0,
+		};
+	};
 
 	const validTargetKeys = new Set<string>();
 	const topicMetaByKey = new Map<string, { title: string; containerName: string; notes?: string }>();
@@ -297,6 +317,7 @@ function buildRoadmapInputsFromDashboard(opts: {
 
 	const makeTopicItem = (
 		key: string,
+		courseMinutesPerTEU: number,
 		manualTopic?: Topic,
 	): RoadmapTopicItem | null => {
 		const detail = dashInternal.contextsByKey.get(key);
@@ -319,7 +340,7 @@ function buildRoadmapInputsFromDashboard(opts: {
 			severeMistakes: detail.severeMistakeCount,
 			openRetests: p.openRetestCount,
 			activeMinutes,
-			minutesPerTEU: calibration.minutesPerTEU,
+			minutesPerTEU: courseMinutesPerTEU,
 			isSecure: p.isSecure,
 		});
 		const remainingWorkTEU = computeRemainingWorkTEU({
@@ -364,14 +385,15 @@ function buildRoadmapInputsFromDashboard(opts: {
 
 	// Manuális kurzusok (+ Fázis 4 linkedPathId read-fallback elemek egyetlen egységes vizsgában!)
 	for (const course of state.courses) {
+		const coursePace = resolveCoursePace(course.id);
 		const courseTopics = state.topics.filter((t) => t.courseId === course.id).sort((a, b) => a.order - b.order);
 		const items: RoadmapTopicItem[] = [];
 		for (const topic of courseTopics) {
-			const item = makeTopicItem(targetKeyOf({ kind: "topic", topicId: topic.id }), topic);
+			const item = makeTopicItem(targetKeyOf({ kind: "topic", topicId: topic.id }), coursePace.minutesPerTEU, topic);
 			if (item) items.push(item);
 		}
 		for (const nodeKey of dashInternal.inheritedNodeKeysByCourseId.get(course.id) ?? []) {
-			const item = makeTopicItem(nodeKey);
+			const item = makeTopicItem(nodeKey, coursePace.minutesPerTEU);
 			if (item) items.push(item);
 		}
 		const remainingBoosts = items.filter((i) => !i.isSecure).map((i) => i.examYieldBoost);
@@ -386,16 +408,22 @@ function buildRoadmapInputsFromDashboard(opts: {
 			items,
 			examYieldMultiplier: computeCourseExamYieldMultiplier(remainingBoosts),
 			daysSinceLastTeachActivity: computeDaysSinceLastTeach(items),
+			minutesPerTEU: coursePace.minutesPerTEU,
+			minutesPerTEUIsEstimated: coursePace.isEstimated,
 		});
 	}
 
 	// Nem-rejtett, vizsgadátumos Learning Path-ok
 	for (const sp of dashInternal.snapshot.syncedPaths) {
 		if (sp.config.hidden) continue;
+		const pathPace = resolveCoursePace(sp.id);
 		const items: RoadmapTopicItem[] = [];
 		for (const mod of sp.modules) {
 			for (const node of mod.nodes) {
-				const item = makeTopicItem(targetKeyOf({ kind: "path-node", pathId: sp.id, nodeId: node.id }));
+				const item = makeTopicItem(
+					targetKeyOf({ kind: "path-node", pathId: sp.id, nodeId: node.id }),
+					pathPace.minutesPerTEU,
+				);
 				if (item) items.push(item);
 			}
 		}
@@ -412,6 +440,8 @@ function buildRoadmapInputsFromDashboard(opts: {
 			items,
 			examYieldMultiplier: computeCourseExamYieldMultiplier(remainingBoosts),
 			daysSinceLastTeachActivity: computeDaysSinceLastTeach(items),
+			minutesPerTEU: pathPace.minutesPerTEU,
+			minutesPerTEUIsEstimated: pathPace.isEstimated,
 		});
 	}
 

@@ -198,6 +198,7 @@ export async function generateStrategyPlan(
 		status: ex.status,
 		marginDays: ex.marginDays,
 		extraMinutesPerDayNeeded: ex.extraMinutesPerDayNeeded,
+		minutesPerTEU: ex.minutesPerTEU,
 		remainingItems: ex.remainingItems.slice(0, 40).map((item) => {
 			const meta = input.topicMetaByKey.get(item.targetKey);
 			return {

@@ -124,8 +124,23 @@ export function renderRoadmapView(
 		const shown = mins ?? sliderDefaultMins;
 		return `Mi lenne, ha…? Aktív napi idő: ${shown} perc${mins !== null ? " (szimuláció)" : ""}`;
 	};
-	const formatCapacityText = (rm: AdaptiveRoadmapSnapshot): string =>
-		`Kapacitás: ${rm.totalDailyCapacityTEU.toFixed(1)} TEU/nap (${Math.round(baseRoadmap.calibration.minutesPerTEU)} perc/tétel)`;
+	const formatCapacityText = (rm: AdaptiveRoadmapSnapshot): string => {
+		const activeCourses = rm.exams.filter((e) => e.status !== "expired" && e.status !== "done");
+		const visibleInRm = rm.exams.filter((e) => e.status !== "expired");
+		const pool = activeCourses.length > 0 ? activeCourses : visibleInRm;
+		const mins = pool
+			.map((e) => e.minutesPerTEU)
+			.filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+		const calMin =
+			Number.isFinite(rm.calibration.minutesPerTEU) && rm.calibration.minutesPerTEU > 0
+				? rm.calibration.minutesPerTEU
+				: 45;
+		const values = mins.length > 0 ? mins : [calMin];
+		const minVal = Math.round(Math.min(...values));
+		const maxVal = Math.round(Math.max(...values));
+		const paceLabel = minVal === maxVal ? `${minVal} perc/tétel` : `${minVal}–${maxVal} perc/tétel`;
+		return `Kapacitás: ${rm.totalDailyCapacityTEU.toFixed(1)} TEU/nap (${paceLabel})`;
+	};
 
 	// 1. Stabil felső vezérlősáv (a slider DOM elem NEM pusztul el drag közben!)
 	const toolbar = createEl("div", { className: "ep-roadmap-toolbar" });
@@ -449,8 +464,14 @@ export function renderRoadmapView(
 			lane.appendChild(track);
 
 			const laneFoot = createEl("div", { className: "ep-gps-lane-foot ep-muted ep-small" });
+			const paceSnippet =
+				typeof ex.minutesPerTEU === "number" && Number.isFinite(ex.minutesPerTEU) && ex.minutesPerTEU > 0
+					? ` · ~${Math.round(ex.minutesPerTEU)} p/tétel${ex.minutesPerTEUIsEstimated ? " (becsült)" : ""}`
+					: "";
 			laneFoot.append(
-				createEl("span", { text: `Készültség: ${ex.completedPct}% · Hátralévő: ${ex.remainingWorkTEU.toFixed(1)} TEU` }),
+				createEl("span", {
+					text: `Készültség: ${ex.completedPct}% · Hátralévő: ${ex.remainingWorkTEU.toFixed(1)} TEU${paceSnippet}`,
+				}),
 				createEl("span", {
 					text: `Vizsga: ${ex.examDate} (${formatDaysUntilExam(ex.daysUntilExam)})${ex.etaDate ? ` · ETA: ${ex.etaDate}` : ""}`,
 				}),

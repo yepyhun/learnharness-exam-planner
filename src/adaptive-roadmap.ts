@@ -14,6 +14,8 @@ import type {
 export type { RoadmapTopicItem, RoadmapExamProjection, AdaptiveRoadmapSnapshot, StrategyTriggerInfo };
 
 export const PRACTICE_UNIT_TEU = 0.30;
+export const SPRINT_WINDOW_DAYS = 7;
+export const MAX_EXTRA_MINUTES_PER_DAY = 720;
 
 export interface RoadmapExamInput {
 	containerId: string;
@@ -27,9 +29,11 @@ export interface RoadmapExamInput {
 	totalWorkTEUOverride?: number;
 	examYieldMultiplier?: number;
 	daysSinceLastTeachActivity?: number;
+	minutesPerTEU?: number;
+	minutesPerTEUIsEstimated?: boolean;
 }
 
-/** Kliens-oldali What-If szimuláció bemenete (megőrzi totalWorkTEU, examYieldMultiplier és daysSinceLastTeachActivity értékeket!). */
+/** Kliens-oldali What-If szimuláció bemenete (megőrzi totalWorkTEU, examYieldMultiplier, daysSinceLastTeachActivity, minutesPerTEU és minutesPerTEUIsEstimated értékeket!). */
 export function buildClientWhatIfInputs(base: AdaptiveRoadmapSnapshot): RoadmapExamInput[] {
 	return base.exams.map((ex) => ({
 		containerId: ex.containerId,
@@ -43,6 +47,8 @@ export function buildClientWhatIfInputs(base: AdaptiveRoadmapSnapshot): RoadmapE
 		totalWorkTEUOverride: ex.totalWorkTEU,
 		examYieldMultiplier: ex.examYieldMultiplier,
 		daysSinceLastTeachActivity: ex.daysSinceLastTeachActivity,
+		minutesPerTEU: ex.minutesPerTEU,
+		minutesPerTEUIsEstimated: ex.minutesPerTEUIsEstimated,
 	}));
 }
 
@@ -67,6 +73,24 @@ export function computeEffectiveDailyCapacityTEU(
 	const safeFreq = Number.isFinite(effectiveStudyFreq) && effectiveStudyFreq > 0 ? effectiveStudyFreq : 0.35;
 	const safePerTeu = Number.isFinite(minutesPerTEU) && minutesPerTEU > 0 ? minutesPerTEU : 45;
 	return Number(Math.max(0.25, (safeMinutes * safeFreq) / safePerTeu).toFixed(4));
+}
+
+function clamp(v: number, min: number, max: number): number {
+	return Math.min(Math.max(v, min), max);
+}
+
+export function resolveExamStudyFreq(daysUntilExam: number, baseFreq: number): number {
+	const safeBase = Number.isFinite(baseFreq) && baseFreq > 0 ? clamp(baseFreq, 0.35, 1.0) : 0.35;
+	if (Number.isFinite(daysUntilExam) && daysUntilExam >= 0 && daysUntilExam <= SPRINT_WINDOW_DAYS) {
+		return 1.0;
+	}
+	return safeBase;
+}
+
+function sanitizeMinutesPerTEU(v: unknown, fallback: number): number {
+	const safeFallback =
+		typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0 ? clamp(fallback, 15, 180) : 45;
+	return typeof v === "number" && Number.isFinite(v) && v > 0 ? clamp(v, 15, 180) : safeFallback;
 }
 
 function round2(v: number): number {
@@ -125,6 +149,8 @@ export function detectStrategyTrigger(
 interface SimExamState {
 	input: RoadmapExamInput;
 	daysUntilExam: number;
+	minutesPerTEU: number;
+	minutesPerTEUIsEstimated: boolean;
 	totalWorkTEU: number;
 	initialRemainingTEU: number;
 	remainingWork: number;
@@ -140,19 +166,31 @@ interface SimExamState {
 }
 
 export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): AdaptiveRoadmapSnapshot {
+	const rawBaseMins =
+		Number.isFinite(input.calibration.effectiveActiveDayMinutes) && input.calibration.effectiveActiveDayMinutes > 0
+			? input.calibration.effectiveActiveDayMinutes
+			: 0;
 	const effectiveMins =
 		input.overrideActiveDayMinutes !== undefined && Number.isFinite(input.overrideActiveDayMinutes)
 			? Math.max(15, Math.min(480, input.overrideActiveDayMinutes))
-			: input.calibration.effectiveActiveDayMinutes;
+			: rawBaseMins;
 
-	const totalCapacity = computeEffectiveDailyCapacityTEU(
+	const safeCalMinPerTeu = sanitizeMinutesPerTEU(input.calibration.minutesPerTEU, 45);
+	const safeBaseFreq =
+		Number.isFinite(input.calibration.effectiveStudyFreq) && input.calibration.effectiveStudyFreq > 0
+			? clamp(input.calibration.effectiveStudyFreq, 0.35, 1.0)
+			: 0.35;
+
+	const totalCapacityFallback = computeEffectiveDailyCapacityTEU(
 		effectiveMins,
-		input.calibration.effectiveStudyFreq,
-		input.calibration.minutesPerTEU,
+		safeBaseFreq,
+		safeCalMinPerTeu,
 	);
 
 	const states: SimExamState[] = input.exams.map((ex) => {
 		const daysUntilExam = diffCalendarDays(input.todayIso, ex.examDate);
+		const minutesPerTEU = sanitizeMinutesPerTEU(ex.minutesPerTEU, safeCalMinPerTeu);
+		const minutesPerTEUIsEstimated = Boolean(ex.minutesPerTEUIsEstimated);
 		let computedTotalWork = 0;
 		let remWork = 0;
 		let hasUnstarted = false;
@@ -180,6 +218,8 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		return {
 			input: ex,
 			daysUntilExam,
+			minutesPerTEU,
+			minutesPerTEUIsEstimated,
 			totalWorkTEU: totalWork,
 			initialRemainingTEU: remWork,
 			remainingWork: remWork,
@@ -199,17 +239,18 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 
 	if (activeFutureStates.length === 0) {
 		const reviewOverhead0 = Math.min(
-			totalCapacity * 0.45,
+			totalCapacityFallback * 0.45,
 			Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU,
 		);
-		const newCap0 = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverhead0);
-		const projections = states.map((s) => buildFinalProjection(s, input, newCap0, 0));
+		const newCap0 = Math.max(totalCapacityFallback * 0.25, totalCapacityFallback - reviewOverhead0);
+		const cNewMin0 = newCap0 * safeCalMinPerTeu;
+		const projections = states.map((s) => buildFinalProjection(s, input, cNewMin0, 0));
 		return {
 			todayIso: input.todayIso,
 			hasActiveExams: false,
 			horizonDays: 180,
 			calibration: input.calibration,
-			totalDailyCapacityTEU: round2(totalCapacity),
+			totalDailyCapacityTEU: round2(totalCapacityFallback),
 			reviewOverheadTodayTEU: round2(reviewOverhead0),
 			newCapacityTodayTEU: round2(newCap0),
 			exams: projections,
@@ -234,10 +275,26 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		}
 	}
 
-	let reviewOverheadToday = 0;
-	let newCapacityToday = totalCapacity;
+	let dayMin0 = Math.max(0.25 * safeCalMinPerTeu, effectiveMins * safeBaseFreq);
+	let reviewMin0 = 0;
+	let cNewMin0 = dayMin0;
+	let refMin0 = safeCalMinPerTeu;
 
 	for (let d = 0; d < horizonDays; d += 1) {
+		const activeToday = activeFutureStates.filter((s) => d <= s.daysUntilExam && s.remainingWork > 1e-6);
+		const sumRem = activeToday.reduce((acc, s) => acc + s.remainingWork, 0);
+		const refMinD =
+			sumRem > 1e-6
+				? activeToday.reduce((acc, s) => acc + s.remainingWork * s.minutesPerTEU, 0) / sumRem
+				: safeCalMinPerTeu;
+
+		const dayFreqD = activeToday.some(
+			(s) => s.daysUntilExam >= 0 && s.daysUntilExam <= SPRINT_WINDOW_DAYS,
+		)
+			? 1.0
+			: safeBaseFreq;
+		const dayMinD = Math.max(0.25 * refMinD, effectiveMins * dayFreqD);
+
 		const dayIso = d === 0 ? input.todayIso : addCalendarDays(input.todayIso, d);
 
 		let dueCountD: number;
@@ -260,23 +317,24 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 			dueCountD = count;
 		}
 
-		const reviewOverheadD = Math.min(
-			totalCapacity * 0.45,
-			Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU,
+		const reviewMinD = Math.min(
+			dayMinD * 0.45,
+			Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU * refMinD,
 		);
-		const cNewD = Math.max(totalCapacity * 0.25, totalCapacity - reviewOverheadD);
+		const cNewMinD = Math.max(dayMinD * 0.25, dayMinD - reviewMinD);
 
 		if (d === 0) {
-			reviewOverheadToday = reviewOverheadD;
-			newCapacityToday = cNewD;
+			dayMin0 = dayMinD;
+			reviewMin0 = reviewMinD;
+			cNewMin0 = cNewMinD;
+			refMin0 = refMinD;
 		}
 
-		const activeToday = activeFutureStates.filter((s) => d <= s.daysUntilExam && s.remainingWork > 1e-6);
 		if (activeToday.length > 0) {
 			const manualActive = activeToday.filter((s) => s.input.dailyTarget >= 1);
 			const autoActive = activeToday.filter((s) => s.input.dailyTarget === 0);
 
-			// Priority mass kiszámítása minden aktív vizsgára
+			// Priority mass perc-domainben minden aktív vizsgára
 			const massByExam = new Map<SimExamState, number>();
 			for (const s of activeToday) {
 				const daysLeft = s.daysUntilExam - d;
@@ -284,77 +342,78 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 					daysLeft <= s.input.bufferDays
 						? Math.max(1, daysLeft)
 						: Math.max(1, daysLeft - s.input.bufferDays);
-				const rateNeeded = s.remainingWork / dRem;
+				const rateNeededMin = (s.remainingWork * s.minutesPerTEU) / dRem;
 				const urgencyBoost = daysLeft <= s.input.bufferDays ? 1.5 : daysLeft <= 7 ? 1.25 : 1.0;
-				const mass = rateNeeded * urgencyBoost * s.examYieldMultiplier;
+				const mass = rateNeededMin * urgencyBoost * s.examYieldMultiplier;
 				massByExam.set(s, mass);
 				if (d === 0) s.lastDayPriorityMass = mass;
 			}
 
-			const allocMap = new Map<SimExamState, number>();
-			let sumManualAlloc = 0;
+			const allocMinMap = new Map<SimExamState, number>();
+			let sumManualAllocMin = 0;
 
-			// 1. kör: manuális vizsgák (auto mellett max 80% keret -> min 20% anti-starvation tartalék!)
+			// 1. kör: manuális vizsgák percben (auto mellett max 80% keret -> min 20% anti-starvation tartalék!)
 			if (manualActive.length > 0) {
-				const manualCap = autoActive.length > 0 ? cNewD * 0.80 : cNewD;
+				const manualCapMin = autoActive.length > 0 ? cNewMinD * 0.80 : cNewMinD;
 				const needs = manualActive.map((s) => ({
 					s,
-					need: Math.min(s.remainingWork, s.input.dailyTarget),
+					needMin: Math.min(s.remainingWork, s.input.dailyTarget) * s.minutesPerTEU,
 				}));
-				const totalNeed = needs.reduce((acc, x) => acc + x.need, 0);
-				if (totalNeed > 0) {
-					const scale = totalNeed > manualCap ? manualCap / totalNeed : 1;
-					for (const { s, need } of needs) {
-						const alloc = Math.min(s.remainingWork, need * scale);
-						allocMap.set(s, alloc);
-						sumManualAlloc += alloc;
+				const totalNeedMin = needs.reduce((acc, x) => acc + x.needMin, 0);
+				if (totalNeedMin > 0) {
+					const scale = totalNeedMin > manualCapMin ? manualCapMin / totalNeedMin : 1;
+					for (const { s, needMin } of needs) {
+						const allocMin = Math.min(s.remainingWork * s.minutesPerTEU, needMin * scale);
+						allocMinMap.set(s, allocMin);
+						sumManualAllocMin += allocMin;
 					}
 				}
 			}
 
-			// 2. kör: auto vizsgák iteratív vízesése a maradék keretből
+			// 2. kör: auto vizsgák iteratív vízesése percben a maradék keretből
 			if (autoActive.length > 0) {
-				let autoBudget = Math.max(0, cNewD - sumManualAlloc);
-				let pool = autoActive.filter((s) => s.remainingWork > 1e-6);
-				for (let iter = 0; iter < 12 && autoBudget > 1e-6 && pool.length > 0; iter += 1) {
+				let autoBudgetMin = Math.max(0, cNewMinD - sumManualAllocMin);
+				let pool = autoActive.filter((s) => s.remainingWork * s.minutesPerTEU > 1e-6);
+				for (let iter = 0; iter < 12 && autoBudgetMin > 1e-6 && pool.length > 0; iter += 1) {
 					const totalMass = pool.reduce((acc, s) => acc + (massByExam.get(s) ?? 0), 0);
 					if (totalMass <= 0) break;
-					let spent = 0;
+					let spentMin = 0;
 					const nextPool: SimExamState[] = [];
 					for (const s of pool) {
-						const currentAlloc = allocMap.get(s) ?? 0;
-						const capRem = Math.max(0, s.remainingWork - currentAlloc);
-						const share = autoBudget * ((massByExam.get(s) ?? 0) / totalMass);
-						const grant = Math.min(capRem, share);
-						allocMap.set(s, currentAlloc + grant);
-						spent += grant;
-						if (capRem - grant > 1e-6) {
+						const currentAllocMin = allocMinMap.get(s) ?? 0;
+						const capRemMin = Math.max(0, s.remainingWork * s.minutesPerTEU - currentAllocMin);
+						const shareMin = autoBudgetMin * ((massByExam.get(s) ?? 0) / totalMass);
+						const grantMin = Math.min(capRemMin, shareMin);
+						allocMinMap.set(s, currentAllocMin + grantMin);
+						spentMin += grantMin;
+						if (capRemMin - grantMin > 1e-6) {
 							nextPool.push(s);
 						}
 					}
-					if (spent <= 1e-9) break;
-					autoBudget = Math.max(0, autoBudget - spent);
+					if (spentMin <= 1e-9) break;
+					autoBudgetMin = Math.max(0, autoBudgetMin - spentMin);
 					pool = nextPool;
 				}
 			}
 
-			// Allokáció alkalmazása aznapra
-			let totalAllocDay0 = 0;
+			// Allokáció alkalmazása aznapra (perc -> kurzus-TEU)
+			let totalAllocMinDay0 = 0;
 			for (const s of activeToday) {
-				const alloc = allocMap.get(s) ?? 0;
+				const allocMin = allocMinMap.get(s) ?? 0;
+				const allocTEU = allocMin / s.minutesPerTEU;
 				if (d === 0) {
-					s.todayAllocTEU = alloc;
-					totalAllocDay0 += alloc;
+					s.todayAllocTEU = allocTEU;
+					totalAllocMinDay0 += allocMin;
 				}
-				s.totalAllocReceived += alloc;
-				s.remainingWork = Math.max(0, s.remainingWork - alloc);
+				s.totalAllocReceived += allocTEU;
+				s.remainingWork = Math.max(0, s.remainingWork - allocTEU);
 				if (s.remainingWork <= 1e-6 && s.finishDay === null) {
 					s.finishDay = d;
 				}
 			}
-			if (d === 0 && totalAllocDay0 > 0) {
+			if (d === 0 && totalAllocMinDay0 > 0) {
 				for (const s of activeToday) {
-					s.todayShare = s.todayAllocTEU / totalAllocDay0;
+					s.todayShare = (allocMinMap.get(s) ?? 0) / totalAllocMinDay0;
 				}
 			}
 		}
@@ -371,13 +430,17 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		if (!anyLeft) break;
 	}
 
+	const totalDailyCapacityToday = dayMin0 / refMin0;
+	const reviewOverheadToday = reviewMin0 / refMin0;
+	const newCapacityToday = cNewMin0 / refMin0;
+
 	// Diszkrét napi UI darabszám & Deficit Round-Robin rotáció
 	const totalNewSlots = Math.min(5, Math.max(1, Math.round(newCapacityToday)));
 	const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.initialRemainingTEU > 1e-6);
 	const slotMap = allocateDiscreteDailySlots(eligibleForSlots, totalNewSlots);
 
 	const projections = states
-		.map((s) => buildFinalProjection(s, input, newCapacityToday, slotMap.get(s.input.containerId) ?? 0))
+		.map((s) => buildFinalProjection(s, input, cNewMin0, slotMap.get(s.input.containerId) ?? 0))
 		.sort((a, b) => {
 			if (a.status === "expired" && b.status !== "expired") return 1;
 			if (a.status !== "expired" && b.status === "expired") return -1;
@@ -396,7 +459,7 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		hasActiveExams: true,
 		horizonDays,
 		calibration: input.calibration,
-		totalDailyCapacityTEU: round2(totalCapacity),
+		totalDailyCapacityTEU: round2(totalDailyCapacityToday),
 		reviewOverheadTodayTEU: round2(reviewOverheadToday),
 		newCapacityTodayTEU: round2(newCapacityToday),
 		exams: projections,
@@ -475,7 +538,7 @@ function allocateDiscreteDailySlots(
 function buildFinalProjection(
 	s: SimExamState,
 	input: SimulateMultiExamRoadmapInput,
-	cNew0: number,
+	cNewMin0: number,
 	todayNewSlots: number,
 ): RoadmapExamProjection {
 	const mode: "auto" | "manual" = s.input.dailyTarget >= 1 ? "manual" : "auto";
@@ -519,6 +582,8 @@ function buildFinalProjection(
 			marginDays: null,
 			unmetWorkAtExam: round2(s.initialRemainingTEU),
 			extraMinutesPerDayNeeded: 0,
+			minutesPerTEU: round2(s.minutesPerTEU),
+			minutesPerTEUIsEstimated: s.minutesPerTEUIsEstimated,
 			bottleneckCount: bottlenecks.length,
 			bottlenecks,
 			remainingItems,
@@ -549,6 +614,8 @@ function buildFinalProjection(
 			marginDays: s.daysUntilExam - s.input.bufferDays,
 			unmetWorkAtExam: 0,
 			extraMinutesPerDayNeeded: 0,
+			minutesPerTEU: round2(s.minutesPerTEU),
+			minutesPerTEUIsEstimated: s.minutesPerTEUIsEstimated,
 			bottleneckCount: 0,
 			bottlenecks: [],
 			remainingItems: [],
@@ -571,16 +638,20 @@ function buildFinalProjection(
 		unmetWorkAtExam = s.unmetWorkAtExam > 1e-6 ? s.unmetWorkAtExam : s.remainingWork;
 		const daysObserved = Math.max(1, s.daysUntilExam + 1);
 		const avgAlloc = s.totalAllocReceived / daysObserved;
-		const postExamRate = Math.max(0.25, avgAlloc > 0 ? avgAlloc : cNew0);
+		const examFallbackDailyTEU = cNewMin0 / s.minutesPerTEU;
+		const postExamRate = Math.max(0.25, avgAlloc > 0 ? avgAlloc : examFallbackDailyTEU);
 		const virtualOverrunDays = Math.max(1, Math.ceil(unmetWorkAtExam / postExamRate));
 		const dFinishVirtual = s.daysUntilExam + virtualOverrunDays;
 		etaDate = addCalendarDays(input.todayIso, dFinishVirtual);
 		marginDays = s.daysUntilExam - s.input.bufferDays - dFinishVirtual;
-		extraMinutesPerDayNeeded = Math.max(
-			1,
-			Math.ceil(
-				((unmetWorkAtExam / Math.max(1, s.daysUntilExam)) * input.calibration.minutesPerTEU) /
-					Math.max(0.35, input.calibration.effectiveStudyFreq),
+		const examFreq = resolveExamStudyFreq(s.daysUntilExam, input.calibration.effectiveStudyFreq);
+		extraMinutesPerDayNeeded = Math.min(
+			MAX_EXTRA_MINUTES_PER_DAY,
+			Math.max(
+				1,
+				Math.ceil(
+					((unmetWorkAtExam / Math.max(1, s.daysUntilExam)) * s.minutesPerTEU) / examFreq,
+				),
 			),
 		);
 	}
@@ -616,6 +687,8 @@ function buildFinalProjection(
 		marginDays,
 		unmetWorkAtExam: round2(unmetWorkAtExam),
 		extraMinutesPerDayNeeded,
+		minutesPerTEU: round2(s.minutesPerTEU),
+		minutesPerTEUIsEstimated: s.minutesPerTEUIsEstimated,
 		bottleneckCount: bottlenecks.length,
 		bottlenecks,
 		remainingItems,

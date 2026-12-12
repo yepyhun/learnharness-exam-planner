@@ -1120,3 +1120,247 @@ describe("P1-E1: early-morning dayStartHour study-day alignment (00:00-03:59)", 
 		});
 	});
 });
+
+describe("v4.6.1 Roadmap Calibration E2E (D1 & D2)", () => {
+	it("v4.6.1 D1 & D2 E2E (EARS-01..03): per-course minutesPerTEU izoláció, lejárt kizárás globális kalibrációból, sprint freq és per-course stuckness", async () => {
+		const makeTimedSession = (id: string, title: string, dayIso: string, durationMinutes: number): { item: ChatListItem; record: ChatRecord } => {
+			const [y, m, d] = dayIso.split("-").map(Number);
+			const baseMs = new Date(y!, m! - 1, d!, 10, 0, 0).getTime();
+			const messages: Array<{ id: string; role: string; content: unknown; timestamp: number }> = [
+				{ id: `${id}-m0`, role: "user", content: "Indulás", timestamp: baseMs },
+			];
+			let elapsed = 0;
+			let idx = 1;
+			while (elapsed < durationMinutes) {
+				const step = Math.min(10, durationMinutes - elapsed);
+				elapsed += step;
+				const isLast = elapsed >= durationMinutes;
+				messages.push({
+					id: `${id}-m${idx}`,
+					role: isLast ? "user" : idx % 2 === 1 ? "assistant" : "user",
+					content: isLast ? "Kész" : [],
+					timestamp: baseMs + elapsed * 60_000,
+				});
+				idx += 1;
+			}
+			const updatedAt = new Date(baseMs + durationMinutes * 60_000).toISOString();
+			const createdAt = new Date(baseMs).toISOString();
+			return {
+				item: {
+					id,
+					title,
+					createdAt,
+					updatedAt,
+					kind: "teach",
+					messageCount: messages.length,
+					phase: "teach",
+					pendingQuestion: false,
+					pendingProblem: false,
+					busy: false,
+					compacting: false,
+				},
+				record: {
+					id,
+					title,
+					kind: "teach",
+					createdAt,
+					updatedAt,
+					messages,
+				} as unknown as ChatRecord,
+			};
+		};
+
+		const waitHydrated = async (harness: MockHarness, todayIso: string): Promise<PlannerSnapshot> => {
+			let snap = await harness.call<PlannerSnapshot>("get-state", { todayIso });
+			for (let i = 0; i < 40 && snap.adaptiveRoadmap.hydratingTelemetry; i += 1) {
+				await new Promise((r) => setTimeout(r, 15));
+				snap = await harness.call<PlannerSnapshot>("get-state", { todayIso });
+			}
+			assert.equal(snap.adaptiveRoadmap.hydratingTelemetry, false, "Telemetria hidratálásnak be kell fejeződnie");
+			return snap;
+		};
+
+		// --- D1 E2E: lejárt nehéz Biokémia (10×160p) + új 0 perces Kommunikáció (26 tétel, 4 nap, 1 puffer) ---
+		{
+			const dir = makeTempDir();
+			const todayIso = "2026-06-15";
+			const sessions: ChatListItem[] = [];
+			const sessionRecords: Record<string, ChatRecord> = {};
+			const bioDays = [
+				"2026-06-05",
+				"2026-06-06",
+				"2026-06-07",
+				"2026-06-08",
+				"2026-06-09",
+				"2026-06-10",
+				"2026-06-11",
+				"2026-06-12",
+				"2026-06-13",
+				"2026-06-14",
+			];
+			for (let i = 0; i < 10; i += 1) {
+				const s = makeTimedSession(`bio-chat-${i}`, `Biokémia ${i + 1}`, bioDays[i]!, 160);
+				sessions.push(s.item);
+				sessionRecords[s.item.id] = s.record;
+			}
+			const harness = createBackendHarness({ dataDirectory: dir, sessions, sessionRecords });
+			const dispose = activate(harness.ctx);
+			try {
+				const bioRes = await harness.call("save-course", {
+					name: "Biokémia",
+					color: "#ef4444",
+					examDate: "2026-06-10", // lejárt (-5 nap)
+					bufferDays: 1,
+					dailyTarget: 0,
+					todayIso,
+				});
+				const bioId = bioRes.state.courses[0]!.id;
+				for (let i = 0; i < 10; i += 1) {
+					await harness.call("save-topic", {
+						courseId: bioId,
+						title: `Biokémia tétel ${i + 1}`,
+						status: "understood",
+						confidence: 8,
+						linkedSessionIds: [`bio-chat-${i}`],
+						todayIso,
+					});
+				}
+
+				const kommRes = await harness.call("save-course", {
+					name: "Kommunikáció",
+					color: "#3b82f6",
+					examDate: "2026-06-19", // 4 nap múlva (sprint)
+					bufferDays: 1,
+					dailyTarget: 0,
+					todayIso,
+				});
+				const kommId = kommRes.state.courses.find((c) => c.name === "Kommunikáció")!.id;
+				await harness.call("bulk-add-topics", {
+					courseId: kommId,
+					text: Array.from({ length: 26 }, (_, i) => `${i + 1}. Kommunikáció tétel ${i + 1}`).join("\n"),
+					todayIso,
+				});
+
+				const snap = await waitHydrated(harness, todayIso);
+				assert.equal(snap.adaptiveRoadmap.calibration.minutesPerTEU, 45, "Lejárt Biokémia NEM szivároghat a globális calibration.minutesPerTEU-ba!");
+				assert.equal(snap.adaptiveRoadmap.calibration.completedTopicsCount, 0);
+				assert.equal(snap.adaptiveRoadmap.calibration.activeDaysLast14, 10, "Napi aktív percek továbbra is globálisak");
+
+				const pKomm = snap.adaptiveRoadmap.exams.find((e) => e.containerId === kommId)!;
+				const pBio = snap.adaptiveRoadmap.exams.find((e) => e.containerId === bioId)!;
+				assert.equal(pKomm.minutesPerTEU, 45);
+				assert.equal(pKomm.minutesPerTEUIsEstimated, true);
+				assert.equal(pBio.status, "expired");
+				assert.equal(pBio.minutesPerTEU, 121.67);
+				assert.equal(pBio.minutesPerTEUIsEstimated, false);
+				assert.ok(
+					pKomm.extraMinutesPerDayNeeded > 0 && pKomm.extraMinutesPerDayNeeded <= 200,
+					`Kommunikáció extra perce reális kell legyen (nem +1100): kapott ${pKomm.extraMinutesPerDayNeeded}`,
+				);
+				assert.ok(
+					(pKomm.marginDays ?? -99) >= -6,
+					`Kommunikáció csúszása nem lehet 26 nap: kapott ${pKomm.marginDays}`,
+				);
+			} finally {
+				harness.abortController.abort();
+				if (typeof dispose === "function") dispose();
+			}
+		}
+
+		// --- D2 E2E: aktív Fizika (8×160p) + aktív Történelem (3×25p + 1×90p folyamatban) -> 0 leak + per-course stuckness ---
+		{
+			const dir = makeTempDir();
+			const todayIso = "2026-06-15";
+			const sessions: ChatListItem[] = [];
+			const sessionRecords: Record<string, ChatRecord> = {};
+			for (let i = 0; i < 8; i += 1) {
+				const s = makeTimedSession(`fiz-chat-${i}`, `Fizika ${i + 1}`, `2026-06-${String(5 + i).padStart(2, "0")}`, 160);
+				sessions.push(s.item);
+				sessionRecords[s.item.id] = s.record;
+			}
+			for (let i = 0; i < 3; i += 1) {
+				const s = makeTimedSession(`tort-chat-${i}`, `Történelem ${i + 1}`, `2026-06-${String(12 + i).padStart(2, "0")}`, 25);
+				sessions.push(s.item);
+				sessionRecords[s.item.id] = s.record;
+			}
+			const stuckSess = makeTimedSession("tort-stuck", "Történelem elakadt", "2026-06-14", 90);
+			sessions.push(stuckSess.item);
+			sessionRecords[stuckSess.item.id] = stuckSess.record;
+
+			const harness = createBackendHarness({ dataDirectory: dir, sessions, sessionRecords });
+			const dispose = activate(harness.ctx);
+			try {
+				const fizRes = await harness.call("save-course", {
+					name: "Fizika",
+					color: "#ef4444",
+					examDate: "2026-06-30",
+					bufferDays: 2,
+					dailyTarget: 0,
+					todayIso,
+				});
+				const fizId = fizRes.state.courses[0]!.id;
+				for (let i = 0; i < 8; i += 1) {
+					await harness.call("save-topic", {
+						courseId: fizId,
+						title: `Fizika tétel ${i + 1}`,
+						status: "understood",
+						confidence: 8,
+						linkedSessionIds: [`fiz-chat-${i}`],
+						todayIso,
+					});
+				}
+				await harness.call("save-topic", {
+					courseId: fizId,
+					title: "Fizika hátralévő",
+					status: "not_started",
+					todayIso,
+				});
+
+				const tortRes = await harness.call("save-course", {
+					name: "Történelem",
+					color: "#22c55e",
+					examDate: "2026-06-30",
+					bufferDays: 2,
+					dailyTarget: 0,
+					todayIso,
+				});
+				const tortId = tortRes.state.courses.find((c) => c.name === "Történelem")!.id;
+				for (let i = 0; i < 3; i += 1) {
+					await harness.call("save-topic", {
+						courseId: tortId,
+						title: `Történelem tétel ${i + 1}`,
+						status: "understood",
+						confidence: 8,
+						linkedSessionIds: [`tort-chat-${i}`],
+						todayIso,
+					});
+				}
+				await harness.call("save-topic", {
+					courseId: tortId,
+					title: "Történelem elakadt tétel",
+					status: "in_progress",
+					confidence: 3,
+					linkedSessionIds: ["tort-stuck"],
+					todayIso,
+				});
+
+				const snap = await waitHydrated(harness, todayIso);
+				const pFiz = snap.adaptiveRoadmap.exams.find((e) => e.containerId === fizId)!;
+				const pTort = snap.adaptiveRoadmap.exams.find((e) => e.containerId === tortId)!;
+
+				assert.equal(pFiz.minutesPerTEU, 115.77);
+				assert.equal(pFiz.minutesPerTEUIsEstimated, false);
+				assert.equal(pTort.minutesPerTEU, 37.5);
+				assert.equal(pTort.minutesPerTEUIsEstimated, false);
+
+				// Per-course stuckness ellenőrzése: 90p > 1.8 * 37.5 (67.5p) -> timeOverrunScore = 0.4 -> stuckness = 0.06
+				const stuckItem = pTort.remainingItems.find((i) => i.title === "Történelem elakadt tétel")!;
+				assert.ok(stuckItem, "Elakadt tétel szerepel a remainingItems-ben");
+				assert.equal(stuckItem.stuckness, 0.06, "computeTopicStuckness a Történelem saját 37.5 p/TEU értékével számol!");
+			} finally {
+				harness.abortController.abort();
+				if (typeof dispose === "function") dispose();
+			}
+		}
+	});
+});

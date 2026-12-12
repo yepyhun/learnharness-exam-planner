@@ -8,6 +8,7 @@ import {
 	MAX_ACTIVE_GAP_MS,
 	SessionTelemetryCache,
 	computeChatActiveTime,
+	computeCourseMinutesPerTEU,
 	computeEffectiveDailyCapacityTEU,
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
@@ -410,5 +411,31 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 		} finally {
 			reloaded.dispose();
 		}
+	});
+
+	it("v4.6.1 D2 / EARS-01..02: computeCourseMinutesPerTEU per-course Bayes [15,180] és 5..480 szűrés", () => {
+		// m = 0 (üres vagy tartományon kívüli/nem-véges elemek) -> 45 prior
+		assert.equal(computeCourseMinutesPerTEU([]), 45);
+		assert.equal(computeCourseMinutesPerTEU([0, 4, 4.99, 480.01, 600, Number.NaN, Number.POSITIVE_INFINITY, -20]), 45);
+
+		// Bayes kontroll (m = 5, med = 75 -> (5*45 + 5*75) / 10 = 60)
+		assert.equal(computeCourseMinutesPerTEU([75, 75, 75, 75, 75]), 60);
+
+		// D2: Fizika (8 × 160p) -> 115.77; Történelem (3 × 25p) -> 37.5
+		assert.equal(computeCourseMinutesPerTEU(Array.from({ length: 8 }, () => 160)), 115.77);
+		assert.equal(computeCourseMinutesPerTEU([25, 25, 25]), 37.5);
+
+		// Alsó és felső clamp [15, 180]
+		assert.equal(computeCourseMinutesPerTEU(Array.from({ length: 60 }, () => 5)), 15);
+		assert.equal(computeCourseMinutesPerTEU(Array.from({ length: 60 }, () => 480)), 180);
+
+		// computeUserPaceCalibration delegál computeCourseMinutesPerTEU-ra
+		const cal = computeUserPaceCalibration({
+			dailyActiveMinutes: new Map([["2026-06-14", 120]]),
+			completedTopicMinutes: [75, 75, 75, 75, 75],
+			todayIso: "2026-06-15",
+		});
+		assert.equal(cal.minutesPerTEU, 60);
+		assert.equal(cal.completedTopicsCount, 5);
 	});
 });

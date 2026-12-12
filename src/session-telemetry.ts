@@ -199,6 +199,16 @@ function medianOf(values: readonly number[]): number {
 	return (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+export function computeCourseMinutesPerTEU(completedTopicMinutes: readonly number[]): number {
+	const valid = completedTopicMinutes.filter((v) => Number.isFinite(v) && v >= 5 && v <= 480);
+	const m = valid.length;
+	if (m === 0) return PRIOR_MINUTES_PER_TEU;
+	const med = medianOf(valid);
+	return round2(
+		clamp((BAYES_PRIOR_WEIGHT * PRIOR_MINUTES_PER_TEU + m * med) / (BAYES_PRIOR_WEIGHT + m), 15, 180),
+	);
+}
+
 export function computeUserPaceCalibration(input: {
 	dailyActiveMinutes: ReadonlyMap<string, number> | Record<string, number>;
 	completedTopicMinutes: readonly number[];
@@ -239,10 +249,7 @@ export function computeUserPaceCalibration(input: {
 
 	const validCompleted = input.completedTopicMinutes.filter((v) => Number.isFinite(v) && v >= 5 && v <= 480);
 	const m = validCompleted.length;
-	const med = m > 0 ? medianOf(validCompleted) : PRIOR_MINUTES_PER_TEU;
-	const minutesPerTEU = round2(
-		clamp((BAYES_PRIOR_WEIGHT * PRIOR_MINUTES_PER_TEU + m * med) / (BAYES_PRIOR_WEIGHT + m), 15, 180),
-	);
+	const minutesPerTEU = computeCourseMinutesPerTEU(validCompleted);
 
 	const effectiveDailyCapacityTEU = computeEffectiveDailyCapacityTEU(
 		effectiveActiveDayMinutes,

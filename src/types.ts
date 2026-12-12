@@ -1261,6 +1261,8 @@ export interface RoadmapExamProjection {
 	marginDays: number | null;
 	unmetWorkAtExam: number;
 	extraMinutesPerDayNeeded: number;
+	minutesPerTEU?: number;
+	minutesPerTEUIsEstimated?: boolean;
 	bottleneckCount: number;
 	bottlenecks: RoadmapTopicItem[];
 	remainingItems: RoadmapTopicItem[];
