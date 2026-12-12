@@ -1776,6 +1776,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	return {
 		studyDay: todayKey,
 		computedAtMs: safeNow,
+		...(activeResetAtMs !== null ? { resetAtMs: activeResetAtMs } : {}),
 		activeChatId,
 		paused: isPausedNow,
 		soundEnabled,

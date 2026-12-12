@@ -250,6 +250,7 @@ export interface MomentumHelperFriction {
 export interface MomentumSnapshot {
 	studyDay: string;
 	computedAtMs: number;
+	resetAtMs?: number;
 	activeChatId: string | null;
 	paused: boolean;
 	soundEnabled: boolean;

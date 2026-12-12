@@ -28,16 +28,20 @@ import {
 } from "../src/momentum.ts";
 import {
 	MOMENTUM_SOUND_COOLDOWN_MS,
+	advanceLiveFocusClock,
 	buildProgressRingSvg,
 	computeLiveFocusClockSeconds,
 	computeMomentumRingGeometry,
 	createFocusTelemetryTracker,
+	createInitialLiveFocusClockState,
 	formatCompactScheduleLag,
 	formatFocusClockHuman,
 	formatScheduleConstraintLine,
 	formatTodayRealityLine,
 	playMomentumChime,
 	playMomentumCue,
+	readLiveFocusClock,
+	reconcileLiveFocusClock,
 	registerMomentumTopBar,
 	selectMomentumSoundCue,
 } from "../src/momentum-ui.ts";
@@ -3435,6 +3439,811 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 				mountAbort.abort();
 				ctrl.dispose();
 				abort.abort();
+			}
+		});
+	});
+});
+
+describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() (D1..D5, EARS-01..03)", () => {
+	async function createFocusClockHarness(opts: {
+		initialNowMs: number;
+		initialSnapshot: MomentumSnapshot;
+		onUpdateState?: (payload: Record<string, unknown>, nowMs: number) => MomentumSnapshot | null;
+		onGetMomentum?: (nowMs: number) => MomentumSnapshot;
+		liveTickMs?: number;
+		clockTickMs?: number;
+		stateChangeDebounceMs?: number;
+		awayDebounceMs?: number;
+		awaySafetyFlushMs?: number;
+		bootTelemetryDelayMs?: number;
+	}) {
+		let fakeNow = opts.initialNowMs;
+		let hasFocus = true;
+		let serverSnap: MomentumSnapshot = opts.initialSnapshot;
+		const winListeners = new Map<string, Array<() => void>>();
+		const notifListeners: Array<(e: PluginNotification) => void> = [];
+		const appEventListeners: Array<(e: { type: string; chatId?: string }) => void> = [];
+		const resyncListeners: Array<() => void> = [];
+		let registeredWidget: PluginView | null = null;
+		const container = new StubElement("div");
+		const dialogEl = new StubElement("div");
+		const abort = new AbortController();
+		const mountAbort = new AbortController();
+		let dialogAbort: AbortController | null = null;
+		let getMomentumCalls = 0;
+		const updatePayloads: Array<Record<string, unknown>> = [];
+
+		const disposeDialog = () => {
+			dialogAbort?.abort();
+		};
+
+		const mockCtx = {
+			manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.6.4", minAppVersion: "0.7.0" },
+			signal: abort.signal,
+			cleanup: () => undefined,
+			registerView: () => () => undefined,
+			registerAction: () => () => undefined,
+			placeAction: () => () => undefined,
+			refreshActions: () => undefined,
+			registerSidebarWidget: (widget: PluginView) => {
+				registeredWidget = widget;
+				return () => undefined;
+			},
+			registerSettings: () => () => undefined,
+			registerToolRenderer: () => () => undefined,
+			call: async (op: string, payload?: Record<string, unknown>) => {
+				if (op === "get-momentum") {
+					getMomentumCalls += 1;
+					const next = opts.onGetMomentum ? opts.onGetMomentum(fakeNow) : { ...serverSnap, computedAtMs: fakeNow };
+					serverSnap = next;
+					return next;
+				}
+				if (op === "update-momentum-state") {
+					const rec = (payload ?? {}) as Record<string, unknown>;
+					updatePayloads.push(rec);
+					const next = opts.onUpdateState ? opts.onUpdateState(rec, fakeNow) : { ...serverSnap, computedAtMs: fakeNow };
+					if (next) serverSnap = next;
+					return next;
+				}
+				return null;
+			},
+			onNotification: (l: (e: PluginNotification) => void) => {
+				notifListeners.push(l);
+				return () => undefined;
+			},
+			onAppEvent: (l: (e: { type: string; chatId?: string }) => void) => {
+				appEventListeners.push(l);
+				return () => undefined;
+			},
+			onResync: (l: () => void) => {
+				resyncListeners.push(l);
+				return () => undefined;
+			},
+			app: {
+				pathname: () => "/chat/c1",
+				openSession: () => undefined,
+				openHome: () => undefined,
+				openView: () => undefined,
+				openSettings: () => undefined,
+			},
+			ui: {
+				mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+				mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+				openDialog: (props: PluginDialogProps) => {
+					dialogAbort = new AbortController();
+					dialogEl.replaceChildren();
+					if (typeof props.content === "function") {
+						props.content(dialogEl as unknown as HTMLElement, dialogAbort.signal);
+					}
+					return {
+						update: () => undefined,
+						dispose: disposeDialog,
+					};
+				},
+			},
+		} as unknown as PluginFrontendContext;
+
+		const ctrl = registerMomentumTopBar(mockCtx, {
+			liveTickMs: opts.liveTickMs ?? 0,
+			clockTickMs: opts.clockTickMs ?? 15,
+			awayDebounceMs: opts.awayDebounceMs ?? 15,
+			awaySafetyFlushMs: opts.awaySafetyFlushMs ?? 0,
+			routePollMs: 0,
+			bootTelemetryDelayMs: opts.bootTelemetryDelayMs ?? 5,
+			stateChangeDebounceMs: opts.stateChangeDebounceMs ?? 10,
+			now: () => fakeNow,
+			windowTarget: {
+				addEventListener: (type, fn) => {
+					const list = winListeners.get(type) ?? [];
+					list.push(fn);
+					winListeners.set(type, list);
+				},
+			},
+			documentTarget: {
+				visibilityState: "visible",
+				hasFocus: () => hasFocus,
+				addEventListener: () => undefined,
+			},
+		});
+
+		assert.ok(registeredWidget !== null);
+		(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+		await new Promise((r) => setTimeout(r, 25));
+
+		return {
+			ctrl,
+			container,
+			dialogEl,
+			getNow: () => fakeNow,
+			setNow: (ms: number) => {
+				fakeNow = ms;
+			},
+			advanceMs: (ms: number) => {
+				fakeNow += ms;
+			},
+			setServerSnap: (snap: MomentumSnapshot) => {
+				serverSnap = snap;
+			},
+			getMomentumCalls: () => getMomentumCalls,
+			updatePayloads,
+			sidebarClock: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!,
+			sidebarDot: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!,
+			triggerBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!,
+			pauseBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!,
+			popClock: () => dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!,
+			popDot: () => dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-live-dot") === "true")!,
+			popFocusLine: () => dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-line") === "true")!,
+			blur: () => {
+				hasFocus = false;
+				for (const fn of winListeners.get("blur") ?? []) fn();
+			},
+			focus: () => {
+				hasFocus = true;
+				for (const fn of winListeners.get("focus") ?? []) fn();
+			},
+			emitNotification: (topic: string, data?: unknown) => {
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic, data });
+			},
+			emitAppEvent: (e: { type: string; chatId?: string }) => {
+				for (const l of appEventListeners) l(e);
+			},
+			emitResync: () => {
+				for (const l of resyncListeners) l();
+			},
+			closeDialog: () => {
+				disposeDialog();
+			},
+			dispose: () => {
+				disposeDialog();
+				mountAbort.abort();
+				ctrl.dispose();
+				abort.abort();
+			},
+		};
+	}
+
+	it("D1 / EARS-01: openPopover -> async hydrate(fresh computedAtMs, cur=0) preserves 04:20 / 4 p 20 mp / Legjobb ma: 4 p with 0 DOM rebuilds, across 3x open/close + state-changed + onResync", async () => {
+		await withStubDocument(async () => {
+			const t0 = 1_780_100_000_000;
+			const warmupZero = makeSnap({
+				computedAtMs: t0,
+				isWarmup: true,
+				paused: false,
+				activeMinutes: 0,
+				focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const h = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: warmupZero,
+				onGetMomentum: (nowMs) => ({
+					...warmupZero,
+					computedAtMs: nowMs,
+				}),
+			});
+			try {
+				// Active study for 260s (04:20)
+				h.setNow(t0 + 260_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "04:20");
+
+				// Click ring -> openPopover() synchronously renders and kicks off async hydrate() returning fresh computedAtMs & cur=0
+				const callsBefore = h.getMomentumCalls();
+				h.triggerBtn().click();
+				const rootBeforeHydrate = h.dialogEl.children[0];
+				assert.equal(h.popClock().textContent, "4 p 20 mp");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 4 p"));
+
+				// Wait for async hydrate() to resolve and applySnapshot() to run
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(h.getMomentumCalls(), callsBefore + 1, "openPopover must have completed hydrate()");
+				assert.strictEqual(h.dialogEl.children[0], rootBeforeHydrate, "0 DOM rebuilds allowed across openPopover -> hydrate");
+				assert.equal(h.sidebarClock().textContent, "04:20", "sidebar must NOT reset to 00:00 after hydrate");
+				assert.equal(h.popClock().textContent, "4 p 20 mp", "popover must NOT reset to 0 mp after hydrate");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 4 p"), "Legjobb ma must stay 4 p after hydrate");
+				assert.equal(h.ctrl.getLatestSnapshot().activeMinutes, 0, "base activeMinutes must stay 0 (no phantom leakage)");
+
+				// Cross minute boundary (04:20 -> 04:35, Math.round(longestFocusBlockMinutes): 4 -> 5) while open
+				// and trigger a real applySnapshot() via hydrate() -> still 0 DOM rebuilds & Legjobb ma updates in-place
+				h.setNow(t0 + 275_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.strictEqual(h.dialogEl.children[0], rootBeforeHydrate, "0 DOM rebuilds across minute boundary tick");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 5 p"), "Legjobb ma updates in-place to 5 p at 4m35s");
+				const callsAtBoundary = h.getMomentumCalls();
+				h.emitResync();
+				await new Promise((r) => setTimeout(r, 35));
+				assert.equal(h.getMomentumCalls(), callsAtBoundary + 1, "minute-boundary resync must execute hydrate/applySnapshot");
+				assert.strictEqual(
+					h.dialogEl.children[0],
+					rootBeforeHydrate,
+					"0 DOM rebuilds across minute-boundary applySnapshot (popoverDisplaySignature ignores longestFocusBlockMinutes)",
+				);
+				assert.equal(h.popClock().textContent, "4 p 35 mp");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 5 p"));
+
+				// Close popover, advance to 05:00, trigger state-changed debounced hydrate
+				h.closeDialog();
+				h.setNow(t0 + 300_000);
+				h.emitNotification("state-changed");
+				await new Promise((r) => setTimeout(r, 40));
+				assert.equal(h.sidebarClock().textContent, "05:00");
+
+				// Advance +15s (05:15), trigger onResync + 2nd & 3rd open/close
+				h.setNow(t0 + 315_000);
+				h.emitResync();
+				await new Promise((r) => setTimeout(r, 30));
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "05:15");
+				assert.equal(h.popClock().textContent, "5 p 15 mp");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 5 p"));
+
+				h.closeDialog();
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "05:15");
+				assert.equal(h.popClock().textContent, "5 p 15 mp");
+				assert.equal(h.ctrl.getLatestSnapshot().activeMinutes, 0);
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("D2a / EARS-02: AI thinking freeze (0s leakage), <15s micro-glance record-telemetry, and backend catch-up (cur=2.0 -> 3.5) with 0 double-counting", async () => {
+		await withStubDocument(async () => {
+			const t0 = 1_780_200_000_000;
+			const baseSnap = makeSnap({
+				computedAtMs: t0,
+				isWarmup: false,
+				paused: false,
+				activeMinutes: 10,
+				focus: { currentFocusBlockMinutes: 2.0, longestFocusBlockMinutes: 2.0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const h = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: baseSnap,
+				awayDebounceMs: 15,
+				awaySafetyFlushMs: 20,
+				onUpdateState: (payload, nowMs) => ({
+					...baseSnap,
+					computedAtMs: nowMs,
+				}),
+			});
+			try {
+				// +60s active -> 03:00 (180s)
+				h.setNow(t0 + 60_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:00");
+
+				// turn-started -> +45s AI thinking: must freeze at 03:00 (NOT drop to 02:00 and NOT add 45s!)
+				h.emitAppEvent({ type: "turn-started", chatId: "c1" });
+				h.advanceMs(45_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:00", "AI thinking must freeze at 03:00, not reset to 02:00");
+				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+
+				// turn-settled -> still 03:00 (0s leaked from AI thinking!)
+				h.emitAppEvent({ type: "turn-settled", chatId: "c1" });
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "03:00", "0s of AI thinking must leak after turn-settled");
+				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), false);
+
+				// blur +8s (<15s micro-glance) -> frozen at 03:00
+				h.blur();
+				h.advanceMs(8_000);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "03:00");
+				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+
+				// focus +30s active -> 03:30 (210s); record-telemetry flushes microGlances with computedAtMs=now, cur=2.0, interruptionCount=0
+				h.focus();
+				h.advanceMs(30_000);
+				await new Promise((r) => setTimeout(r, 45));
+				assert.ok(
+					h.updatePayloads.some(
+						(p) => p.action === "record-telemetry" && Array.isArray(p.microGlances) && p.microGlances.length === 1,
+					),
+					"micro-glance must flush record-telemetry with microGlances",
+				);
+				assert.equal(h.sidebarClock().textContent, "03:30", "record-telemetry flush must preserve 03:30");
+
+				// Backend closes message pair: momentum-updated cur=3.5 (210s), best=3.5 -> still 03:30 (0 double-counting!)
+				const catchupSnap = makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 11.5,
+					focus: { currentFocusBlockMinutes: 3.5, longestFocusBlockMinutes: 3.5, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(catchupSnap);
+				h.emitNotification("momentum-updated", catchupSnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "03:30", "backend catch-up must NOT double-count (must be 03:30, not 05:30)");
+
+				// +10s active -> 03:40 / 3 p 40 mp
+				h.advanceMs(10_000);
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:40");
+				assert.equal(h.popClock().textContent, "3 p 40 mp");
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("D2b / EARS-02: backend cur growth (warmup 8p -> first pair cur=0.5) opens fresh 10m idle budget so +4p reaches 12:00 (no premature freeze at 10:30)", async () => {
+		await withStubDocument(async () => {
+			const t0 = 1_780_250_000_000;
+			const warmupSnap = makeSnap({
+				computedAtMs: t0,
+				isWarmup: true,
+				paused: false,
+				activeMinutes: 0,
+				focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const h = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: warmupSnap,
+			});
+			try {
+				// 8 minutes active reading in warmup -> 08:00
+				h.setNow(t0 + 480_000);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "08:00");
+
+				// First message pair finishes on backend: cur 0 -> 0.5, best 0.5
+				const firstPairSnap = makeSnap({
+					computedAtMs: t0 + 480_000,
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 0.5,
+					focus: { currentFocusBlockMinutes: 0.5, longestFocusBlockMinutes: 0.5, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(firstPairSnap);
+				h.emitNotification("momentum-updated", firstPairSnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "08:00");
+
+				// +4 minutes active reading -> MUST reach 12:00 / 12 p 00 mp / Legjobb ma: 12 p (not frozen at 10:30!)
+				h.advanceMs(240_000);
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "12:00");
+				assert.equal(h.popClock().textContent, "12 p 00 mp");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 12 p"));
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("D3 / EARS-03: 20m pause (>10m idle cap) freezes at 03:00 and resumes to 03:15; warmup reset-today (resetAtMs) resets to 00:00", async () => {
+		await withStubDocument(async () => {
+			const t0 = 1_780_300_000_000;
+			let currentPaused = false;
+			const warmupSnap = makeSnap({
+				computedAtMs: t0,
+				isWarmup: true,
+				paused: false,
+				activeMinutes: 0,
+				focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const h = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: warmupSnap,
+				onUpdateState: (payload, nowMs) => {
+					if (payload.action === "toggle-pause") {
+						currentPaused = !currentPaused;
+						return { ...warmupSnap, paused: currentPaused, computedAtMs: nowMs };
+					}
+					return { ...warmupSnap, paused: currentPaused, computedAtMs: nowMs };
+				},
+			});
+			try {
+				// +180s -> 03:00
+				h.setNow(t0 + 180_000);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "03:00");
+
+				// Pause for 20 minutes (>10m idle cap)
+				h.pauseBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				h.advanceMs(1_200_000);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "03:00", "20m pause must stay frozen at 03:00");
+				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+
+				// Resume + 15s active -> 03:15 / 3 p 15 mp
+				h.pauseBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				h.advanceMs(15_000);
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:15");
+				assert.equal(h.popClock().textContent, "3 p 15 mp");
+
+				// Warmup reset-today (isWarmup stays true -> true, cur stays 0 -> 0, resetAtMs changes!)
+				const resetSnap = makeSnap({
+					computedAtMs: h.getNow(),
+					resetAtMs: h.getNow(),
+					isWarmup: true,
+					paused: false,
+					activeMinutes: 0,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(resetSnap);
+				h.emitNotification("momentum-updated", resetSnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "00:00", "warmup reset-today with resetAtMs must reset sidebar to 00:00");
+				assert.equal(h.popClock().textContent, "0 mp", "warmup reset-today must reset popover to 0 mp");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 0 p"), "warmup reset-today must reset Legjobb ma to 0 p");
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("D4 / EARS-03: repeated hydrates cap at 10m & reset at 12m (cur=0); real away interruption resets to 00:00 keeping best; studyDay rollover resets both", async () => {
+		await withStubDocument(async () => {
+			// (a) Cumulative 10m idle cap across multiple hydrates (cur=0)
+			const t0 = 1_780_400_000_000;
+			const warmupSnap = makeSnap({
+				computedAtMs: t0,
+				isWarmup: true,
+				paused: false,
+				activeMinutes: 0,
+				focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const hA = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: warmupSnap,
+				onGetMomentum: (nowMs) => ({ ...warmupSnap, computedAtMs: nowMs }),
+			});
+			try {
+				hA.setNow(t0 + 240_000);
+				hA.emitResync();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hA.sidebarClock().textContent, "04:00");
+
+				hA.setNow(t0 + 480_000);
+				hA.emitResync();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hA.sidebarClock().textContent, "08:00");
+
+				// At 10m -> capped at 10:00
+				hA.setNow(t0 + 600_000);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hA.sidebarClock().textContent, "10:00");
+
+				// At 12m hydrate (unconfirmedClientMs = 720_000 > 600_000, cur=0) -> resets to 00:00!
+				hA.setNow(t0 + 720_000);
+				hA.emitResync();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hA.sidebarClock().textContent, "00:00", "unconfirmedClientMs > 10m with cur=0 must reset to 00:00");
+			} finally {
+				hA.dispose();
+			}
+
+			// (b) Real away interruption (interruptionCount 0->1, awayMinutes 0->0.5, cur=0, best=5.0)
+			const t1 = 1_780_450_000_000;
+			const activeSnap = makeSnap({
+				studyDay: "2026-06-15",
+				computedAtMs: t1,
+				isWarmup: false,
+				paused: false,
+				activeMinutes: 5,
+				focus: { currentFocusBlockMinutes: 5.0, longestFocusBlockMinutes: 5.0, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const hB = await createFocusClockHarness({
+				initialNowMs: t1,
+				initialSnapshot: activeSnap,
+			});
+			try {
+				hB.setNow(t1 + 120_000);
+				hB.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hB.sidebarClock().textContent, "07:00");
+
+				const awaySnap = makeSnap({
+					studyDay: "2026-06-15",
+					computedAtMs: t1 + 120_000,
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 5,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 5.0, interruptionCount: 1, awayMinutes: 0.5 },
+				});
+				hB.setServerSnap(awaySnap);
+				hB.emitNotification("momentum-updated", awaySnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hB.sidebarClock().textContent, "00:00");
+				assert.equal(hB.popClock().textContent, "0 mp");
+				assert.ok(hB.popFocusLine().textContent.includes("Legjobb ma: 5 p"));
+			} finally {
+				hB.dispose();
+			}
+
+			// (c) StudyDay rollover (2026-06-15 -> 2026-06-16)
+			const hC = await createFocusClockHarness({
+				initialNowMs: t1,
+				initialSnapshot: activeSnap,
+			});
+			try {
+				hC.setNow(t1 + 60_000);
+				hC.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hC.sidebarClock().textContent, "06:00");
+
+				const nextDaySnap = makeSnap({
+					studyDay: "2026-06-16",
+					computedAtMs: t1 + 60_000,
+					isWarmup: true,
+					paused: false,
+					activeMinutes: 0,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+				});
+				hC.setServerSnap(nextDaySnap);
+				hC.emitNotification("momentum-updated", nextDaySnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hC.sidebarClock().textContent, "00:00");
+				assert.ok(hC.popFocusLine().textContent.includes("Legjobb ma: 0 p"));
+			} finally {
+				hC.dispose();
+			}
+		});
+	});
+
+	it("D5 / EARS-03: backward clock jump preserves monotonic 17:00; backend cur drop (15 -> 0) resets to 00:00 keeping Legjobb ma: 15 p; backend computeMomentumSnapshot emits resetAtMs conditionally", async () => {
+		// Backend conditional resetAtMs emission (omitted when null, present when set)
+		const nowMs = localMs(2026, 6, 15, 11, 0);
+		const snapNoReset = computeMomentumSnapshot({
+			nowMs,
+			sessions: [],
+			roadmap: makeRoadmap({ todayIso: "2026-06-15" }),
+			persisted: validateMomentumState({ studyDay: "2026-06-15", pauses: [] }),
+			dayStartHour: 4,
+			dailyPracticeCap: 0,
+			totalDueTodayCount: 0,
+		});
+		assert.equal("resetAtMs" in snapNoReset, false, "resetAtMs key must be omitted when there is no daily reset");
+
+		const resetTs = localMs(2026, 6, 15, 10, 30);
+		const snapWithReset = computeMomentumSnapshot({
+			nowMs,
+			sessions: [],
+			roadmap: makeRoadmap({ todayIso: "2026-06-15" }),
+			persisted: validateMomentumState({ studyDay: "2026-06-15", pauses: [], resetAtMs: resetTs }),
+			dayStartHour: 4,
+			dailyPracticeCap: 0,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(snapWithReset.resetAtMs, resetTs, "resetAtMs must be emitted when activeResetAtMs is set");
+
+		await withStubDocument(async () => {
+			const t0 = 1_780_500_000_000;
+			const snap15 = makeSnap({
+				studyDay: "2026-06-15",
+				computedAtMs: t0,
+				isWarmup: false,
+				paused: false,
+				activeMinutes: 15,
+				focus: { currentFocusBlockMinutes: 15, longestFocusBlockMinutes: 15, interruptionCount: 0, awayMinutes: 0 },
+			});
+			const h = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: snap15,
+			});
+			try {
+				// +120s -> 17:00
+				h.setNow(t0 + 120_000);
+				h.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "17:00");
+
+				// Clock jumps backwards by -30s -> monotonic 17:00 preserved
+				h.setNow(t0 + 90_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "17:00", "clock jump backwards must remain monotonic at 17:00");
+
+				// Backend trailingUnpaused > 10m drops cur 15 -> 0 (same day, same interruptionCount)
+				const droppedSnap = makeSnap({
+					studyDay: "2026-06-15",
+					computedAtMs: t0 + 120_000,
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 15,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 15, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(droppedSnap);
+				h.emitNotification("momentum-updated", droppedSnap);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h.sidebarClock().textContent, "00:00", "backend cur 15 -> 0 drop must reset to 00:00");
+				assert.ok(h.popFocusLine().textContent.includes("Legjobb ma: 15 p"));
+			} finally {
+				h.dispose();
+			}
+		});
+	});
+
+	it("Pure state machine unit (createInitialLiveFocusClockState / advanceLiveFocusClock / readLiveFocusClock / reconcileLiveFocusClock): NaN safety, initial wasTicking, didReset flags, and nextUnconfirmedMs refresh", () => {
+		const t0 = 1_780_600_000_000;
+		const init = createInitialLiveFocusClockState();
+		assert.deepEqual(readLiveFocusClock(init, t0, true), { totalSeconds: 0, isLiveTicking: false });
+		assert.deepEqual(advanceLiveFocusClock(init, t0, true), init);
+
+		// First hydration with computedAtMs slightly before nowMs (explicit wasTicking: isTickingNow)
+		const snap0 = makeSnap({
+			computedAtMs: t0 - 5_000,
+			isWarmup: true,
+			paused: false,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+		});
+		const first = reconcileLiveFocusClock(init, null, snap0, t0, true);
+		assert.equal(first.didReset, false);
+		assert.equal(first.state.accumulatedMs, 5_000);
+		assert.equal(first.state.wasTicking, true);
+		assert.deepEqual(readLiveFocusClock(first.state, t0 + 10_000, true), { totalSeconds: 15, isLiveTicking: true });
+
+		// NaN nowMs must preserve monotonic accumulatedMs without NaN corruption
+		const nanAdvanced = advanceLiveFocusClock(first.state, Number.NaN, true);
+		assert.equal(nanAdvanced.accumulatedMs, 5_000);
+		assert.equal(nanAdvanced.lastTickMs, t0);
+
+		// Frozen read does not project dt even if state.wasTicking was true
+		assert.deepEqual(readLiveFocusClock(first.state, t0 + 30_000, false), { totalSeconds: 5, isLiveTicking: false });
+
+		// Backend growth (cur 0 -> 0.5) resets unconfirmedClientMs to 0 while keeping accumulated 480s
+		const at8m = advanceLiveFocusClock(first.state, t0 + 475_000, true);
+		assert.equal(at8m.accumulatedMs, 480_000);
+		const snapPair = makeSnap({
+			computedAtMs: t0 + 475_000,
+			isWarmup: false,
+			paused: false,
+			focus: { currentFocusBlockMinutes: 0.5, longestFocusBlockMinutes: 0.5, interruptionCount: 0, awayMinutes: 0 },
+		});
+		const afterPair = reconcileLiveFocusClock(at8m, snap0, snapPair, t0 + 475_000, true);
+		assert.equal(afterPair.didReset, false);
+		assert.equal(afterPair.state.accumulatedMs, 480_000);
+		assert.equal(afterPair.state.unconfirmedClientMs, 0);
+		assert.deepEqual(readLiveFocusClock(afterPair.state, t0 + 475_000 + 240_000, true), {
+			totalSeconds: 720,
+			isLiveTicking: true,
+		});
+
+		// Warmup manual reset via resetAtMs triggers didReset = true
+		const snapReset = makeSnap({
+			computedAtMs: t0 + 500_000,
+			resetAtMs: t0 + 500_000,
+			isWarmup: true,
+			paused: false,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+		});
+		const afterReset = reconcileLiveFocusClock(afterPair.state, snapPair, snapReset, t0 + 500_000, true);
+		assert.equal(afterReset.didReset, true);
+		assert.equal(afterReset.state.accumulatedMs, 0);
+		assert.equal(afterReset.state.unconfirmedClientMs, 0);
+	});
+
+	it("Isolated warmup (cur: 0 -> 0, isWarmup: true -> true) awayInterrupted (interruptionCount & awayMinutes separately) and studyDay rollover reset 03:00 -> 00:00", async () => {
+		const t0 = 1_780_700_000_000;
+		const baseWarmup = makeSnap({
+			studyDay: "2026-06-15",
+			computedAtMs: t0,
+			isWarmup: true,
+			paused: false,
+			activeMinutes: 0,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+		});
+
+		// Pure state machine: build 03:00 (180s) live warmup focus, then isolate each reset condition with cur: 0 -> 0 & isWarmup: true -> true
+		const hydrated = reconcileLiveFocusClock(createInitialLiveFocusClockState(), null, baseWarmup, t0, true);
+		const at3m = advanceLiveFocusClock(hydrated.state, t0 + 180_000, true);
+		assert.equal(at3m.accumulatedMs, 180_000);
+
+		// (1) interruptionCount: 0 -> 1 ONLY (awayMinutes stays 0, cur stays 0, isWarmup stays true, same studyDay, no resetAtMs)
+		const snapInterruptionOnly = makeSnap({
+			studyDay: "2026-06-15",
+			computedAtMs: t0 + 180_000,
+			isWarmup: true,
+			paused: false,
+			activeMinutes: 0,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 1, awayMinutes: 0 },
+		});
+		const resInterruption = reconcileLiveFocusClock(at3m, baseWarmup, snapInterruptionOnly, t0 + 180_000, true);
+		assert.equal(resInterruption.didReset, true, "interruptionCount 0->1 during warmup (cur: 0->0) must set didReset=true");
+		assert.equal(resInterruption.state.accumulatedMs, 0);
+		assert.equal(resInterruption.state.unconfirmedClientMs, 0);
+
+		// (2) awayMinutes: 0 -> 0.5 ONLY (interruptionCount stays 0, cur stays 0, isWarmup stays true, same studyDay, no resetAtMs)
+		const snapAwayMinutesOnly = makeSnap({
+			studyDay: "2026-06-15",
+			computedAtMs: t0 + 180_000,
+			isWarmup: true,
+			paused: false,
+			activeMinutes: 0,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0.5 },
+		});
+		const resAwayMinutes = reconcileLiveFocusClock(at3m, baseWarmup, snapAwayMinutesOnly, t0 + 180_000, true);
+		assert.equal(resAwayMinutes.didReset, true, "awayMinutes 0->0.5 during warmup (cur: 0->0) must set didReset=true");
+		assert.equal(resAwayMinutes.state.accumulatedMs, 0);
+		assert.equal(resAwayMinutes.state.unconfirmedClientMs, 0);
+
+		// (3) studyDay rollover ONLY ("2026-06-15" -> "2026-06-16", cur: 0->0, isWarmup: true->true, interruptionCount/awayMinutes/resetAtMs unchanged)
+		const snapNextDayWarmup = makeSnap({
+			studyDay: "2026-06-16",
+			computedAtMs: t0 + 180_000,
+			isWarmup: true,
+			paused: false,
+			activeMinutes: 0,
+			focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 0, interruptionCount: 0, awayMinutes: 0 },
+		});
+		const resDayChanged = reconcileLiveFocusClock(at3m, baseWarmup, snapNextDayWarmup, t0 + 180_000, true);
+		assert.equal(resDayChanged.didReset, true, "studyDay rollover during warmup (cur: 0->0) must set didReset=true");
+		assert.equal(resDayChanged.state.accumulatedMs, 0);
+		assert.equal(resDayChanged.state.unconfirmedClientMs, 0);
+
+		// E2E verification via registerMomentumTopBar for warmup away & warmup studyDay rollover
+		await withStubDocument(async () => {
+			// E2E (a): warmup 03:00 -> interruptionCount 0->1 (cur stays 0, isWarmup stays true) => 00:00 / 0 mp
+			const hAway = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: baseWarmup,
+			});
+			try {
+				hAway.setNow(t0 + 180_000);
+				hAway.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hAway.sidebarClock().textContent, "03:00");
+				assert.equal(hAway.popClock().textContent, "3 p 00 mp");
+
+				hAway.setServerSnap(snapInterruptionOnly);
+				hAway.emitNotification("momentum-updated", snapInterruptionOnly);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hAway.sidebarClock().textContent, "00:00", "warmup away (cur: 0->0) must reset sidebar to 00:00");
+				assert.equal(hAway.popClock().textContent, "0 mp", "warmup away (cur: 0->0) must reset popover to 0 mp");
+			} finally {
+				hAway.dispose();
+			}
+
+			// E2E (b): warmup 03:00 -> studyDay "2026-06-15" -> "2026-06-16" (cur: 0->0, isWarmup: true->true) => 00:00 / 0 mp
+			const hDay = await createFocusClockHarness({
+				initialNowMs: t0,
+				initialSnapshot: baseWarmup,
+			});
+			try {
+				hDay.setNow(t0 + 180_000);
+				hDay.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hDay.sidebarClock().textContent, "03:00");
+				assert.equal(hDay.popClock().textContent, "3 p 00 mp");
+
+				hDay.setServerSnap(snapNextDayWarmup);
+				hDay.emitNotification("momentum-updated", snapNextDayWarmup);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(hDay.sidebarClock().textContent, "00:00", "warmup studyDay rollover must reset sidebar to 00:00");
+				assert.equal(hDay.popClock().textContent, "0 mp", "warmup studyDay rollover must reset popover to 0 mp");
+			} finally {
+				hDay.dispose();
 			}
 		});
 	});

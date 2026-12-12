@@ -461,6 +461,157 @@ export function computeLiveFocusClockSeconds(
 	};
 }
 
+export interface LiveFocusClockState {
+	/** Monotonic uninterrupted focus-block duration (ms) accumulated up to `lastTickMs`. */
+	accumulatedMs: number;
+	/** Timestamp (ms) of the last checkpoint, or null before first hydration. */
+	lastTickMs: number | null;
+	/** Cumulative client-only active ms since the backend last confirmed focus growth (enforces MOMENTUM_IDLE_GAP_MS across hydrates). */
+	unconfirmedClientMs: number;
+	/** Whether the focus clock was actively ticking at `lastTickMs`. */
+	wasTicking: boolean;
+}
+
+/**
+ * Creates the initial pre-hydration state for the client-side live focus clock.
+ */
+export function createInitialLiveFocusClockState(): LiveFocusClockState {
+	return {
+		accumulatedMs: 0,
+		lastTickMs: null,
+		unconfirmedClientMs: 0,
+		wasTicking: false,
+	};
+}
+
+/**
+ * Advances and checkpoints the client focus clock up to `nowMs`.
+ * Adds zero ms while frozen (paused, AI-thinking, or inactive) and enforces the cumulative idle cap.
+ */
+export function advanceLiveFocusClock(
+	state: LiveFocusClockState,
+	nowMs: number,
+	isTickingNow: boolean,
+): LiveFocusClockState {
+	if (state.lastTickMs === null) {
+		return state;
+	}
+	const safeNow = Number.isFinite(nowMs) ? nowMs : state.lastTickMs;
+	const dt = safeNow > state.lastTickMs ? safeNow - state.lastTickMs : 0;
+	if (!state.wasTicking || dt === 0) {
+		return {
+			accumulatedMs: state.accumulatedMs,
+			lastTickMs: Math.max(state.lastTickMs, safeNow),
+			unconfirmedClientMs: state.unconfirmedClientMs,
+			wasTicking: isTickingNow,
+		};
+	}
+	const remainingCapMs = Math.max(0, MOMENTUM_IDLE_GAP_MS - state.unconfirmedClientMs);
+	const addedFocusMs = Math.min(dt, remainingCapMs);
+	const maxMs = MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000;
+	return {
+		accumulatedMs: Math.min(maxMs, state.accumulatedMs + addedFocusMs),
+		lastTickMs: safeNow,
+		unconfirmedClientMs: state.unconfirmedClientMs + dt,
+		wasTicking: isTickingNow,
+	};
+}
+
+/**
+ * Projects the live focus-block clock at `nowMs` in whole seconds without mutating state.
+ * Only advances elapsed time when both `state.wasTicking` and `isTickingNow` are true.
+ */
+export function readLiveFocusClock(
+	state: LiveFocusClockState,
+	nowMs: number,
+	isTickingNow: boolean,
+): { totalSeconds: number; isLiveTicking: boolean } {
+	if (state.lastTickMs === null) {
+		return { totalSeconds: 0, isLiveTicking: false };
+	}
+	const projectedMs =
+		state.wasTicking && isTickingNow
+			? advanceLiveFocusClock(state, nowMs, isTickingNow).accumulatedMs
+			: state.accumulatedMs;
+	return {
+		totalSeconds: Math.max(0, Math.floor(projectedMs / 1000)),
+		isLiveTicking: isTickingNow,
+	};
+}
+
+/**
+ * Reconciles a freshly hydrated backend snapshot against the running client focus clock.
+ * Preserves uninterrupted reading time across hydrates/telemetry flushes while resetting cleanly on
+ * day rollover, manual daily reset (`resetAtMs`), real away interruptions, or idle expiry.
+ */
+export function reconcileLiveFocusClock(
+	state: LiveFocusClockState,
+	prev: MomentumSnapshot | null,
+	next: MomentumSnapshot,
+	nowMs: number,
+	isTickingNow: boolean,
+): { state: LiveFocusClockState; didReset: boolean } {
+	const maxMs = MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000;
+	const nextFocus = next.focus ?? EMPTY_FOCUS;
+	const nextCurMs = Math.min(maxMs, Math.max(0, Math.round(nextFocus.currentFocusBlockMinutes * 60)) * 1000);
+	const anchorMs = Number.isFinite(nowMs)
+		? nowMs
+		: Number.isFinite(next.computedAtMs)
+			? next.computedAtMs
+			: state.lastTickMs ?? 0;
+
+	if (prev === null || state.lastTickMs === null) {
+		const initialAnchor =
+			Number.isFinite(next.computedAtMs) && next.computedAtMs <= anchorMs ? next.computedAtMs : anchorMs;
+		const initial: LiveFocusClockState = {
+			accumulatedMs: nextCurMs,
+			lastTickMs: initialAnchor,
+			unconfirmedClientMs: 0,
+			wasTicking: isTickingNow,
+		};
+		return {
+			state: advanceLiveFocusClock(initial, anchorMs, isTickingNow),
+			didReset: false,
+		};
+	}
+
+	const checkpointed = advanceLiveFocusClock(state, anchorMs, state.wasTicking);
+	const prevFocus = prev.focus ?? EMPTY_FOCUS;
+	const prevCurMs = Math.min(maxMs, Math.max(0, Math.round(prevFocus.currentFocusBlockMinutes * 60)) * 1000);
+
+	const dayChanged = next.studyDay !== prev.studyDay;
+	const manualReset =
+		(next.resetAtMs ?? null) !== (prev.resetAtMs ?? null) || (next.isWarmup && !prev.isWarmup);
+	const awayInterrupted =
+		nextFocus.interruptionCount > prevFocus.interruptionCount || nextFocus.awayMinutes > prevFocus.awayMinutes;
+	const backendFocusDropped = (prevCurMs > 0 && nextCurMs === 0) || nextCurMs < prevCurMs;
+	const unconfirmedIdleExpired = nextCurMs === 0 && checkpointed.unconfirmedClientMs > MOMENTUM_IDLE_GAP_MS;
+
+	if (dayChanged || manualReset || awayInterrupted || backendFocusDropped || unconfirmedIdleExpired) {
+		return {
+			state: {
+				accumulatedMs: nextCurMs,
+				lastTickMs: anchorMs,
+				unconfirmedClientMs: 0,
+				wasTicking: isTickingNow,
+			},
+			didReset: true,
+		};
+	}
+
+	const preservedMs = Math.min(maxMs, Math.max(nextCurMs, checkpointed.accumulatedMs));
+	const nextUnconfirmedMs = nextCurMs > prevCurMs ? 0 : checkpointed.unconfirmedClientMs;
+	return {
+		state: {
+			accumulatedMs: preservedMs,
+			lastTickMs: Math.max(checkpointed.lastTickMs ?? anchorMs, anchorMs),
+			unconfirmedClientMs: nextUnconfirmedMs,
+			wasTicking: isTickingNow,
+		},
+		didReset: false,
+	};
+}
+
 export function formatExamReadinessLine(snap: Pick<MomentumSnapshot, "examReadinessPct" | "todayDeltaPct">): string | null {
 	if (snap.examReadinessPct === null || snap.todayDeltaPct === null) return null;
 	return `Vizsgakészültség: ${snap.examReadinessPct}% (+${formatHuDecimal1(snap.todayDeltaPct)}% ma)`;
@@ -1223,7 +1374,6 @@ function popoverDisplaySignature(snap: MomentumSnapshot, busy: boolean): string 
 		snap.helperFriction.active,
 		snap.helperFriction.minutes,
 		snap.helperFriction.message,
-		Math.round(f.longestFocusBlockMinutes),
 		f.interruptionCount,
 		ext?.reviewedCount ?? 0,
 		ext?.dueCount ?? 0,
@@ -1311,6 +1461,7 @@ export function registerMomentumTopBar(
 	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
 	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
+	let focusClockState: LiveFocusClockState = createInitialLiveFocusClockState();
 	let excludedInactiveMs = 0;
 	let inactiveSinceMs: number | null = null;
 	let openDialogHandle: PluginWidgetHandle<unknown> | null = null;
@@ -1320,6 +1471,7 @@ export function registerMomentumTopBar(
 	let activeDialogChatId: string | null = null;
 	let openClockEl: HTMLElement | null = null;
 	let openLiveDotEl: HTMLElement | null = null;
+	let openBestSuffixEl: HTMLElement | null = null;
 	let openClockTimer: ReturnType<typeof setInterval> | null = null;
 	let sidebarMountToken = 0;
 	let sidebarContainer: HTMLElement | null = null;
@@ -1396,6 +1548,7 @@ export function registerMomentumTopBar(
 		}
 		openClockEl = null;
 		openLiveDotEl = null;
+		openBestSuffixEl = null;
 	}
 
 	function stopSidebarClockTimer(): void {
@@ -1426,34 +1579,49 @@ export function registerMomentumTopBar(
 		return excludedInactiveMs + (inactiveSinceMs !== null ? Math.max(0, nowMs - inactiveSinceMs) : 0);
 	}
 
+	function isFocusClockTickingFor(snap: MomentumSnapshot): boolean {
+		return hasHydrated && !snap.paused && !isCurrentChatAiThinking() && telemetry.getIsActive();
+	}
+
+	function withReconciledFocus(snap: MomentumSnapshot, nowMs: number): MomentumSnapshot {
+		if (!hasHydrated) return snap;
+		const clockState = readLiveFocusClock(focusClockState, nowMs, isFocusClockTickingFor(baseSnapshot));
+		const focus = snap.focus ?? EMPTY_FOCUS;
+		const liveCurMin = Number((clockState.totalSeconds / 60).toFixed(2));
+		const nextCur = Math.max(focus.currentFocusBlockMinutes, liveCurMin);
+		const nextBest = Math.max(focus.longestFocusBlockMinutes, nextCur);
+		if (nextCur === focus.currentFocusBlockMinutes && nextBest === focus.longestFocusBlockMinutes) {
+			return snap;
+		}
+		return {
+			...snap,
+			focus: {
+				...focus,
+				currentFocusBlockMinutes: nextCur,
+				longestFocusBlockMinutes: nextBest,
+			},
+		};
+	}
+
 	function updateOpenClockDom(): void {
 		if (!openClockEl || !openDialogSignal || openDialogSignal.aborted) return;
 		const now = nowFn();
-		const clockState = computeLiveFocusClockSeconds(
-			baseSnapshot,
-			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
-			{
-				isAiThinking: isCurrentChatAiThinking(),
-				isActive: hasHydrated && telemetry.getIsActive(),
-			},
-		);
+		const clockState = readLiveFocusClock(focusClockState, now, isFocusClockTickingFor(baseSnapshot));
 		openClockEl.textContent = formatFocusClockHuman(clockState.totalSeconds);
 		if (openLiveDotEl) {
 			openLiveDotEl.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+		}
+		if (openBestSuffixEl) {
+			const focus = displaySnapshot.focus ?? EMPTY_FOCUS;
+			const bestMin = Math.round(Math.max(focus.longestFocusBlockMinutes, clockState.totalSeconds / 60));
+			openBestSuffixEl.textContent = ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} váltás`;
 		}
 	}
 
 	function updateSidebarClockDom(): void {
 		if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
 		const now = nowFn();
-		const clockState = computeLiveFocusClockSeconds(
-			baseSnapshot,
-			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
-			{
-				isAiThinking: isCurrentChatAiThinking(),
-				isActive: hasHydrated && telemetry.getIsActive(),
-			},
-		);
+		const clockState = readLiveFocusClock(focusClockState, now, isFocusClockTickingFor(baseSnapshot));
 		sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
 		sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
 	}
@@ -1524,16 +1692,18 @@ export function registerMomentumTopBar(
 			}
 		},
 		onActiveChange: (nextActive, nextChatId) => {
+			const now = nowFn();
 			if (nextActive && inactiveSinceMs !== null) {
-				excludedInactiveMs += Math.max(0, nowFn() - inactiveSinceMs);
+				excludedInactiveMs += Math.max(0, now - inactiveSinceMs);
 				inactiveSinceMs = null;
 			} else if (!nextActive && inactiveSinceMs === null) {
-				inactiveSinceMs = nowFn();
+				inactiveSinceMs = now;
 			}
 			if (nextChatId !== activeRouteChatId && activeRouteChatId !== null) {
 				thinkingChatIds.delete(activeRouteChatId);
 			}
 			activeRouteChatId = nextChatId;
+			focusClockState = advanceLiveFocusClock(focusClockState, now, isFocusClockTickingFor(baseSnapshot));
 			updateOpenClockDom();
 			updateSidebarClockDom();
 		},
@@ -2073,14 +2243,7 @@ export function registerMomentumTopBar(
 
 		// Live 1s focus-block line (updated in-place without DOM rebuilds)
 		const now = nowFn();
-		const clockState = computeLiveFocusClockSeconds(
-			baseSnapshot,
-			Math.max(baseSnapshot.computedAtMs, now - getCurrentExcludedInactiveMs(now)),
-			{
-				isAiThinking: isCurrentChatAiThinking(),
-				isActive: hasHydrated && telemetry.getIsActive(),
-			},
-		);
+		const clockState = readLiveFocusClock(focusClockState, now, isFocusClockTickingFor(baseSnapshot));
 		const focusLine = createEl("div", {
 			className: "ep-mom-meta-line ep-mom-focus-line ep-tabular",
 			attrs: { "data-ep-momentum-focus-line": "true" },
@@ -2094,16 +2257,20 @@ export function registerMomentumTopBar(
 			text: formatFocusClockHuman(clockState.totalSeconds),
 			attrs: { "data-ep-momentum-focus-clock": "true" },
 		});
-		const bestMin = Math.round(focus.longestFocusBlockMinutes);
+		const bestMin = Math.round(Math.max(focus.longestFocusBlockMinutes, clockState.totalSeconds / 60));
+		const bestSuffixEl = createEl("span", {
+			text: ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} váltás`,
+		});
 		const focusText = createEl("span", { className: "ep-mom-focus-text" });
 		focusText.append(
 			createEl("span", { text: "Fókusz: " }),
 			clockEl,
-			createEl("span", { text: ` · Legjobb ma: ${bestMin} p · ${focus.interruptionCount} váltás` }),
+			bestSuffixEl,
 		);
 		focusLine.append(liveDot, focusText);
 		openClockEl = clockEl;
 		openLiveDotEl = liveDot;
+		openBestSuffixEl = bestSuffixEl;
 		metaLines.push(focusLine);
 
 		if (snap.totalChecks > 0) {
@@ -2270,7 +2437,11 @@ export function registerMomentumTopBar(
 	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
 		const isLiveProjection = opts.isLiveProjection === true;
 		if (hasHydrated && !isLiveProjection) {
-			if (next.studyDay !== baseSnapshot.studyDay || (next.isWarmup && !baseSnapshot.isWarmup)) {
+			if (
+				next.studyDay !== baseSnapshot.studyDay ||
+				(next.resetAtMs ?? null) !== (baseSnapshot.resetAtMs ?? null) ||
+				(next.isWarmup && !baseSnapshot.isWarmup)
+			) {
 				lastCuePlayedAtMs.clear();
 			}
 			const prevPaceTeu = baseSnapshot.paceProgressTEU ?? baseSnapshot.todayProgressTEU;
@@ -2321,17 +2492,22 @@ export function registerMomentumTopBar(
 				}
 			}
 		}
+		const now = nowFn();
 		if (!isLiveProjection) {
+			const prevForClock = hasHydrated ? baseSnapshot : null;
+			const isTickingNext = !next.paused && !isCurrentChatAiThinking() && telemetry.getIsActive();
+			focusClockState = reconcileLiveFocusClock(focusClockState, prevForClock, next, now, isTickingNext).state;
 			hasHydrated = true;
 			baseSnapshot = next;
 			excludedInactiveMs = 0;
-			inactiveSinceMs = telemetry.getIsActive() ? null : nowFn();
+			inactiveSinceMs = telemetry.getIsActive() ? null : now;
 		}
-		displaySnapshot = next;
-		updatePillChrome(next);
-		syncSidebarWidget(next);
+		const reconciled = withReconciledFocus(next, now);
+		displaySnapshot = reconciled;
+		updatePillChrome(reconciled);
+		syncSidebarWidget(reconciled);
 		if (openDialogContainer && openDialogSignal && !openDialogSignal.aborted) {
-			const nextSig = popoverDisplaySignature(next, actionBusy);
+			const nextSig = popoverDisplaySignature(reconciled, actionBusy);
 			if (
 				nextSig === lastRenderedPopoverSig &&
 				!pendingWaveHighlight &&
@@ -2407,6 +2583,7 @@ export function registerMomentumTopBar(
 						},
 						{ once: true },
 					);
+					displaySnapshot = withReconciledFocus(displaySnapshot, nowFn());
 					renderPopoverContent(true);
 					if (clockTickMs > 0) {
 						openClockTimer = setInterval(updateOpenClockDom, clockTickMs);
@@ -2495,6 +2672,7 @@ export function registerMomentumTopBar(
 					if (ctx.signal.aborted || !event || typeof event !== "object") return;
 					if (event.type === "turn-started" && typeof event.chatId === "string" && event.chatId) {
 						thinkingChatIds.add(event.chatId);
+						focusClockState = advanceLiveFocusClock(focusClockState, nowFn(), isFocusClockTickingFor(baseSnapshot));
 						updateOpenClockDom();
 						updateSidebarClockDom();
 					} else if (
@@ -2503,6 +2681,7 @@ export function registerMomentumTopBar(
 						event.chatId
 					) {
 						thinkingChatIds.delete(event.chatId);
+						focusClockState = advanceLiveFocusClock(focusClockState, nowFn(), isFocusClockTickingFor(baseSnapshot));
 						updateOpenClockDom();
 						updateSidebarClockDom();
 					}
@@ -2511,6 +2690,7 @@ export function registerMomentumTopBar(
 
 	const unsubResync = ctx.onResync(() => {
 		thinkingChatIds.clear();
+		focusClockState = advanceLiveFocusClock(focusClockState, nowFn(), isFocusClockTickingFor(baseSnapshot));
 		updateOpenClockDom();
 		updateSidebarClockDom();
 		void hydrate();
@@ -2522,12 +2702,15 @@ export function registerMomentumTopBar(
 			if (ctx.signal.aborted || !hasHydrated) return;
 			if (baseSnapshot.pillHidden) return;
 			const now = nowFn();
-			const projected = projectLiveMomentum(baseSnapshot, now, {
-				isAiThinking: isCurrentChatAiThinking(),
-				isActive: telemetry.getIsActive(),
-				isNeutralRoute: telemetry.getIsNeutralActive(),
-				excludedActiveMs: getCurrentExcludedInactiveMs(now),
-			});
+			const projected = withReconciledFocus(
+				projectLiveMomentum(baseSnapshot, now, {
+					isAiThinking: isCurrentChatAiThinking(),
+					isActive: telemetry.getIsActive(),
+					isNeutralRoute: telemetry.getIsNeutralActive(),
+					excludedActiveMs: getCurrentExcludedInactiveMs(now),
+				}),
+				now,
+			);
 			if (projected === displaySnapshot) return;
 			if (
 				projected.pillLabel === displaySnapshot.pillLabel &&
