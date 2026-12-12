@@ -794,24 +794,67 @@ export function validateProposalRecord(
 	return record;
 }
 
-/** Szigorú bounded GC: legrégebbi lezártak <= 100, majd legrégebbi pending <= 50. */
-export function pruneProposals(list: readonly TopicProgressProposal[]): TopicProgressProposal[] {
+const STRICT_ISO_TS_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T/;
+
+function parseStrictIsoMs(raw: unknown): number | null {
+	if (typeof raw !== "string") return null;
+	const trimmed = raw.trim();
+	if (!STRICT_ISO_TS_PREFIX_RE.test(trimmed)) return null;
+	const ms = Date.parse(trimmed);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+/** Szigorú bounded GC: legrégebbi lezártak <= 100 (aktív tételenkénti utolsó applied védett), majd legrégebbi pending <= 50. */
+export function pruneProposals(
+	list: readonly TopicProgressProposal[],
+	activeTopicIds?: ReadonlySet<string>,
+): TopicProgressProposal[] {
 	const indexed = list.map((item, idx) => ({ item, idx }));
 	const closed = indexed.filter((entry) => entry.item.status !== "pending");
 	const pending = indexed.filter((entry) => entry.item.status === "pending");
 
-	const keptClosed =
-		closed.length <= MAX_CLOSED_PROPOSALS
-			? closed
-			: [...closed]
-					.sort((a, b) => b.item.updatedAt.localeCompare(a.item.updatedAt) || b.idx - a.idx)
-					.slice(0, MAX_CLOSED_PROPOSALS);
+	let keptClosed: typeof closed;
+	if (closed.length <= MAX_CLOSED_PROPOSALS) {
+		keptClosed = closed;
+	} else {
+		const sortedClosed = [...closed].sort((a, b) => {
+			const msA = parseStrictIsoMs(a.item.updatedAt) ?? parseStrictIsoMs(a.item.createdAt) ?? Number.NEGATIVE_INFINITY;
+			const msB = parseStrictIsoMs(b.item.updatedAt) ?? parseStrictIsoMs(b.item.createdAt) ?? Number.NEGATIVE_INFINITY;
+			if (msA !== msB) return msB - msA;
+			const createdA = parseStrictIsoMs(a.item.createdAt) ?? msA;
+			const createdB = parseStrictIsoMs(b.item.createdAt) ?? msB;
+			if (createdA !== createdB) return createdB - createdA;
+			return b.item.updatedAt.localeCompare(a.item.updatedAt) || b.idx - a.idx;
+		});
+		const protectedByTopic = new Set<string>();
+		const protectedEntries: typeof closed = [];
+		const remainingEntries: typeof closed = [];
+		for (const entry of sortedClosed) {
+			const isProtectedApplied =
+				entry.item.status === "applied" &&
+				(!activeTopicIds || activeTopicIds.has(entry.item.topicId)) &&
+				!protectedByTopic.has(entry.item.topicId);
+			if (isProtectedApplied) {
+				protectedByTopic.add(entry.item.topicId);
+				protectedEntries.push(entry);
+			} else {
+				remainingEntries.push(entry);
+			}
+		}
+		const extraSlots = Math.max(0, MAX_CLOSED_PROPOSALS - protectedEntries.length);
+		keptClosed = [...protectedEntries, ...remainingEntries.slice(0, extraSlots)];
+	}
 
 	const keptPending =
 		pending.length <= MAX_PENDING_PROPOSALS
 			? pending
 			: [...pending]
-					.sort((a, b) => b.item.createdAt.localeCompare(a.item.createdAt) || b.idx - a.idx)
+					.sort((a, b) => {
+						const msA = parseStrictIsoMs(a.item.createdAt) ?? Number.NEGATIVE_INFINITY;
+						const msB = parseStrictIsoMs(b.item.createdAt) ?? Number.NEGATIVE_INFINITY;
+						if (msA !== msB) return msB - msA;
+						return b.item.createdAt.localeCompare(a.item.createdAt) || b.idx - a.idx;
+					})
 					.slice(0, MAX_PENDING_PROPOSALS);
 
 	return [...keptClosed, ...keptPending].sort((a, b) => a.idx - b.idx).map((entry) => entry.item);
@@ -2511,7 +2554,13 @@ export class ExamPlannerStore {
 					updatedAt: nowIso,
 				};
 
-				const nextProposals = pruneProposals([...(state.proposals ?? []), proposal]);
+				const superseded = (state.proposals ?? []).map((p) =>
+					p.status === "pending" && p.chatId === req.chatId && p.topicId === topic.id
+						? { ...p, status: "dismissed" as const, updatedAt: nowIso }
+						: p,
+				);
+				const activeTopicIds = new Set(state.topics.map((t) => t.id));
+				const nextProposals = pruneProposals([...superseded, proposal], activeTopicIds);
 				store.commit(withStatePreserved(state, { proposals: nextProposals }));
 				return proposal;
 			},
@@ -2597,7 +2646,7 @@ export class ExamPlannerStore {
 				store.commit(
 					withStatePreserved(state, {
 						topics: nextTopics,
-						proposals: pruneProposals(nextProposals),
+						proposals: pruneProposals(nextProposals, new Set(nextTopics.map((t) => t.id))),
 						...(seededMomentum ? { momentum: seededMomentum } : {}),
 					}),
 				);
@@ -2630,7 +2679,11 @@ export class ExamPlannerStore {
 				};
 				const nextProposals = [...proposals];
 				nextProposals[propIdx] = updatedProposal;
-				store.commit(withStatePreserved(state, { proposals: pruneProposals(nextProposals) }));
+				store.commit(
+					withStatePreserved(state, {
+						proposals: pruneProposals(nextProposals, new Set(state.topics.map((t) => t.id))),
+					}),
+				);
 				return { proposal: updatedProposal, idempotentNoOp: false };
 			},
 

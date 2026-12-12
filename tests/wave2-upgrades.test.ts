@@ -1178,10 +1178,20 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 				"Sprint line must not impose a hard block/node count limit",
 			);
 
-			const profileLine = formatCourseLearningProfileLine(course);
+			const profileLine = formatCourseLearningProfileLine(course, "teach");
+			const practiceProfileLine = formatCourseLearningProfileLine(course, "practice");
 			assert.ok(profileLine && profileLine.startsWith("Tanulási profil:"));
+			assert.ok(profileLine.includes("Tempó: sprint"));
+			assert.ok(practiceProfileLine && practiceProfileLine.startsWith("Tanulási profil:"));
+			assert.ok(practiceProfileLine.includes("Mélység: alapgerinc"));
+			assert.equal(/Tempó:|sprint|probe/i.test(practiceProfileLine), false, "Practice profile line must omit learningPace");
+			assert.equal(formatCourseLearningProfileLine({ learningPace: "sprint" }, "practice"), null);
+			assert.equal(formatCourseLearningProfileLine({ learningPace: "normal" }, "practice"), null);
+
 			assert.ok(buildStudyPrompt(course, topic, undefined).includes(profileLine));
-			assert.ok(buildPracticePrompt(course, topic, undefined).includes(profileLine));
+			const pracPrompt = buildPracticePrompt(course, topic, undefined);
+			assert.ok(pracPrompt.includes(practiceProfileLine));
+			assert.equal(/Tempó:|sprint|probe/i.test(pracPrompt), false, "buildPracticePrompt must NOT leak sprint/pace");
 
 			const smartTeach = await h.call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
 				target: { kind: "topic", topicId: topic.id },
@@ -1194,7 +1204,9 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 				todayIso: "2026-06-10",
 			});
 			assert.equal(smartTeach.prompt.split("\n").filter((l) => l.startsWith("Tanulási profil:")).length, 1);
+			assert.ok(smartTeach.prompt.includes("Tempó: sprint"));
 			assert.equal(smartPrac.prompt.split("\n").filter((l) => l.startsWith("Tanulási profil:")).length, 1);
+			assert.equal(/Tempó:|sprint|probe/i.test(smartPrac.prompt), false, "Smart Practice prompt must NOT leak sprint/pace");
 
 			const mockLaunch = await h.call<{ prompt: string }>("prepare-course-mock-launch", {
 				courseId: course.id,
@@ -1205,6 +1217,7 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 				todayIso: "2026-06-10",
 			});
 			assert.equal(mockLaunch.prompt.split("\n").filter((l) => l.startsWith("Tanulási profil:")).length, 1);
+			assert.equal(/Tempó:|sprint|probe/i.test(mockLaunch.prompt), false, "Course Mock prompt must NOT leak sprint/pace");
 
 			// Agent tools: scope:"topic", scope:"course", and Plan Arbiter WARNING #3 scope:"linked" active mock!
 			await h.call("link-course-mock-session", {
@@ -1369,12 +1382,12 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.6.4) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.6.4", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.6.5) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.6.5", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.6.4");
-		assert.equal(manifest.version, "4.6.4");
+		assert.equal(pkg.version, "4.6.5");
+		assert.equal(manifest.version, "4.6.5");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {

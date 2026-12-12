@@ -63,6 +63,7 @@ import {
 	DEFAULT_DAILY_TARGET,
 	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_GRAPH_CONTEXT_PICKS,
+	MAX_PROPOSAL_REASON_LEN,
 	MAX_STYLE_PROFILE_LEN,
 	PRE_EXAM_MISTAKE_WINDOW_DAYS,
 	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
@@ -98,6 +99,7 @@ import {
 	type Topic,
 	type TopicEvidenceLevel,
 	type TopicEvidenceSummary,
+	type TopicProgressProposal,
 	type UnboundMistakeSummary,
 } from "./types.ts";
 
@@ -1169,7 +1171,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 
 	const title = buildSessionTitle(containerName, topicTitle);
 	const detailCtx = contextsByKey.get(key);
-	const profileLine = formatCourseLearningProfileLine(focusCourse);
+	const profileLine = formatCourseLearningProfileLine(focusCourse, input.sessionKind);
 	const rawOverlapTargetNotes =
 		input.target.kind === "topic"
 			? (input.state.topics.find((t) => t.id === (input.target as { kind: "topic"; topicId: string }).topicId)?.notes ?? "")
@@ -1273,8 +1275,19 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			}
 		}
 	}
-	if (diagnosticItems.length > 0) {
-		lines.push("", "Korábbi gyakorlási megfigyelések (belső diagnosztika):", ...diagnosticItems.slice(0, 2));
+	const practiceDiagnostics = diagnosticItems.slice(0, 2);
+	if (input.target.kind === "topic") {
+		const latestProposalReason = resolveFreshAppliedProposalReason(
+			input.target.topicId,
+			input.state.proposals,
+			detailCtx?.digests,
+		);
+		if (latestProposalReason) {
+			practiceDiagnostics.push(`- Legutóbbi jóváhagyott értékelés: ${latestProposalReason}`);
+		}
+	}
+	if (practiceDiagnostics.length > 0) {
+		lines.push("", "Korábbi gyakorlási megfigyelések (belső diagnosztika):", ...practiceDiagnostics);
 	}
 
 	// Szanitizált, XML-be zárt, keretezett <saved_mistakes> blokk (max 5 db, <= 1200 kar.)
@@ -1308,6 +1321,61 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		prompt: lines.join("\n"),
 		propositions,
 	};
+}
+
+const STRICT_ISO_TS_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T/;
+
+function parseFiniteIsoMs(raw: unknown): number | null {
+	if (typeof raw !== "string") return null;
+	const trimmed = raw.trim();
+	if (!STRICT_ISO_TS_PREFIX_RE.test(trimmed)) return null;
+	const ms = Date.parse(trimmed);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+export function resolveFreshAppliedProposalReason(
+	topicId: string,
+	proposals: readonly TopicProgressProposal[] | undefined,
+	digests: readonly PracticeProblemDigest[] | undefined,
+): string | null {
+	if (!proposals || proposals.length === 0) return null;
+
+	let best: { reason: string; proposalMs: number; createdAtMs: number; idx: number } | null = null;
+	for (let idx = 0; idx < proposals.length; idx += 1) {
+		const p = proposals[idx]!;
+		if (p.topicId !== topicId || p.status !== "applied") continue;
+		const cleanReason = sanitizeMistakeField(p.reason, MAX_PROPOSAL_REASON_LEN);
+		if (!cleanReason) continue;
+		const updatedMs = parseFiniteIsoMs(p.updatedAt);
+		const createdMs = parseFiniteIsoMs(p.createdAt);
+		const proposalMs = updatedMs ?? createdMs;
+		if (proposalMs === null) continue;
+		const createdAtMs = createdMs ?? proposalMs;
+
+		if (
+			!best ||
+			proposalMs > best.proposalMs ||
+			(proposalMs === best.proposalMs &&
+				(createdAtMs > best.createdAtMs || (createdAtMs === best.createdAtMs && idx > best.idx)))
+		) {
+			best = { reason: cleanReason, proposalMs, createdAtMs, idx };
+		}
+	}
+	if (!best) return null;
+
+	let latestSuccessfulPracticeMs: number | null = null;
+	for (const d of digests ?? []) {
+		if (!Number.isFinite(d.timestamp)) continue;
+		if (d.outcome === "solved" && classifyProblemDigest(d) >= 2) {
+			if (latestSuccessfulPracticeMs === null || d.timestamp > latestSuccessfulPracticeMs) {
+				latestSuccessfulPracticeMs = d.timestamp;
+			}
+		}
+	}
+	if (latestSuccessfulPracticeMs !== null && latestSuccessfulPracticeMs > best.proposalMs) {
+		return null;
+	}
+	return best.reason;
 }
 
 export function collectTopicSavedMistakes(detailCtx: InternalTopicContext | undefined): SavedMistakeInput[] {
@@ -1890,7 +1958,7 @@ export function prepareCourseMockPracticeLaunch(
 		? `${courseMetrics.understoodTopics}/${courseMetrics.totalTopics} tétel „Értem” (${courseMetrics.progressPct}%), átlagos magabiztosság: ${courseMetrics.averageConfidence}/10`
 		: `${selectedTopicIds.length}/${courseTopics.length} tétel kiválasztva`;
 
-	const mockProfileLine = formatCourseLearningProfileLine(course);
+	const mockProfileLine = formatCourseLearningProfileLine(course, "practice");
 	// B3-clean prompt blueprint (0 numbered 1./2. lists, strictly budgeted < 9000 chars)
 	const lines: string[] = [
 		`Vizsga-főpróba (többtémás gyakorlás) — ${course.name} [courseId: "${course.id}"]`,

@@ -403,9 +403,11 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				/elvetett|dismissed/i,
 			);
 
-			// Szigorú bounded GC: >50 pending -> max 50 pending marad; >100 closed -> max 100 closed marad
+			// Szigorú bounded GC: >50 pending (külön chatId-kkal) -> max 50 pending marad; >100 closed -> max 100 closed marad
 			for (let i = 0; i < MAX_PENDING_PROPOSALS + 8; i += 1) {
-				await proposeTool.execute(
+				const gcTools = h.toolFactories[0]!.create({ chatId: `chat-gc-${i}`, agent: "teacher" });
+				const gcPropose = gcTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
+				await gcPropose.execute(
 					`tc-gc-p-${i}`,
 					{
 						topicId,
@@ -942,5 +944,272 @@ describe("lh-bc4 exam focus in native tools", () => {
 		} finally {
 			dispose();
 		}
+	});
+
+	it("v4.6.5 EARS-01: Teacher instructions Day-1 stop-határ & #94 proposal-időzítés (0 Practice/Shared szivárgás) + semleges tool leírás", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const sharedInstr = h.instructions.find((i) => i.agents.length === 3)!;
+			const teacherInstr = h.instructions.find((i) => i.agents.length === 1 && i.agents[0] === "teacher")!;
+			const practiceInstr = h.instructions.find((i) => i.agents.length === 1 && i.agents[0] === "practice")!;
+
+			// Day-1 Teach stop-határ + köztes vs záró szétválasztás + reason Practice-fókusz + noteAppend tartós jegyzet
+			assert.match(teacherInstr.text, /70[–-]80%/);
+			assert.match(teacherInstr.text, /hideg záró-visszamondás/i);
+			assert.match(teacherInstr.text, /1[–-]2\s+célzott\s+javítókör/i);
+			assert.match(teacherInstr.text, /6\/10/);
+			assert.match(teacherInstr.text, /önálló/i);
+			assert.match(teacherInstr.text, /köztes/i);
+			assert.match(teacherInstr.text, /félbehagyás/i);
+			assert.match(teacherInstr.text, /CSAK[\s\S]*UTÁN/);
+			assert.match(teacherInstr.text, /500/);
+			assert.match(teacherInstr.text, /Practice fókusz/i);
+			assert.match(teacherInstr.text, /noteAppend[\s\S]*tartós tételjegyzet/i);
+			assert.match(teacherInstr.text, /leváltja/i);
+
+			// 0 szivárgás practice és shared instrukciókba
+			assert.doesNotMatch(practiceInstr.text, /hideg záró-visszamondás|70[–-]80%|piros/i);
+			assert.doesNotMatch(sharedInstr.text, /hideg záró-visszamondás|70[–-]80%|piros/i);
+
+			// Tool leírás + paraméter-séma: nincs kétértelmű "érdemi előrelépésnél", szerepel az automatikus leváltás + 500 kar. fókusz
+			const c = await h.call("save-course", {
+				name: "Mechanika",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			await h.call("save-topic", {
+				courseId,
+				title: "Merev testek dinamikája",
+				todayIso: "2026-06-01",
+			});
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-v465", agent: "teacher" });
+			const proposeTool = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
+			assert.ok(proposeTool);
+			assert.doesNotMatch(proposeTool.description, /érdemi előrelépésnél/i);
+			assert.match(proposeTool.description, /leváltja/i);
+			const props = (proposeTool.parameters as unknown as { properties: Record<string, { description: string }> })
+				.properties;
+			assert.match(props.reason!.description, /500/);
+			assert.match(props.reason!.description, /Practice/i);
+			assert.match(props.noteAppend!.description, /tartós/i);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("v4.6.5 D6 / EARS-02: azonos (chatId, topicId) ismételt propose_progress auto-dismisseli az előző pendinget; hibás 2. hívás érintetlenül hagyja; más topicId/chatId/applied érintetlen", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const c = await h.call("save-course", {
+				name: "Analízis",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const tA = (
+				await h.call("save-topic", {
+					courseId,
+					title: "Taylor-sorok",
+					todayIso: "2026-06-01",
+				})
+			).state.topics[0]!;
+			const tB = (
+				await h.call("save-topic", {
+					courseId,
+					title: "Improprius integrálok",
+					todayIso: "2026-06-01",
+				})
+			).state.topics.find((t) => t.id !== tA.id)!;
+
+			const chat1Propose = h.toolFactories[0]!
+				.create({ chatId: "chat-1", agent: "teacher" })
+				.find((tool) => tool.name === "exam_planner_propose_progress")!;
+			const chat2Propose = h.toolFactories[0]!
+				.create({ chatId: "chat-2", agent: "teacher" })
+				.find((tool) => tool.name === "exam_planner_propose_progress")!;
+
+			// Korábbi applied proposal ugyanezen (chat-1, tA) párra — érintetlen kell maradjon
+			const appliedRes = await chat1Propose.execute(
+				"tc-app-1",
+				{ topicId: tA.id, proposedStatus: "in_progress", proposedConfidence: 4, reason: "Korábbi jóváhagyott állapot." },
+				new AbortController().signal,
+			);
+			const appliedId = (appliedRes.details as { proposalId: string }).proposalId;
+			await h.call("apply-progress-proposal", { proposalId: appliedId, todayIso: "2026-06-01" });
+
+			// Aktív pendingek: (chat-1, tA), (chat-1, tB), (chat-2, tA)
+			const p1Res = await chat1Propose.execute(
+				"tc-p1",
+				{ topicId: tA.id, proposedStatus: "in_progress", proposedConfidence: 5, reason: "Első pending javaslat." },
+				new AbortController().signal,
+			);
+			const p1Id = (p1Res.details as { proposalId: string }).proposalId;
+			const pBRes = await chat1Propose.execute(
+				"tc-pB",
+				{ topicId: tB.id, proposedStatus: "in_progress", proposedConfidence: 5, reason: "Másik topic pending." },
+				new AbortController().signal,
+			);
+			const pBId = (pBRes.details as { proposalId: string }).proposalId;
+			const p2ChatRes = await chat2Propose.execute(
+				"tc-p2c",
+				{ topicId: tA.id, proposedStatus: "in_progress", proposedConfidence: 5, reason: "Másik chat pending." },
+				new AbortController().signal,
+			);
+			const p2ChatId = (p2ChatRes.details as { proposalId: string }).proposalId;
+
+			// Plan Arbiter WARNING #2: hibás 2. hívás (pl. >500 kar. reason -> store validáció dob) NEM dismisselheti p1-et!
+			await assert.rejects(
+				() =>
+					chat1Propose.execute(
+						"tc-bad",
+						{
+							topicId: tA.id,
+							proposedStatus: "in_progress",
+							proposedConfidence: 6,
+							reason: "X".repeat(520),
+						},
+						new AbortController().signal,
+					),
+				/500|indoklás/i,
+			);
+			const p1AfterBad = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: p1Id });
+			assert.equal(p1AfterBad.proposal?.status, "pending", "Invalid 2nd createProposal must NOT dismiss existing pending");
+
+			// Érvényes 2. hívás (chat-1, tA)-ra: p1 -> dismissed, új p2 -> pending; többi érintetlen
+			const p2Res = await chat1Propose.execute(
+				"tc-p2",
+				{ topicId: tA.id, proposedStatus: "in_progress", proposedConfidence: 6, reason: "Frissített záróértékelés." },
+				new AbortController().signal,
+			);
+			const p2Id = (p2Res.details as { proposalId: string }).proposalId;
+			assert.notEqual(p2Id, p1Id);
+
+			const p1After = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: p1Id });
+			const p2After = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: p2Id });
+			const pBAfter = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: pBId });
+			const p2ChatAfter = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: p2ChatId });
+			const appliedAfter = await h.call<GetProgressProposalResult>("get-progress-proposal", { proposalId: appliedId });
+
+			assert.equal(p1After.proposal?.status, "dismissed");
+			assert.equal(p2After.proposal?.status, "pending");
+			assert.equal(pBAfter.proposal?.status, "pending");
+			assert.equal(p2ChatAfter.proposal?.status, "pending");
+			assert.equal(appliedAfter.proposal?.status, "applied");
+
+			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso: "2026-06-01" });
+			const chat1TopicAPending = snap.pendingProposals.filter((p) => p.chatId === "chat-1" && p.topicId === tA.id);
+			assert.equal(chat1TopicAPending.length, 1);
+			assert.equal(chat1TopicAPending[0]!.id, p2Id);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("v4.6.5 D5 / EARS-05: pruneProposals védi minden aktív tétel legfrissebb applied javaslatát (105+ closed & korrupt updatedAt)", () => {
+		const makeProp = (
+			id: string,
+			topicId: string,
+			status: TopicProgressProposal["status"],
+			updatedAt: string,
+		): TopicProgressProposal => ({
+			id,
+			status,
+			chatId: `chat-${id}`,
+			toolCallId: `tc-${id}`,
+			topicId,
+			courseId: "c-1",
+			topicTitleSnapshot: `Tétel ${topicId}`,
+			courseNameSnapshot: "Algoritmusok",
+			beforeStatus: "not_started",
+			beforeConfidence: 2,
+			proposedStatus: "in_progress",
+			proposedConfidence: 6,
+			noteAppend: "",
+			reason: `Indoklás ${id}`,
+			linkCurrentSession: true,
+			createdAt: updatedAt,
+			updatedAt,
+		});
+
+		// (a) 1 régi applied (t-old) + 105 újabb closed (t-hot) -> t-old applied megmarad, összhossz === 100
+		const caseA: TopicProgressProposal[] = [
+			makeProp("old-applied", "t-old", "applied", "2026-01-01T00:00:00.000Z"),
+			...Array.from({ length: 105 }, (_, i) =>
+				makeProp(
+					`hot-${i}`,
+					"t-hot",
+					i % 2 === 0 ? "applied" : "dismissed",
+					new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString(),
+				),
+			),
+		];
+		const prunedA = pruneProposals(caseA, new Set(["t-old", "t-hot"]));
+		assert.equal(prunedA.length, MAX_CLOSED_PROPOSALS);
+		assert.ok(prunedA.some((p) => p.id === "old-applied"), "t-old latest applied must survive >100 closed prune");
+		assert.ok(prunedA.some((p) => p.id === "hot-104"), "t-hot latest applied must survive");
+
+		// (b) 105 külön aktív tétel mindegyikén 1 applied + 5 dismissed (110 closed) -> mind a 105 applied megmarad, 5 dismissed kiesik
+		const active105 = new Set(Array.from({ length: 105 }, (_, i) => `t-${i}`));
+		const caseB: TopicProgressProposal[] = [
+			...Array.from({ length: 105 }, (_, i) =>
+				makeProp(`app-${i}`, `t-${i}`, "applied", new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString()),
+			),
+			...Array.from({ length: 5 }, (_, i) =>
+				makeProp(`dis-${i}`, "t-0", "dismissed", new Date(Date.UTC(2026, 5, 1, 0, i)).toISOString()),
+			),
+		];
+		const prunedB = pruneProposals(caseB, active105);
+		assert.equal(prunedB.length, 105);
+		assert.equal(prunedB.filter((p) => p.status === "applied").length, 105);
+		assert.equal(prunedB.filter((p) => p.status === "dismissed").length, 0);
+
+		// (c) Plan Arbiter WARNING #1 + Codex WARNING #1/#2: korrupt "not-a-date" / "bad-9999" updatedAt
+		// nem rendeződhet érvényes ISO elé, ÉS korrupt updatedAt + érvényes createdAt visszaesik createdAt-ra!
+		const caseC: TopicProgressProposal[] = [
+			makeProp("valid-applied", "t-old", "applied", "2026-05-01T00:00:00.000Z"),
+			makeProp("corrupt-applied", "t-old", "applied", "not-a-date"),
+			makeProp("corrupt-9999", "t-old", "applied", "bad-9999"),
+			...Array.from({ length: 105 }, (_, i) =>
+				makeProp(
+					`dis-hot-${i}`,
+					"t-hot",
+					"dismissed",
+					i === 104 ? "bad-9999" : new Date(Date.UTC(2026, 5, 2, 0, i)).toISOString(),
+				),
+			),
+		];
+		const prunedC = pruneProposals(caseC, new Set(["t-old", "t-hot"]));
+		assert.equal(prunedC.length, MAX_CLOSED_PROPOSALS);
+		assert.ok(prunedC.some((p) => p.id === "valid-applied"), "Valid applied must win over corrupt timestamps");
+		assert.equal(prunedC.some((p) => p.id === "corrupt-applied"), false, "Corrupt 'not-a-date' must not take protected slot");
+		assert.equal(prunedC.some((p) => p.id === "corrupt-9999"), false, "Strict ISO check must reject 'bad-9999'");
+		assert.equal(prunedC.some((p) => p.id === "dis-hot-104"), false, "Corrupt 'bad-9999' dismissed must sort last (-Infinity)");
+
+		// (d) createdAt fallback összhangban resolveFreshAppliedProposalReason-nel:
+		// t-fallback régebbi februári valid vs újabb márciusi createdAt + korrupt updatedAt ("bad-9999") -> márciusi nyer!
+		const caseD: TopicProgressProposal[] = [
+			makeProp("feb-applied", "t-fallback", "applied", "2026-02-01T00:00:00.000Z"),
+			{
+				...makeProp("mar-created-fallback", "t-fallback", "applied", "bad-9999"),
+				createdAt: "2026-03-01T00:00:00.000Z",
+			},
+			...Array.from({ length: 105 }, (_, i) =>
+				makeProp(`hot-d-${i}`, "t-hot", "dismissed", new Date(Date.UTC(2026, 5, 2, 0, i)).toISOString()),
+			),
+		];
+		const prunedD = pruneProposals(caseD, new Set(["t-fallback", "t-hot"]));
+		assert.equal(prunedD.length, MAX_CLOSED_PROPOSALS);
+		assert.ok(
+			prunedD.some((p) => p.id === "mar-created-fallback"),
+			"pruneProposals must fall back to createdAt when updatedAt is corrupt",
+		);
+		assert.equal(prunedD.some((p) => p.id === "feb-applied"), false);
 	});
 });

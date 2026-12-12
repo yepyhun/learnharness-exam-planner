@@ -71,6 +71,7 @@ import {
 	getTargetExamFocus,
 	prepareCourseMockPracticeLaunch,
 	prepareSmartPracticeLaunch,
+	resolveFreshAppliedProposalReason,
 	targetKeyOf,
 } from "./smart-practice.ts";
 import { HARD_SECTION_MAX_CHARS, readIndexedSection, searchSourceIndex } from "./source-index.ts";
@@ -1538,8 +1539,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKey, course.id);
 				prompt = buildStudyPrompt(course, topic, metrics, examFocus, crossTopicOverlap);
 			} else {
-				const topicMistakes = collectTopicSavedMistakes(dashboard.contextsByKey.get(targetKey));
-				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes, crossTopicOverlap);
+				const topicCtx = dashboard.contextsByKey.get(targetKey);
+				const topicMistakes = collectTopicSavedMistakes(topicCtx);
+				const latestProposalReason = resolveFreshAppliedProposalReason(
+					topic.id,
+					state.proposals,
+					topicCtx?.digests,
+				);
+				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes, crossTopicOverlap, latestProposalReason);
 			}
 
 			const propositions: GraphContextPick[] = [...propIds]

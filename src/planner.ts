@@ -10,6 +10,7 @@ import {
 	MAX_MISTAKE_CONCEPT_CHARS,
 	MAX_MISTAKE_SUBJECT_CHARS,
 	MAX_MISTAKE_WHY_CHARS,
+	MAX_PROPOSAL_REASON_LEN,
 	MAX_SESSION_TITLE_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
@@ -442,6 +443,7 @@ export function collectOverBudgetNotes(
 
 export function formatCourseLearningProfileLine(
 	course: Pick<Course, "learningDepth" | "learningPace"> | undefined | null,
+	mode: "teach" | "practice" = "teach",
 ): string | null {
 	if (!course || (!course.learningDepth && !course.learningPace)) return null;
 	const parts: string[] = [];
@@ -450,12 +452,14 @@ export function formatCourseLearningProfileLine(
 	} else if (course.learningDepth === "deep") {
 		parts.push("Mélység: mélyítés (mechanisztikus ok-okozat, perem-esetek, összefüggések)");
 	}
-	if (course.learningPace === "normal") {
-		parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
-	} else if (course.learningPace === "sprint") {
-		parts.push(
-			"Tempó: sprint (belépő felmérés [probe] nélkül indulj — a terv-egyeztetés maradjon meg, tiszta 1-fogalmas csomópontokkal, ne tömöríts össze külön témákat; 0 külön predict kör; minden csomópontot egyetlen kerek, ok-okozati magyarázat + 1 záró ellenőrző kvíz alatt zárj le, ne darabold 3–4 körre [kivéve hibajavításnál / rejtett tévképzetnél]; egyszerű vázlatokhoz azonnali táblázat/Mermaid a lassú háttér-ábra helyett)",
-		);
+	if (mode === "teach") {
+		if (course.learningPace === "normal") {
+			parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
+		} else if (course.learningPace === "sprint") {
+			parts.push(
+				"Tempó: sprint (belépő felmérés [probe] nélkül indulj — a terv-egyeztetés maradjon meg, tiszta 1-fogalmas csomópontokkal, ne tömöríts össze külön témákat; 0 külön predict kör; minden csomópontot egyetlen kerek, ok-okozati magyarázat + 1 záró ellenőrző kvíz alatt zárj le, ne darabold 3–4 körre [kivéve hibajavításnál / rejtett tévképzetnél]; egyszerű vázlatokhoz azonnali táblázat/Mermaid a lassú háttér-ábra helyett)",
+			);
+		}
 	}
 	return parts.length > 0 ? `Tanulási profil: ${parts.join(" · ")}` : null;
 }
@@ -960,7 +964,7 @@ export function buildStudyPrompt(
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
-	const profileLine = formatCourseLearningProfileLine(course);
+	const profileLine = formatCourseLearningProfileLine(course, "teach");
 	if (profileLine) {
 		lines.push(profileLine);
 	}
@@ -988,6 +992,7 @@ export function buildPracticePrompt(
 	metrics: CourseMetrics | undefined,
 	savedMistakes?: readonly SavedMistakeInput[] | null,
 	crossTopicOverlap?: readonly CrossTopicOverlapItem[] | null,
+	latestProposalReason?: string | null,
 ): string {
 	const lines: string[] = [
 		`Vizsgagyakorlás — ${course.name}`,
@@ -995,7 +1000,7 @@ export function buildPracticePrompt(
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
-	const profileLine = formatCourseLearningProfileLine(course);
+	const profileLine = formatCourseLearningProfileLine(course, "practice");
 	if (profileLine) {
 		lines.push(profileLine);
 	}
@@ -1010,6 +1015,14 @@ export function buildPracticePrompt(
 	const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
 	if (formattedNotes) {
 		lines.push(`Saját jegyzetek: ${formattedNotes}`);
+	}
+	const cleanProposalReason = sanitizeMistakeField(latestProposalReason, MAX_PROPOSAL_REASON_LEN);
+	if (cleanProposalReason) {
+		lines.push(
+			"",
+			"Korábbi gyakorlási megfigyelések (belső diagnosztika):",
+			`- Legutóbbi jóváhagyott értékelés: ${cleanProposalReason}`,
+		);
 	}
 	if (savedMistakes && savedMistakes.length > 0) {
 		const block = formatSavedMistakesBlock(savedMistakes, {

@@ -3,14 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import type { ChatListItem, ChatRecord, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
+import type { ChatListItem, ChatRecord, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest, PluginTools } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
 import { ExternalSyncReader } from "../src/external-sync.ts";
 import { calculateCourseMetrics } from "../src/planner.ts";
-import { PracticeDigestCache } from "../src/practice-extractor.ts";
+import { PracticeDigestCache, type PracticeProblemDigest } from "../src/practice-extractor.ts";
 import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
-import { buildSmartDashboard } from "../src/smart-practice.ts";
-import type { Course, ExamPlannerState, PlannerSnapshot, Topic } from "../src/types.ts";
+import { buildSmartDashboard, resolveFreshAppliedProposalReason } from "../src/smart-practice.ts";
+import type { Course, ExamPlannerState, PlannerSnapshot, Topic, TopicProgressProposal } from "../src/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -56,6 +56,7 @@ function createSmartHarness(opts: {
 	graph?: GraphSnapshot;
 }) {
 	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const toolFactories: PluginTools[] = [];
 	const abortController = new AbortController();
 
 	const prop: GraphNode = {
@@ -146,7 +147,10 @@ function createSmartHarness(opts: {
 			},
 		},
 		registerInstructions: () => () => undefined,
-		registerTools: () => () => undefined,
+		registerTools: (tools: PluginTools) => {
+			toolFactories.push(tools);
+			return () => undefined;
+		},
 		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>) {
 			handlers.set(name, handler);
 			return () => handlers.delete(name);
@@ -159,6 +163,7 @@ function createSmartHarness(opts: {
 
 	return {
 		ctx,
+		toolFactories,
 		async call<T = PlannerSnapshot>(name: string, input?: unknown): Promise<T> {
 			const h = handlers.get(name);
 			if (!h) throw new Error(`Missing handler: ${name}`);
@@ -1269,6 +1274,382 @@ describe("EARS-07: Single-topic Smart Practice prompt surfaces rung in openRetes
 				todayIso: "2026-06-01",
 			});
 			assert.match(launch.prompt, /- solvedWithHints · rung: R3/);
+		} finally {
+			dispose?.();
+		}
+	});
+});
+
+describe("v4.6.5 D1..D4 & EARS-03/04: resolveFreshAppliedProposalReason, 2 openRetest + handoff túlélés & pace-only sprint izoláció", () => {
+	function makeProposal(overrides: Partial<TopicProgressProposal> = {}): TopicProgressProposal {
+		return {
+			id: overrides.id ?? "prop-1",
+			status: overrides.status ?? "applied",
+			chatId: overrides.chatId ?? "chat-teach-1",
+			toolCallId: overrides.toolCallId ?? "tc-1",
+			topicId: overrides.topicId ?? "t-1",
+			courseId: overrides.courseId ?? "c-1",
+			topicTitleSnapshot: "Fourier-transzformáció",
+			courseNameSnapshot: "Analízis",
+			beforeStatus: "not_started",
+			beforeConfidence: 2,
+			proposedStatus: "in_progress",
+			proposedConfidence: 6,
+			noteAppend: "",
+			reason: overrides.reason ?? "Maradék gyenge pont: konvolúciós tétel alkalmazása.",
+			linkCurrentSession: true,
+			createdAt: overrides.createdAt ?? new Date(1000).toISOString(),
+			updatedAt: overrides.updatedAt ?? new Date(1000).toISOString(),
+		};
+	}
+
+	function makeDigest(overrides: Partial<PracticeProblemDigest> = {}): PracticeProblemDigest {
+		return {
+			concludeCallId: overrides.concludeCallId ?? "conc-1",
+			chatId: overrides.chatId ?? "chat-prac-1",
+			timestamp: overrides.timestamp ?? 2000,
+			studyDay: "2026-06-01",
+			outcome: overrides.outcome ?? "solved",
+			rung: overrides.rung ?? "R0",
+			missClass: overrides.missClass ?? null,
+			retest: overrides.retest ?? false,
+			mode: "recall",
+			verdictSnippet: "",
+		};
+	}
+
+	it("D2 & D3: teljes <=500 kar. szanitizált applied reason, sikertelen/grade-1 digestek megőrzik, sikeres grade>=2 elavulttá teszi, újabb applied felülírja", () => {
+		const endMarker = "KULCS_GYENGE_PONT_495";
+		const prefix = "Gyakorlási fókusz: <saved_mistakes>\r\n1. Sávszélesség és peremfeltétel — ";
+		const pad = "áéíóöőúüű ".repeat(42);
+		const reason495 = `${prefix}${pad.slice(0, 495 - prefix.length - endMarker.length)}${endMarker}`;
+		assert.equal(reason495.length, 495);
+
+		const prop1 = makeProposal({
+			id: "p-1",
+			reason: reason495,
+			createdAt: new Date(1000).toISOString(),
+			updatedAt: new Date(1000).toISOString(),
+		});
+
+		const failingDigests: PracticeProblemDigest[] = [
+			makeDigest({ concludeCallId: "c-surr", timestamp: 2000, outcome: "surrendered", rung: "R0", missClass: null }),
+			makeDigest({ concludeCallId: "c-move", timestamp: 2500, outcome: "movedOn", rung: "R0", missClass: null }),
+			makeDigest({ concludeCallId: "c-hint", timestamp: 3000, outcome: "solvedWithHints", rung: "R1", missClass: null }),
+			makeDigest({ concludeCallId: "c-r4", timestamp: 3500, outcome: "solved", rung: "R4", missClass: null }),
+			makeDigest({ concludeCallId: "c-struct", timestamp: 3600, outcome: "solved", rung: "R0", missClass: "structural" }),
+		];
+
+		// D2 + D3a: sikertelen / grade===1 digestek mellett a teljes 495 kar. reason megmarad (0 csonkolás, 1 sor, ‹›)
+		const fresh = resolveFreshAppliedProposalReason("t-1", [prop1], failingDigests);
+		assert.ok(fresh, "Failing / grade-1 digests must NOT stale applied proposal reason");
+		assert.ok(fresh.includes(endMarker), "Full <=500 char reason must not truncate");
+		assert.ok(fresh.includes("\u2039saved_mistakes\u203A"));
+		assert.equal(fresh.includes("<saved_mistakes>"), false);
+		assert.equal(fresh.includes("\n"), false);
+
+		// D3b: újabb sikeres grade===3 (R0) digest -> null (elavult)
+		const staleR0 = resolveFreshAppliedProposalReason("t-1", [prop1], [
+			...failingDigests,
+			makeDigest({ concludeCallId: "c-ok-r0", timestamp: 4000, outcome: "solved", rung: "R0", missClass: null }),
+		]);
+		assert.equal(staleR0, null);
+
+		// D3b2: újabb sikeres grade===2 (R1) digest -> null (elavult)
+		const staleR1 = resolveFreshAppliedProposalReason("t-1", [prop1], [
+			makeDigest({ concludeCallId: "c-ok-r1", timestamp: 4000, outcome: "solved", rung: "R1", missClass: null }),
+		]);
+		assert.equal(staleR1, null);
+
+		// D3c: újabb applied proposal (T = 5000 >= 4000) -> újra friss!
+		const prop2 = makeProposal({
+			id: "p-2",
+			reason: "Újabb tanítási fókusz: Parseval-tétel.",
+			createdAt: new Date(5000).toISOString(),
+			updatedAt: new Date(5000).toISOString(),
+		});
+		const refreshed = resolveFreshAppliedProposalReason(
+			"t-1",
+			[prop1, prop2],
+			[makeDigest({ concludeCallId: "c-ok-r0", timestamp: 4000, outcome: "solved", rung: "R0", missClass: null })],
+		);
+		assert.equal(refreshed, "Újabb tanítási fókusz: Parseval-tétel.");
+	});
+
+	it("D4 (WARNING #3): pending/dismissed nem szivárog + korrupt updatedAt -> createdAt fallback + mindkettő korrupt -> kihagyva", () => {
+		const validOld = makeProposal({
+			id: "p-valid-old",
+			status: "applied",
+			reason: "Érvényes régebbi jóváhagyott fókusz.",
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		});
+		const pendingNewer = makeProposal({
+			id: "p-pending",
+			status: "pending",
+			reason: "PENDING_TITOK",
+			createdAt: "2026-06-02T10:00:00.000Z",
+			updatedAt: "2026-06-02T10:00:00.000Z",
+		});
+		const dismissedNewer = makeProposal({
+			id: "p-dismissed",
+			status: "dismissed",
+			reason: "DISMISSED_TITOK",
+			createdAt: "2026-06-02T12:00:00.000Z",
+			updatedAt: "2026-06-02T12:00:00.000Z",
+		});
+
+		// Csak pending/dismissed -> null
+		assert.equal(resolveFreshAppliedProposalReason("t-1", [pendingNewer, dismissedNewer], []), null);
+		// Valid applied + újabb pending/dismissed -> csak a valid applied
+		assert.equal(
+			resolveFreshAppliedProposalReason("t-1", [validOld, pendingNewer, dismissedNewer], []),
+			"Érvényes régebbi jóváhagyott fókusz.",
+		);
+
+		// D4(a): updatedAt: "not-a-date" + érvényes createdAt -> fallback createdAt-re!
+		const corruptUpdatedValidCreated = makeProposal({
+			id: "p-fallback",
+			status: "applied",
+			reason: "Fallback createdAt jóváhagyott fókusz.",
+			createdAt: "2026-06-01T12:00:00.000Z",
+			updatedAt: "not-a-date",
+		});
+		assert.equal(
+			resolveFreshAppliedProposalReason("t-1", [validOld, corruptUpdatedValidCreated], []),
+			"Fallback createdAt jóváhagyott fókusz.",
+		);
+
+		// D4(b): mindkét időbélyeg (updatedAt ÉS createdAt) érvénytelen (beleértve V8 "bad-9999"-et!) -> rekord kihagyása!
+		const bothCorrupt = makeProposal({
+			id: "p-both-corrupt",
+			status: "applied",
+			reason: "KORRUPT_REKORD",
+			createdAt: "invalid-created",
+			updatedAt: "not-a-date",
+		});
+		const badYear9999 = makeProposal({
+			id: "p-bad-9999",
+			status: "applied",
+			reason: "BAD_9999_REKORD",
+			createdAt: "bad-9999",
+			updatedAt: "bad-9999",
+		});
+		assert.equal(resolveFreshAppliedProposalReason("t-1", [bothCorrupt, badYear9999], []), null);
+		assert.equal(
+			resolveFreshAppliedProposalReason("t-1", [validOld, bothCorrupt, badYear9999], []),
+			"Érvényes régebbi jóváhagyott fókusz.",
+		);
+
+		// D4(c): updatedAt: "bad-9999" + érvényes createdAt -> createdAt fallback, és újabb sikeres digest elavulttá teszi (nem 9999-es év!)
+		const bad9999WithValidCreated = makeProposal({
+			id: "p-bad9999-fallback",
+			status: "applied",
+			reason: "Fallback createdAt bad-9999 mellett.",
+			createdAt: "2026-06-01T12:00:00.000Z",
+			updatedAt: "bad-9999",
+		});
+		assert.equal(
+			resolveFreshAppliedProposalReason("t-1", [bad9999WithValidCreated], []),
+			"Fallback createdAt bad-9999 mellett.",
+		);
+		assert.equal(
+			resolveFreshAppliedProposalReason(
+				"t-1",
+				[bad9999WithValidCreated],
+				[makeDigest({ timestamp: Date.parse("2026-06-02T12:00:00.000Z"), outcome: "solved", rung: "R0", missClass: null })],
+			),
+			null,
+		);
+	});
+
+	it("E2E (C-03 / D1 / D3 / EARS-04): 2 openRetest + applied reason handoff túléli .slice(0, 2)-t (prepare-smart-practice-launch & prepare-session-launch), sikeres digest után elavul, pace-only sprint nem szivárog", async () => {
+		const dataDir = makeTempDir();
+		const chatPracId = "chat-prac-e2e-v465";
+		const nowMs = Date.now();
+		// Két nyitott retest a proposal alkalmazása UTÁNI időbélyeggel (failed / hints -> nem avítja el!)
+		const makePair = (id: string, ts: number, outcome: "solvedWithHints" | "surrendered" | "solved", rung: "R0" | "R3" | "R4", retest: boolean) => [
+			{
+				id: `msg_pose_${id}`,
+				role: "assistant",
+				timestamp: ts - 2000,
+				content: [{ type: "toolCall", id: `pose_${id}`, name: "problem", arguments: { statement: "Feladat", mode: "recall" } }],
+			},
+			{
+				id: `msg_pose_res_${id}`,
+				role: "toolResult",
+				toolCallId: `pose_${id}`,
+				toolName: "problem",
+				isError: false,
+				timestamp: ts - 1500,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: `msg_conc_${id}`,
+				role: "assistant",
+				timestamp: ts,
+				content: [{ type: "toolCall", id: `conc_${id}`, name: "conclude", arguments: { outcome, rung, missClass: null, retest, verdict: `verdict-${id}` } }],
+			},
+			{
+				id: `msg_conc_res_${id}`,
+				role: "toolResult",
+				toolCallId: `conc_${id}`,
+				toolName: "conclude",
+				isError: false,
+				timestamp: ts,
+				content: [{ type: "text", text: "concluded" }],
+			},
+		];
+
+		const openRetestMsgs = [
+			...makePair("rt1", nowMs + 60_000, "solvedWithHints", "R3", true),
+			...makePair("rt2", nowMs + 120_000, "surrendered", "R4", true),
+		] as unknown as ChatRecord["messages"];
+
+		const records = new Map<string, ChatRecord>([
+			[
+				chatPracId,
+				{
+					id: chatPracId,
+					title: "Practice E2E",
+					createdAt: new Date(nowMs).toISOString(),
+					updatedAt: new Date(nowMs + 120_000).toISOString(),
+					kind: "practice",
+					messages: openRetestMsgs,
+				},
+			],
+		]);
+		const sessions: ChatListItem[] = [
+			{
+				id: chatPracId,
+				title: "Practice E2E",
+				createdAt: new Date(nowMs).toISOString(),
+				updatedAt: new Date(nowMs + 120_000).toISOString(),
+				kind: "practice",
+				messageCount: openRetestMsgs.length,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+
+		const h = createSmartHarness({
+			dataDirectory: dataDir,
+			learningDirectory: dataDir,
+			sessions,
+			records,
+		});
+		const dispose = activate(h.ctx);
+		try {
+			// Pace-only sprint kurzus (learningDepth nincs beállítva -> D1)
+			const course = (
+				await h.call("save-course", {
+					name: "Algoritmusok",
+					color: "#3b82f6",
+					examDate: "2026-06-25",
+					learningPace: "sprint",
+					todayIso: "2026-06-01",
+				})
+			).state.courses[0]!;
+			const topic = (
+				await h.call("save-topic", {
+					courseId: course.id,
+					title: "Folyamhálózatok",
+					todayIso: "2026-06-01",
+				})
+			).state.topics[0]!;
+			await h.call("link-topic-session", { topicId: topic.id, chatId: chatPracId, todayIso: "2026-06-01" });
+
+			// Teljes 485 karakteres applied proposal létrehozása + jóváhagyása valódi backend hívási láncon!
+			const endMarker = "E2E_HANDOFF_VEG_485";
+			const baseReason = "Maradék Practice fókusz: Ford-Fulkerson leállási feltétele irracionális kapacitásoknál — ";
+			const fullReason = `${baseReason}${"éáőúűöüó ".repeat(50)}`.slice(0, 485 - endMarker.length) + endMarker;
+			const proposeTool = h.toolFactories[0]!
+				.create({ chatId: "chat-teach-e2e", agent: "teacher" })
+				.find((t) => t.name === "exam_planner_propose_progress")!;
+			const propRes = await proposeTool.execute(
+				"tc-e2e-prop",
+				{ topicId: topic.id, proposedStatus: "in_progress", proposedConfidence: 6, reason: fullReason },
+				new AbortController().signal,
+			);
+			const proposalId = (propRes.details as { proposalId: string }).proposalId;
+			await h.call("apply-progress-proposal", { proposalId, todayIso: "2026-06-01" });
+
+			// 1. D1 Teach vs Practice vs Mock pace-only ellenőrzés
+			const teachLaunch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id },
+				sessionKind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.ok(teachLaunch.prompt.includes("Tanulási profil:"));
+			assert.ok(teachLaunch.prompt.includes("Tempó: sprint"));
+
+			const pracLaunch = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(/Tanulási profil:|Tempó:|sprint|probe/i.test(pracLaunch.prompt), false);
+			// Mindkét nyitott retest ÉS a teljes 485 kar. handoff is benne van!
+			assert.ok(pracLaunch.prompt.includes("verdict-rt1"), "Open retest #1 must remain");
+			assert.ok(pracLaunch.prompt.includes("verdict-rt2"), "Open retest #2 must remain");
+			assert.ok(
+				pracLaunch.prompt.includes("- Legutóbbi jóváhagyott értékelés:") && pracLaunch.prompt.includes(endMarker),
+				"Applied proposal handoff must NOT be cut by openRetests.slice(0, 2)",
+			);
+
+			const sessionPracLaunch = await h.call<{ prompt: string }>("prepare-session-launch", {
+				topicId: topic.id,
+				kind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(/Tanulási profil:|Tempó:|sprint|probe/i.test(sessionPracLaunch.prompt), false);
+			assert.ok(
+				sessionPracLaunch.prompt.includes("- Legutóbbi jóváhagyott értékelés:") &&
+					sessionPracLaunch.prompt.includes(endMarker),
+				"prepare-session-launch(practice) must inject full applied proposal reason",
+			);
+
+			const mockLaunch = await h.call<{ prompt: string }>("prepare-course-mock-launch", {
+				courseId: course.id,
+				preset: "all_course",
+				mode: "learner",
+				questionCount: 5,
+				mistakeWindow: "off",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(/Tanulási profil:|Tempó:|sprint|probe/i.test(mockLaunch.prompt), false);
+
+			// 2. Sikeres (solved, R0) Practice digest a proposal után -> mindkét Practice builderből eltűnik a régi handoff!
+			const solvedMsgs = [
+				...openRetestMsgs,
+				...(makePair("ok1", nowMs + 240_000, "solved", "R0", false) as unknown as ChatRecord["messages"]),
+			];
+			records.set(chatPracId, {
+				...records.get(chatPracId)!,
+				updatedAt: new Date(nowMs + 240_000).toISOString(),
+				messages: solvedMsgs,
+			});
+			sessions[0] = {
+				...sessions[0]!,
+				updatedAt: new Date(nowMs + 240_000).toISOString(),
+				messageCount: solvedMsgs.length,
+			};
+
+			const pracAfterSolve = await h.call<{ prompt: string }>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: topic.id },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			const sessionAfterSolve = await h.call<{ prompt: string }>("prepare-session-launch", {
+				topicId: topic.id,
+				kind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(pracAfterSolve.prompt.includes("Legutóbbi jóváhagyott értékelés:"), false);
+			assert.equal(sessionAfterSolve.prompt.includes("Legutóbbi jóváhagyott értékelés:"), false);
 		} finally {
 			dispose?.();
 		}

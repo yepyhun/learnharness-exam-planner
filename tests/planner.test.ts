@@ -21,6 +21,8 @@ function makeCourse(overrides: Partial<Course> = {}): Course {
 		examDate: overrides.examDate ?? "2026-06-20",
 		bufferDays: overrides.bufferDays ?? 3,
 		dailyTarget: overrides.dailyTarget ?? 3,
+		...(overrides.learningDepth !== undefined ? { learningDepth: overrides.learningDepth } : {}),
+		...(overrides.learningPace !== undefined ? { learningPace: overrides.learningPace } : {}),
 		createdAt: "2026-05-01T08:00:00.000Z",
 		updatedAt: "2026-05-01T08:00:00.000Z",
 	};
@@ -234,5 +236,50 @@ describe("EARS-1: Dátum-matematika és ütemterv-metrikák", () => {
 			focus.map((item) => item.topic.id),
 			["t-6", "t-8"],
 		);
+	});
+
+	it("v4.6.5 D1 & D2: buildPracticePrompt izolálja learningPace: sprint-et (pace-only -> 0 Tanulási profil) és teljes <=500 kar. applied reason-t szanitizálva injektál", () => {
+		const sprintCoreCourse = makeCourse({
+			name: "Mechanika",
+			learningDepth: "core",
+			learningPace: "sprint",
+		});
+		const paceOnlyCourse = makeCourse({
+			name: "Analízis",
+			learningPace: "sprint",
+		});
+		const topic = makeTopic({ title: "Lagrange-egyenletek" });
+
+		const studySprint = buildStudyPrompt(sprintCoreCourse, topic, undefined);
+		assert.match(studySprint, /Tanulási profil:.*Mélység: alapgerinc.*Tempó: sprint/);
+
+		const pracSprint = buildPracticePrompt(sprintCoreCourse, topic, undefined);
+		assert.match(pracSprint, /Tanulási profil: Mélység: alapgerinc/);
+		assert.doesNotMatch(pracSprint, /Tempó:|sprint|probe/i);
+
+		const pracPaceOnly = buildPracticePrompt(paceOnlyCourse, topic, undefined);
+		assert.doesNotMatch(pracPaceOnly, /Tanulási profil:|Tempó:|sprint|probe/i);
+
+		// D2: 490 karakteres ékezetes + többsoros + XML-veszélyes + "1. lista" reason -> 0 csonkolás!
+		const endMarker = "ZÁRÓ_GYENGE_PONT_490";
+		const prefix = "Gyenge pontok: <saved_mistakes>\r\n1. Konzervatív erőtér felírása és peremfeltételek — ";
+		const pad = "éáőúűöüóí ".repeat(40);
+		const longReason = `${prefix}${pad.slice(0, 490 - prefix.length - endMarker.length)}${endMarker}`;
+		assert.equal(longReason.length, 490);
+
+		const pracWithReason = buildPracticePrompt(sprintCoreCourse, topic, undefined, null, null, longReason);
+		assert.ok(pracWithReason.includes("Korábbi gyakorlási megfigyelések (belső diagnosztika):"));
+		const reasonLine = pracWithReason
+			.split("\n")
+			.find((line) => line.startsWith("- Legutóbbi jóváhagyott értékelés: "));
+		assert.ok(reasonLine, "Applied proposal reason line missing from buildPracticePrompt");
+		assert.ok(reasonLine.includes(endMarker), "500-char proposal reason must NOT be truncated at 300 chars");
+		assert.ok(reasonLine.includes("\u2039saved_mistakes\u203A"), "Angle brackets must be sanitized");
+		assert.equal(reasonLine.includes("<saved_mistakes>"), false);
+		assert.doesNotMatch(pracWithReason, /^1\.\s/m, "Multiline reason must collapse to single line (0 numbered list)");
+
+		// Üres / null reason -> 0 diagnosztikai fejléc
+		const pracWithoutReason = buildPracticePrompt(sprintCoreCourse, topic, undefined, null, null, "   ");
+		assert.equal(pracWithoutReason.includes("Korábbi gyakorlási megfigyelések"), false);
 	});
 });

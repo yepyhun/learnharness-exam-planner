@@ -58,7 +58,7 @@ export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 ].join("\n");
 
 export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
-	"Teach módban az exam_planner_propose_progress eszközt érdemi szakasz végén vagy tanulói kérésre hívd (fordulónként legfeljebb 1×). Teach-only (önálló, segítség nélküli Practice bizonyíték nélkül): legfeljebb 6/10, és a reason mezőben jelezd, hogy önálló gyakorlás még hátravan.",
+	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, tarts 1 rövid hideg záró-visszamondást / szintézist és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
 	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
 	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
@@ -349,12 +349,14 @@ const PROPOSE_PROGRESS_SCHEMA = {
 			type: "string",
 			minLength: 1,
 			maxLength: MAX_PROPOSAL_REASON_LEN,
-			description: "Rövid, konkrét indoklás a tanulói teljesítmény alapján.",
+			description:
+				"Tömör, konkrét indoklás a tanulói teljesítmény alapján (max. 500 kar.): elöl kiemelve add meg az 1–2 maradék gyenge pontot / következő Practice fókuszt.",
 		},
 		noteAppend: {
 			type: "string",
 			maxLength: MAX_PROPOSAL_NOTE_APPEND_LEN,
-			description: "Opcionális kiegészítés, amely jóváhagyáskor a tétel meglévő jegyzetéhez fűződik hozzá.",
+			description:
+				"Opcionális, kizárólag tartós tételjegyzet-kiegészítés, amely jóváhagyáskor a tétel meglévő jegyzetéhez fűződik hozzá.",
 		},
 		linkCurrentSession: {
 			type: "boolean",
@@ -1166,7 +1168,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		name: "exam_planner_propose_progress",
 		label: "Haladás frissítési javaslat",
 		description:
-			"Jóváhagyásra váró haladás-frissítési javaslatot készít egy vizsgatételhez (inline kártya a tanulónak). Nem módosítja a tervezőt jóváhagyás nélkül; fordulónként legfeljebb 1× hívd érdemi előrelépésnél vagy tanulói kérésre.",
+			"Jóváhagyásra váró haladás-frissítési javaslatot készít egy vizsgatételhez (inline kártya a tanulónak). A tervezőt csak jóváhagyás után módosítja; azonos chat+tétel ismételt hívása automatikusan leváltja a korábbi függő kártyát. Kövesd az aktív mód (Teach vagy Practice) időzítési szabályait.",
 		parameters: PROPOSE_PROGRESS_SCHEMA as unknown as NativeTool["parameters"],
 		async execute(toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
 			if (signal?.aborted) throw new Error("Művelet megszakítva.");
