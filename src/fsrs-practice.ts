@@ -538,7 +538,7 @@ export interface RankablePracticeItem {
 export function selectHeroPracticeRows<T extends RankablePracticeItem>(
 	items: readonly T[],
 	dailyPracticeCap: number,
-): { selected: T[]; totalDueCount: number; triageActive: boolean } {
+): { selected: T[]; overflow: T[]; totalDueCount: number; triageActive: boolean } {
 	const cap = Math.max(1, Math.min(4, Math.floor(dailyPracticeCap)));
 	const due = items
 		.filter((item) => item.dueToday)
@@ -551,6 +551,7 @@ export function selectHeroPracticeRows<T extends RankablePracticeItem>(
 		});
 	return {
 		selected: due.slice(0, cap),
+		overflow: due.slice(cap),
 		totalDueCount: due.length,
 		triageActive: due.length > cap,
 	};

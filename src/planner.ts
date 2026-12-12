@@ -1,5 +1,7 @@
 import { getConfidenceEntry } from "./confidence.ts";
 import {
+	CROSS_TOPIC_OVERLAP_MAX_CHARS,
+	CROSS_TOPIC_OVERLAP_MAX_ITEMS,
 	DEFAULT_BUFFER_DAYS,
 	LAUNCH_COURSE_NOTES_BUDGET,
 	LAUNCH_TOPIC_NOTES_BUDGET,
@@ -17,6 +19,8 @@ import {
 	type CourseMetrics,
 	type CourseSourceRef,
 	type FormatSavedMistakesOptions,
+	type OverBudgetCourseInfo,
+	type OverBudgetTopicInfo,
 	type PaceStatus,
 	type SavedMistakeInput,
 	type SourceAnchor,
@@ -406,6 +410,338 @@ export function formatLaunchCourseNotes(raw: string, maxLen = LAUNCH_COURSE_NOTE
 	return truncateCleanAtBoundary(raw, maxLen, '\n[truncated; call exam_planner_get_context(scope:"course")]');
 }
 
+export interface OverBudgetNotesReport {
+	overBudgetTopics: OverBudgetTopicInfo[];
+	overBudgetCourses: OverBudgetCourseInfo[];
+}
+
+export function collectOverBudgetNotes(
+	courses: ReadonlyArray<{ id: string; name: string; courseNotes?: string }>,
+	topics: ReadonlyArray<{ id: string; title: string; notes: string }>,
+	opts?: { topicBudget?: number; courseBudget?: number },
+): OverBudgetNotesReport {
+	const topicBudget = opts?.topicBudget ?? LAUNCH_TOPIC_NOTES_BUDGET;
+	const courseBudget = opts?.courseBudget ?? LAUNCH_COURSE_NOTES_BUDGET;
+	const overBudgetCourses: OverBudgetCourseInfo[] = [];
+	const overBudgetTopics: OverBudgetTopicInfo[] = [];
+
+	for (const c of courses) {
+		const len = typeof c.courseNotes === "string" ? c.courseNotes.trim().length : 0;
+		if (len > courseBudget) {
+			overBudgetCourses.push({ id: c.id, name: c.name, length: len, budget: courseBudget });
+		}
+	}
+	for (const t of topics) {
+		const len = typeof t.notes === "string" ? t.notes.trim().length : 0;
+		if (len > topicBudget) {
+			overBudgetTopics.push({ id: t.id, title: t.title, length: len, budget: topicBudget });
+		}
+	}
+	return { overBudgetTopics, overBudgetCourses };
+}
+
+export function formatCourseLearningProfileLine(
+	course: Pick<Course, "learningDepth" | "learningPace"> | undefined | null,
+): string | null {
+	if (!course || (!course.learningDepth && !course.learningPace)) return null;
+	const parts: string[] = [];
+	if (course.learningDepth === "core") {
+		parts.push("Mélység: alapgerinc (vizsgaképes mag és alap-mechanizmusok, kevesebb perem-részlet)");
+	} else if (course.learningDepth === "deep") {
+		parts.push("Mélység: mélyítés (mechanisztikus ok-okozat, perem-esetek, összefüggések)");
+	}
+	if (course.learningPace === "normal") {
+		parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
+	} else if (course.learningPace === "sprint") {
+		parts.push("Tempó: sprint (tömör, 1–2 mondatos horgonyok és gyors visszakérdezés)");
+	}
+	return parts.length > 0 ? `Tanulási profil: ${parts.join(" · ")}` : null;
+}
+
+const OVERLAP_STOPWORDS = new Set([
+	// Hungarian (accent-stripped, len >= 3)
+	"egy", "vagy", "hogy", "mint", "nem", "van", "volt", "lesz", "lehet", "kell", "csak",
+	"mar", "meg", "mert", "mivel", "ezert", "azert", "ezt", "azt", "ezzel", "azzal",
+	"ebben", "abban", "ahol", "amely", "amelyek", "amelyet", "amelynek", "akkor", "altal",
+	"alatt", "felett", "kozott", "mellett", "nelkul", "szerint", "soran", "utan", "elott",
+	"miatt", "fele", "ellen", "tovabba", "illetve", "valamint", "pedig", "viszont", "tehat",
+	"azaz", "peldaul", "kulonosen", "foleg", "igen", "sem", "sincs", "nincs", "mind",
+	"minden", "tobb", "mas", "egyeb", "sajat", "ujra", "tetel", "tema", "jegyzet", "forras",
+	"vizsga", "kerdes", "valasz", "pelda", "resz", "alapjan", "esetben", "modon", "szint", "tipus",
+	// English (len >= 3)
+	"the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+	"had", "not", "but", "can", "will", "into", "than", "then", "also", "when", "where",
+	"which", "what", "who", "how", "why", "their", "there", "these", "those", "about",
+	"after", "before", "between", "through", "during", "under", "over", "such", "each",
+	"other", "some", "more", "most", "only", "same", "very", "just", "being", "been",
+	"does", "did", "doing", "its", "our", "your", "they", "them", "you", "all", "any",
+	"both", "few", "many", "much", "one", "two", "use", "used", "using",
+]);
+
+function normalizeOverlapText(value: string): string {
+	return value
+		.toLowerCase()
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.replace(/[^a-z0-9\s]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function tokenizeOverlap(norm: string): Set<string> {
+	const out = new Set<string>();
+	if (!norm) return out;
+	for (const tok of norm.split(" ")) {
+		if (tok.length >= 3 && !OVERLAP_STOPWORDS.has(tok)) {
+			out.add(tok);
+		}
+	}
+	return out;
+}
+
+function overlapTokensMatch(a: string, b: string): "exact" | "prefix" | null {
+	if (a === b) return "exact";
+	const minLen = Math.min(a.length, b.length);
+	const maxLen = Math.max(a.length, b.length);
+	if (minLen >= 5 && minLen / maxLen >= 0.65 && (a.startsWith(b) || b.startsWith(a))) {
+		return "prefix";
+	}
+	return null;
+}
+
+function hasNormalizedPhraseHit(targetNorm: string, phraseNorm: string): boolean {
+	if (!targetNorm || !phraseNorm || phraseNorm.length < 4 || OVERLAP_STOPWORDS.has(phraseNorm)) {
+		return false;
+	}
+	const paddedTarget = ` ${targetNorm} `;
+	if (paddedTarget.includes(` ${phraseNorm} `)) return true;
+	if (phraseNorm.length < 6) return false;
+
+	const needle = ` ${phraseNorm}`;
+	let searchFrom = 0;
+	while (searchFrom < paddedTarget.length) {
+		const idx = paddedTarget.indexOf(needle, searchFrom);
+		if (idx === -1) return false;
+		const start = idx + 1;
+		const endOfToken = paddedTarget.indexOf(" ", start + phraseNorm.length);
+		const fullSpanLen = (endOfToken === -1 ? paddedTarget.length : endOfToken) - start;
+		if (fullSpanLen > 0 && phraseNorm.length / fullSpanLen >= 0.65) {
+			return true;
+		}
+		searchFrom = idx + 1;
+	}
+	return false;
+}
+
+export interface GraphPropositionLike {
+	id: string;
+	name: string;
+	statement: string;
+}
+
+export interface CrossTopicOverlapItem {
+	propId: string;
+	name: string;
+	statement: string;
+	sourceTopicId: string;
+	sourceTopicTitle: string;
+	score: number;
+}
+
+export interface FindCrossTopicOverlapInput {
+	courseId: string;
+	targetTopicId?: string;
+	targetTitle: string;
+	targetNotes: string;
+	directPropIds: ReadonlySet<string>;
+	courseTopics: readonly Topic[];
+	propositionMap: ReadonlyMap<string, GraphPropositionLike>;
+	propIdsByChatId: ReadonlyMap<string, ReadonlySet<string>>;
+	getTopicSessionIds?: (topic: Topic) => readonly string[];
+	maxItems?: number;
+}
+
+export function findCrossTopicOverlap(input: FindCrossTopicOverlapInput): CrossTopicOverlapItem[] {
+	const maxItems = Math.max(0, Math.floor(input.maxItems ?? CROSS_TOPIC_OVERLAP_MAX_ITEMS));
+	if (maxItems === 0 || !input.courseId || input.propositionMap.size === 0) return [];
+
+	const safeTitle = typeof input.targetTitle === "string" ? input.targetTitle : "";
+	const safeNotes = typeof input.targetNotes === "string" ? input.targetNotes : "";
+	const targetTitleNorm = normalizeOverlapText(safeTitle);
+	const targetNotesNorm = normalizeOverlapText(safeNotes);
+	const targetCombinedNorm = [targetTitleNorm, targetNotesNorm].filter(Boolean).join(" ").trim();
+	if (!targetCombinedNorm) return [];
+
+	const titleTokens = tokenizeOverlap(targetTitleNorm);
+	const noteTokens = tokenizeOverlap(targetNotesNorm);
+	const allTargetTokens = new Set<string>([...titleTokens, ...noteTokens]);
+
+	// Build deduplicated sibling proposition pool (strictly same course, excluding targetTopicId, directPropIds, arg_*, broken nodes)
+	const candidatePool = new Map<string, { node: GraphPropositionLike; sourceTopicId: string; sourceTopicTitle: string }>();
+
+	for (const sibling of input.courseTopics) {
+		if (!sibling || sibling.courseId !== input.courseId) continue;
+		if (input.targetTopicId && sibling.id === input.targetTopicId) continue;
+
+		const siblingPropIds = new Set<string>();
+		if (Array.isArray(sibling.linkedNodeIds)) {
+			for (const id of sibling.linkedNodeIds) {
+				if (typeof id === "string" && id) siblingPropIds.add(id);
+			}
+		}
+		const sessIds = input.getTopicSessionIds ? input.getTopicSessionIds(sibling) : sibling.linkedSessionIds;
+		if (Array.isArray(sessIds)) {
+			for (const chatId of sessIds) {
+				if (typeof chatId !== "string" || !chatId) continue;
+				const derived = input.propIdsByChatId.get(chatId);
+				if (!derived) continue;
+				for (const id of derived) {
+					if (typeof id === "string" && id) siblingPropIds.add(id);
+				}
+			}
+		}
+
+		for (const propId of siblingPropIds) {
+			if (propId.startsWith("arg_") || input.directPropIds.has(propId) || candidatePool.has(propId)) {
+				continue;
+			}
+			const node = input.propositionMap.get(propId);
+			if (
+				!node ||
+				typeof node.id !== "string" ||
+				!node.id ||
+				node.id.startsWith("arg_") ||
+				typeof node.name !== "string" ||
+				typeof node.statement !== "string"
+			) {
+				continue;
+			}
+			if (!node.name.trim() && !node.statement.trim()) continue;
+			candidatePool.set(propId, {
+				node,
+				sourceTopicId: sibling.id,
+				sourceTopicTitle: typeof sibling.title === "string" ? sibling.title : "",
+			});
+		}
+	}
+
+	if (candidatePool.size === 0) return [];
+
+	const scored: CrossTopicOverlapItem[] = [];
+	for (const { node, sourceTopicId, sourceTopicTitle } of candidatePool.values()) {
+		const propNameNorm = normalizeOverlapText(node.name);
+		const propStmtNorm = normalizeOverlapText(node.statement);
+		const propNameTokens = tokenizeOverlap(propNameNorm);
+		const propStmtTokens = tokenizeOverlap(propStmtNorm);
+		const allPropTokens = new Set<string>([...propNameTokens, ...propStmtTokens]);
+
+		const phraseHit = propNameTokens.size > 0 && hasNormalizedPhraseHit(targetCombinedNorm, propNameNorm);
+		let matched = 0;
+		let titleOrNameHit = 0;
+		let maxLen = 0;
+		let score = phraseHit ? 4 : 0;
+
+		for (const pTok of allPropTokens) {
+			let bestMatchKind: "exact" | "prefix" | null = null;
+			let bestTTok = "";
+			let isTitleMatch = false;
+			for (const tTok of allTargetTokens) {
+				const kind = overlapTokensMatch(pTok, tTok);
+				if (!kind) continue;
+				const candidateTitle = propNameTokens.has(pTok) || titleTokens.has(tTok);
+				if (
+					!bestMatchKind ||
+					(kind === "exact" && bestMatchKind === "prefix") ||
+					(kind === bestMatchKind && candidateTitle && !isTitleMatch)
+				) {
+					bestMatchKind = kind;
+					bestTTok = tTok;
+					isTitleMatch = candidateTitle;
+				}
+			}
+			if (!bestMatchKind) continue;
+			matched += 1;
+			maxLen = Math.max(maxLen, pTok.length, bestTTok.length);
+			if (isTitleMatch) {
+				titleOrNameHit += 1;
+				score += 2;
+			} else {
+				score += 1;
+			}
+			if (bestMatchKind === "exact") {
+				score += 0.25;
+			}
+		}
+
+		const passes = phraseHit || matched >= 2 || (titleOrNameHit >= 1 && maxLen >= 6);
+		if (!passes) continue;
+
+		scored.push({
+			propId: node.id,
+			name: node.name,
+			statement: node.statement,
+			sourceTopicId,
+			sourceTopicTitle,
+			score,
+		});
+	}
+
+	scored.sort((a, b) => {
+		if (b.score !== a.score) return b.score - a.score;
+		const nameCmp = a.name.localeCompare(b.name, "hu");
+		if (nameCmp !== 0) return nameCmp;
+		return a.propId.localeCompare(b.propId, "en");
+	});
+	return scored.slice(0, maxItems);
+}
+
+const CROSS_TOPIC_OVERLAP_HEADER =
+	"<cross_topic_overlap>\nPreviously encountered in other topics (encounter ≠ mastery — verify rather than assume):\n";
+const CROSS_TOPIC_OVERLAP_FOOTER = "\n</cross_topic_overlap>";
+
+export function formatCrossTopicOverlapBlock(
+	items: readonly CrossTopicOverlapItem[] | undefined | null,
+	maxChars = CROSS_TOPIC_OVERLAP_MAX_CHARS,
+): string | null {
+	if (!items || items.length === 0) return null;
+	const budget = Math.floor(maxChars);
+	const overhead = CROSS_TOPIC_OVERLAP_HEADER.length + CROSS_TOPIC_OVERLAP_FOOTER.length;
+	if (budget <= overhead + 2) return null;
+
+	const lines: string[] = [];
+	let currentLen = overhead;
+
+	for (const item of items) {
+		if (lines.length >= CROSS_TOPIC_OVERLAP_MAX_ITEMS) break;
+		const name = sanitizeMistakeField(item.name, 80);
+		const statement = sanitizeMistakeField(item.statement, 140);
+		const sourceTitle = sanitizeMistakeField(item.sourceTopicTitle, 60);
+		if (!name && !statement) continue;
+		const head = name && statement ? `${name}: ${statement}` : name || statement;
+		const line = sourceTitle ? `- ${head} [${sourceTitle}]` : `- ${head}`;
+
+		const sepLen = lines.length > 0 ? 1 : 0;
+		const projectedLen = currentLen + sepLen + line.length;
+		if (projectedLen <= budget) {
+			lines.push(line);
+			currentLen = projectedLen;
+		} else if (lines.length === 0) {
+			const avail = budget - currentLen;
+			if (avail <= 2) return null;
+			const clipped = truncateCleanAtBoundary(line, avail, "…");
+			if (!clipped || clipped.length > avail) return null;
+			lines.push(clipped);
+			currentLen += clipped.length;
+			break;
+		} else {
+			break;
+		}
+	}
+
+	if (lines.length === 0) return null;
+	return `${CROSS_TOPIC_OVERLAP_HEADER}${lines.join("\n")}${CROSS_TOPIC_OVERLAP_FOOTER}`;
+}
+
 export function formatCompactSourceAnchors(
 	anchors: readonly SourceAnchor[] | undefined,
 	sources: readonly CourseSourceRef[] | undefined,
@@ -614,6 +950,7 @@ export function buildStudyPrompt(
 	topic: Topic,
 	metrics: CourseMetrics | undefined,
 	examFocus?: TopicExamFocusSummary | null,
+	crossTopicOverlap?: readonly CrossTopicOverlapItem[] | null,
 ): string {
 	const lines: string[] = [
 		`Vizsgafelkészülés — ${course.name}`,
@@ -621,6 +958,10 @@ export function buildStudyPrompt(
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
+	const profileLine = formatCourseLearningProfileLine(course);
+	if (profileLine) {
+		lines.push(profileLine);
+	}
 	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
 	if (courseNotes) {
 		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
@@ -634,6 +975,8 @@ export function buildStudyPrompt(
 		lines.push(`Saját jegyzetek: ${formattedNotes}`);
 	}
 	if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
+	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
+	if (overlapBlock) lines.push("", overlapBlock);
 	return lines.join("\n");
 }
 
@@ -642,6 +985,7 @@ export function buildPracticePrompt(
 	topic: Topic,
 	metrics: CourseMetrics | undefined,
 	savedMistakes?: readonly SavedMistakeInput[] | null,
+	crossTopicOverlap?: readonly CrossTopicOverlapItem[] | null,
 ): string {
 	const lines: string[] = [
 		`Vizsgagyakorlás — ${course.name}`,
@@ -649,6 +993,10 @@ export function buildPracticePrompt(
 		`Vizsga dátuma: ${course.examDate}${metrics ? ` (${metrics.daysUntilExam >= 0 ? `${metrics.daysUntilExam} nap van hátra` : `${Math.abs(metrics.daysUntilExam)} napja lejárt`})` : ""}`,
 		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
 	];
+	const profileLine = formatCourseLearningProfileLine(course);
+	if (profileLine) {
+		lines.push(profileLine);
+	}
 	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
 	if (courseNotes) {
 		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
@@ -671,6 +1019,8 @@ export function buildPracticePrompt(
 			lines.push("", block);
 		}
 	}
+	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
+	if (overlapBlock) lines.push("", overlapBlock);
 	return lines.join("\n");
 }
 

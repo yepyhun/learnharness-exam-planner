@@ -446,6 +446,15 @@ export interface SourceAnchor {
 	note?: string;
 }
 
+export type CourseLearningDepth = "core" | "deep";
+export type CourseLearningPace = "normal" | "sprint";
+
+export const COURSE_LEARNING_DEPTHS: readonly CourseLearningDepth[] = ["core", "deep"] as const;
+export const COURSE_LEARNING_PACES: readonly CourseLearningPace[] = ["normal", "sprint"] as const;
+
+export const CROSS_TOPIC_OVERLAP_MAX_ITEMS = 8;
+export const CROSS_TOPIC_OVERLAP_MAX_CHARS = 1_200;
+
 export interface Course {
 	id: string;
 	name: string;
@@ -454,6 +463,8 @@ export interface Course {
 	bufferDays: number;
 	dailyTarget: number;
 	courseNotes?: string;
+	learningDepth?: CourseLearningDepth;
+	learningPace?: CourseLearningPace;
 	sources?: CourseSourceRef[];
 	linkedPathId?: string;
 	subjectAliases?: string[];
@@ -750,6 +761,8 @@ export interface SaveCourseInput {
 	bufferDays?: number;
 	dailyTarget?: number;
 	courseNotes?: string | null;
+	learningDepth?: CourseLearningDepth | null;
+	learningPace?: CourseLearningPace | null;
 	linkedPathId?: string | null;
 	subjectAliases?: string[];
 	todayIso?: string;
@@ -791,10 +804,29 @@ export interface ExportBackupResult {
 	json: string;
 }
 
+export interface OverBudgetTopicInfo {
+	id: string;
+	title: string;
+	length: number;
+	budget: number;
+}
+
+export interface OverBudgetCourseInfo {
+	id: string;
+	name: string;
+	length: number;
+	budget: number;
+}
+
 export interface ImportBackupInput {
 	mode: "replace" | "merge";
 	rawJson: string;
 	todayIso?: string;
+}
+
+export interface ImportBackupResult extends PlannerSnapshot {
+	overBudgetTopics?: OverBudgetTopicInfo[];
+	overBudgetCourses?: OverBudgetCourseInfo[];
 }
 
 export interface DismissRecoveryWarningInput {
@@ -1086,6 +1118,7 @@ export interface SmartDashboardSnapshot {
 	summary: TodaySummaryLine;
 	practiceSettings: PracticeFsrsSettings;
 	heroPracticeRows: SmartPracticeRow[];
+	overflowPracticeRows?: SmartPracticeRow[];
 	totalDuePracticeCount: number;
 	triageActive: boolean;
 	tomorrowRows: SmartPracticeRow[];
@@ -1405,6 +1438,8 @@ export interface BundleImportCommitResult {
 	assetsImported: number;
 	assetRefs: string[];
 	unindexedPdfSourceIds: string[];
+	overBudgetTopics: OverBudgetTopicInfo[];
+	courseNotesOverBudget: boolean;
 }
 
 export interface BundleExportBeginInput {

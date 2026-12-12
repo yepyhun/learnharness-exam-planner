@@ -64,6 +64,8 @@ import {
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
 	type Course,
+	type CourseLearningDepth,
+	type CourseLearningPace,
 	type CourseMockMistakeWindow,
 	type CourseMockMode,
 	type CourseMockQuestionCount,
@@ -507,6 +509,28 @@ export function validateSubjectAliases(raw: unknown): string[] {
 	return out;
 }
 
+export function validateLearningDepth(raw: unknown): CourseLearningDepth | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "string") {
+		throw new Error('Érvénytelen learningDepth (elvárt: "core" vagy "deep").');
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	if (trimmed === "core" || trimmed === "deep") return trimmed;
+	throw new Error('Érvénytelen learningDepth (elvárt: "core" vagy "deep").');
+}
+
+export function validateLearningPace(raw: unknown): CourseLearningPace | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "string") {
+		throw new Error('Érvénytelen learningPace (elvárt: "normal" vagy "sprint").');
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	if (trimmed === "normal" || trimmed === "sprint") return trimmed;
+	throw new Error('Érvénytelen learningPace (elvárt: "normal" vagy "sprint").');
+}
+
 export function validateCourseRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Course {
 	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tantárgy");
@@ -524,6 +548,18 @@ export function validateCourseRecord(raw: unknown, options?: { allowOversizedNot
 		const courseNotes = validateCourseNotes(raw.courseNotes, { allowOversized: options?.allowOversizedNotes });
 		if (courseNotes !== undefined) {
 			course.courseNotes = courseNotes;
+		}
+	}
+	if (raw.learningDepth !== undefined) {
+		const learningDepth = validateLearningDepth(raw.learningDepth);
+		if (learningDepth !== undefined) {
+			course.learningDepth = learningDepth;
+		}
+	}
+	if (raw.learningPace !== undefined) {
+		const learningPace = validateLearningPace(raw.learningPace);
+		if (learningPace !== undefined) {
+			course.learningPace = learningPace;
 		}
 	}
 	if (raw.sources !== undefined) {
@@ -1884,7 +1920,10 @@ export interface StoreTransaction {
 	linkCourseMockSession(input: Record<string, unknown>): CourseMockSessionLink;
 	importBackup(
 		input: { mode: unknown; rawJson: unknown },
-		opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+		opts?: {
+			collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string>;
+			onParsedPayload?: (payload: ExamPlannerBackupPayload) => void;
+		},
 	): ExamPlannerState;
 }
 
@@ -2006,6 +2045,10 @@ export class ExamPlannerStore {
 				const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : null;
 				const hasCourseNotesInput = "courseNotes" in input;
 				const parsedCourseNotes = hasCourseNotesInput ? validateCourseNotes(input.courseNotes) : undefined;
+				const hasLearningDepthInput = "learningDepth" in input;
+				const parsedLearningDepth = hasLearningDepthInput ? validateLearningDepth(input.learningDepth) : undefined;
+				const hasLearningPaceInput = "learningPace" in input;
+				const parsedLearningPace = hasLearningPaceInput ? validateLearningPace(input.learningPace) : undefined;
 				const hasLinkedPathInput = "linkedPathId" in input;
 				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
 				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
@@ -2033,6 +2076,8 @@ export class ExamPlannerStore {
 					const bufferDays =
 						input.bufferDays === undefined ? prev.bufferDays : validateBufferDays(input.bufferDays);
 					const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
+					const nextLearningDepth = hasLearningDepthInput ? parsedLearningDepth : prev.learningDepth;
+					const nextLearningPace = hasLearningPaceInput ? parsedLearningPace : prev.learningPace;
 					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
 					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
 					const updated: Course = {
@@ -2048,6 +2093,16 @@ export class ExamPlannerStore {
 						updated.courseNotes = nextCourseNotes;
 					} else {
 						delete updated.courseNotes;
+					}
+					if (nextLearningDepth !== undefined) {
+						updated.learningDepth = nextLearningDepth;
+					} else {
+						delete updated.learningDepth;
+					}
+					if (nextLearningPace !== undefined) {
+						updated.learningPace = nextLearningPace;
+					} else {
+						delete updated.learningPace;
 					}
 					if (nextLinkedPathId !== undefined) {
 						updated.linkedPathId = nextLinkedPathId;
@@ -2078,6 +2133,8 @@ export class ExamPlannerStore {
 						bufferDays,
 						dailyTarget,
 						...(parsedCourseNotes !== undefined ? { courseNotes: parsedCourseNotes } : {}),
+						...(parsedLearningDepth !== undefined ? { learningDepth: parsedLearningDepth } : {}),
+						...(parsedLearningPace !== undefined ? { learningPace: parsedLearningPace } : {}),
 						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
 						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
 						createdAt: nowIso,
@@ -2704,7 +2761,10 @@ export class ExamPlannerStore {
 
 			importBackup(
 				input: { mode: unknown; rawJson: unknown },
-				opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
+				opts?: {
+					collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string>;
+					onParsedPayload?: (payload: ExamPlannerBackupPayload) => void;
+				},
 			): ExamPlannerState {
 				const state = store.currentState;
 				const mode = input.mode;
@@ -2791,6 +2851,7 @@ export class ExamPlannerStore {
 						pruneOverlay: mode === "replace",
 					},
 				);
+				opts?.onParsedPayload?.(payload);
 				return store.commit(nextState);
 			},
 		};

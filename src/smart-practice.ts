@@ -23,7 +23,10 @@ import {
 import {
 	buildSessionTitle,
 	diffCalendarDays,
+	findCrossTopicOverlap,
 	formatCompactSourceAnchors,
+	formatCourseLearningProfileLine,
+	formatCrossTopicOverlapBlock,
 	formatExamFocusBlock,
 	formatLaunchCourseNotes,
 	formatLaunchNotes,
@@ -920,8 +923,11 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		});
 	});
 
-	// Hero Practice sorok (1 sor = 1 konkrét téma, max dailyPracticeCap)
-	const triage = selectHeroPracticeRows(allProjections, practiceSettings.dailyPracticeCap);
+	// Hero Practice sorok (1 sor = 1 konkrét téma, max dailyPracticeCap; lejárt vizsgák kizárva, projectionsByKey/contextsByKey sértetlen!)
+	const activePracticeProjections = allProjections.filter(
+		(p) => p.daysUntilExam === null || p.daysUntilExam >= 0,
+	);
+	const triage = selectHeroPracticeRows(activePracticeProjections, practiceSettings.dailyPracticeCap);
 	const toRow = (p: PracticeTopicProjection): SmartPracticeRow => ({
 		targetKey: p.targetKey,
 		target: p.target,
@@ -941,7 +947,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 	});
 
 	const heroPracticeRows = triage.selected.map(toRow);
-	const tomorrowRows = allProjections
+	const overflowPracticeRows = triage.overflow.map(toRow);
+	const tomorrowRows = activePracticeProjections
 		.filter((p) => p.badge === "tomorrow")
 		.sort((a, b) => b.priorityScore - a.priorityScore || a.title.localeCompare(b.title, "hu"))
 		.map(toRow);
@@ -996,6 +1003,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			summary,
 			practiceSettings,
 			heroPracticeRows,
+			overflowPracticeRows,
 			totalDuePracticeCount: triage.totalDueCount,
 			triageActive: triage.triageActive,
 			tomorrowRows,
@@ -1161,6 +1169,27 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 
 	const title = buildSessionTitle(containerName, topicTitle);
 	const detailCtx = contextsByKey.get(key);
+	const profileLine = formatCourseLearningProfileLine(focusCourse);
+	const rawOverlapTargetNotes =
+		input.target.kind === "topic"
+			? (input.state.topics.find((t) => t.id === (input.target as { kind: "topic"; topicId: string }).topicId)?.notes ?? "")
+			: goalOrNotes;
+	const crossTopicOverlap = focusCourse
+		? findCrossTopicOverlap({
+				courseId: focusCourse.id,
+				targetTopicId: input.target.kind === "topic" ? input.target.topicId : undefined,
+				targetTitle: topicTitle,
+				targetNotes: rawOverlapTargetNotes,
+				directPropIds: propIds,
+				courseTopics: input.state.topics.filter((t) => t.courseId === focusCourse.id),
+				propositionMap: input.propositionMap,
+				propIdsByChatId: input.propIdsByChatId,
+				getTopicSessionIds: (t) =>
+					contextsByKey.get(targetKeyOf({ kind: "topic", topicId: t.id }))?.projection.linkedSessionIds ??
+					t.linkedSessionIds,
+			})
+		: [];
+	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
 
 	if (input.sessionKind === "teach") {
 		const lines: string[] = [
@@ -1171,6 +1200,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			const days = diffCalendarDays(input.todayIso, examDate);
 			lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
 		}
+		if (profileLine) lines.push(profileLine);
 		if (courseNotes) lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
 		if (sourceAnchor) lines.push(`Forráshely: ${sourceAnchor}`);
 		if (topicSourceAnchors) lines.push(`Forráshelyek: ${topicSourceAnchors}`);
@@ -1180,6 +1210,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			key, containerId, focusCourse, dashboard, input.questions ?? [], input.styleProfileByContainer ?? {},
 		);
 		if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
+		if (overlapBlock) lines.push("", overlapBlock);
 		return {
 			target: input.target,
 			sessionKind: "teach",
@@ -1197,6 +1228,9 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 	if (examDate) {
 		const days = diffCalendarDays(input.todayIso, examDate);
 		lines.push(`Vizsga dátuma: ${examDate} (${days >= 0 ? `${days} nap van hátra` : `${Math.abs(days)} napja lejárt`})`);
+	}
+	if (profileLine) {
+		lines.push(profileLine);
 	}
 	if (courseNotes) {
 		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
@@ -1262,6 +1296,9 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (refBlock) {
 			lines.push("", refBlock);
 		}
+	}
+	if (overlapBlock) {
+		lines.push("", overlapBlock);
 	}
 
 	return {
@@ -1853,12 +1890,14 @@ export function prepareCourseMockPracticeLaunch(
 		? `${courseMetrics.understoodTopics}/${courseMetrics.totalTopics} tétel „Értem” (${courseMetrics.progressPct}%), átlagos magabiztosság: ${courseMetrics.averageConfidence}/10`
 		: `${selectedTopicIds.length}/${courseTopics.length} tétel kiválasztva`;
 
+	const mockProfileLine = formatCourseLearningProfileLine(course);
 	// B3-clean prompt blueprint (0 numbered 1./2. lists, strictly budgeted < 9000 chars)
 	const lines: string[] = [
 		`Vizsga-főpróba (többtémás gyakorlás) — ${course.name} [courseId: "${course.id}"]`,
 		`Mód: ${modeLabel} · Tervezett hossz: ${questionCount} kérdés · Kiválasztott tételek: ${selectedTopicIds.length}/${courseTopics.length}`,
 		`Vizsga dátuma: ${examDateLine}`,
 		`Tantárgyi felkészültség: ${readinessLine}`,
+		...(mockProfileLine ? [mockProfileLine] : []),
 		"",
 		"Főpróba lebonyolítási irányelvek:",
 		`- Keverve (interleaving) kérdezz a kiválasztott tételekből, nagyobb súllyal a gyengébb / magasabb kockázatú tételekre (ne fejezetenként sorban haladj).`,

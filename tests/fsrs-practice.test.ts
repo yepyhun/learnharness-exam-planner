@@ -245,12 +245,15 @@ describe("EARS-01 & EARS-05: Tiszta FSRS-6 (learningSteps: []), R_exam_skip/delt
 
 		const triage = selectHeroPracticeRows(items, 3);
 		assert.equal(triage.selected.length, 3);
+		assert.equal(triage.overflow.length, 22);
 		assert.equal(triage.totalDueCount, 25);
 		assert.equal(triage.triageActive, true);
 		assert.deepEqual(
 			triage.selected.map((x) => x.targetKey),
 			["topic:t-24", "topic:t-23", "topic:t-22"],
 		);
+		assert.equal(triage.overflow[0]!.targetKey, "topic:t-21");
+		assert.equal(triage.overflow[triage.overflow.length - 1]!.targetKey, "topic:t-0");
 	});
 
 	it("studyDay rollover (dayStartHour = 4) és retrievability peremértékek", () => {

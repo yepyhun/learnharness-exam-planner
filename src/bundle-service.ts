@@ -17,7 +17,13 @@ import {
 	type ExtractedBundleFile,
 	type ZipWriteEntry,
 } from "./bundle-io.ts";
-import { computeDefaultBufferDays, diffCalendarDays, isValidCalendarDate, localTodayIso } from "./planner.ts";
+import {
+	collectOverBudgetNotes,
+	computeDefaultBufferDays,
+	diffCalendarDays,
+	isValidCalendarDate,
+	localTodayIso,
+} from "./planner.ts";
 import { validateQuestionImageRef, validateQuestionItem } from "./question-bank.ts";
 import { SourceStore, isPdfBuffer } from "./source-store.ts";
 import {
@@ -32,6 +38,8 @@ import {
 	validateCourseNotes,
 	validateDailyTarget,
 	validateHexColor,
+	validateLearningDepth,
+	validateLearningPace,
 	validateSafePathSegment,
 	validateTopicNotes,
 	validateTopicSourceAnchors,
@@ -354,6 +362,24 @@ export class ExamBundleService {
 			? manifestCourseNotes
 			: mode === "merge"
 				? existingCourse?.courseNotes
+				: undefined;
+		const hasManifestLearningDepth = "learningDepth" in rawCourse && rawCourse.learningDepth !== undefined;
+		const manifestLearningDepth = hasManifestLearningDepth
+			? validateLearningDepth(rawCourse.learningDepth)
+			: undefined;
+		const nextLearningDepth = hasManifestLearningDepth
+			? manifestLearningDepth
+			: mode === "merge"
+				? existingCourse?.learningDepth
+				: undefined;
+		const hasManifestLearningPace = "learningPace" in rawCourse && rawCourse.learningPace !== undefined;
+		const manifestLearningPace = hasManifestLearningPace
+			? validateLearningPace(rawCourse.learningPace)
+			: undefined;
+		const nextLearningPace = hasManifestLearningPace
+			? manifestLearningPace
+			: mode === "merge"
+				? existingCourse?.learningPace
 				: undefined;
 		const sourceHints = parseManifestSourceHints(rawCourse.sources);
 
@@ -702,6 +728,8 @@ export class ExamBundleService {
 			bufferDays,
 			dailyTarget,
 			...(nextCourseNotes !== undefined ? { courseNotes: nextCourseNotes } : {}),
+			...(nextLearningDepth !== undefined ? { learningDepth: nextLearningDepth } : {}),
+			...(nextLearningPace !== undefined ? { learningPace: nextLearningPace } : {}),
 			...(nextCourseSources.length > 0 ? { sources: nextCourseSources } : {}),
 			...(existingCourse?.linkedPathId !== undefined ? { linkedPathId: existingCourse.linkedPathId } : {}),
 			...(existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0
@@ -749,6 +777,11 @@ export class ExamBundleService {
 				}
 			: qBankState;
 
+		const budgetReport = collectOverBudgetNotes(
+			hasManifestCourseNotes ? [{ id: courseId, name: courseName, courseNotes: manifestCourseNotes }] : [],
+			parsedTopics,
+		);
+
 		return {
 			nextState,
 			nextQBankState,
@@ -762,6 +795,8 @@ export class ExamBundleService {
 				assetsImported: assetRefs.length,
 				assetRefs,
 				unindexedPdfSourceIds,
+				overBudgetTopics: budgetReport.overBudgetTopics,
+				courseNotesOverBudget: budgetReport.overBudgetCourses.length > 0,
 			},
 		};
 	}
@@ -885,6 +920,8 @@ export class ExamBundleService {
 				bufferDays: course.bufferDays,
 				dailyTarget: course.dailyTarget,
 				...(course.courseNotes ? { courseNotes: course.courseNotes } : {}),
+				...(course.learningDepth ? { learningDepth: course.learningDepth } : {}),
+				...(course.learningPace ? { learningPace: course.learningPace } : {}),
 				...(styleProfile ? { styleProfile } : {}),
 				...(manifestSources.length > 0 ? { sources: manifestSources } : {}),
 			},

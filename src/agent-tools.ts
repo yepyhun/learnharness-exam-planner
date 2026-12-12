@@ -23,6 +23,8 @@ import {
 	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	TOPIC_STATUSES,
 	type ConfidenceLevel,
+	type CourseLearningDepth,
+	type CourseLearningPace,
 	type CourseMetrics,
 	type CourseMockMistakeWindow,
 	type CourseSourceRef,
@@ -437,6 +439,8 @@ function buildDetailedTopicView(
 		noteMode?: "full" | "snippet";
 		includeCourseNotes?: boolean;
 		courseNotes?: string;
+		learningDepth?: CourseLearningDepth;
+		learningPace?: CourseLearningPace;
 	},
 ) {
 	const linkedSessions = topic.linkedSessionIds.map((id) => {
@@ -490,6 +494,8 @@ function buildDetailedTopicView(
 		lastReviewedAt: topic.lastReviewedAt,
 		...notesFields,
 		...(courseNotes !== undefined ? { courseNotes } : {}),
+		...(options?.learningDepth ? { learningDepth: options.learningDepth } : {}),
+		...(options?.learningPace ? { learningPace: options.learningPace } : {}),
 		...(topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {}),
 		...(compactSources ? { courseSources: compactSources } : {}),
 		linkedSessions,
@@ -670,6 +676,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							noteMode: viewOptions.noteMode,
 							includeCourseNotes: viewOptions.includeCourseNotes,
 							courseNotes: course?.courseNotes,
+							learningDepth: course?.learningDepth,
+							learningPace: course?.learningPace,
 						},
 					),
 					...(examFocus ? { examFocus } : {}),
@@ -711,6 +719,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					dailyQuota: m.dailyQuota,
 					progressPct: m.progressPct,
 					questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
+					...(c.learningDepth ? { learningDepth: c.learningDepth } : {}),
+					...(c.learningPace ? { learningPace: c.learningPace } : {}),
 					...(compactSources ? { sources: compactSources } : {}),
 					...(gps ? { gpsStatus: gps } : {}),
 				};
@@ -796,6 +806,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							name: activeMockCourse.name,
 							examDate: activeMockCourse.examDate,
 							metrics: mockMetrics,
+							...(activeMockCourse.learningDepth ? { learningDepth: activeMockCourse.learningDepth } : {}),
+							...(activeMockCourse.learningPace ? { learningPace: activeMockCourse.learningPace } : {}),
 							...(includeNotes && activeMockCourse.courseNotes ? { courseNotes: activeMockCourse.courseNotes } : {}),
 							...(compactSources ? { sources: compactSources } : {}),
 							questionBankCount: courseQuestionCount(activeMockCourse.id, activeMockCourse.linkedPathId),

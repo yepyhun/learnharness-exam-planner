@@ -33,7 +33,9 @@ import {
 	buildStudyPrompt,
 	buildTodayFocus,
 	calculateCourseMetrics,
+	collectOverBudgetNotes,
 	diffCalendarDays,
+	findCrossTopicOverlap,
 	resolveTodayIso,
 } from "./planner.ts";
 import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
@@ -133,6 +135,7 @@ import {
 	type GetProgressProposalResult,
 	type GetQuestionBankResult,
 	type GraphContextPick,
+	type ImportBackupResult,
 	type ListAiModelsResult,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
@@ -1471,25 +1474,42 @@ export function activate(ctx: PluginBackendContext): () => void {
 				externalSync,
 				questions: qBankState.questions,
 			});
-			let prompt: string;
-			if (kind === "teach") {
-				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKeyOf({ kind: "topic", topicId }), course.id);
-				prompt = buildStudyPrompt(course, topic, metrics, examFocus);
-			} else {
-				const topicMistakes = collectTopicSavedMistakes(
-					dashboard.contextsByKey.get(targetKeyOf({ kind: "topic", topicId })),
-				);
-				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes);
-			}
+			const targetKey = targetKeyOf({ kind: "topic", topicId });
+			const effectiveSessionIds =
+				dashboard.contextsByKey.get(targetKey)?.projection.linkedSessionIds ?? topic.linkedSessionIds;
 			const propIds = new Set<string>();
 			for (const id of topic.linkedNodeIds) {
 				if (propositionMap.has(id)) propIds.add(id);
 			}
-			for (const chatId of topic.linkedSessionIds) {
+			for (const chatId of effectiveSessionIds) {
 				const derived = propIdsByChatId.get(chatId);
 				if (derived) {
 					for (const id of derived) propIds.add(id);
 				}
+			}
+
+			const courseTopics = state.topics.filter((t) => t.courseId === course.id);
+			const crossTopicOverlap = findCrossTopicOverlap({
+				courseId: course.id,
+				targetTopicId: topic.id,
+				targetTitle: topic.title,
+				targetNotes: topic.notes,
+				directPropIds: propIds,
+				courseTopics,
+				propositionMap,
+				propIdsByChatId,
+				getTopicSessionIds: (t) =>
+					dashboard.contextsByKey.get(targetKeyOf({ kind: "topic", topicId: t.id }))?.projection
+						.linkedSessionIds ?? t.linkedSessionIds,
+			});
+
+			let prompt: string;
+			if (kind === "teach") {
+				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKey, course.id);
+				prompt = buildStudyPrompt(course, topic, metrics, examFocus, crossTopicOverlap);
+			} else {
+				const topicMistakes = collectTopicSavedMistakes(dashboard.contextsByKey.get(targetKey));
+				prompt = buildPracticePrompt(course, topic, metrics, topicMistakes, crossTopicOverlap);
 			}
 
 			const propositions: GraphContextPick[] = [...propIds]
@@ -1985,14 +2005,31 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	unregisters.push(
 		ctx.handle("import-backup", (rawInput) =>
-			store.transact((tx) => {
+			store.transact((tx): ImportBackupResult => {
 				const input = asInputObject(rawInput);
 				const resolved = resolveRequestToday(input.todayIso);
+				let parsedPayload: ExamPlannerBackupPayload | null = null;
 				tx.importBackup(
 					{ mode: input.mode, rawJson: input.rawJson },
-					{ collectValidTargetKeys: collectCurrentValidTargetKeys },
+					{
+						collectValidTargetKeys: collectCurrentValidTargetKeys,
+						onParsedPayload: (payload) => {
+							parsedPayload = payload;
+						},
+					},
 				);
-				return snapshotForRequest(resolved.explicitTodayIso ? resolved : resolveRequestToday(undefined));
+				const snap = snapshotForRequest(resolved.explicitTodayIso ? resolved : resolveRequestToday(undefined));
+				const report = parsedPayload
+					? collectOverBudgetNotes(
+							(parsedPayload as ExamPlannerBackupPayload).courses,
+							(parsedPayload as ExamPlannerBackupPayload).topics,
+						)
+					: { overBudgetTopics: [], overBudgetCourses: [] };
+				return {
+					...snap,
+					...(report.overBudgetTopics.length > 0 ? { overBudgetTopics: report.overBudgetTopics } : {}),
+					...(report.overBudgetCourses.length > 0 ? { overBudgetCourses: report.overBudgetCourses } : {}),
+				};
 			}),
 		),
 	);

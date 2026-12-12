@@ -34,11 +34,16 @@ import {
 	type ConfidenceLevel,
 	type Course,
 	type CourseCardHealth,
+	type CourseLearningDepth,
+	type CourseLearningPace,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
 	type ExtractSyllabusTopicsResult,
 	type ImageOcclusionHandoffResult,
+	type ImportBackupResult,
+	type OverBudgetCourseInfo,
+	type OverBudgetTopicInfo,
 	type PlannerSnapshot,
 	type PracticeTarget,
 	type PrepareSessionLaunchResult,
@@ -99,6 +104,73 @@ function createNotesMetaRow(
 	textarea.addEventListener("input", syncMeta, { signal: opts.signal });
 	metaRow.append(counterEl, budgetEl);
 	return metaRow;
+}
+
+const MAX_OVERFLOW_TITLES_SHOWN = 5;
+
+const LEARNING_DEPTH_LABELS_HU: Record<CourseLearningDepth, string> = {
+	core: "Alapgerinc",
+	deep: "Mélyítés",
+};
+
+const LEARNING_PACE_LABELS_HU: Record<CourseLearningPace, string> = {
+	normal: "Normál tempó",
+	sprint: "Sprint tempó",
+};
+
+export function renderBudgetOverflowBanner(opts: {
+	overBudgetTopics?: readonly OverBudgetTopicInfo[];
+	overBudgetCourses?: readonly OverBudgetCourseInfo[];
+	courseNotesOverBudget?: boolean;
+}): HTMLElement | null {
+	const topics = opts.overBudgetTopics ?? [];
+	const courses = opts.overBudgetCourses ?? [];
+	const hasCourseOverflow = Boolean(opts.courseNotesOverBudget) || courses.length > 0;
+	if (topics.length === 0 && !hasCourseOverflow) return null;
+
+	const box = createEl("div", { className: "ep-banner ep-banner-warning ep-budget-overflow-banner ep-small" });
+	const parts: string[] = [];
+	if (topics.length > 0) {
+		parts.push(`${topics.length} tétel jegyzete meghaladja a ${formatCharCount(LAUNCH_TOPIC_NOTES_BUDGET)} karakteres prompt-keretet`);
+	}
+	if (courses.length > 0) {
+		parts.push(`${courses.length} tantárgy irányelvei meghaladják a ${formatCharCount(LAUNCH_COURSE_NOTES_BUDGET)} karakteres prompt-keretet`);
+	} else if (opts.courseNotesOverBudget) {
+		parts.push(`a tantárgyi irányelvek meghaladják a ${formatCharCount(LAUNCH_COURSE_NOTES_BUDGET)} karakteres prompt-keretet`);
+	}
+
+	box.appendChild(
+		createEl("strong", {
+			text: `Prompt-keret túllépés: ${parts.join("; ")}.`,
+		}),
+	);
+	box.appendChild(
+		createEl("div", {
+			className: "ep-muted",
+			text: "A teljes szöveg veszteségmentesen mentve lett; a csonkolt részt az AI indítás után az exam_planner_get_context eszközzel kéri le.",
+		}),
+	);
+
+	const listedItems: string[] = [];
+	for (const t of topics) {
+		listedItems.push(`${t.title} (${formatCharCount(t.length)} kar.)`);
+	}
+	for (const c of courses) {
+		listedItems.push(`Irányelvek: ${c.name} (${formatCharCount(c.length)} kar.)`);
+	}
+	if (listedItems.length > 0) {
+		const shown = listedItems.slice(0, MAX_OVERFLOW_TITLES_SHOWN);
+		const extra = listedItems.length - shown.length;
+		const listEl = createEl("div", { className: "ep-budget-overflow-list" });
+		for (const item of shown) {
+			listEl.appendChild(createEl("div", { className: "ep-budget-overflow-item", text: `• ${item}` }));
+		}
+		if (extra > 0) {
+			listEl.appendChild(createEl("div", { className: "ep-muted", text: `+${extra} további` }));
+		}
+		box.appendChild(listEl);
+	}
+	return box;
 }
 
 export function formatTopicCardHealthText(health: TopicCardHealth): string {
@@ -568,6 +640,7 @@ export function mountPlannerView(
 	let generatingStrategy = false;
 	let applyingStrategy = false;
 	let showHiddenPaths = false;
+	let todayOverflowExpanded = false;
 	let topicSearch = "";
 	let topicStatusFilter: "all" | TopicStatus = "all";
 	let errorBanner: string | null = null;
@@ -887,6 +960,14 @@ export function mountPlannerView(
 								}),
 							);
 							root.appendChild(summaryCard);
+
+							const budgetBanner = renderBudgetOverflowBanner({
+								overBudgetTopics: res.overBudgetTopics,
+								courseNotesOverBudget: res.courseNotesOverBudget,
+							});
+							if (budgetBanner) {
+								root.appendChild(budgetBanner);
+							}
 
 							if (remainingUnindexedIds.length > 0) {
 								const pdfBox = createEl("div", { className: "ep-banner ep-banner-warning ep-small" });
@@ -1557,6 +1638,22 @@ export function mountPlannerView(
 						signal: dialogSignal,
 					});
 
+					const learningDepthSelect = createEl("select", { className: "ep-select" });
+					learningDepthSelect.append(
+						createEl("option", { text: "Alapértelmezett (nincs beállítva)", attrs: { value: "" } }),
+						createEl("option", { text: "Alapgerinc (core — vizsgaképes mag)", attrs: { value: "core" } }),
+						createEl("option", { text: "Mélyítés (deep — mechanisztikus)", attrs: { value: "deep" } }),
+					);
+					learningDepthSelect.value = editing?.learningDepth ?? "";
+
+					const learningPaceSelect = createEl("select", { className: "ep-select" });
+					learningPaceSelect.append(
+						createEl("option", { text: "Alapértelmezett (nincs beállítva)", attrs: { value: "" } }),
+						createEl("option", { text: "Normál (~30 mp felidézés)", attrs: { value: "normal" } }),
+						createEl("option", { text: "Sprint (1–2 mondatos horgonyok)", attrs: { value: "sprint" } }),
+					);
+					learningPaceSelect.value = editing?.learningPace ?? "";
+
 					const form = createEl("div", { className: "ep-form" });
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tantárgy neve" }), nameInput));
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga dátuma" }), dateInput));
@@ -1599,6 +1696,22 @@ export function mountPlannerView(
 							aliasesInput,
 						),
 					);
+					const profileGrid = createEl("div", { className: "ep-form-grid" });
+					profileGrid.append(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Tanulási mélység (opcionális)" }),
+							learningDepthSelect,
+						),
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Tanulási tempó (opcionális)" }),
+							learningPaceSelect,
+						),
+					);
+					form.appendChild(profileGrid);
 					form.appendChild(
 						createEl(
 							"label",
@@ -1651,6 +1764,8 @@ export function mountPlannerView(
 										bufferDays,
 										dailyTarget,
 										courseNotes: courseNotesInput.value,
+										learningDepth: (learningDepthSelect.value as CourseLearningDepth) || null,
+										learningPace: (learningPaceSelect.value as CourseLearningPace) || null,
 										linkedPathId: linkedPathVal || null,
 										subjectAliases: parsedAliases,
 									});
@@ -2605,15 +2720,42 @@ export function mountPlannerView(
 								importBtn.update({ disabled: true });
 								requestSeq += 1;
 								try {
-									const next = await ctx.call<PlannerSnapshot>("import-backup", {
+									const next = await ctx.call<ImportBackupResult>("import-backup", {
 										mode: modeSelect.value as "merge" | "replace",
 										rawJson: textarea.value,
 									});
 									if (!mountSignal.aborted) {
 										adoptSnapshot(next);
-										showInfo("Biztonsági mentés sikeresen importálva.");
 									}
-									dialogHandle.dispose();
+									const overflowBanner = renderBudgetOverflowBanner({
+										overBudgetTopics: next.overBudgetTopics,
+										overBudgetCourses: next.overBudgetCourses,
+									});
+									if (overflowBanner && !dialogSignal.aborted) {
+										const summaryCard = createEl("div", { className: "ep-bundle-summary" });
+										summaryCard.appendChild(
+											createEl("strong", { text: "Biztonsági mentés sikeresen importálva!" }),
+										);
+										const closeFooter = createEl("div", { className: "ep-dialog-footer" });
+										const closeSlot = createEl("span");
+										closeFooter.appendChild(closeSlot);
+										root.replaceChildren(
+											createEl("h2", { className: "ep-dialog-title", text: "Biztonsági mentés importálása" }),
+											summaryCard,
+											overflowBanner,
+											closeFooter,
+										);
+										ctx.ui.mountButton(
+											closeSlot,
+											{ label: "Bezárás", variant: "default", onClick: () => dialogHandle.dispose() },
+											{ signal: dialogSignal },
+										);
+									} else {
+										if (!mountSignal.aborted) {
+											showInfo("Biztonsági mentés sikeresen importálva.");
+										}
+										dialogHandle.dispose();
+									}
 								} catch (error) {
 									inlineError.textContent = formatErrorMessage(error);
 									inlineError.hidden = false;
@@ -2846,6 +2988,16 @@ export function mountPlannerView(
 					className: `ep-evidence-pill ep-evidence-${evidenceBadge.tone}`,
 					text: evidenceBadge.label,
 					title: evidenceBadge.tooltip,
+				}),
+			);
+		}
+		const trimmedTopicNotesLen = topic.notes.trim().length;
+		if (trimmedTopicNotesLen > LAUNCH_TOPIC_NOTES_BUDGET) {
+			titleLine.appendChild(
+				createEl("span", {
+					className: "ep-budget-pill",
+					text: ">8k kar.",
+					title: `A tételjegyzet ${formatCharCount(trimmedTopicNotesLen)} karakter (indítási keret: ${formatCharCount(LAUNCH_TOPIC_NOTES_BUDGET)} kar.). A teljes jegyzet megmarad; a többit az AI az exam_planner_get_context eszközzel kéri le.`,
 				}),
 			);
 		}
@@ -3625,7 +3777,43 @@ export function mountPlannerView(
 
 		const detailHeader = createEl("div", { className: "ep-detail-header" });
 		const titleBlock = createEl("div");
-		titleBlock.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
+		const courseNotesLen = selectedCourse.courseNotes?.trim().length ?? 0;
+		const hasCourseBudgetPill = courseNotesLen > LAUNCH_COURSE_NOTES_BUDGET;
+		const hasProfilePills = Boolean(selectedCourse.learningDepth || selectedCourse.learningPace);
+		if (hasCourseBudgetPill || hasProfilePills) {
+			const headerTitleRow = createEl("div", { className: "ep-detail-title-row" });
+			headerTitleRow.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
+			if (selectedCourse.learningDepth) {
+				headerTitleRow.appendChild(
+					createEl("span", {
+						className: "ep-profile-pill",
+						text: LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth],
+						title: `Tantárgyi tanulási mélység: ${LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth]}`,
+					}),
+				);
+			}
+			if (selectedCourse.learningPace) {
+				headerTitleRow.appendChild(
+					createEl("span", {
+						className: "ep-profile-pill",
+						text: LEARNING_PACE_LABELS_HU[selectedCourse.learningPace],
+						title: `Tantárgyi tanulási tempó: ${LEARNING_PACE_LABELS_HU[selectedCourse.learningPace]}`,
+					}),
+				);
+			}
+			if (hasCourseBudgetPill) {
+				headerTitleRow.appendChild(
+					createEl("span", {
+						className: "ep-budget-pill",
+						text: "Irányelvek >4k",
+						title: `A tantárgyi irányelvek ${formatCharCount(courseNotesLen)} karakteresek (indítási keret: ${formatCharCount(LAUNCH_COURSE_NOTES_BUDGET)} kar.). A teljes szöveg megmarad; a többit az AI az exam_planner_get_context eszközzel kéri le.`,
+					}),
+				);
+			}
+			titleBlock.appendChild(headerTitleRow);
+		} else {
+			titleBlock.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
+		}
 		if (selectedMetrics) {
 			const selectedLive = snap.liveSummaryByCourse[selectedCourse.id];
 			const liveText =
@@ -4189,9 +4377,17 @@ export function mountPlannerView(
 
 		// Aktív fül tartalma
 		if (activeTab === "today") {
+			if ((snapshot.smartDashboard.overflowPracticeRows?.length ?? 0) === 0) {
+				todayOverflowExpanded = false;
+			}
 			root.appendChild(
 				renderTodayView(ctx, snapshot, signal, {
 					launchingKeys,
+					overflowExpanded: todayOverflowExpanded,
+					onToggleOverflow: () => {
+						todayOverflowExpanded = !todayOverflowExpanded;
+						render();
+					},
 					onLaunchSmart: (t, k, key) => {
 						void handleLaunchSmart(t, k, key);
 					},

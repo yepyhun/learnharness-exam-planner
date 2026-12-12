@@ -1,5 +1,6 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { renderMomentumCompactBar } from "./momentum-ui.ts";
+import { diffCalendarDays, parseCalendarDate } from "./planner.ts";
 import type {
 	NewMaterialRow,
 	PlannerSnapshot,
@@ -37,69 +38,203 @@ export interface TodayViewCallbacks {
 	onOpenCourseMock?: (courseId: string) => void;
 	onOpenRoadmapStrategy?: () => void;
 	onDismissStrategyTrigger?: (triggerKey: string) => void;
+	overflowExpanded?: boolean;
+	onToggleOverflow?: () => void;
+}
+
+export interface CleanedPracticeTitle {
+	displayTitle: string;
+	metaHint: string | null;
+}
+
+const LEADING_BRACKET_RE = /^\s*\[([^\]]*)\]\s*/;
+const TRAILING_PAREN_RE = /\s*\(([^()]*)\)\s*$/;
+const PERCENT_TOKEN_RE = /\d+(?:[.,]\d+)?%/;
+const TRAILING_META_MARKER_RE = /\||%|kiz[aá]rva|\bfix\s+\d/i;
+
+/**
+ * Purely visual title cleaner for Today Practice / New Material lists.
+ * Never mutates stored topic.title!
+ * Strips up to 2 leading `[...]` prefixes and trailing `(...)` ONLY when the parenthetical
+ * contains real metadata markers (`|`, `%`, `kizárva`, `fix \d` — preserving legitimate parenthetical subtitles).
+ */
+export function formatCleanPracticeTitle(rawTitle: string): CleanedPracticeTitle {
+	const trimmed = typeof rawTitle === "string" ? rawTitle.trim() : "";
+	if (!trimmed) {
+		return { displayTitle: "Névtelen tétel", metaHint: null };
+	}
+
+	let work = trimmed;
+	let shortBracketTag: string | null = null;
+	for (let i = 0; i < 2; i += 1) {
+		const m = LEADING_BRACKET_RE.exec(work);
+		if (!m) break;
+		const inner = (m[1] ?? "").trim();
+		if (!shortBracketTag && inner.length > 0 && inner.length <= 16) {
+			shortBracketTag = inner;
+		}
+		work = work.slice(m[0].length);
+	}
+
+	let trailingPct: string | null = null;
+	for (let i = 0; i < 2; i += 1) {
+		const m = TRAILING_PAREN_RE.exec(work);
+		if (!m) break;
+		const inner = (m[1] ?? "").trim();
+		if (!TRAILING_META_MARKER_RE.test(inner)) break;
+		if (!trailingPct) {
+			const pct = PERCENT_TOKEN_RE.exec(inner);
+			if (pct) trailingPct = pct[0];
+		}
+		work = work.slice(0, m.index).trimEnd();
+	}
+
+	const cleaned = work.trim();
+	if (!cleaned) {
+		return { displayTitle: trimmed, metaHint: null };
+	}
+	return {
+		displayTitle: cleaned,
+		metaHint: trailingPct ?? shortBracketTag ?? null,
+	};
+}
+
+export type PracticeUrgencyTone = "danger" | "warning" | "info" | "muted";
+
+export interface PracticeRowUrgency {
+	pillLabel: string;
+	pillTone: PracticeUrgencyTone;
+	metaParts: string[];
+}
+
+function safeDiffDays(fromIso: string | null | undefined, toIso: string | null | undefined): number | null {
+	if (!fromIso || !toIso) return null;
+	if (!parseCalendarDate(fromIso) || !parseCalendarDate(toIso)) return null;
+	return diffCalendarDays(fromIso, toIso);
+}
+
+export function describePracticeRowUrgency(row: SmartPracticeRow, todayIso: string): PracticeRowUrgency {
+	const { metaHint } = formatCleanPracticeTitle(row.title);
+	const overdueDays = safeDiffDays(row.projection.dueDay, todayIso);
+	const m = row.activeMistakeCount;
+	const r = row.openRetestCount;
+	const hasMistakeOrRetest = m > 0 || r > 0;
+	const hasUpcomingExam = row.daysUntilExam !== null && row.daysUntilExam >= 0;
+
+	let pillLabel: string;
+	let pillTone: PracticeUrgencyTone;
+	let pillShowsMistake = false;
+	let examInPill = false;
+
+	if (row.badge === "tomorrow") {
+		pillLabel = "Holnap";
+		pillTone = "muted";
+	} else if (row.badge === "ok") {
+		pillLabel = "Rendben";
+		pillTone = "muted";
+	} else if (hasMistakeOrRetest) {
+		pillShowsMistake = true;
+		if (m > 0 && r > 0) {
+			pillLabel = `${m} hiba · újrateszt`;
+		} else if (m > 0) {
+			pillLabel = `${m} nyitott hiba`;
+		} else {
+			pillLabel = `${r} újrateszt`;
+		}
+		pillTone = row.projection.hasSevereMistake || r > 0 ? "danger" : "warning";
+	} else if (overdueDays !== null && overdueDays >= 1) {
+		pillLabel = `${overdueDays} napja csúszik`;
+		pillTone = overdueDays >= 3 ? "danger" : "warning";
+	} else if (hasUpcomingExam && (row.reasonTag === "before_exam" || row.daysUntilExam! <= 3)) {
+		examInPill = true;
+		const d = row.daysUntilExam!;
+		if (d === 0) {
+			pillLabel = "Ma a vizsga";
+			pillTone = "danger";
+		} else if (d === 1) {
+			pillLabel = "Vizsga holnap";
+			pillTone = "danger";
+		} else {
+			pillLabel = `Vizsga: ${d} nap`;
+			pillTone = "warning";
+		}
+	} else if (row.reasonTag === "first_practice") {
+		pillLabel = "1. gyakorlás";
+		pillTone = "info";
+	} else {
+		pillLabel = "Ma esedékes";
+		pillTone = "warning";
+	}
+
+	const metaParts: string[] = [];
+	const containerLabel = row.containerName.trim();
+	if (containerLabel) {
+		metaParts.push(row.sourceKind === "learning-path" ? `${containerLabel} · LP` : containerLabel);
+	} else if (row.sourceKind === "learning-path") {
+		metaParts.push("LP");
+	}
+	if (metaHint) {
+		metaParts.push(metaHint);
+	}
+	if (pillShowsMistake && overdueDays !== null && overdueDays >= 1) {
+		metaParts.push(`${overdueDays} napja csúszik`);
+	}
+
+	const sincePractice = safeDiffDays(row.projection.lastPracticeDay, todayIso);
+	const sinceTeach = safeDiffDays(row.projection.lastTeachDay, todayIso);
+	if (sincePractice !== null && sincePractice >= 0) {
+		if (sincePractice === 0) metaParts.push("ma gyakorolva");
+		else if (sincePractice === 1) metaParts.push("utoljára tegnap");
+		else metaParts.push(`utoljára ${sincePractice} napja`);
+	} else if (sinceTeach !== null && sinceTeach >= 0) {
+		if (sinceTeach === 0) metaParts.push("ma tanulva");
+		else if (sinceTeach === 1) metaParts.push("1 napja vár");
+		else metaParts.push(`${sinceTeach} napja vár`);
+	}
+
+	if (hasUpcomingExam && !examInPill) {
+		metaParts.push(formatDaysUntilExam(row.daysUntilExam!));
+	}
+
+	return {
+		pillLabel,
+		pillTone,
+		metaParts: metaParts.filter((p) => p.length > 0),
+	};
 }
 
 function renderPracticeRow(
 	ctx: PluginFrontendContext,
 	row: SmartPracticeRow,
+	todayIso: string,
 	signal: AbortSignal,
 	callbacks: TodayViewCallbacks,
 	variant: "primary" | "secondary",
 ): HTMLElement {
+	const { displayTitle } = formatCleanPracticeTitle(row.title);
+	const urgency = describePracticeRowUrgency(row, todayIso);
+
 	const el = createEl("div", {
 		className: `ep-hero-row${variant === "secondary" ? " ep-hero-row-subtle" : ""}`,
-		title: row.tooltip,
+		attrs: { "data-ep-target-key": row.targetKey },
 	});
 	el.style.borderLeftColor = row.containerColor;
 
-	const info = createEl("div", { className: "ep-hero-row-info" });
-	const meta = createEl("div", { className: "ep-hero-row-meta" });
-
-	const dot = createEl("span", { className: "ep-color-dot" });
-	dot.style.backgroundColor = row.containerColor;
-	meta.append(dot, createEl("span", { className: "ep-course-tag-name ep-small", text: row.containerName }));
-
-	if (row.sourceKind === "learning-path") {
-		meta.appendChild(createEl("span", { className: "ep-source-tag", text: "Learning Path" }));
-	}
-	if (row.daysUntilExam !== null && row.daysUntilExam >= 0) {
-		meta.appendChild(
-			createEl("span", {
-				className: "ep-muted ep-small",
-				text: `· ${formatDaysUntilExam(row.daysUntilExam)}`,
-			}),
-		);
-	}
-	info.appendChild(meta);
-
-	const titleLine = createEl("div", { className: "ep-hero-row-title-line" });
-	titleLine.appendChild(createEl("span", { className: "ep-topic-title", text: row.title }));
-
-	const badgeSlot = createEl("span", { title: row.tooltip });
-	const badgeMeta = PRACTICE_BADGE_META[row.badge];
-	ctx.ui.mountBadge(badgeSlot, { text: badgeMeta.label, color: badgeMeta.color }, { signal });
-	titleLine.appendChild(badgeSlot);
-
-	if (row.badge === "due_today" && row.reasonTag) {
-		titleLine.appendChild(
-			createEl("span", {
-				className: "ep-reason-pill",
-				text: PRACTICE_REASON_LABELS[row.reasonTag],
-			}),
-		);
-	}
-
-	info.appendChild(titleLine);
-
-	// Technikai FSRS részletek kizárólag összecsukott részletekben (alapnézetben 0 nyers FSRS szám!)
-	if (row.projection.reps > 0) {
-		const details = createEl("details", { className: "ep-tech-details" });
-		details.appendChild(createEl("summary", { className: "ep-tech-summary", text: "Részletek" }));
-		details.appendChild(createEl("div", { className: "ep-muted ep-small ep-mono", text: row.tooltip }));
-		info.appendChild(details);
-	}
-
-	el.appendChild(info);
+	const topLine = createEl("div", { className: "ep-hero-row-top" });
+	topLine.appendChild(
+		createEl("span", {
+			className: "ep-hero-row-title",
+			text: displayTitle,
+			title: row.title,
+		}),
+	);
+	topLine.appendChild(
+		createEl("span", {
+			className: `ep-urgency-pill ep-urgency-${urgency.pillTone}`,
+			text: urgency.pillLabel,
+			title: row.tooltip,
+		}),
+	);
 
 	const actionSlot = createEl("span", { className: "ep-hero-row-action" });
 	const isLaunching = callbacks.launchingKeys.has(row.targetKey);
@@ -109,14 +244,27 @@ function renderPracticeRow(
 			label: isLaunching ? "Indítás..." : "Gyakorlás",
 			icon: STATIC_TARGET_SVG,
 			variant: variant === "primary" ? "default" : "outline",
-			size: "sm",
+			size: "xs",
 			disabled: isLaunching,
 			title: "1-témás célzott gyakorlás indítása",
 			onClick: () => callbacks.onLaunchSmart(row.target, "practice", row.targetKey),
 		},
 		{ signal },
 	);
-	el.appendChild(actionSlot);
+	topLine.appendChild(actionSlot);
+	el.appendChild(topLine);
+
+	const subLine = createEl("div", { className: "ep-hero-row-sub" });
+	const dot = createEl("span", { className: "ep-color-dot ep-hero-sub-dot" });
+	dot.style.backgroundColor = row.containerColor;
+	subLine.append(
+		dot,
+		createEl("span", {
+			className: "ep-hero-sub-text",
+			text: urgency.metaParts.join(" · "),
+		}),
+	);
+	el.appendChild(subLine);
 
 	return el;
 }
@@ -127,6 +275,7 @@ function renderNewMaterialRow(
 	signal: AbortSignal,
 	callbacks: TodayViewCallbacks,
 ): HTMLElement {
+	const { displayTitle } = formatCleanPracticeTitle(row.title);
 	const el = createEl("div", { className: "ep-compact-row" });
 	el.style.borderLeftColor = row.containerColor;
 
@@ -137,7 +286,7 @@ function renderNewMaterialRow(
 		dot,
 		createEl("span", { className: "ep-course-tag-name ep-small", text: row.containerName }),
 		createEl("span", { className: "ep-muted ep-small", text: "·" }),
-		createEl("span", { className: "ep-small", text: row.title }),
+		createEl("span", { className: "ep-small", text: displayTitle, title: row.title }),
 	);
 	el.appendChild(info);
 
@@ -298,15 +447,19 @@ export function renderTodayView(
 		}
 	}
 
-	// 1. Hero kártya — Ma javasolt gyakorlások (1 sor = 1 konkrét téma, max dailyPracticeCap)
+	// 1. Hero kártya — Ma javasolt gyakorlások (kompakt 2-soros kártya + 0ms lenyitható maradék)
 	const heroCard = createEl("div", { className: "ep-hero-card" });
 	const heroHead = createEl("div", { className: "ep-hero-head" });
 	heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorlások" }));
 	if (dash.heroPracticeRows.length > 0) {
+		const totalDue = Math.max(dash.totalDuePracticeCount, dash.heroPracticeRows.length);
 		heroHead.appendChild(
 			createEl("span", {
-				className: "ep-muted ep-small",
-				text: `${dash.heroPracticeRows.length} téma kiválasztva`,
+				className: "ep-muted ep-small ep-tabular",
+				text: `${dash.heroPracticeRows.length} / ${totalDue} esedékes · prioritás szerint`,
+				title: dash.triageActive
+					? "A legnagyobb vizsganyereséget adó tételek elöl: nyitott hibák és újratesztek, csúszás, vizsgaközelség és FSRS felejtési kockázat szerint."
+					: "Prioritás szerint rendezve: nyitott hibák, csúszás, vizsgaközelség és FSRS felejtési kockázat alapján.",
 			}),
 		);
 	}
@@ -343,18 +496,7 @@ export function renderTodayView(
 	}
 	heroCard.appendChild(heroHead);
 
-	if (dash.triageActive) {
-		const hasUpcomingExam = dash.heroPracticeRows.some((r) => r.daysUntilExam !== null && r.daysUntilExam >= 0);
-		heroCard.appendChild(
-			createEl("p", {
-				className: "ep-triage-note ep-muted ep-small",
-				text: hasUpcomingExam
-					? "Kevés idő maradt a vizsgáig — a legnagyobb nyereséget adó tételeket válogattam mára."
-					: "Több tétel is esedékes — a legnagyobb hatásúakat válogattam mára.",
-			}),
-		);
-	}
-
+	const overflowRows = dash.overflowPracticeRows ?? [];
 	if (dash.heroPracticeRows.length === 0) {
 		const okBox = createEl("div", { className: "ep-hero-empty" });
 		const okBadgeSlot = createEl("span");
@@ -374,9 +516,54 @@ export function renderTodayView(
 	} else {
 		const heroList = createEl("div", { className: "ep-hero-list" });
 		for (const row of dash.heroPracticeRows) {
-			heroList.appendChild(renderPracticeRow(ctx, row, signal, callbacks, "primary"));
+			heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary"));
 		}
 		heroCard.appendChild(heroList);
+
+		if (overflowRows.length > 0) {
+			let expanded = Boolean(callbacks.overflowExpanded);
+			const labelFor = (isOpen: boolean): string =>
+				isOpen
+					? `További ${overflowRows.length} esedékes tétel elrejtése`
+					: `További ${overflowRows.length} esedékes tétel mutatása`;
+
+			const toggleBtn = createEl("button", {
+				className: "ep-overflow-toggle",
+				text: labelFor(expanded),
+				attrs: {
+					type: "button",
+					"aria-expanded": String(expanded),
+					"data-ep-overflow-toggle": "true",
+				},
+			});
+
+			// W3: pre-render overflow list ONCE so local fallback toggle never re-mounts buttons or leaks listeners!
+			const overflowList = createEl("div", {
+				className: "ep-hero-list ep-overflow-list",
+				attrs: { "data-ep-overflow-list": "true" },
+			});
+			for (const row of overflowRows) {
+				overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+			}
+			overflowList.hidden = !expanded;
+
+			toggleBtn.addEventListener(
+				"click",
+				() => {
+					if (callbacks.onToggleOverflow) {
+						callbacks.onToggleOverflow();
+					} else {
+						expanded = !expanded;
+						overflowList.hidden = !expanded;
+						toggleBtn.setAttribute("aria-expanded", String(expanded));
+						toggleBtn.textContent = labelFor(expanded);
+					}
+				},
+				{ signal },
+			);
+
+			heroCard.append(toggleBtn, overflowList);
+		}
 	}
 	section.appendChild(heroCard);
 
@@ -391,7 +578,7 @@ export function renderTodayView(
 		);
 		const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
 		for (const row of dash.tomorrowRows.slice(0, 6)) {
-			tList.appendChild(renderPracticeRow(ctx, row, signal, callbacks, "secondary"));
+			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
 		}
 		tomorrowBox.appendChild(tList);
 		section.appendChild(tomorrowBox);
