@@ -253,7 +253,9 @@ class FakeDomNode {
 	children: FakeDomNode[] = [];
 	attrs = new Map<string, string>();
 	style: Record<string, string> = {};
+	dataset: Record<string, string> = {};
 	listeners = new Map<string, Array<() => void>>();
+	focus(): void {}
 
 	constructor(tagName: string) {
 		this.tagName = tagName.toLowerCase();
@@ -1163,7 +1165,18 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 			assert.ok(formatCourseLearningProfileLine({ learningDepth: "core" })?.includes("alapgerinc"));
 			assert.ok(formatCourseLearningProfileLine({ learningDepth: "deep" })?.includes("mélyítés"));
 			assert.ok(formatCourseLearningProfileLine({ learningPace: "normal" })?.includes("~30 mp"));
-			assert.ok(formatCourseLearningProfileLine({ learningPace: "sprint" })?.includes("1–2 mondatos"));
+			const sprintLine = formatCourseLearningProfileLine({ learningPace: "sprint" });
+			assert.ok(sprintLine, "Sprint profile line must be non-null");
+			assert.ok(sprintLine.includes("belépő felmérés [probe] nélkül indulj"), "Sprint line must skip probe");
+			assert.ok(sprintLine.includes("1-fogalmas csomópontokkal"), "Sprint line must preserve 1-concept nodes");
+			assert.ok(sprintLine.includes("0 külön predict kör"), "Sprint line must enforce 0 separate predict turns");
+			assert.ok(sprintLine.includes("táblázat/Mermaid"), "Sprint line must prefer inline table/Mermaid");
+			assert.equal(sprintLine.includes("1–2 mondatos horgonyok"), false, "Legacy sprint anchor wording must be removed");
+			assert.equal(
+				/(?:max(?:imum)?|legfeljebb)\s*\d+\s*(?:blokk|csomópont)|\d+\s*[–-]\s*\d+\s*(?:blokk|csomópont)/i.test(sprintLine),
+				false,
+				"Sprint line must not impose a hard block/node count limit",
+			);
 
 			const profileLine = formatCourseLearningProfileLine(course);
 			assert.ok(profileLine && profileLine.startsWith("Tanulási profil:"));
@@ -1296,14 +1309,72 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 			h.dispose();
 		}
 	});
+
+	it("v4.6.3 UI: Tantárgy dialógus sprint opció felirata 'Sprint (0 predict, 1 kör/blokk)' és nincs benne régi horgony-szöveg", async () => {
+		const dataDir = makeTempDir();
+		const h = createWave2Harness({ dataDirectory: dataDir });
+		try {
+			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso: "2026-06-10" });
+			await withFakeDocument(async () => {
+				const container = new FakeDomNode("div");
+				const dialogContainer = new FakeDomNode("div");
+				let openNewCourseClick: (() => void) | null = null;
+				const ac = new AbortController();
+				const mockCtx = {
+					call: async (op: string) => {
+						if (op === "get-state") return snap;
+						throw new Error(`unexpected op ${op}`);
+					},
+					onNotification: () => () => undefined,
+					onResync: () => () => undefined,
+					onAppEvent: () => () => undefined,
+					app: { openSession: () => undefined, navigate: () => undefined },
+					ui: {
+						mountBadge: (el: FakeDomNode, o: { text: string }) => {
+							el.textContent = o.text;
+							return { dispose: () => undefined, update: () => undefined };
+						},
+						mountButton: (el: FakeDomNode, o: { label: string; onClick?: () => void }) => {
+							el.textContent = o.label;
+							if (o.label === "+ Tárgy" && o.onClick) openNewCourseClick = o.onClick;
+							return { dispose: () => undefined, update: () => undefined };
+						},
+						openDialog: (opts: { content: (el: HTMLElement, signal: AbortSignal) => void }) => {
+							opts.content(dialogContainer as unknown as HTMLElement, ac.signal);
+							return { dispose: () => undefined };
+						},
+					},
+				} as unknown as PluginFrontendContext;
+
+				const unmount = mountPlannerView(mockCtx, container as unknown as HTMLElement, ac.signal);
+				try {
+					await new Promise((r) => setTimeout(r, 15));
+					assert.ok(openNewCourseClick, "+ Tárgy button must be mounted");
+					(openNewCourseClick as () => void)();
+
+					const sprintOptions = dialogContainer.findAll(
+						(n) => n.tagName === "option" && n.getAttribute("value") === "sprint",
+					);
+					assert.equal(sprintOptions.length, 1);
+					assert.equal(sprintOptions[0]!.textContent, "Sprint (0 predict, 1 kör/blokk)");
+					assert.equal(dialogContainer.fullText.includes("1–2 mondatos horgonyok"), false);
+				} finally {
+					ac.abort();
+					unmount();
+				}
+			});
+		} finally {
+			h.dispose();
+		}
+	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.6.2) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.6.2", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.6.3) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.6.3", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.6.2");
-		assert.equal(manifest.version, "4.6.2");
+		assert.equal(pkg.version, "4.6.3");
+		assert.equal(manifest.version, "4.6.3");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {

@@ -453,7 +453,9 @@ export function formatCourseLearningProfileLine(
 	if (course.learningPace === "normal") {
 		parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
 	} else if (course.learningPace === "sprint") {
-		parts.push("Tempó: sprint (tömör, 1–2 mondatos horgonyok és gyors visszakérdezés)");
+		parts.push(
+			"Tempó: sprint (belépő felmérés [probe] nélkül indulj — a terv-egyeztetés maradjon meg, tiszta 1-fogalmas csomópontokkal, ne tömöríts össze külön témákat; 0 külön predict kör; minden csomópontot egyetlen kerek, ok-okozati magyarázat + 1 záró ellenőrző kvíz alatt zárj le, ne darabold 3–4 körre [kivéve hibajavításnál / rejtett tévképzetnél]; egyszerű vázlatokhoz azonnali táblázat/Mermaid a lassú háttér-ábra helyett)",
+		);
 	}
 	return parts.length > 0 ? `Tanulási profil: ${parts.join(" · ")}` : null;
 }

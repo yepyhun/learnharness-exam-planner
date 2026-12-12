@@ -1650,7 +1650,7 @@ export function mountPlannerView(
 					learningPaceSelect.append(
 						createEl("option", { text: "Alapértelmezett (nincs beállítva)", attrs: { value: "" } }),
 						createEl("option", { text: "Normál (~30 mp felidézés)", attrs: { value: "normal" } }),
-						createEl("option", { text: "Sprint (1–2 mondatos horgonyok)", attrs: { value: "sprint" } }),
+						createEl("option", { text: "Sprint (0 predict, 1 kör/blokk)", attrs: { value: "sprint" } }),
 					);
 					learningPaceSelect.value = editing?.learningPace ?? "";
 
