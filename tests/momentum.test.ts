@@ -32,6 +32,7 @@ import {
 	MOMENTUM_PRACTICE_UNCONCLUDED_CAP_TEU,
 	MOMENTUM_PRIOR_FADE_MINUTES,
 	MOMENTUM_PRIOR_MINUTES,
+	MOMENTUM_UPSIDE_RAMP_MINUTES,
 	buildDailyRollup,
 	buildFocusReport,
 	classifyMomentumTier,
@@ -905,7 +906,7 @@ describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", 
 		}
 	});
 
-	it("Prop 5 (220 cases): inserting >10m idle gaps NEVER drops pacePct", () => {
+	it("Prop 5 (220 cases + explicit >=20m): inserting >10m idle gaps preserves pacePct at >=20m active and protects downside <=100% below ramp", () => {
 		const rng = makeRng(5005);
 		const todayKey = "2026-06-15";
 		const base = localMs(2026, 6, 15, 9, 0);
@@ -950,11 +951,54 @@ describe("S3: 7 Seeded Property-Based Invariants (>=200 generated cases each)", 
 				totalDueTodayCount: 1,
 			});
 
-			assert.ok(
-				after.pacePct >= before.pacePct,
-				`case ${i}: inserting ${idleGapMin}m idle gap dropped pacePct (${after.pacePct} < ${before.pacePct})`,
-			);
+			if (after.activeMinutes >= MOMENTUM_UPSIDE_RAMP_MINUTES) {
+				assert.ok(
+					after.pacePct >= before.pacePct,
+					`case ${i} (>=20m): inserting ${idleGapMin}m idle gap dropped pacePct (${after.pacePct} < ${before.pacePct})`,
+				);
+			} else {
+				assert.ok(
+					after.pacePct >= Math.min(100, before.pacePct),
+					`case ${i} (<20m ramp): inserting ${idleGapMin}m idle gap violated downside guard (${after.pacePct} < min(100, ${before.pacePct}))`,
+				);
+			}
 		}
+
+		// Explicit >=20m active case so the >= MOMENTUM_UPSIDE_RAMP_MINUTES branch is guaranteed non-empty
+		const longOffsets = [0, 4, 8, 12, 16, 20, 24, 28];
+		const mkLong = (shifted: boolean) => {
+			const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+			longOffsets.forEach((off, idx) => {
+				const actual = shifted && idx >= 4 ? off + 20 : off;
+				if (idx % 2 === 0) evs.push({ kind: "user", offsetMin: actual + 1 });
+				else evs.push({ kind: "check_quiz", offsetMin: actual + 1, correct: true });
+			});
+			return makeTeachingMessages(base, evs);
+		};
+		const longBefore = computeMomentumSnapshot({
+			nowMs: base + 180 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "g-long", kind: "teach", messages: mkLong(false) }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		const longAfter = computeMomentumSnapshot({
+			nowMs: base + 180 * 60_000,
+			todayKey,
+			sessions: [{ chatId: "g-long", kind: "teach", messages: mkLong(true) }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 1,
+		});
+		assert.ok(
+			longAfter.activeMinutes >= MOMENTUM_UPSIDE_RAMP_MINUTES,
+			`explicit >=20m case must stay >= ${MOMENTUM_UPSIDE_RAMP_MINUTES}m active, got ${longAfter.activeMinutes}`,
+		);
+		assert.ok(
+			longAfter.pacePct >= longBefore.pacePct,
+			`explicit >=20m case dropped pacePct (${longAfter.pacePct} < ${longBefore.pacePct})`,
+		);
 	});
 
 	it("Prop 6 (220 cases): increasing historical minutesPerTEU NEVER inflates exam-bound pacePct", () => {
@@ -6493,22 +6537,13 @@ describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", ()
 		assert.notEqual(snap9m.tier.id, "very_behind", "cold start must never trigger false red");
 	});
 
-	it("Arbiter #7: explicit Pause 14:00-17:00 (Formula A2) freezes elapsed numerator without shrinking window (zero post-resume drop)", () => {
+	it("Arbiter #7: explicit Pause 14:00-17:00 uses pure wall-clock scheduleElapsed (360m -> 0.93x normal) while freezing activeMin/studyPace and open Szünet pill", () => {
 		const pauseInterval = {
 			startMs: localMs(2026, 6, 15, 14, 0),
 			endMs: localMs(2026, 6, 15, 17, 0),
 		};
 		const { sessions, roadmap, persisted } = makeMorningBurstFixture({ pauses: [pauseInterval] });
 
-		const snap1400 = computeMomentumSnapshot({
-			nowMs: localMs(2026, 6, 15, 14, 0),
-			todayKey: TODAY,
-			sessions,
-			roadmap,
-			dailyPracticeCap: 3,
-			totalDueTodayCount: 0,
-			persisted,
-		});
 		const snap1700 = computeMomentumSnapshot({
 			nowMs: localMs(2026, 6, 15, 17, 0),
 			todayKey: TODAY,
@@ -6518,13 +6553,32 @@ describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", ()
 			totalDueTodayCount: 0,
 			persisted,
 		});
-		assert.equal(snap1700.scheduleWindowMinutes, 690, "Formula A2 must NEVER shrink usableWindowMinutes by pause");
-		assert.equal(snap1700.scheduleElapsedMinutes, 180, "3h pause must be subtracted from elapsed numerator");
-		assert.equal(snap1700.schedulePaceMultiplier, snap1400.schedulePaceMultiplier, "zero post-resume schedule drop");
-		assert.equal(snap1700.paceMultiplier, 1.05);
+		assert.equal(snap1700.scheduleWindowMinutes, 690, "usableWindowMinutes must stay anchored to 22:30 bedtime");
+		assert.equal(snap1700.scheduleElapsedMinutes, 360, "wall-clock scheduleElapsedMinutes must not subtract 3h pause");
+		assert.equal(snap1700.schedulePaceMultiplier, 0.93);
+		assert.equal(snap1700.paceMultiplier, 0.93);
+		assert.equal(snap1700.tier.id, "normal");
+		assert.equal(snap1700.activeMinutes, 111);
+		assert.equal(snap1700.studyPaceMultiplier, 1.05);
+
+		// Open pause still marks paused === true and shows Szünet pill
+		const { persisted: openPersisted } = makeMorningBurstFixture({
+			pauses: [{ startMs: localMs(2026, 6, 15, 14, 0), endMs: null }],
+		});
+		const snapOpen = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 16, 0),
+			todayKey: TODAY,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: openPersisted,
+		});
+		assert.equal(snapOpen.paused, true);
+		assert.equal(snapOpen.pillLabel, `49% · ${MOMENTUM_PAUSED_LABEL}`);
 	});
 
-	it("Arbiter #8: heavy Flashcards/IO (neutralPauses + cardProgressTEU) freezes elapsed and credits todayProgressTEU", () => {
+	it("Arbiter #8: heavy Flashcards/IO (neutralPauses + cardProgressTEU) keeps wall-clock scheduleElapsed (450m) while crediting todayProgressTEU and isolating studyPace", () => {
 		const neutralPause = {
 			startMs: localMs(2026, 6, 15, 13, 0),
 			endMs: localMs(2026, 6, 15, 16, 0),
@@ -6565,13 +6619,16 @@ describe("Dual Physical Speedometer (Model A: min(studyPace, schedulePace))", ()
 				againTodayCount: 0,
 			},
 		});
-		// 11:00 -> 18:30 is 450m raw minus 180m neutral pause = 270m unpaused elapsed
-		assert.equal(snapWithCards.scheduleElapsedMinutes, 270);
+		// 11:00 -> 18:30 is pure wall-clock 450m (65% of 690m)
+		assert.equal(snapWithCards.scheduleElapsedMinutes, 450);
+		assert.equal(snapWithCards.scheduleElapsedPct, 65);
 		// todayProgressTEU = 2.24 + 0.45 = 2.69 TEU (58% of 4.6) while studyPaceMultiplier still uses 2.24 TEU (1.05x)
 		assert.equal(snapWithCards.todayProgressTEU, 2.69);
 		assert.equal(snapWithCards.scheduleDonePct, 58);
 		assert.equal(snapWithCards.studyPaceMultiplier, 1.05);
-		assert.equal(snapWithCards.paceMultiplier, 1.05);
+		assert.equal(snapWithCards.schedulePaceMultiplier, 0.9);
+		assert.equal(snapWithCards.paceMultiplier, 0.9);
+		assert.equal(snapWithCards.tier.id, "normal");
 	});
 
 	it("Arbiter #9: no active exam (!hasActiveExams) sets all schedule fields to null and uses pure studyPace", () => {
@@ -8554,5 +8611,447 @@ describe("Practice grading granularity & rung visibility (EARS-06)", () => {
 			Number((MOMENTUM_PRACTICE_OTHER_TEU * 2 + MOMENTUM_PRACTICE_HINTS_TEU).toFixed(2)),
 		);
 		assert.equal(fallbackSnap.cleanStreak, 0);
+	});
+});
+
+describe("v4.6.2: Wall-clock schedulePace, 0/low-activeMin upside ramp & firstActivityMs guard", () => {
+	function localSecMs(year: number, month: number, day: number, hour: number, minute: number, second = 0): number {
+		return new Date(year, month - 1, day, hour, minute, second, 0).getTime();
+	}
+
+	it("D1 (EARS-01 & EARS-02): 2026-12-12 19:38 live case — 205m pause + 0 activeMin yields 0.06x very_behind (closed) and 0.07x Szünet (open), NEVER GODLIKE", () => {
+		const todayKey = "2026-12-12";
+		const resetAtMs = localSecMs(2026, 12, 12, 15, 29, 53);
+		const tFirst = localSecMs(2026, 12, 12, 15, 50, 40);
+		const tQuiz = localSecMs(2026, 12, 12, 16, 9, 14);
+		const pauseStart = localSecMs(2026, 12, 12, 16, 12, 27);
+		const pauseEnd = localSecMs(2026, 12, 12, 19, 37, 34);
+
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 3, bufferDays: 0, totalWorkTEU: 26.01, remainingWorkTEU: 26.01 }],
+		});
+
+		const session: MomentumSessionInput = {
+			chatId: "chat-kozgazdasagtan-t1",
+			kind: "teach",
+			messages: [
+				{ role: "custom", customType: "probe-skipped", timestamp: tFirst },
+				{ role: "user", content: "Szia", timestamp: tFirst },
+				{
+					role: "toolResult",
+					toolCallId: "q-1",
+					toolName: "quiz",
+					timestamp: tQuiz,
+					isError: false,
+					details: { kind: "quiz", questionType: "check", correct: true },
+				},
+				{
+					role: "toolResult",
+					toolCallId: "q-2",
+					toolName: "quiz",
+					timestamp: tQuiz,
+					isError: false,
+					details: { kind: "quiz", questionType: "check", correct: true },
+				},
+				{
+					role: "toolResult",
+					toolCallId: "e-1",
+					toolName: "explain",
+					timestamp: tQuiz,
+					isError: false,
+					details: { kind: "explain", questionType: "check" },
+				},
+			],
+			sideChats: [
+				{
+					messages: [
+						{ at: localSecMs(2026, 12, 12, 16, 4, 0) },
+						{ at: localSecMs(2026, 12, 12, 16, 6, 0) },
+					],
+				},
+			],
+		};
+
+		// Closed 205.12m pause at 19:38:00
+		const closedSnap = computeMomentumSnapshot({
+			nowMs: localSecMs(2026, 12, 12, 19, 38, 0),
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: session.chatId,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				resetAtMs,
+				pauses: [{ startMs: pauseStart, endMs: pauseEnd }],
+			},
+		});
+
+		assert.equal(closedSnap.activeMinutes, 0);
+		assert.equal(closedSnap.todayProgressTEU, 0.32);
+		assert.equal(closedSnap.todayProgressPct, 4);
+		assert.equal(closedSnap.studyPaceMultiplier, 1.0);
+		assert.equal(closedSnap.scheduleWindowMinutes, 399.33);
+		assert.equal(closedSnap.scheduleElapsedMinutes, 227.33);
+		assert.equal(closedSnap.scheduleElapsedPct, 57);
+		assert.equal(closedSnap.scheduleDonePct, 4);
+		assert.equal(closedSnap.schedulePaceMultiplier, 0.06);
+		assert.equal(closedSnap.paceMultiplier, 0.06);
+		assert.equal(closedSnap.tier.id, "very_behind");
+		assert.notEqual(closedSnap.tier.id, "godlike");
+
+		// Open pause variant at 19:37:00 with overlapping away interval 17:00..17:30
+		const openSnap = computeMomentumSnapshot({
+			nowMs: localSecMs(2026, 12, 12, 19, 37, 0),
+			todayKey,
+			dayStartHour: 4,
+			activeChatId: session.chatId,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				resetAtMs,
+				pauses: [{ startMs: pauseStart, endMs: null }],
+				awayIntervals: [
+					{
+						startMs: localSecMs(2026, 12, 12, 17, 0, 0),
+						endMs: localSecMs(2026, 12, 12, 17, 30, 0),
+					},
+				],
+			},
+		});
+
+		assert.equal(openSnap.paused, true);
+		assert.equal(openSnap.pillLabel, `4% · ${MOMENTUM_PAUSED_LABEL}`);
+		assert.equal(openSnap.focus.interruptionCount, 0);
+		assert.equal(openSnap.studyPaceMultiplier, 1.0);
+		assert.equal(openSnap.scheduleElapsedMinutes, 226.33);
+		assert.equal(openSnap.schedulePaceMultiplier, 0.07);
+		assert.equal(openSnap.paceMultiplier, 0.07);
+		assert.equal(openSnap.tier.id, "very_behind");
+	});
+
+	it("D2 (EARS-02 & EARS-03): 0/low-activeMin upside ramp, passive projectLiveMomentum non-increase lock, and real 30m GODLIKE", () => {
+		assert.equal(MOMENTUM_UPSIDE_RAMP_MINUTES, 20);
+		const round2 = (v: number) => Number(v.toFixed(2));
+		const mult = (p: number, t: number, b: number) => round2(Math.min(3.0, Math.max(0, computePacedVelocity(p, t, b) / b)));
+
+		// D2a: t = 0 hard cap <= 1.00x for any finite TEU >= 0
+		assert.equal(mult(0.32, 0, 1.2), 1.0);
+		assert.equal(mult(2.0, 0, 1.2), 1.0);
+
+		// D2b: t = 5m -> 1.03x normal burst; even spam P = 1.20 caps at 1.13x (accelerated, NEVER ultra/godlike)
+		assert.equal(mult(0.28, 5, 1.2), 1.03);
+		assert.equal(mult(1.2, 5, 1.2), 1.13);
+		assert.equal(classifyMomentumTier(Math.round(mult(1.2, 5, 1.2) * 100)).id, "accelerated");
+
+		// D2c: t = 8m -> 1.06x; even spam P = 1.20 caps at 1.32x (ultra, NEVER godlike)
+		assert.equal(mult(0.28, 8, 1.0), 1.06);
+		assert.equal(mult(1.2, 8, 1.0), 1.32);
+		assert.equal(classifyMomentumTier(Math.round(mult(1.2, 8, 1.0) * 100)).id, "ultra");
+		assert.notEqual(classifyMomentumTier(Math.round(mult(1.2, 8, 1.0) * 100)).id, "godlike");
+
+		// D2d (EARS-03): passive projectLiveMomentum tick t = 3m -> 6m -> 12m with 0 new TEU never drifts upward
+		const todayKey = "2026-06-15";
+		const t0 = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 48, remainingWorkTEU: 48 }],
+		});
+		const snap3m = computeMomentumSnapshot({
+			nowMs: t0 + 3 * 60_000,
+			todayKey,
+			sessions: [
+				{
+					chatId: "chat-algoritmusok-d2d",
+					kind: "teach",
+					messages: makeTeachingMessages(t0, [
+						{ kind: "probe_skip", offsetMin: 0 },
+						{ kind: "user", offsetMin: 0, text: "Tétel 1 összefoglalása" },
+						{ kind: "check_quiz", offsetMin: 1, correct: true },
+						{ kind: "check_quiz", offsetMin: 3, correct: true },
+					]),
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], dailyMinutesBudget: 240 },
+		});
+		assert.equal(snap3m.activeMinutes, 3);
+		assert.equal(snap3m.todayProgressTEU, 0.28);
+		assert.equal(snap3m.baselineVelocity, 1.2);
+		assert.equal(typeof snap3m.studyPaceMultiplier, "number");
+		assert.ok(snap3m.studyPaceMultiplier! <= 1.01, `expected <= 1.01 at 3m, got ${String(snap3m.studyPaceMultiplier)}`);
+
+		const proj6m = projectLiveMomentum(snap3m, t0 + 6 * 60_000);
+		const proj12m = projectLiveMomentum(snap3m, t0 + 12 * 60_000);
+		assert.equal(typeof proj6m.studyPaceMultiplier, "number");
+		assert.equal(typeof proj12m.studyPaceMultiplier, "number");
+		assert.ok(
+			proj6m.studyPaceMultiplier! <= snap3m.studyPaceMultiplier!,
+			`passive 3m->6m tick must not increase studyPace (${String(proj6m.studyPaceMultiplier)} > ${String(snap3m.studyPaceMultiplier)})`,
+		);
+		assert.ok(
+			proj12m.studyPaceMultiplier! <= snap3m.studyPaceMultiplier!,
+			`passive 3m->12m tick must not increase studyPace (${String(proj12m.studyPaceMultiplier)} > ${String(snap3m.studyPaceMultiplier)})`,
+		);
+		assert.ok(proj12m.studyPaceMultiplier! <= 1.01);
+
+		// D2e: real sustained fast study (t = 30m, P = 0.96, B = 1.20, 100% acc) -> 1.55x GODLIKE preserved
+		assert.equal(mult(0.96, 30, 1.2), 1.55);
+		assert.equal(classifyMomentumTier(155).id, "godlike");
+	});
+
+	it("D3 (EARS-01): night owl 23:30 (minWindowHours = 4h = 240m) continuous study vs 150m forgotten pause", () => {
+		const todayKey = "2026-06-15";
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+		const start2330 = localMs(2026, 6, 15, 23, 30);
+
+		// D3a: continuous 23:30..00:30 (60m active, 1.16 TEU = 8 checks * 0.12 + 5 user turns * 0.04, 0 pauses)
+		const evs3a: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		for (let i = 0; i < 5; i += 1) {
+			evs3a.push({ kind: "user", offsetMin: i * 12, text: `Közgazdaságtan Tétel 1 részlet ${i + 1}` });
+		}
+		for (let i = 0; i < 8; i += 1) {
+			evs3a.push({ kind: "check_quiz", offsetMin: i * 7 + 4, correct: true });
+		}
+		evs3a.push({ kind: "assistant", offsetMin: 60, text: "Haladjunk tovább." });
+
+		const snap3a = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 16, 0, 30),
+			todayKey,
+			dayStartHour: 4,
+			sessions: [{ chatId: "chat-owl-a", kind: "teach", messages: makeTeachingMessages(start2330, evs3a) }],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayKey, pauses: [], dailyMinutesBudget: 240 },
+		});
+		assert.equal(snap3a.activeMinutes, 60);
+		assert.equal(snap3a.todayProgressTEU, 1.16);
+		assert.equal(snap3a.scheduleWindowMinutes, 240);
+		assert.equal(snap3a.scheduleElapsedMinutes, 60);
+		assert.equal(snap3a.schedulePaceMultiplier, 1.01);
+		assert.equal(snap3a.paceMultiplier, 1.01);
+		assert.equal(snap3a.tier.id, "accelerated");
+
+		// D3b: 150m forgotten pause 23:45..02:15, now = 02:15, 0.32 TEU
+		const snap3b = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 16, 2, 15),
+			todayKey,
+			dayStartHour: 4,
+			sessions: [
+				{
+					chatId: "chat-owl-b",
+					kind: "teach",
+					messages: makeTeachingMessages(start2330, [
+						{ kind: "probe_skip", offsetMin: 0 },
+						{ kind: "user", offsetMin: 0, text: "Szia" },
+						{ kind: "check_quiz", offsetMin: 5, correct: true },
+						{ kind: "check_quiz", offsetMin: 10, correct: true },
+						{ kind: "explain", offsetMin: 14 },
+					]),
+				},
+			],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				dailyMinutesBudget: 240,
+				pauses: [{ startMs: localMs(2026, 6, 15, 23, 45), endMs: localMs(2026, 6, 16, 2, 15) }],
+			},
+		});
+		assert.equal(snap3b.todayProgressTEU, 0.32);
+		assert.equal(snap3b.scheduleWindowMinutes, 240);
+		assert.equal(snap3b.scheduleElapsedMinutes, 165);
+		assert.equal(snap3b.scheduleElapsedPct, 69);
+		assert.equal(snap3b.schedulePaceMultiplier, 0.1);
+		assert.equal(snap3b.paceMultiplier, 0.1);
+		assert.equal(snap3b.tier.id, "very_behind");
+	});
+
+	it("D4 (EARS-04): firstActivityMs === null guards for NaN-timestamp digest (D4a) and future clock-skew timestamp (D4b)", () => {
+		// D4a: NaN timestamp practice digest on todayKey
+		const todayA = "2026-06-15";
+		const roadmapA = makeRoadmap({
+			todayIso: todayA,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+		const snap4a = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 19, 0),
+			todayKey: todayA,
+			dayStartHour: 4,
+			sessions: [
+				{
+					chatId: "p1",
+					kind: "practice",
+					messages: [],
+					practiceDigests: [
+						{
+							concludeCallId: "d1",
+							chatId: "p1",
+							timestamp: Number.NaN,
+							studyDay: todayA,
+							outcome: "solved",
+							rung: null,
+							missClass: null,
+							retest: false,
+						},
+					],
+				},
+			],
+			roadmap: roadmapA,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayA, pauses: [], dailyMinutesBudget: 240 },
+		});
+		assert.equal(snap4a.isWarmup, false);
+		assert.equal(snap4a.activeMinutes, 0);
+		assert.equal(snap4a.studyPaceMultiplier, 1.0);
+		assert.equal(snap4a.scheduleWindowMinutes, 240);
+		assert.equal(snap4a.scheduleElapsedMinutes, 0);
+		assert.equal(snap4a.schedulePaceMultiplier, 1.78);
+		assert.equal(snap4a.paceMultiplier, 1.0);
+		assert.notEqual(snap4a.tier.id, "godlike");
+
+		// D4b: Teach check_quiz with future clock-skew timestamp = safeNow + 30_000 (within todayKey)
+		const todayB = "2026-12-12";
+		const resetAtMs = localMs(2026, 12, 12, 15, 30);
+		const nowB = localMs(2026, 12, 12, 19, 38);
+		const roadmapB = makeRoadmap({
+			todayIso: todayB,
+			exams: [{ daysUntilExam: 3, bufferDays: 0, totalWorkTEU: 26.01, remainingWorkTEU: 26.01 }],
+		});
+		const snap4b = computeMomentumSnapshot({
+			nowMs: nowB,
+			todayKey: todayB,
+			dayStartHour: 4,
+			sessions: [
+				{
+					chatId: "chat-algoritmusok-skew",
+					kind: "teach",
+					messages: [
+						{ role: "custom", customType: "probe-skipped", timestamp: resetAtMs + 1000 },
+						{
+							role: "toolResult",
+							toolCallId: "skew-q1",
+							toolName: "quiz",
+							timestamp: nowB + 30_000,
+							isError: false,
+							details: { kind: "quiz", questionType: "check", correct: true },
+						},
+					],
+				},
+			],
+			roadmap: roadmapB,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: { studyDay: todayB, resetAtMs, pauses: [] },
+		});
+		assert.equal(snap4b.isWarmup, false);
+		assert.equal(snap4b.activeMinutes, 0);
+		assert.equal(typeof snap4b.schedulePaceMultiplier, "number");
+		assert.ok(Number.isFinite(snap4b.schedulePaceMultiplier!), "schedulePaceMultiplier must be finite non-null");
+		assert.equal(snap4b.scheduleElapsedMinutes, 0, "recordFirstActivity must clamp clock-skew ts to firstActivityMaxBound");
+		assert.equal(snap4b.studyPaceMultiplier, 1.0);
+		assert.equal(snap4b.paceMultiplier, 1.0);
+	});
+
+	it("D5 (EARS-01): pause isolation regression — overlapping away suppressed, activeMinutes & studyPace preserved, wall-clock schedulePace applied", () => {
+		const todayKey = "2026-06-15";
+		const start11 = localMs(2026, 6, 15, 11, 0);
+		const evs: Parameters<typeof makeTeachingMessages>[1] = [{ kind: "probe_skip", offsetMin: 0 }];
+		for (let i = 0; i < 8; i += 1) {
+			evs.push({ kind: "user", offsetMin: i * 14, text: `Algoritmusok Tétel 1 kérdés ${i + 1}` });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 4, correct: true });
+			evs.push({ kind: "check_quiz", offsetMin: i * 14 + 9, correct: true });
+		}
+		evs.push({ kind: "assistant", offsetMin: 111, text: "Rendben, haladjunk tovább." });
+
+		const sessions: MomentumSessionInput[] = [
+			{ chatId: "chat-d5-burst", kind: "teach", messages: makeTeachingMessages(start11, evs) },
+		];
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 0, totalWorkTEU: 46, remainingWorkTEU: 46 }],
+		});
+		const persisted: NonNullable<ExamPlannerState["momentum"]> = {
+			studyDay: todayKey,
+			dailyMinutesBudget: 240,
+			pauses: [{ startMs: localMs(2026, 6, 15, 14, 0), endMs: localMs(2026, 6, 15, 17, 0) }],
+			awayIntervals: [{ startMs: localMs(2026, 6, 15, 14, 30), endMs: localMs(2026, 6, 15, 15, 30) }],
+		};
+
+		const snap1700 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 17, 0),
+			todayKey,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+		});
+		assert.equal(snap1700.focus.interruptionCount, 0);
+		assert.equal(snap1700.focus.awayMinutes, 0);
+		assert.equal(snap1700.activeMinutes, 111);
+		assert.equal(snap1700.studyPaceMultiplier, 1.05);
+		assert.equal(snap1700.scheduleWindowMinutes, 690);
+		assert.equal(snap1700.scheduleElapsedMinutes, 360);
+		assert.equal(snap1700.scheduleElapsedPct, 52);
+		assert.equal(snap1700.schedulePaceMultiplier, 0.93);
+		assert.equal(snap1700.paceMultiplier, 0.93);
+		assert.equal(snap1700.tier.id, "normal");
+
+		const snap1830 = computeMomentumSnapshot({
+			nowMs: localMs(2026, 6, 15, 18, 30),
+			todayKey,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted,
+			externalCardLoad: {
+				imageOcclusion: {
+					status: "ok",
+					dueReviewCount: 0,
+					dueNewCount: 0,
+					totalDueToday: 0,
+					totalCards: 30,
+					warnings: [],
+					reviewedTodayCount: 25,
+					againTodayCount: 0,
+				},
+				flashcards: {
+					status: "ok",
+					dueReviewCount: 0,
+					dueNewCount: 0,
+					totalDueToday: 0,
+					totalCards: 30,
+					warnings: [],
+					reviewedTodayCount: 20,
+					againTodayCount: 0,
+				},
+				totalDueToday: 0,
+				reviewedTodayCount: 45,
+				againTodayCount: 0,
+			},
+		});
+		assert.equal(snap1830.scheduleElapsedMinutes, 450);
+		assert.equal(snap1830.todayProgressTEU, 2.69);
+		assert.equal(snap1830.scheduleDonePct, 58);
+		assert.equal(snap1830.studyPaceMultiplier, 1.05);
+		assert.equal(snap1830.schedulePaceMultiplier, 0.9);
+		assert.equal(snap1830.paceMultiplier, 0.9);
+		assert.equal(snap1830.tier.id, "normal");
 	});
 });

@@ -47,6 +47,7 @@ import {
 export const MOMENTUM_IDLE_GAP_MS = 10 * 60 * 1000;
 export const MOMENTUM_MAX_DAILY_ACTIVE_MINUTES = 480;
 export const MOMENTUM_MIN_RAMP_MINUTES = 5;
+export const MOMENTUM_UPSIDE_RAMP_MINUTES = 20;
 export const MOMENTUM_PRIOR_MINUTES = 20;
 export const MOMENTUM_PRIOR_FADE_MINUTES = 35;
 export const MOMENTUM_HELPER_FRICTION_MS = 12 * 60 * 1000;
@@ -906,7 +907,13 @@ export function computePacedVelocity(
 	const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - t / MOMENTUM_PRIOR_FADE_MINUTES);
 	const priorTeu = safeBaseline * (priorMin / 60);
 	const denomHours = (t + priorMin) / 60;
-	return (safeProgress + priorTeu) / denomHours;
+	const rawPaced = (safeProgress + priorTeu) / denomHours;
+	if (rawPaced <= safeBaseline || safeBaseline <= 0) {
+		return rawPaced;
+	}
+	const clampedRaw = Math.min(rawPaced, 3.0 * safeBaseline);
+	const u = clamp(t / MOMENTUM_UPSIDE_RAMP_MINUTES, 0, 1);
+	return safeBaseline + (clampedRaw - safeBaseline) * (u * u);
 }
 
 export interface SchedulePaceResult {
@@ -920,13 +927,13 @@ export interface SchedulePaceResult {
 export function computeSchedulePace(
 	todayProgressTEU: number,
 	todayTargetTEU: number,
-	unpausedElapsedMinutes: number,
+	scheduleElapsedMinutes: number,
 	usableWindowMinutes: number,
 ): SchedulePaceResult {
 	const safeTarget = Math.max(0.5, finiteOr(todayTargetTEU, 0.5));
 	const safeDone = Math.max(0, finiteOr(todayProgressTEU, 0));
 	const safeWindow = Math.max(1, finiteOr(usableWindowMinutes, 240));
-	const safeElapsed = Math.max(0, finiteOr(unpausedElapsedMinutes, 0));
+	const safeElapsed = Math.max(0, finiteOr(scheduleElapsedMinutes, 0));
 	const todayDoneRatio = clamp(safeDone / safeTarget, 0, 1);
 	const dayElapsedFraction = clamp(safeElapsed / safeWindow, 0, 1);
 	const priorMin = MOMENTUM_PRIOR_MINUTES * Math.max(0, 1 - safeElapsed / MOMENTUM_PRIOR_FADE_MINUTES);
@@ -1072,7 +1079,8 @@ export function projectLiveMomentum(
 		const rawActiveVelocity = paceTeu / (Math.max(nextActive, MOMENTUM_MIN_RAMP_MINUTES) / 60);
 		nextActiveVelocity = round2(rawActiveVelocity);
 		const pacedVelocity = computePacedVelocity(paceTeu, nextActive, baselineVelocity);
-		studyPace = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+		const computedStudyPace = round2(clamp((pacedVelocity / baselineVelocity) * snapshot.checkAccuracyFactor, 0, 3.0));
+		studyPace = Math.min(studyPace, computedStudyPace);
 		vsPersonalPct =
 			snapshot.historicalVelocity > 0 ? Math.round((rawActiveVelocity / snapshot.historicalVelocity - 1) * 100) : null;
 	}
@@ -1386,9 +1394,10 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let firstActivityMs: number | null = null;
 	const recordFirstActivity = (ts: number | null | undefined): void => {
 		if (typeof ts !== "number" || !Number.isFinite(ts)) return;
-		if (ts < firstActivityMinBound || ts > firstActivityMaxBound) return;
-		if (firstActivityMs === null || ts < firstActivityMs) {
-			firstActivityMs = ts;
+		if (ts < firstActivityMinBound || ts > dayEndMs) return;
+		const boundedTs = Math.min(ts, firstActivityMaxBound);
+		if (firstActivityMs === null || boundedTs < firstActivityMs) {
+			firstActivityMs = boundedTs;
 		}
 	};
 
@@ -1710,12 +1719,17 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let scheduleDayEndMs: number | null = null;
 	let paceMultiplier: number;
 
-	if (hasActiveExams && !isWarmup && firstActivityMs !== null) {
-		const clampedNowMs = clamp(safeNow, firstActivityMs, dayEndMs);
-		const pausedBeforeNowMs = intervalOverlapMs(mergedPauses, firstActivityMs, clampedNowMs);
-		const unpausedElapsedMs = Math.max(0, clampedNowMs - firstActivityMs - pausedBeforeNowMs);
-		scheduleElapsedMinutes = round2(unpausedElapsedMs / 60_000);
-		const win = computeScheduleWindowMs(firstActivityMs, todayKey, safeHour, todayTargetTEU, baselineVelocity);
+	if (hasActiveExams && !isWarmup) {
+		const effectiveFirstActivityMs =
+			firstActivityMs !== null
+				? firstActivityMs
+				: activeResetAtMs !== null
+					? Math.min(activeResetAtMs, firstActivityMaxBound)
+					: firstActivityMaxBound;
+		const clampedNowMs = clamp(safeNow, effectiveFirstActivityMs, dayEndMs);
+		const scheduleElapsedMs = Math.max(0, clampedNowMs - effectiveFirstActivityMs);
+		scheduleElapsedMinutes = round2(scheduleElapsedMs / 60_000);
+		const win = computeScheduleWindowMs(effectiveFirstActivityMs, todayKey, safeHour, todayTargetTEU, baselineVelocity);
 		const sched = computeSchedulePace(todayProgressTEU, todayTargetTEU, scheduleElapsedMinutes, win.usableWindowMinutes);
 		schedulePaceMultiplier = sched.schedulePace;
 		scheduleElapsedPct = sched.scheduleElapsedPct;
