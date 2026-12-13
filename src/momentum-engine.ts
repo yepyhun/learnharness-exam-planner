@@ -252,7 +252,7 @@ export function slimMomentumSessionRecord(
 						const slimArgs: Record<string, unknown> = {};
 						if (block.arguments.type !== undefined) slimArgs.type = block.arguments.type;
 						if (block.arguments.outcome !== undefined) slimArgs.outcome = block.arguments.outcome;
-						if (block.name === "conclude") {
+						if (block.name === "conclude" || block.name === "amend_conclude") {
 							if (block.arguments.rung !== undefined) slimArgs.rung = block.arguments.rung;
 							if (block.arguments.missClass !== undefined) slimArgs.missClass = block.arguments.missClass;
 							if (block.arguments.retest !== undefined) slimArgs.retest = block.arguments.retest;
@@ -274,6 +274,9 @@ export function slimMomentumSessionRecord(
 				if (raw.details.questionType !== undefined) slimDetails.questionType = raw.details.questionType;
 				if (raw.details.dismissed !== undefined) slimDetails.dismissed = raw.details.dismissed;
 				if (raw.details.correct !== undefined) slimDetails.correct = raw.details.correct;
+				if (raw.details.targetConcludeCallId !== undefined) {
+					slimDetails.targetConcludeCallId = raw.details.targetConcludeCallId;
+				}
 				slimMsg.details = slimDetails;
 			}
 		}

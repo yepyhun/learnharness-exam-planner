@@ -661,45 +661,83 @@ function extractFallbackPracticeDigests(
 ): MomentumPracticeDigestLike[] {
 	if (!Array.isArray(messages) || messages.length === 0) return [];
 	const cleanIds = new Set<string>();
+	const erroredIds = new Set<string>();
 	const tsById = new Map<string, number>();
+	const amendTargetById = new Map<string, string>();
 	for (const raw of messages) {
-		if (!isRecord(raw) || raw.role !== "toolResult" || raw.isError === true) continue;
+		if (!isRecord(raw) || raw.role !== "toolResult") continue;
 		if (typeof raw.toolCallId !== "string" || !raw.toolCallId) continue;
+		if (raw.isError === true) {
+			erroredIds.add(raw.toolCallId);
+			cleanIds.delete(raw.toolCallId);
+			amendTargetById.delete(raw.toolCallId);
+			continue;
+		}
+		if (erroredIds.has(raw.toolCallId)) continue;
 		cleanIds.add(raw.toolCallId);
 		const ts = parseFiniteTimestamp(raw.timestamp);
 		if (ts !== null) tsById.set(raw.toolCallId, ts);
+		if (isRecord(raw.details) && typeof raw.details.targetConcludeCallId === "string") {
+			const targetId = raw.details.targetConcludeCallId.trim();
+			if (targetId.length > 0) {
+				amendTargetById.set(raw.toolCallId, targetId);
+			}
+		}
 	}
 
 	const digests: MomentumPracticeDigestLike[] = [];
+	const digestByConcludeId = new Map<string, MomentumPracticeDigestLike>();
 	for (const raw of messages) {
 		if (!isRecord(raw) || raw.role !== "assistant" || !Array.isArray(raw.content)) continue;
 		const msgTs = parseFiniteTimestamp(raw.timestamp);
+		const assistantAborted = raw.stopReason === "error" || raw.stopReason === "aborted";
 		for (const block of raw.content) {
 			if (!isRecord(block) || block.type !== "toolCall") continue;
 			const callId = typeof block.id === "string" ? block.id : "";
-			if (!callId || block.name !== "conclude" || !cleanIds.has(callId)) continue;
-			const args = isRecord(block.arguments) ? block.arguments : null;
-			const outcome = typeof args?.outcome === "string" ? args.outcome : "";
-			if (!VALID_PRACTICE_OUTCOMES.has(outcome)) continue;
-			const ts = tsById.get(callId) ?? msgTs;
-			if (ts === null) continue;
-			const rung: PracticeRung =
-				typeof args?.rung === "string" && VALID_PRACTICE_RUNGS.has(args.rung) ? (args.rung as PracticeRung) : null;
-			const missClass: PracticeMissClass =
-				typeof args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(args.missClass)
-					? (args.missClass as PracticeMissClass)
-					: null;
-			const retest = args?.retest === true;
-			digests.push({
-				concludeCallId: callId,
-				chatId,
-				timestamp: ts,
-				studyDay: getStudyDayKey(ts, dayStartHour),
-				outcome: outcome as PracticeOutcome,
-				rung,
-				missClass,
-				retest,
-			});
+			if (!callId || !cleanIds.has(callId)) continue;
+			if (block.name === "conclude") {
+				const args = isRecord(block.arguments) ? block.arguments : null;
+				const outcome = typeof args?.outcome === "string" ? args.outcome : "";
+				if (!VALID_PRACTICE_OUTCOMES.has(outcome)) continue;
+				const ts = tsById.get(callId) ?? msgTs;
+				if (ts === null) continue;
+				const rung: PracticeRung =
+					typeof args?.rung === "string" && VALID_PRACTICE_RUNGS.has(args.rung) ? (args.rung as PracticeRung) : null;
+				const missClass: PracticeMissClass =
+					typeof args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(args.missClass)
+						? (args.missClass as PracticeMissClass)
+						: null;
+				const retest = args?.retest === true;
+				const digest: MomentumPracticeDigestLike = {
+					concludeCallId: callId,
+					chatId,
+					timestamp: ts,
+					studyDay: getStudyDayKey(ts, dayStartHour),
+					outcome: outcome as PracticeOutcome,
+					rung,
+					missClass,
+					retest,
+				};
+				digests.push(digest);
+				digestByConcludeId.set(callId, digest);
+			} else if (block.name === "amend_conclude" && !assistantAborted) {
+				const targetId = amendTargetById.get(callId);
+				const target = targetId ? digestByConcludeId.get(targetId) : undefined;
+				const args = isRecord(block.arguments) ? block.arguments : null;
+				const outcome = typeof args?.outcome === "string" ? args.outcome : "";
+				if (target && VALID_PRACTICE_OUTCOMES.has(outcome)) {
+					target.outcome = outcome as PracticeOutcome;
+					target.rung =
+						typeof args?.rung === "string" && VALID_PRACTICE_RUNGS.has(args.rung)
+							? (args.rung as PracticeRung)
+							: null;
+					target.missClass =
+						typeof args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(args.missClass)
+							? (args.missClass as PracticeMissClass)
+							: null;
+					target.retest = args?.retest === true;
+				}
+			}
 		}
 	}
 	return digests;

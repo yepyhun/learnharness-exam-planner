@@ -368,7 +368,7 @@ describe("EARS-02: Practice conclude kinyerés, retest szabályok, napi rating f
 	});
 });
 
-describe("Target provenance extraction, target-aware retest resolution, and PracticeDigestCache v2", () => {
+describe("Target provenance extraction, target-aware retest resolution, and PracticeDigestCache v3", () => {
 	function makeTargetedTurn(opts: {
 		poseId: string;
 		poseName?: string;
@@ -752,21 +752,21 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 		assert.equal(getOpenRetestDigests([legacyFail, sameChatClean]).length, 0);
 	});
 
-	it("PracticeDigestCache v2 auto-discards v1 cache without touching exam-planner.json, round-trips targetIds/relatedToolCallIds, and rejects malformed arrays", () => {
+	it("PracticeDigestCache v3 auto-discards v1 and v2 caches without touching exam-planner.json, round-trips targetIds/relatedToolCallIds, and rejects malformed arrays", () => {
 		const dir = makeTempDir();
 		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
-		assert.equal(PRACTICE_DIGEST_CACHE_VERSION, 2);
+		assert.equal(PRACTICE_DIGEST_CACHE_VERSION, 3);
 
 		const sentinelPath = path.join(dir, "exam-planner.json");
 		const sentinelBody = JSON.stringify({ version: 2, sentinel: true });
 		fs.writeFileSync(sentinelPath, sentinelBody, "utf8");
 
-		// Seed a legacy v1 cache file on disk
+		// Seed a legacy v2 cache file on disk (must also auto-discard on v3)
 		const cachePath = path.join(dir, "practice-digest-cache.json");
 		fs.writeFileSync(
 			cachePath,
 			JSON.stringify({
-				version: 1,
+				version: 2,
 				dayStartHour: 4,
 				entries: {
 					"chat-v2": {
@@ -830,10 +830,10 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 			return id === "chat-v2" ? record : null;
 		};
 
-		// Loading v1 cache auto-discards and triggers fresh extraction
+		// Loading v2 cache auto-discards and triggers fresh extraction
 		const cache1 = new PracticeDigestCache(dir);
 		const map1 = cache1.getDigestsForRelevantChats([session], new Set(["chat-v2"]), getSession, 4);
-		assert.equal(calls, 1, "v1 cache must be discarded and re-extracted");
+		assert.equal(calls, 1, "v2 cache must be discarded and re-extracted");
 		assert.deepEqual(map1.get("chat-v2")?.[0]?.targetIds, ["prop_1", "prop_2"]);
 		assert.deepEqual(map1.get("chat-v2")?.[0]?.relatedToolCallIds, ["tc_mt_v2"]);
 		cache1.flush();
@@ -841,9 +841,9 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 
 		assert.equal(fs.readFileSync(sentinelPath, "utf8"), sentinelBody, "exam-planner.json must remain untouched");
 		const written = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { version: number };
-		assert.equal(written.version, 2);
+		assert.equal(written.version, 3);
 
-		// Reloading v2 cache hits without calling getSession and preserves provenance fields
+		// Reloading v3 cache hits without calling getSession and preserves provenance fields
 		calls = 0;
 		const cache2 = new PracticeDigestCache(dir);
 		const map2 = cache2.getDigestsForRelevantChats([session], new Set(["chat-v2"]), getSession, 4);
@@ -852,7 +852,7 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 		assert.deepEqual(map2.get("chat-v2")?.[0]?.relatedToolCallIds, ["tc_mt_v2"]);
 		cache2.dispose();
 
-		// Malformed targetIds / relatedToolCallIds in v2 cache are rejected and safely re-extracted
+		// Malformed targetIds / relatedToolCallIds in v3 cache are rejected and safely re-extracted
 		for (const badPatch of [
 			{ targetIds: "not-an-array" },
 			{ targetIds: ["prop_1", 123] },
@@ -862,7 +862,7 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 			fs.writeFileSync(
 				cachePath,
 				JSON.stringify({
-					version: 2,
+					version: 3,
 					dayStartHour: 4,
 					entries: {
 						"chat-v2": {
@@ -974,5 +974,443 @@ describe("v4.7.1 D6-unit (H4): aggregateDailyRatings per-day predicate support",
 		assert.equal(ratings[0]!.rating, 4, "Day before mistake must keep Easy(4)");
 		assert.equal(ratings[1]!.studyDay, "2026-06-03");
 		assert.equal(ratings[1]!.rating, 3, "Day on/after mistake must cap at Good(3)");
+	});
+});
+
+describe("v4.8.1 amend_conclude overlay in extractChatPracticeDigests & FSRS aggregation", () => {
+	function makeAmendPair(opts: {
+		amendId: string;
+		targetConcludeCallId?: string;
+		timestamp: number;
+		outcome: string;
+		rung?: string | null;
+		missClass?: string | null;
+		retest?: boolean;
+		verdict?: string;
+		reason?: string;
+		mode?: string;
+		isError?: boolean;
+		omitResult?: boolean;
+		stopReason?: string;
+	}): unknown[] {
+		const args: Record<string, unknown> = {
+			outcome: opts.outcome,
+			rung: opts.rung ?? null,
+			missClass: opts.missClass ?? null,
+			retest: opts.retest ?? false,
+			verdict: opts.verdict ?? "Amended assessment",
+			reason: opts.reason ?? "Pre-conclude answer satisfied the demand.",
+		};
+		if (opts.mode !== undefined) args.mode = opts.mode;
+
+		const msgs: unknown[] = [
+			{
+				id: `msg_amend_${opts.amendId}`,
+				role: "assistant",
+				timestamp: opts.timestamp,
+				...(opts.stopReason ? { stopReason: opts.stopReason } : {}),
+				content: [
+					{
+						type: "toolCall",
+						id: opts.amendId,
+						name: "amend_conclude",
+						arguments: args,
+					},
+				],
+			},
+		];
+		if (!opts.omitResult) {
+			msgs.push({
+				id: `msg_amend_res_${opts.amendId}`,
+				role: "toolResult",
+				toolCallId: opts.amendId,
+				toolName: "amend_conclude",
+				isError: opts.isError ?? false,
+				timestamp: opts.timestamp,
+				content: [{ type: "text", text: opts.isError ? "error" : "amended" }],
+				details:
+					opts.targetConcludeCallId !== undefined
+						? { targetConcludeCallId: opts.targetConcludeCallId }
+						: {},
+			});
+		}
+		return msgs;
+	}
+
+	it("folds clean amend_conclude onto targeted digest, preserves provenance & original studyDay across dayStartHour boundary, and excludes amend_conclude from relatedToolCallIds & isPluginPose", () => {
+		const tsConclude = new Date(2026, 5, 1, 23, 50, 0).getTime();
+		const tsNextStudyDay = new Date(2026, 5, 2, 5, 10, 0).getTime(); // past 04:00 dayStartHour rollover
+		const messages: unknown[] = [
+			{
+				id: "msg_pose_1",
+				role: "assistant",
+				timestamp: tsConclude - 5000,
+				content: [
+					{
+						type: "toolCall",
+						id: "p1",
+						name: "problem",
+						arguments: { statement: "Solve the linear system.", mode: "discrimination", target: ["alg_1", "alg_2"] },
+					},
+				],
+			},
+			{
+				id: "msg_pose_res_1",
+				role: "toolResult",
+				toolCallId: "p1",
+				toolName: "problem",
+				isError: false,
+				timestamp: tsConclude - 4900,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: "msg_conc_1",
+				role: "assistant",
+				timestamp: tsConclude,
+				content: [
+					{
+						type: "toolCall",
+						id: "c1",
+						name: "conclude",
+						arguments: {
+							outcome: "solvedWithHints",
+							verdict: "Needed a hint on step 2.",
+							rung: "R1",
+							missClass: "cue",
+							retest: true,
+						},
+					},
+					{
+						type: "toolCall",
+						id: "tc_log_1",
+						name: "mistracker_log",
+						arguments: { item: "alg_1" },
+					},
+				],
+			},
+			{
+				id: "msg_conc_res_1",
+				role: "toolResult",
+				toolCallId: "c1",
+				toolName: "conclude",
+				isError: false,
+				timestamp: tsConclude,
+				content: [{ type: "text", text: "concluded" }],
+			},
+			{
+				id: "msg_log_res_1",
+				role: "toolResult",
+				toolCallId: "tc_log_1",
+				toolName: "mistracker_log",
+				isError: false,
+				timestamp: tsConclude + 100,
+				content: [{ type: "text", text: "logged" }],
+			},
+			...makeAmendPair({
+				amendId: "a1",
+				targetConcludeCallId: "c1",
+				timestamp: tsNextStudyDay,
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+				verdict: "  Equivalent algebraic derivation verified from pre-conclude work.  ",
+				mode: "recall", // must NOT trigger isPluginPose
+			}),
+			// Dangling amend_conclude (no toolResult, no mode) right after c1 must NEVER leak into relatedToolCallIds
+			...makeAmendPair({
+				amendId: "a_dangling_related_check",
+				targetConcludeCallId: "c1",
+				timestamp: tsNextStudyDay + 500,
+				outcome: "surrendered",
+				rung: "R4",
+				missClass: "structural",
+				retest: true,
+				omitResult: true,
+			}),
+		];
+
+		const digests = extractChatPracticeDigests("chat-amend-1", messages, 4);
+		assert.equal(digests.length, 1, "amend_conclude must never create a second digest");
+		const d = digests[0]!;
+		assert.equal(d.concludeCallId, "c1");
+		assert.equal(d.chatId, "chat-amend-1");
+		assert.equal(d.timestamp, tsConclude, "timestamp must remain anchored to original conclude");
+		assert.equal(d.studyDay, "2026-06-01", "studyDay must remain anchored to original conclude even across dayStartHour");
+		assert.equal(d.mode, "discrimination", "mode must remain anchored to original pose");
+		assert.deepEqual(d.targetIds, ["alg_1", "alg_2"]);
+		assert.deepEqual(d.relatedToolCallIds, ["tc_log_1"], "amend_conclude must never enter relatedToolCallIds");
+		assert.equal(d.outcome, "solved");
+		assert.equal(d.rung, null);
+		assert.equal(d.missClass, null);
+		assert.equal(d.retest, false);
+		assert.equal(d.verdictSnippet, "Equivalent algebraic derivation verified from pre-conclude work.");
+	});
+
+	it("updates openRetestCount and daily FSRS rating in both upgrade (surrendered/hints -> solved) and downgrade (solved -> hints+retest) directions", () => {
+		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+
+		// 1. solvedWithHints + retest:true -> amended to solved + retest:false clears openRetestCount and upgrades FSRS rating (2 -> 3, and 2 -> 4 when Easy criteria met)
+		const baseHintsMsgs = makeProblemAndConcludePair({
+			poseId: "p1",
+			concludeId: "c1",
+			timestamp: ts,
+			mode: "discrimination",
+			outcome: "solvedWithHints",
+			rung: "R1",
+			missClass: "cue",
+			retest: true,
+		});
+		const beforeHints = extractChatPracticeDigests("chat-up-hints", baseHintsMsgs, 4);
+		assert.equal(getOpenRetestDigests(beforeHints).length, 1);
+		assert.equal(aggregateDailyRatings(beforeHints, false)[0]!.rating, 2);
+
+		const afterHintsMsgs = [
+			...baseHintsMsgs,
+			...makeAmendPair({
+				amendId: "a-up-1",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 30_000,
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+				verdict: "Clean solution on review.",
+			}),
+		];
+		const afterHints = extractChatPracticeDigests("chat-up-hints", afterHintsMsgs, 4);
+		assert.equal(afterHints.length, 1);
+		assert.equal(getOpenRetestDigests(afterHints).length, 0);
+		assert.equal(aggregateDailyRatings(afterHints, false)[0]!.rating, 3);
+
+		// With a second clean problem on the same day, Easy(4) becomes reachable once amended
+		const withSecondClean = [
+			...afterHintsMsgs,
+			...makeProblemAndConcludePair({
+				poseId: "p2",
+				concludeId: "c2",
+				timestamp: ts + 90_000,
+				mode: "recall",
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+			}),
+		];
+		const easyDigests = extractChatPracticeDigests("chat-up-easy", withSecondClean, 4);
+		assert.equal(easyDigests.length, 2);
+		assert.equal(getOpenRetestDigests(easyDigests).length, 0);
+		assert.equal(aggregateDailyRatings(easyDigests, false)[0]!.rating, 4);
+
+		// 2. surrendered + retest:true -> amended to solved + retest:false flips 1 -> 3 and openRetest 1 -> 0
+		const surrenderedAmended = extractChatPracticeDigests(
+			"chat-up-surr",
+			[
+				...makeProblemAndConcludePair({
+					poseId: "ps1",
+					concludeId: "cs1",
+					timestamp: ts,
+					mode: "recall",
+					outcome: "surrendered",
+					rung: "R4",
+					missClass: "structural",
+					retest: true,
+				}),
+				...makeAmendPair({
+					amendId: "as1",
+					targetConcludeCallId: "cs1",
+					timestamp: ts + 20_000,
+					outcome: "solved",
+					rung: null,
+					missClass: null,
+					retest: false,
+				}),
+			],
+			4,
+		);
+		assert.equal(surrenderedAmended.length, 1);
+		assert.equal(getOpenRetestDigests(surrenderedAmended).length, 0);
+		assert.equal(aggregateDailyRatings(surrenderedAmended, false)[0]!.rating, 3);
+
+		// 3. solved -> amended to solvedWithHints + retest:true adds open retest (0 -> 1) and downgrades FSRS rating (3 -> 2)
+		const downgraded = extractChatPracticeDigests(
+			"chat-down",
+			[
+				...makeProblemAndConcludePair({
+					poseId: "pd1",
+					concludeId: "cd1",
+					timestamp: ts,
+					mode: "recall",
+					outcome: "solved",
+					rung: null,
+					missClass: null,
+					retest: false,
+				}),
+				...makeAmendPair({
+					amendId: "ad1",
+					targetConcludeCallId: "cd1",
+					timestamp: ts + 20_000,
+					outcome: "solvedWithHints",
+					rung: "R1",
+					missClass: "execution",
+					retest: true,
+				}),
+			],
+			4,
+		);
+		assert.equal(downgraded.length, 1);
+		assert.equal(getOpenRetestDigests(downgraded).length, 1);
+		assert.equal(aggregateDailyRatings(downgraded, false)[0]!.rating, 2);
+	});
+
+	it("multiple sequential amendments apply latest-wins and ignore errored, dangling, orphan, aborted, or dismissed amendments", () => {
+		const ts = new Date(2026, 5, 1, 16, 0, 0).getTime();
+		const messages = [
+			...makeProblemAndConcludePair({
+				poseId: "p1",
+				concludeId: "c1",
+				timestamp: ts,
+				mode: "composition",
+				outcome: "surrendered",
+				rung: "R4",
+				missClass: "structural",
+				retest: true,
+				verdict: "Initial surrender",
+			}),
+			// Dismissed conclude must never be amendable
+			...makeProblemAndConcludePair({
+				poseId: "p-dis",
+				concludeId: "c-dis",
+				timestamp: ts + 10_000,
+				mode: "recall",
+				outcome: "dismissed",
+				rung: null,
+				missClass: null,
+				retest: false,
+			}),
+			// Valid first amendment: surrendered -> solvedWithHints
+			...makeAmendPair({
+				amendId: "a-first",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 20_000,
+				outcome: "solvedWithHints",
+				rung: "R2",
+				missClass: "discrimination",
+				retest: true,
+				verdict: "First amendment",
+			}),
+			// Valid second amendment: solvedWithHints -> solved (latest wins!)
+			...makeAmendPair({
+				amendId: "a-second",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 30_000,
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+				verdict: "Second amendment wins",
+			}),
+			// Errored amendment -> ignored
+			...makeAmendPair({
+				amendId: "a-err",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 40_000,
+				outcome: "surrendered",
+				rung: "R5",
+				missClass: "structural",
+				retest: true,
+				isError: true,
+			}),
+			// Dangling amendment (no toolResult) -> ignored
+			...makeAmendPair({
+				amendId: "a-dangling",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 50_000,
+				outcome: "movedOn",
+				retest: true,
+				omitResult: true,
+			}),
+			// Missing targetConcludeCallId -> ignored
+			...makeAmendPair({
+				amendId: "a-no-target",
+				timestamp: ts + 60_000,
+				outcome: "surrendered",
+				retest: true,
+			}),
+			// Orphan target -> ignored
+			...makeAmendPair({
+				amendId: "a-orphan",
+				targetConcludeCallId: "c-nonexistent",
+				timestamp: ts + 70_000,
+				outcome: "solved",
+				retest: false,
+			}),
+			// Target pointing to dismissed conclude -> ignored
+			...makeAmendPair({
+				amendId: "a-target-dismissed",
+				targetConcludeCallId: "c-dis",
+				timestamp: ts + 75_000,
+				outcome: "solved",
+				retest: false,
+			}),
+			// Dismissed outcome in amend_conclude -> ignored
+			...makeAmendPair({
+				amendId: "a-dismissed-outcome",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 80_000,
+				outcome: "dismissed",
+				retest: false,
+			}),
+			// Aborted assistant turn -> ignored
+			...makeAmendPair({
+				amendId: "a-aborted",
+				targetConcludeCallId: "c1",
+				timestamp: ts + 90_000,
+				outcome: "surrendered",
+				retest: true,
+				stopReason: "aborted",
+			}),
+		];
+
+		const digests = extractChatPracticeDigests("chat-amend-edge", messages, 4);
+		assert.equal(digests.length, 1);
+		assert.equal(digests[0]!.concludeCallId, "c1");
+		assert.equal(digests[0]!.outcome, "solved");
+		assert.equal(digests[0]!.rung, null);
+		assert.equal(digests[0]!.missClass, null);
+		assert.equal(digests[0]!.retest, false);
+		assert.equal(digests[0]!.verdictSnippet, "Second amendment wins");
+	});
+
+	it("keeps legacy chats without amend_conclude byte-identical", () => {
+		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
+		const legacyMessages = [
+			...makeProblemAndConcludePair({
+				poseId: "p-leg",
+				concludeId: "c-leg",
+				timestamp: ts,
+				mode: "recall",
+				outcome: "solvedWithHints",
+				rung: "R1",
+				missClass: "cue",
+				retest: false,
+				verdict: "Legacy verdict",
+			}),
+		];
+		const digests = extractChatPracticeDigests("chat-legacy", legacyMessages, 4);
+		assert.deepEqual(digests, [
+			{
+				concludeCallId: "c-leg",
+				chatId: "chat-legacy",
+				timestamp: ts,
+				studyDay: "2026-06-01",
+				outcome: "solvedWithHints",
+				rung: "R1",
+				missClass: "cue",
+				retest: false,
+				mode: "recall",
+				verdictSnippet: "Legacy verdict",
+			},
+		]);
 	});
 });

@@ -45,7 +45,7 @@ export interface PracticeProblemDigest {
 	relatedToolCallIds?: string[];
 }
 
-export const PRACTICE_DIGEST_CACHE_VERSION = 2;
+export const PRACTICE_DIGEST_CACHE_VERSION = 3;
 
 export function requiredProvenTargetCount(targetCount: number): number {
 	if (targetCount <= 0) return 0;
@@ -68,6 +68,7 @@ const CACHE_FILENAME = "practice-digest-cache.json";
 const NON_MISTAKE_TOOL_NAMES = new Set([
 	"problem",
 	"conclude",
+	"amend_conclude",
 	"read",
 	"ls",
 	"find",
@@ -122,10 +123,12 @@ function collectCleanToolResults(messages: readonly unknown[]): {
 	cleanIds: Set<string>;
 	erroredIds: Set<string>;
 	timestampsById: Map<string, number>;
+	amendTargetById: Map<string, string>;
 } {
 	const cleanIds = new Set<string>();
 	const erroredIds = new Set<string>();
 	const timestampsById = new Map<string, number>();
+	const amendTargetById = new Map<string, string>();
 	for (const raw of messages) {
 		if (!raw || typeof raw !== "object") continue;
 		const m = raw as Record<string, unknown>;
@@ -134,14 +137,21 @@ function collectCleanToolResults(messages: readonly unknown[]): {
 		if (m.isError === true) {
 			erroredIds.add(m.toolCallId);
 			cleanIds.delete(m.toolCallId);
+			amendTargetById.delete(m.toolCallId);
 			continue;
 		}
 		if (erroredIds.has(m.toolCallId)) continue;
 		cleanIds.add(m.toolCallId);
 		const ts = parseFiniteTimestamp(m.timestamp);
 		if (ts !== null) timestampsById.set(m.toolCallId, ts);
+		if (isPlainObject(m.details) && typeof m.details.targetConcludeCallId === "string") {
+			const targetId = m.details.targetConcludeCallId.trim();
+			if (targetId.length > 0) {
+				amendTargetById.set(m.toolCallId, targetId);
+			}
+		}
 	}
-	return { cleanIds, erroredIds, timestampsById };
+	return { cleanIds, erroredIds, timestampsById, amendTargetById };
 }
 
 export function extractChatPracticeDigests(
@@ -150,8 +160,9 @@ export function extractChatPracticeDigests(
 	dayStartHour = DEFAULT_DAY_START_HOUR,
 ): PracticeProblemDigest[] {
 	if (!Array.isArray(messages) || messages.length === 0) return [];
-	const { cleanIds, erroredIds, timestampsById } = collectCleanToolResults(messages);
+	const { cleanIds, erroredIds, timestampsById, amendTargetById } = collectCleanToolResults(messages);
 	const digests: PracticeProblemDigest[] = [];
+	const digestByConcludeId = new Map<string, PracticeProblemDigest>();
 	let lastPoseMode: string | null = null;
 	let lastPoseTargetIds: string[] = [];
 	let pendingRelatedCallIds: string[] = [];
@@ -162,6 +173,7 @@ export function extractChatPracticeDigests(
 		const m = raw as Record<string, unknown>;
 		if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
 		const msgTs = parseFiniteTimestamp(m.timestamp);
+		const assistantAborted = m.stopReason === "error" || m.stopReason === "aborted";
 
 		const msgBlocks: Array<{
 			callId: string;
@@ -169,6 +181,7 @@ export function extractChatPracticeDigests(
 			args: Record<string, unknown> | null;
 			isPose: boolean;
 			isConclude: boolean;
+			isAmend: boolean;
 			isRelated: boolean;
 		}> = [];
 
@@ -187,16 +200,21 @@ export function extractChatPracticeDigests(
 
 			const isClean = cleanIds.has(callId);
 			const isPluginPose =
-				name !== "problem" && name !== "conclude" && args !== null && typeof args.mode === "string";
+				name !== "problem" &&
+				name !== "conclude" &&
+				name !== "amend_conclude" &&
+				args !== null &&
+				typeof args.mode === "string";
 			const isPose = isClean && (name === "problem" || isPluginPose);
 			const isConclude = isClean && name === "conclude";
+			const isAmend = isClean && name === "amend_conclude";
 			const isRelated =
 				!erroredIds.has(callId) &&
 				name.length > 0 &&
 				!NON_MISTAKE_TOOL_NAMES.has(name) &&
 				!isPluginPose;
 
-			msgBlocks.push({ callId, name, args, isPose, isConclude, isRelated });
+			msgBlocks.push({ callId, name, args, isPose, isConclude, isAmend, isRelated });
 		}
 
 		let discardTrailingSiblings = false;
@@ -259,11 +277,34 @@ export function extractChatPracticeDigests(
 					...(relatedToolCallIds ? { relatedToolCallIds } : {}),
 				};
 				digests.push(digest);
+				digestByConcludeId.set(digest.concludeCallId, digest);
 				lastPoseMode = null;
 				lastPoseTargetIds = [];
 				pendingRelatedCallIds = [];
 				lastDigest = digest;
 				discardTrailingSiblings = false;
+				continue;
+			}
+
+			if (b.isAmend) {
+				if (!assistantAborted) {
+					const targetId = amendTargetById.get(b.callId);
+					const target = targetId ? digestByConcludeId.get(targetId) : undefined;
+					const rawOutcome = typeof b.args?.outcome === "string" ? b.args.outcome : "";
+					if (target && VALID_PRACTICE_OUTCOMES.has(rawOutcome)) {
+						target.outcome = rawOutcome as PracticeOutcome;
+						target.rung =
+							typeof b.args?.rung === "string" && VALID_PRACTICE_RUNGS.has(b.args.rung)
+								? (b.args.rung as PracticeRung)
+								: null;
+						target.missClass =
+							typeof b.args?.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(b.args.missClass)
+								? (b.args.missClass as PracticeMissClass)
+								: null;
+						target.retest = b.args?.retest === true;
+						target.verdictSnippet = typeof b.args?.verdict === "string" ? b.args.verdict.trim().slice(0, 200) : "";
+					}
+				}
 				continue;
 			}
 
