@@ -1167,15 +1167,17 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 			assert.ok(formatCourseLearningProfileLine({ learningPace: "normal" })?.includes("~30 mp"));
 			const sprintLine = formatCourseLearningProfileLine({ learningPace: "sprint" });
 			assert.ok(sprintLine, "Sprint profile line must be non-null");
-			assert.ok(sprintLine.includes("belépő felmérés [probe] nélkül indulj"), "Sprint line must skip probe");
-			assert.ok(sprintLine.includes("1-fogalmas csomópontokkal"), "Sprint line must preserve 1-concept nodes");
-			assert.ok(sprintLine.includes("0 külön predict kör"), "Sprint line must enforce 0 separate predict turns");
-			assert.ok(sprintLine.includes("táblázat/Mermaid"), "Sprint line must prefer inline table/Mermaid");
+			assert.ok(sprintLine.includes("teljes tananyagát"), "Sprint line must preserve full depth content");
+			assert.ok(sprintLine.includes("oksági megértést"), "Sprint line must preserve causal understanding");
+			assert.ok(sprintLine.includes("tiszta fogalmi csomópontokat"), "Sprint line must keep clean concept nodes");
+			assert.ok(sprintLine.includes("táblázatot vagy Mermaid-ábrát"), "Sprint line must prefer inline table/Mermaid");
+			assert.ok(sprintLine.includes("önálló előhívással"), "Sprint line must require exam-like independent recall");
+			assert.ok(sprintLine.includes("Gyakorlás módra"), "Sprint line must delegate consolidation to Practice");
 			assert.equal(sprintLine.includes("1–2 mondatos horgonyok"), false, "Legacy sprint anchor wording must be removed");
 			assert.equal(
-				/(?:max(?:imum)?|legfeljebb)\s*\d+\s*(?:blokk|csomópont)|\d+\s*[–-]\s*\d+\s*(?:blokk|csomópont)/i.test(sprintLine),
+				/0\s+(?:külön\s+)?predict|1\s+záró|1\s+kör|3[–-]4\s*kör|(?:max(?:imum)?|legfeljebb)\s*\d+\s*(?:blokk|csomópont)|\d+\s*[–-]\s*\d+\s*(?:blokk|csomópont)/i.test(sprintLine),
 				false,
-				"Sprint line must not impose a hard block/node count limit",
+				"Sprint line must not impose rigid numeric turn/block count limits",
 			);
 
 			const profileLine = formatCourseLearningProfileLine(course, "teach");
@@ -1323,7 +1325,7 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 		}
 	});
 
-	it("v4.6.3 UI: Tantárgy dialógus sprint opció felirata 'Sprint (0 predict, 1 kör/blokk)' és nincs benne régi horgony-szöveg", async () => {
+	it("v4.10.0 UI: Tantárgy dialógus sprint opció felirata tiszta 'Sprint' magyar segédszöveggel, 0 '0 predict' és 0 régi horgony-szöveg", async () => {
 		const dataDir = makeTempDir();
 		const h = createWave2Harness({ dataDirectory: dataDir });
 		try {
@@ -1369,7 +1371,8 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 						(n) => n.tagName === "option" && n.getAttribute("value") === "sprint",
 					);
 					assert.equal(sprintOptions.length, 1);
-					assert.equal(sprintOptions[0]!.textContent, "Sprint (0 predict, 1 kör/blokk)");
+					assert.equal(sprintOptions[0]!.textContent, "Sprint");
+					assert.equal(dialogContainer.fullText.includes("0 predict"), false);
 					assert.equal(dialogContainer.fullText.includes("1–2 mondatos horgonyok"), false);
 				} finally {
 					ac.abort();
@@ -1382,12 +1385,12 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.9.0) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.9.0", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.10.0) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.10.0", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.9.0");
-		assert.equal(manifest.version, "4.9.0");
+		assert.equal(pkg.version, "4.10.0");
+		assert.equal(manifest.version, "4.10.0");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {

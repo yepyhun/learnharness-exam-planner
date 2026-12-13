@@ -1,21 +1,26 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { renderMomentumCompactBar } from "./momentum-ui.ts";
+import { addCalendarDays } from "./fsrs-practice.ts";
 import { diffCalendarDays, parseCalendarDate } from "./planner.ts";
 import type {
+	Course,
 	NewMaterialRow,
 	PlannerSnapshot,
 	PracticeBadge,
 	PracticeReasonTag,
 	PracticeTarget,
+	RoadmapExamProjection,
 	SmartPracticeRow,
 } from "./types.ts";
 import {
 	STATIC_PLAY_SVG,
 	STATIC_PLUS_SVG,
+	STATIC_SPARKLES_SVG,
 	STATIC_TARGET_SVG,
 	createBookmarkSvgElement,
 	createEl,
+	createSprintToggleButton,
 	formatDaysUntilExam,
+	formatShortHuDate,
 } from "./ui-helpers.ts";
 
 export const PRACTICE_BADGE_META: Record<PracticeBadge, { label: string; color: string }> = {
@@ -37,9 +42,13 @@ export interface TodayViewCallbacks {
 	onOpenNewCourse: () => void;
 	onOpenCoursesTab: () => void;
 	onOpenCourseMock?: (courseId: string) => void;
+	onOpenRoadmap?: () => void;
 	onOpenRoadmapStrategy?: () => void;
 	onDismissStrategyTrigger?: (triggerKey: string) => void;
 	onOpenTopicClips?: (courseId: string, topicId: string) => void;
+	onToggleCourseSprint?: (courseId: string, nextPace: "sprint" | "normal") => void;
+	generatingStrategy?: boolean;
+	applyingStrategy?: boolean;
 	overflowExpanded?: boolean;
 	onToggleOverflow?: () => void;
 }
@@ -353,6 +362,7 @@ function renderNewMaterialRow(
 	isNextPrimary = false,
 	clipCountByTopic: Readonly<Record<string, number>> = {},
 	topicCourseById: ReadonlyMap<string, string> = new Map(),
+	rowCourseForSprint: Course | null = null,
 ): HTMLElement {
 	const { displayTitle } = formatCleanPracticeTitle(row.title);
 	const el = createEl("div", {
@@ -376,6 +386,18 @@ function renderNewMaterialRow(
 	if (clipBtn) {
 		btnSlot.appendChild(clipBtn);
 	}
+	if (rowCourseForSprint && callbacks.onToggleCourseSprint) {
+		btnSlot.appendChild(
+			createSprintToggleButton({
+				courseId: rowCourseForSprint.id,
+				courseName: rowCourseForSprint.name,
+				isSprint: rowCourseForSprint.learningPace === "sprint",
+				compact: true,
+				signal,
+				onToggle: callbacks.onToggleCourseSprint,
+			}),
+		);
+	}
 	const isLaunching = callbacks.launchingKeys.has(row.targetKey);
 	ctx.ui.mountButton(
 		btnSlot,
@@ -393,6 +415,89 @@ function renderNewMaterialRow(
 	return el;
 }
 
+interface InlinePopoverHandle {
+	open: () => void;
+	close: () => void;
+	toggle: () => void;
+	registerExtraTrigger: (el: HTMLElement) => void;
+}
+
+function createInlinePopoverController(
+	trigger: HTMLButtonElement,
+	popover: HTMLElement,
+	signal: AbortSignal,
+	closeSiblings: () => void,
+	extraTriggers: HTMLElement[] = [],
+): InlinePopoverHandle {
+	const allTriggers: HTMLElement[] = [trigger, ...extraTriggers];
+	popover.hidden = true;
+	const syncExpanded = (expanded: boolean): void => {
+		const val = String(expanded);
+		for (const t of allTriggers) {
+			t.setAttribute("aria-expanded", val);
+		}
+	};
+	syncExpanded(false);
+
+	const close = (): void => {
+		if (popover.hidden) return;
+		popover.hidden = true;
+		syncExpanded(false);
+	};
+	const open = (): void => {
+		closeSiblings();
+		popover.hidden = false;
+		syncExpanded(true);
+	};
+	const toggle = (): void => {
+		if (popover.hidden) open();
+		else close();
+	};
+	const registerExtraTrigger = (el: HTMLElement): void => {
+		if (!allTriggers.includes(el)) {
+			allTriggers.push(el);
+			el.setAttribute("aria-expanded", String(!popover.hidden));
+		}
+	};
+
+	trigger.addEventListener(
+		"click",
+		(ev) => {
+			ev?.stopPropagation?.();
+			toggle();
+		},
+		{ signal },
+	);
+	if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+		document.addEventListener(
+			"pointerdown",
+			(ev) => {
+				if (popover.hidden) return;
+				const target = ev.target as Node | null;
+				if (target && (popover.contains(target) || allTriggers.some((t) => t.contains(target)))) return;
+				close();
+			},
+			{ capture: true, signal },
+		);
+		document.addEventListener(
+			"keydown",
+			(ev) => {
+				if (popover.hidden) return;
+				if ((ev as KeyboardEvent).key === "Escape") {
+					close();
+				}
+			},
+			{ signal },
+		);
+	}
+
+	return { open, close, toggle, registerExtraTrigger };
+}
+
+function formatPaceDecimalHu(val: number): string {
+	return (Number.isFinite(val) ? val : 0).toFixed(2).replace(".", ",");
+}
+
 export function renderTodayView(
 	ctx: PluginFrontendContext,
 	snap: PlannerSnapshot,
@@ -403,6 +508,7 @@ export function renderTodayView(
 	const dash = snap.smartDashboard;
 	const clipCountByTopic = snap.studyClipsSummary?.countByTopic ?? {};
 	const topicCourseById = new Map(snap.state.topics.map((t) => [t.id, t.courseId]));
+	const courseById = new Map(snap.state.courses.map((c) => [c.id, c]));
 	const visiblePaths = dash.syncedPaths.filter((p) => !p.config.hidden);
 
 	if (snap.state.courses.length === 0 && visiblePaths.length === 0) {
@@ -430,17 +536,370 @@ export function renderTodayView(
 		return section;
 	}
 
-	// Kompakt napi momentum & haladás sáv (100% = vizsgakövetelt tempó)
-	if (snap.momentum) {
-		section.appendChild(renderMomentumCompactBar(snap.momentum));
-	}
+	const openPopoverClosers: Array<() => void> = [];
+	const closeAllPopovers = (): void => {
+		for (const fn of openPopoverClosers) fn();
+	};
 
-	// Opcionális, max 1-soros elrejthető AI Stratéga trigger-sáv (csak a fejléc GPS-pulzus által NEM fedett okoknál!)
-	const hasHeaderPulse = Boolean(dash.summary.gpsPulseText?.includes("csúszás"));
+	const refYear = Number.parseInt(snap.todayIso.slice(0, 4), 10) || undefined;
+	const activeExams: RoadmapExamProjection[] = (snap.adaptiveRoadmap?.exams ?? [])
+		.filter((e) => e.status !== "expired")
+		.sort((a, b) => a.daysUntilExam - b.daysUntilExam || a.containerName.localeCompare(b.containerName, "hu"));
+	const nearestExam = activeExams[0] ?? null;
+	const nearestSlipExam = activeExams.find((e) => e.marginDays !== null && e.marginDays < 0) ?? null;
+	const nearestCourseFallback = findNearestUpcomingCourse(snap);
+
+	const hasSlipContext = Boolean(nearestSlipExam || dash.summary.gpsPulseText?.includes("csúszás"));
 	const trigger = snap.adaptiveRoadmap?.trigger;
 	const visibleTriggerReasons =
-		trigger && !trigger.dismissed ? filterRedundantTriggerReasons(trigger.reasons, hasHeaderPulse) : [];
-	if (trigger && !trigger.dismissed && visibleTriggerReasons.length > 0 && callbacks.onOpenRoadmapStrategy) {
+		trigger && !trigger.dismissed ? filterRedundantTriggerReasons(trigger.reasons, hasSlipContext) : [];
+	const showsNonSlipTriggerBar = Boolean(
+		trigger && !trigger.dismissed && visibleTriggerReasons.length > 0 && callbacks.onOpenRoadmapStrategy,
+	);
+
+	// Kártyaterhelés és Momentum összefoglaló előkészítése (a Mai részletek popoverhez & stealth gombhoz)
+	const cardLoad = dash.externalCardLoad;
+	const io = cardLoad?.imageOcclusion;
+	const fc = cardLoad?.flashcards;
+	const showIo = Boolean(
+		io && io.status === "ok" && (io.totalDueToday > 0 || io.totalCards > 0 || (io.reviewedTodayCount ?? 0) > 0),
+	);
+	const showFc = Boolean(
+		fc && fc.status === "ok" && (fc.totalDueToday > 0 || fc.totalCards > 0 || (fc.reviewedTodayCount ?? 0) > 0),
+	);
+	const hasCardLoad = showIo || showFc;
+	const totalDueCards = cardLoad?.totalDueToday ?? 0;
+	const totalReviewedCards = (showIo ? io!.reviewedTodayCount ?? 0 : 0) + (showFc ? fc!.reviewedTodayCount ?? 0 : 0);
+	const totalRelearningCards = (showIo ? io!.relearningCount ?? 0 : 0) + (showFc ? fc!.relearningCount ?? 0 : 0);
+	const hasMomentumDetails = Boolean(snap.momentum);
+	const isStealthMode = Boolean(snap.momentum?.pillHidden === true);
+
+	// Build shared Mai részletek popover (anchored to first section header, also toggled by stealth inline button)
+	let detailsPopoverHandle: InlinePopoverHandle | null = null;
+	let detailsTriggerWrap: HTMLElement | null = null;
+
+	if (hasCardLoad || hasMomentumDetails) {
+		const wrap = createEl("div", { className: "ep-popover-anchor" });
+		const triggerLabel = hasCardLoad && totalDueCards > 0 ? `Kártyák: ${totalDueCards} ˅` : "Mai részletek ˅";
+		const triggerAttrs: Record<string, string> = {
+			type: "button",
+			"aria-haspopup": "dialog",
+			"aria-expanded": "false",
+		};
+		if (hasCardLoad) {
+			triggerAttrs["data-ep-card-details-trigger"] = "true";
+		}
+		const detailsBtn = createEl("button", {
+			className: "ep-today-details-trigger ep-small",
+			text: triggerLabel,
+			attrs: triggerAttrs,
+		});
+
+		const detailsPop = createEl("div", {
+			className: "ep-popover ep-popover-right ep-today-details-popover",
+			attrs: {
+				role: "dialog",
+				"aria-label": "Mai részletek",
+				"data-ep-today-details-popover": "true",
+			},
+		});
+		detailsPop.appendChild(createEl("div", { className: "ep-popover-title", text: "Mai részletek" }));
+
+		if (hasCardLoad && cardLoad) {
+			const cardSection = createEl("div", { className: "ep-popover-section" });
+			cardSection.appendChild(createEl("div", { className: "ep-popover-label", text: "Kártyaterhelés ma" }));
+			if (showIo && io) {
+				const ioRev = io.reviewedTodayCount ?? 0;
+				const ioRelearn = io.relearningCount ?? 0;
+				const ioExtras: string[] = [];
+				if (ioRev > 0) ioExtras.push(`${ioRev} átismételve ma`);
+				if (ioRelearn > 0) ioExtras.push(`${ioRelearn} újratanulás`);
+				const ioSuffix = ioExtras.length > 0 ? `, ${ioExtras.join(", ")}` : "";
+				cardSection.appendChild(
+					createEl("div", {
+						className: "ep-popover-row ep-small",
+						text: `Képkitakarás: ${io.totalDueToday} (${io.dueReviewCount} ismétlés + ${io.dueNewCount} új)${ioSuffix}`,
+					}),
+				);
+			}
+			if (showFc && fc) {
+				const fcRev = fc.reviewedTodayCount ?? 0;
+				const fcRelearn = fc.relearningCount ?? 0;
+				const fcExtras: string[] = [];
+				if (fcRev > 0) fcExtras.push(`${fcRev} átismételve ma`);
+				if (fcRelearn > 0) fcExtras.push(`${fcRelearn} újratanulás`);
+				const fcSuffix = fcExtras.length > 0 ? `, ${fcExtras.join(", ")}` : "";
+				cardSection.appendChild(
+					createEl("div", {
+						className: "ep-popover-row ep-small",
+						text: `Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ismétlés + ${fc.dueNewCount} új)${fcSuffix}`,
+					}),
+				);
+			}
+			const summaryBits: string[] = [];
+			if (totalReviewedCards > 0) summaryBits.push(`Ma: ${totalReviewedCards} kártya`);
+			if (showIo && showFc) summaryBits.push(`Összesen esedékes: ${cardLoad.totalDueToday}`);
+			if (totalRelearningCards > 0) summaryBits.push(`Újratanulás: ${totalRelearningCards}`);
+			if (summaryBits.length > 0) {
+				cardSection.appendChild(
+					createEl("div", {
+						className: "ep-popover-meta ep-small ep-muted",
+						text: summaryBits.join(" · "),
+					}),
+				);
+			}
+			detailsPop.appendChild(cardSection);
+		}
+
+		if (snap.momentum) {
+			const mom = snap.momentum;
+			const momSection = createEl("div", { className: "ep-popover-section" });
+			momSection.appendChild(createEl("div", { className: "ep-popover-label", text: "Napi fókusz és tempó" }));
+			const bestFocus = Math.max(
+				0,
+				Math.round(mom.focus?.longestFocusBlockMinutes ?? mom.focus?.currentFocusBlockMinutes ?? 0),
+			);
+			const awayCount = Math.max(0, Math.round(mom.focus?.interruptionCount ?? 0));
+			const todayActive = Math.max(0, Math.round(mom.activeMinutes ?? 0));
+			const reqDaily = Math.max(0, Math.round(mom.todayTargetMinutes ?? 0));
+			momSection.appendChild(
+				createEl("div", {
+					className: "ep-popover-row ep-small",
+					text: `Mai tanulási idő: ${todayActive} perc${reqDaily > 0 ? ` / ${reqDaily} perc (${Math.round(mom.todayProgressPct ?? 0)}%)` : ""}`,
+				}),
+			);
+			momSection.appendChild(
+				createEl("div", {
+					className: "ep-popover-row ep-small ep-muted",
+					attrs: { "data-ep-momentum-focus-summary": "true" },
+					text: `Fókuszblokk: ${bestFocus} perc · ${awayCount} ablakváltás`,
+				}),
+			);
+			detailsPop.appendChild(momSection);
+		}
+
+		detailsPopoverHandle = createInlinePopoverController(detailsBtn, detailsPop, signal, closeAllPopovers);
+		openPopoverClosers.push(detailsPopoverHandle.close);
+		wrap.append(detailsBtn, detailsPop);
+		detailsTriggerWrap = wrap;
+	}
+
+	// 1. 44px frameless Ma context strip (0 duplicate Momentum card, 0 green RENDBEN badge)
+	const contextStrip = createEl("div", { className: "ep-today-context" });
+	const ctxLeft = createEl("div", { className: "ep-today-context-left" });
+
+	const examName = nearestExam?.containerName ?? nearestCourseFallback?.course.name ?? null;
+	const examColor = nearestExam?.containerColor ?? nearestCourseFallback?.course.color ?? null;
+	const examDays = nearestExam?.daysUntilExam ?? nearestCourseFallback?.metrics.daysUntilExam ?? null;
+
+	if (examName) {
+		if (examColor) {
+			const dot = createEl("span", { className: "ep-color-dot" });
+			dot.style.backgroundColor = examColor;
+			ctxLeft.appendChild(dot);
+		}
+		ctxLeft.appendChild(createEl("span", { className: "ep-today-exam-name", text: examName }));
+		if (examDays !== null) {
+			ctxLeft.appendChild(
+				createEl("span", { className: "ep-today-countdown ep-muted ep-small", text: formatDaysUntilExam(examDays) }),
+			);
+		}
+	}
+
+	// Readiness readout + anchored popover
+	const totalTopicsCount = snap.state.topics.length;
+	const secureTopicsCount = snap.state.topics.filter((t) => t.status === "understood").length;
+	const readinessPct =
+		snap.momentum?.examReadinessPct !== null && snap.momentum?.examReadinessPct !== undefined
+			? Math.round(snap.momentum.examReadinessPct)
+			: nearestExam
+				? Math.round(nearestExam.completedPct)
+				: totalTopicsCount > 0
+					? Math.round((secureTopicsCount / totalTopicsCount) * 100)
+					: 0;
+	const todayDeltaPct = Math.round(snap.momentum?.todayDeltaPct ?? 0);
+
+	const readinessAnchor = createEl("div", { className: "ep-popover-anchor" });
+	const readinessBtn = createEl("button", {
+		className: "ep-today-readiness-btn ep-small ep-tabular",
+		text: `${readinessPct}% kész`,
+		title: "Vizsgakészültség részletei",
+		attrs: { type: "button", "aria-haspopup": "dialog", "aria-expanded": "false" },
+	});
+	const readinessPop = createEl("div", {
+		className: "ep-popover ep-readiness-popover",
+		attrs: {
+			role: "dialog",
+			"aria-label": "Vizsgakészültség részletei",
+			"data-ep-readiness-popover": "true",
+		},
+	});
+	readinessPop.append(
+		createEl("div", { className: "ep-popover-title", text: `Vizsgakészültség: ${readinessPct}%` }),
+		createEl("div", {
+			className: "ep-popover-row ep-small",
+			text: `Mai változás: ${todayDeltaPct >= 0 ? `+${todayDeltaPct}%` : `${todayDeltaPct}%`}`,
+		}),
+		createEl("div", {
+			className: "ep-popover-row ep-small ep-muted",
+			text: `Biztosan tudott tételek: ${secureTopicsCount}/${totalTopicsCount}`,
+		}),
+	);
+	const readinessHandle = createInlinePopoverController(readinessBtn, readinessPop, signal, closeAllPopovers);
+	openPopoverClosers.push(readinessHandle.close);
+	readinessAnchor.append(readinessBtn, readinessPop);
+	ctxLeft.appendChild(readinessAnchor);
+	contextStrip.appendChild(ctxLeft);
+
+	const ctxRight = createEl("div", { className: "ep-today-context-right" });
+
+	// Stealth fallback inside the SAME 44px strip (0 extra rows!)
+	if (isStealthMode && snap.momentum) {
+		const paceLabel = `${formatPaceDecimalHu(snap.momentum.paceMultiplier)}×`;
+		const pctLabel = `Ma ${Math.round(snap.momentum.todayProgressPct ?? 0)}%`;
+		const cardsCount = totalDueCards > 0 ? totalDueCards : totalReviewedCards;
+		const cardPart = cardsCount > 0 ? ` · ${cardsCount} kártya` : "";
+		const stealthBtn = createEl("button", {
+			className: "ep-today-stealth-btn ep-small ep-tabular",
+			text: `${paceLabel} · ${pctLabel}${cardPart} ˅`,
+			title: "Napi tempó és részletek megnyitása",
+			attrs: { type: "button", "aria-haspopup": "dialog", "aria-expanded": "false" },
+		});
+		detailsPopoverHandle?.registerExtraTrigger(stealthBtn);
+		stealthBtn.addEventListener(
+			"click",
+			(ev) => {
+				ev?.stopPropagation?.();
+				detailsPopoverHandle?.toggle();
+			},
+			{ signal },
+		);
+		ctxRight.appendChild(stealthBtn);
+	}
+
+	// Slip status & contextual AI Stratéga (ONLY when slipping or undismissed trigger exists)
+	const showSlipControls = Boolean(hasSlipContext || (trigger && !trigger.dismissed));
+	if (showSlipControls) {
+		const slipAnchor = createEl("div", { className: "ep-popover-anchor" });
+		const delayDays = nearestSlipExam?.marginDays !== null && nearestSlipExam?.marginDays !== undefined
+			? Math.abs(nearestSlipExam.marginDays)
+			: null;
+		const slipBtn = createEl("button", {
+			className: "ep-today-slip-btn ep-small",
+			text: delayDays !== null ? `⚠ ${delayDays} nap csúszás` : "⚠ Csúszás",
+			title: "Csúszás részletei",
+			attrs: { type: "button", "aria-haspopup": "dialog", "aria-expanded": "false" },
+		});
+		const slipPop = createEl("div", {
+			className: "ep-popover ep-popover-right ep-slip-popover",
+			attrs: {
+				role: "dialog",
+				"aria-label": "Csúszás részletei",
+				"data-ep-slip-popover": "true",
+			},
+		});
+		slipPop.appendChild(createEl("div", { className: "ep-popover-title", text: "Ütemterv csúszás" }));
+		if (nearestSlipExam) {
+			const targetGoalIso =
+				nearestSlipExam.bufferDays > 0 && parseCalendarDate(nearestSlipExam.examDate)
+					? addCalendarDays(nearestSlipExam.examDate, -nearestSlipExam.bufferDays)
+					: nearestSlipExam.examDate;
+			slipPop.append(
+				createEl("div", {
+					className: "ep-popover-row ep-small",
+					text: `Vizsga: ${formatShortHuDate(nearestSlipExam.examDate, refYear)} · Puffer: ${nearestSlipExam.bufferDays} nap (cél: ${formatShortHuDate(targetGoalIso, refYear)})`,
+				}),
+				createEl("div", {
+					className: "ep-popover-row ep-small",
+					text: `Várható befejezés: ${nearestSlipExam.etaDate ? formatShortHuDate(nearestSlipExam.etaDate, refYear) : "—"}`,
+				}),
+				createEl("div", {
+					className: "ep-popover-row ep-small",
+					text: `Becsült csúszás: ${Math.abs(nearestSlipExam.marginDays ?? 0)} nap`,
+				}),
+			);
+			if (nearestSlipExam.extraMinutesPerDayNeeded > 0) {
+				slipPop.appendChild(
+					createEl("div", {
+						className: "ep-popover-row ep-small ep-muted",
+						text: `Szükséges többlet: +${nearestSlipExam.extraMinutesPerDayNeeded} perc/nap`,
+					}),
+				);
+			}
+		} else if (dash.summary.gpsPulseText) {
+			slipPop.appendChild(
+				createEl("div", { className: "ep-popover-row ep-small", text: dash.summary.gpsPulseText }),
+			);
+		}
+
+		const slipActions = createEl("div", { className: "ep-popover-actions" });
+		let hasSlipActions = false;
+		if (callbacks.onOpenRoadmap) {
+			const openRmBtn = createEl("button", {
+				className: "ep-popover-link-btn ep-small",
+				text: "Ütemterv megnyitása →",
+				attrs: { type: "button" },
+			});
+			openRmBtn.addEventListener(
+				"click",
+				() => {
+					slipHandle.close();
+					callbacks.onOpenRoadmap?.();
+				},
+				{ signal },
+			);
+			slipActions.appendChild(openRmBtn);
+			hasSlipActions = true;
+		}
+		if (trigger && !trigger.dismissed && callbacks.onDismissStrategyTrigger) {
+			const dismissBtn = createEl("button", {
+				className: "ep-popover-ghost-btn ep-small",
+				text: "Figyelmeztetés elrejtése",
+				attrs: { type: "button" },
+			});
+			dismissBtn.addEventListener(
+				"click",
+				() => {
+					slipHandle.close();
+					callbacks.onDismissStrategyTrigger?.(trigger.triggerKey);
+				},
+				{ signal },
+			);
+			slipActions.appendChild(dismissBtn);
+			hasSlipActions = true;
+		}
+		if (hasSlipActions) {
+			slipPop.appendChild(slipActions);
+		}
+
+		const slipHandle = createInlinePopoverController(slipBtn, slipPop, signal, closeAllPopovers);
+		openPopoverClosers.push(slipHandle.close);
+		slipAnchor.append(slipBtn, slipPop);
+		ctxRight.appendChild(slipAnchor);
+
+		if (callbacks.onOpenRoadmapStrategy && !showsNonSlipTriggerBar) {
+			const aiSlot = createEl("span");
+			ctx.ui.mountButton(
+				aiSlot,
+				{
+					label: callbacks.generatingStrategy ? "Elemzés..." : "AI Stratéga",
+					icon: STATIC_SPARKLES_SVG,
+					variant: "secondary",
+					size: "xs",
+					disabled: Boolean(callbacks.generatingStrategy || callbacks.applyingStrategy),
+					onClick: callbacks.onOpenRoadmapStrategy,
+				},
+				{ signal },
+			);
+			ctxRight.appendChild(aiSlot);
+		}
+	}
+
+	contextStrip.appendChild(ctxRight);
+	section.appendChild(contextStrip);
+
+	// 2. Non-slip roadmap trigger bar (e.g. bottlenecks — slip deduplicated into context strip!)
+	if (showsNonSlipTriggerBar && trigger && callbacks.onOpenRoadmapStrategy) {
 		const bar = createEl("div", { className: "ep-strategy-trigger-bar" });
 		bar.appendChild(
 			createEl("span", {
@@ -478,68 +937,21 @@ export function renderTodayView(
 		section.appendChild(bar);
 	}
 
-	// Fázis 4 (W3): Read-only kompakt 1-soros Kártyaterhelés ma sáv (image-occlusion + core flashcards)
-	const cardLoad = dash.externalCardLoad;
-	if (cardLoad) {
-		const io = cardLoad.imageOcclusion;
-		const fc = cardLoad.flashcards;
-		const showIo =
-			io.status === "ok" &&
-			(io.totalDueToday > 0 || io.totalCards > 0 || (io.reviewedTodayCount ?? 0) > 0);
-		const showFc =
-			fc.status === "ok" &&
-			(fc.totalDueToday > 0 || fc.totalCards > 0 || (fc.reviewedTodayCount ?? 0) > 0);
-		if (showIo || showFc) {
-			const loadBar = createEl("div", {
-				className: "ep-card-load-bar ep-small",
-				attrs: { "data-ep-card-load-bar": "true" },
-			});
-			loadBar.appendChild(createEl("span", { className: "ep-card-load-label", text: "Kártyaterhelés ma:" }));
-			const parts: string[] = [];
-			if (showIo) {
-				const ioRev = io.reviewedTodayCount ?? 0;
-				const ioRelearn = io.relearningCount ?? 0;
-				const ioExtras: string[] = [];
-				if (ioRev > 0) ioExtras.push(`${ioRev} átismételve ma`);
-				if (ioRelearn > 0) ioExtras.push(`${ioRelearn} újratanulás`);
-				const ioSuffix = ioExtras.length > 0 ? `, ${ioExtras.join(", ")}` : "";
-				parts.push(
-					`Képkitakarás: ${io.totalDueToday} (${io.dueReviewCount} ismétlés + ${io.dueNewCount} új)${ioSuffix}`,
-				);
-			}
-			if (showFc) {
-				const fcRev = fc.reviewedTodayCount ?? 0;
-				const fcRelearn = fc.relearningCount ?? 0;
-				const fcExtras: string[] = [];
-				if (fcRev > 0) fcExtras.push(`${fcRev} átismételve ma`);
-				if (fcRelearn > 0) fcExtras.push(`${fcRelearn} újratanulás`);
-				const fcSuffix = fcExtras.length > 0 ? `, ${fcExtras.join(", ")}` : "";
-				parts.push(
-					`Flashcards: ${fc.totalDueToday} (${fc.dueReviewCount} ismétlés + ${fc.dueNewCount} új)${fcSuffix}`,
-				);
-			}
-			loadBar.appendChild(createEl("span", { className: "ep-muted", text: parts.join(" · ") }));
-			const totalReviewed = (showIo ? io.reviewedTodayCount ?? 0 : 0) + (showFc ? fc.reviewedTodayCount ?? 0 : 0);
-			const totalRelearning = (showIo ? io.relearningCount ?? 0 : 0) + (showFc ? fc.relearningCount ?? 0 : 0);
-			const summaryBits: string[] = [];
-			if (totalReviewed > 0) summaryBits.push(`Ma: ${totalReviewed} kártya`);
-			if (showIo && showFc) summaryBits.push(`Összesen: ${cardLoad.totalDueToday}`);
-			if (totalRelearning > 0) summaryBits.push(`Újratanulás: ${totalRelearning}`);
-			if (summaryBits.length > 0) {
-				loadBar.appendChild(
-					createEl("span", {
-						className: "ep-meta-pill ep-card-health-pill",
-						text: summaryBits.join(" · "),
-					}),
-				);
-			}
-			section.appendChild(loadBar);
-		}
-	}
-
 	const nearestUpcoming = callbacks.onOpenCourseMock ? findNearestUpcomingCourse(snap) : null;
 	const hasPractice = dash.heroPracticeRows.length > 0;
 	const hasNewMaterial = dash.newMaterialRows.length > 0;
+
+	// Resolve manual courses present in Új anyag tanulása for Teach-only 1-Click Sprint toggle
+	const newMaterialCourseIds = new Set<string>();
+	for (const row of dash.newMaterialRows) {
+		if (row.target.kind === "topic") {
+			const cid = topicCourseById.get(row.target.topicId);
+			if (cid && courseById.has(cid)) newMaterialCourseIds.add(cid);
+		}
+	}
+	const singleManualNewCourse: Course | null =
+		newMaterialCourseIds.size === 1 ? courseById.get([...newMaterialCourseIds][0]!) ?? null : null;
+	const multiManualNewCourses = newMaterialCourseIds.size > 1;
 
 	const renderTomorrowDetails = (className: string): HTMLElement => {
 		const tomorrowBox = createEl("details", { className });
@@ -570,6 +982,22 @@ export function renderTodayView(
 			createEl("span", { className: "ep-muted ep-small", text: "Következő lépés" }),
 		);
 		head.appendChild(headLeft);
+
+		const headRight = createEl("div", { className: "ep-action-group" });
+		if (singleManualNewCourse && callbacks.onToggleCourseSprint) {
+			headRight.appendChild(
+				createSprintToggleButton({
+					courseId: singleManualNewCourse.id,
+					courseName: singleManualNewCourse.name,
+					isSprint: singleManualNewCourse.learningPace === "sprint",
+					signal,
+					onToggle: callbacks.onToggleCourseSprint,
+				}),
+			);
+		}
+		if (detailsTriggerWrap) {
+			headRight.appendChild(detailsTriggerWrap);
+		}
 		const moreBtnSlot = createEl("span");
 		ctx.ui.mountButton(
 			moreBtnSlot,
@@ -581,12 +1009,19 @@ export function renderTodayView(
 			},
 			{ signal },
 		);
-		head.appendChild(moreBtnSlot);
+		headRight.appendChild(moreBtnSlot);
+		head.appendChild(headRight);
 		newHero.appendChild(head);
 
 		const list = createEl("div", { className: "ep-compact-list" });
 		dash.newMaterialRows.forEach((row, idx) => {
-			list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, idx === 0, clipCountByTopic, topicCourseById));
+			const rowCourse =
+				multiManualNewCourses && row.target.kind === "topic"
+					? courseById.get(topicCourseById.get(row.target.topicId) ?? "") ?? null
+					: null;
+			list.appendChild(
+				renderNewMaterialRow(ctx, row, signal, callbacks, idx === 0, clipCountByTopic, topicCourseById, rowCourse),
+			);
 		});
 		newHero.appendChild(list);
 		section.appendChild(newHero);
@@ -643,10 +1078,11 @@ export function renderTodayView(
 			attrs: { "data-ep-focus-mode": hasPractice ? "practice" : "empty" },
 		});
 		const heroHead = createEl("div", { className: "ep-hero-head" });
-		heroHead.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorlások" }));
+		const heroHeadLeft = createEl("div", { className: "ep-hero-head-left" });
+		heroHeadLeft.appendChild(createEl("h2", { className: "ep-hero-title", text: "Ma javasolt gyakorlások" }));
 		if (hasPractice) {
 			const totalDue = Math.max(dash.totalDuePracticeCount, dash.heroPracticeRows.length);
-			heroHead.appendChild(
+			heroHeadLeft.appendChild(
 				createEl("span", {
 					className: "ep-muted ep-small ep-tabular",
 					text: `${dash.heroPracticeRows.length} / ${totalDue} esedékes · prioritás szerint`,
@@ -656,12 +1092,18 @@ export function renderTodayView(
 				}),
 			);
 		}
+		heroHead.appendChild(heroHeadLeft);
+
+		const heroHeadRight = createEl("div", { className: "ep-action-group" });
+		if (detailsTriggerWrap) {
+			heroHeadRight.appendChild(detailsTriggerWrap);
+		}
 		if (nearestUpcoming && callbacks.onOpenCourseMock) {
 			const mockSlot = createEl("span", {
 				className: "ep-hero-mock-trigger",
 				title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
 			});
-			heroHead.appendChild(mockSlot);
+			heroHeadRight.appendChild(mockSlot);
 			ctx.ui.mountButton(
 				mockSlot,
 				{
@@ -674,6 +1116,7 @@ export function renderTodayView(
 				{ signal },
 			);
 		}
+		heroHead.appendChild(heroHeadRight);
 		heroCard.appendChild(heroHead);
 
 		const overflowRows = dash.overflowPracticeRows ?? [];
@@ -752,6 +1195,18 @@ export function renderTodayView(
 			const newPanel = createEl("div", { className: "ep-new-material-panel" });
 			const head = createEl("div", { className: "ep-hero-head" });
 			head.appendChild(createEl("h3", { className: "ep-sub-title", text: "Új anyag tanulása" }));
+			const newHeadRight = createEl("div", { className: "ep-action-group" });
+			if (singleManualNewCourse && callbacks.onToggleCourseSprint) {
+				newHeadRight.appendChild(
+					createSprintToggleButton({
+						courseId: singleManualNewCourse.id,
+						courseName: singleManualNewCourse.name,
+						isSprint: singleManualNewCourse.learningPace === "sprint",
+						signal,
+						onToggle: callbacks.onToggleCourseSprint,
+					}),
+				);
+			}
 			const moreBtnSlot = createEl("span");
 			ctx.ui.mountButton(
 				moreBtnSlot,
@@ -763,12 +1218,19 @@ export function renderTodayView(
 				},
 				{ signal },
 			);
-			head.appendChild(moreBtnSlot);
+			newHeadRight.appendChild(moreBtnSlot);
+			head.appendChild(newHeadRight);
 			newPanel.appendChild(head);
 
 			const list = createEl("div", { className: "ep-compact-list" });
 			for (const row of dash.newMaterialRows) {
-				list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, false, clipCountByTopic, topicCourseById));
+				const rowCourse =
+					multiManualNewCourses && row.target.kind === "topic"
+						? courseById.get(topicCourseById.get(row.target.topicId) ?? "") ?? null
+						: null;
+				list.appendChild(
+					renderNewMaterialRow(ctx, row, signal, callbacks, false, clipCountByTopic, topicCourseById, rowCourse),
+				);
 			}
 			newPanel.appendChild(list);
 			section.appendChild(newPanel);

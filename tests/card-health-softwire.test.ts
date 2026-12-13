@@ -1189,7 +1189,7 @@ describe("S4: Zero-Mutation, Momentum Isolation & focus-report.json byte-cap / o
 });
 
 describe("S5: UI rendering (today-view.ts, view.ts, momentum-ui.ts popover)", () => {
-	it("today-view renders .ep-card-load-bar including reviewedTodayCount-only case, and 0 nodes when 0/unavailable", async () => {
+	it("today-view omits legacy .ep-card-load-bar and exposes card load inside Mai részletek / Kártyák disclosure (0 trigger when 0/unavailable)", async () => {
 		const root = makeTempDir();
 		const dataDir = path.join(root, "plugins", "exam-planner", "data");
 		fs.mkdirSync(dataDir, { recursive: true });
@@ -1224,11 +1224,12 @@ describe("S5: UI rendering (today-view.ts, view.ts, momentum-ui.ts popover)", ()
 					onOpenCoursesTab: () => undefined,
 				};
 
-				// 1. Unavailable -> 0 .ep-card-load-bar nodes
+				// 1. Unavailable -> 0 .ep-card-load-bar nodes and 0 card-load disclosure trigger
 				const emptyEl = renderTodayView(mockCtx, snap, ac.signal, callbacks) as unknown as FakeDomNode;
 				assert.equal(emptyEl.findAll((n) => n.className.includes("ep-card-load-bar")).length, 0);
+				assert.equal(emptyEl.findAll((n) => n.getAttribute("data-ep-card-details-trigger") === "true").length, 0);
 
-				// 2. reviewedTodayCount > 0 even with totalCards === 0 & totalDueToday === 0 -> renders bar!
+				// 2. reviewedTodayCount > 0 even with totalCards === 0 & totalDueToday === 0 -> 0 .ep-card-load-bar, renders disclosure trigger + popover content!
 				const snapReviewedOnly: PlannerSnapshot = {
 					...snap,
 					smartDashboard: {
@@ -1266,13 +1267,16 @@ describe("S5: UI rendering (today-view.ts, view.ts, momentum-ui.ts popover)", ()
 					ac.signal,
 					callbacks,
 				) as unknown as FakeDomNode;
-				const bars = populatedEl.findAll((n) => n.className.includes("ep-card-load-bar"));
-				assert.equal(bars.length, 1);
-				const barText = bars[0]!.fullText;
-				assert.ok(barText.includes("Képkitakarás"));
-				assert.ok(barText.includes("Flashcards"));
-				assert.ok(barText.includes("10 kártya"));
-				assert.ok(barText.includes("Újratanulás: 1"));
+				assert.equal(populatedEl.findAll((n) => n.className.includes("ep-card-load-bar")).length, 0);
+				const triggers = populatedEl.findAll((n) => n.getAttribute("data-ep-card-details-trigger") === "true");
+				assert.equal(triggers.length, 1);
+				const popover = populatedEl.findAll((n) => n.getAttribute("data-ep-today-details-popover") === "true")[0];
+				assert.ok(popover, "Mai részletek popover jelen van");
+				const popText = popover.fullText;
+				assert.ok(popText.includes("Képkitakarás"));
+				assert.ok(popText.includes("Flashcards"));
+				assert.ok(popText.includes("10 kártya"));
+				assert.ok(popText.includes("Újratanulás: 1"));
 				ac.abort();
 			});
 		} finally {

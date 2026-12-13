@@ -1294,7 +1294,9 @@ export interface AdaptiveRoadmapSnapshot {
 export interface EffortWeightProposal {
 	targetKey: string;
 	title: string;
+	containerId?: string;
 	containerName: string;
+	containerColor?: string;
 	currentWeight: number;
 	proposedWeight: number;
 	reason: string;
@@ -1314,6 +1316,8 @@ export interface ExamEtaDiffRow {
 export interface StrategyPlanPreview {
 	baseRevision: number;
 	modelUsed: string;
+	strategyHeadline?: string;
+	todayAction?: string;
 	summaryHu: string;
 	triageAdvice: string | null;
 	effortWeights: Record<string, number>;

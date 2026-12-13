@@ -1,7 +1,7 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { ClipImageBlobCache, renderStudyClipsPanel, type ClipsViewState } from "./clips-view.ts";
 import { formatConfidenceOption } from "./confidence.ts";
-import { createConfidencePill, createConfidenceSelectWidget } from "./confidence-ui.ts";
+import { createConfidencePill, createConfidenceRadioWidget } from "./confidence-ui.ts";
 import { openCourseMockDialog } from "./course-mock-dialog.ts";
 import { isMomentumSnapshot } from "./momentum-ui.ts";
 import {
@@ -18,7 +18,6 @@ import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
 import {
 	PRACTICE_BADGE_META,
 	PRACTICE_REASON_LABELS,
-	filterRedundantTriggerReasons,
 	renderTodayView,
 } from "./today-view.ts";
 import {
@@ -34,6 +33,7 @@ import {
 	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
+	type AvailableSessionSummary,
 	type BundleExportBeginResult,
 	type BundleExportChunkResult,
 	type BundleImportCommitResult,
@@ -43,6 +43,7 @@ import {
 	type CourseLearningDepth,
 	type CourseLearningPace,
 	type CourseMetrics,
+	type CourseMockSessionLink,
 	type CourseSourceRef,
 	type DismissProgressProposalResult,
 	type ExportBackupResult,
@@ -79,12 +80,266 @@ import {
 	copyTextWithDialogFallback,
 	createBookmarkSvgElement,
 	createEl,
+	createSprintToggleButton,
 	formatDaysUntilExam,
 	formatErrorMessage,
+	formatShortHuDate,
+	formatSprintToggleTooltip,
+	normalizeSearchText,
 	uint8ToBase64,
 } from "./ui-helpers.ts";
 
 export { base64ToUint8, uint8ToBase64 };
+
+export interface GroupTopicSessionsInput {
+	sessions: readonly AvailableSessionSummary[];
+	linkedSessionIds: ReadonlySet<string>;
+	initialLinkedOrder?: readonly string[];
+	currentCourse: Pick<Course, "id" | "name" | "subjectAliases">;
+	courses: readonly Pick<Course, "id" | "name" | "subjectAliases">[];
+	topics: readonly Pick<Topic, "courseId" | "linkedSessionIds">[];
+	courseMockSessions?: readonly Pick<CourseMockSessionLink, "courseId" | "chatId">[];
+	query: string;
+}
+
+export interface GroupedTopicSessions {
+	linked: AvailableSessionSummary[];
+	missingIds: string[];
+	currentCourse: AvailableSessionSummary[];
+	otherCourses: AvailableSessionSummary[];
+	hasQuery: boolean;
+}
+
+export function groupAndFilterTopicSessions(input: GroupTopicSessionsInput): GroupedTopicSessions {
+	const queryNorm = normalizeSearchText(input.query);
+	const hasQuery = queryNorm.length > 0;
+	const matchesQuery = (title: string, id: string): boolean => {
+		if (!hasQuery) return true;
+		return normalizeSearchText(title).includes(queryNorm) || normalizeSearchText(id).includes(queryNorm);
+	};
+
+	const byId = new Map<string, AvailableSessionSummary>(input.sessions.map((s) => [s.id, s]));
+
+	// Preserve initial linked snapshot order so checking/unchecking rows does NOT jump them under the cursor
+	const linkedBucketIds = new Set<string>(input.initialLinkedOrder ?? [...input.linkedSessionIds]);
+	const orderedLinkedIds: string[] = [];
+	for (const id of input.initialLinkedOrder ?? []) {
+		if (!orderedLinkedIds.includes(id)) orderedLinkedIds.push(id);
+	}
+	for (const id of input.linkedSessionIds) {
+		if (!linkedBucketIds.has(id)) {
+			linkedBucketIds.add(id);
+			orderedLinkedIds.push(id);
+		}
+	}
+
+	const linked: AvailableSessionSummary[] = [];
+	const missingIds: string[] = [];
+	const seenLinked = new Set<string>();
+	for (const id of orderedLinkedIds) {
+		if (seenLinked.has(id)) continue;
+		seenLinked.add(id);
+		const known = byId.get(id);
+		if (known) {
+			if (matchesQuery(known.title, known.id)) {
+				linked.push(known);
+			}
+		} else if (input.linkedSessionIds.has(id)) {
+			if (!hasQuery || matchesQuery("nem elerheto session", id)) {
+				missingIds.push(id);
+			}
+		}
+	}
+
+	// Infer course ownership for unlinked sessions
+	const currentCourseSessionIds = new Set<string>();
+	const otherCourseSessionIds = new Set<string>();
+	for (const t of input.topics) {
+		for (const sid of t.linkedSessionIds) {
+			if (t.courseId === input.currentCourse.id) currentCourseSessionIds.add(sid);
+			else otherCourseSessionIds.add(sid);
+		}
+	}
+	for (const mock of input.courseMockSessions ?? []) {
+		if (mock.courseId === input.currentCourse.id) currentCourseSessionIds.add(mock.chatId);
+		else otherCourseSessionIds.add(mock.chatId);
+	}
+
+	const currentNameTokens = [
+		normalizeSearchText(input.currentCourse.name),
+		...(input.currentCourse.subjectAliases ?? []).map((a) => normalizeSearchText(a)),
+	].filter((tok) => tok.length >= 2);
+
+	const sortNewestFirst = (a: AvailableSessionSummary, b: AvailableSessionSummary): number =>
+		(b.updatedAt || "").localeCompare(a.updatedAt || "") || a.title.localeCompare(b.title, "hu");
+
+	const currentCourse: AvailableSessionSummary[] = [];
+	const otherCourses: AvailableSessionSummary[] = [];
+
+	for (const s of input.sessions) {
+		if (linkedBucketIds.has(s.id)) continue;
+		if (!matchesQuery(s.title, s.id)) continue;
+		const titleNorm = normalizeSearchText(s.title);
+		const matchesName = currentNameTokens.some((tok) => titleNorm.includes(tok));
+		const belongsToCurrent =
+			currentCourseSessionIds.has(s.id) || (!otherCourseSessionIds.has(s.id) && matchesName);
+		if (belongsToCurrent) {
+			currentCourse.push(s);
+		} else {
+			otherCourses.push(s);
+		}
+	}
+
+	currentCourse.sort(sortNewestFirst);
+	otherCourses.sort(sortNewestFirst);
+
+	return {
+		linked,
+		missingIds,
+		currentCourse,
+		otherCourses,
+		hasQuery,
+	};
+}
+
+interface DialogCloseGuardOptions {
+	ctx: PluginFrontendContext;
+	dialogContainer: HTMLElement;
+	dialogRoot: HTMLElement;
+	footerEl: HTMLElement;
+	dialogSignal: AbortSignal;
+	isDirty: () => boolean;
+	onClose: () => void;
+	onSave: () => Promise<void> | void;
+}
+
+function attachDialogCloseGuard(opts: DialogCloseGuardOptions): {
+	requestClose: () => void;
+	hideConfirm: () => void;
+} {
+	const dirtyBar = createEl("div", {
+		className: "ep-dialog-dirty-bar",
+		attrs: { role: "alert" },
+	});
+	dirtyBar.hidden = true;
+	dirtyBar.appendChild(createEl("span", { className: "ep-small ep-dirty-msg", text: "Elveted a módosításokat?" }));
+	const dirtyActs = createEl("div", { className: "ep-action-group" });
+	const keepSlot = createEl("span");
+	const discardSlot = createEl("span");
+	dirtyActs.append(keepSlot, discardSlot);
+	dirtyBar.appendChild(dirtyActs);
+	opts.footerEl.appendChild(dirtyBar);
+
+	const hideConfirm = (): void => {
+		dirtyBar.hidden = true;
+	};
+
+	opts.ctx.ui.mountButton(
+		keepSlot,
+		{
+			label: "Szerkesztés folytatása",
+			variant: "ghost",
+			size: "xs",
+			onClick: () => hideConfirm(),
+		},
+		{ signal: opts.dialogSignal },
+	);
+	opts.ctx.ui.mountButton(
+		discardSlot,
+		{
+			label: "Elvetés",
+			variant: "destructive",
+			size: "xs",
+			onClick: () => opts.onClose(),
+		},
+		{ signal: opts.dialogSignal },
+	);
+
+	const requestClose = (): void => {
+		if (!opts.isDirty()) {
+			opts.onClose();
+			return;
+		}
+		dirtyBar.hidden = false;
+	};
+
+	const dialogFrame =
+		typeof opts.dialogContainer.closest === "function"
+			? opts.dialogContainer.closest("[data-plugin-ui-dialog]")
+			: null;
+
+	const isFrameInert = (): boolean =>
+		Boolean(dialogFrame && typeof dialogFrame.closest === "function" && dialogFrame.closest("[inert]"));
+
+	const isInsidePopupPortal = (target: Node | null): boolean => {
+		if (!target) return false;
+		const el = target as Element;
+		return typeof el.closest === "function" && Boolean(el.closest("[data-interaction-popup-host]"));
+	};
+
+	// Path 2: Host × button capture
+	if (dialogFrame && typeof dialogFrame.addEventListener === "function") {
+		dialogFrame.addEventListener(
+			"click",
+			(ev) => {
+				if (!opts.isDirty() || isFrameInert()) return;
+				const target = ev.target as Element | null;
+				const closeBtn =
+					target && typeof target.closest === "function"
+						? target.closest('button[aria-label="Close dialog"]')
+						: null;
+				if (!closeBtn) return;
+				ev.preventDefault();
+				ev.stopImmediatePropagation();
+				requestClose();
+			},
+			{ capture: true, signal: opts.dialogSignal },
+		);
+	}
+
+	// Path 3 & 4: Window Escape & Host Backdrop capture
+	if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+		window.addEventListener(
+			"keydown",
+			(ev) => {
+				if ((ev as KeyboardEvent).key !== "Escape") return;
+				if (!opts.isDirty() || isFrameInert()) return;
+				ev.preventDefault();
+				ev.stopImmediatePropagation();
+				requestClose();
+			},
+			{ capture: true, signal: opts.dialogSignal },
+		);
+
+		const interceptBackdrop = (ev: Event): void => {
+			if (!opts.isDirty() || !dialogFrame || isFrameInert()) return;
+			const target = ev.target;
+			if (typeof Node === "undefined" || !(target instanceof Node)) return;
+			if (dialogFrame.contains(target)) return;
+			if (isInsidePopupPortal(target)) return;
+			ev.preventDefault();
+			ev.stopImmediatePropagation();
+			requestClose();
+		};
+		window.addEventListener("pointerdown", interceptBackdrop, { capture: true, signal: opts.dialogSignal });
+		window.addEventListener("click", interceptBackdrop, { capture: true, signal: opts.dialogSignal });
+	}
+
+	// Ctrl+Enter / Cmd+Enter triggers Save from anywhere in the dialog
+	opts.dialogRoot.addEventListener(
+		"keydown",
+		(ev) => {
+			const kev = ev as KeyboardEvent;
+			if (kev.key === "Enter" && (kev.ctrlKey || kev.metaKey)) {
+				ev.preventDefault();
+				void opts.onSave();
+			}
+		},
+		{ signal: opts.dialogSignal },
+	);
+
+	return { requestClose, hideConfirm };
+}
 
 type ActiveTab = "today" | "roadmap" | "courses";
 type CourseSubTab = "topics" | "clips" | "questions";
@@ -726,6 +981,11 @@ export function mountPlannerView(
 	const roadmapLaterExpandedIds = new Set<string>();
 	let attachingSourceCourseId: string | null = null;
 	let indexingSourceId: string | null = null;
+	const paceWriteQueueByCourse = new Map<string, Promise<void>>();
+	const pendingPaceByCourse = new Map<string, { pace: CourseLearningPace; writeSeq: number }>();
+	const confirmedPaceByCourse = new Map<string, CourseLearningPace | undefined>();
+	const selfPaceRevisions = new Set<number>();
+	let paceWriteSeqCounter = 0;
 
 	async function handleAttachSourceFile(course: Course, file: File): Promise<void> {
 		if (mountSignal.aborted || attachingSourceCourseId) return;
@@ -1382,7 +1642,7 @@ export function mountPlannerView(
 			if (!mountSignal.aborted) {
 				strategyPreview = null;
 				adoptSnapshot(next);
-				showInfo("AI Stratéga súlyozás elfogadva.");
+				showInfo("A stratégia alkalmazva.");
 			}
 		} catch (error) {
 			if (!mountSignal.aborted) setError(error);
@@ -1420,6 +1680,117 @@ export function mountPlannerView(
 		});
 	}
 
+	function applyPendingPacesToSnapshot(next: PlannerSnapshot): PlannerSnapshot {
+		if (pendingPaceByCourse.size === 0) return next;
+		return {
+			...next,
+			state: {
+				...next.state,
+				courses: next.state.courses.map((course) => {
+					const pending = pendingPaceByCourse.get(course.id);
+					if (!pending) return course;
+					return { ...course, learningPace: pending.pace };
+				}),
+			},
+		};
+	}
+
+	function syncSprintButtonsInDom(courseId: string, pace: CourseLearningPace | undefined): void {
+		const isSprint = pace === "sprint";
+		const buttons = container.querySelectorAll("[data-ep-sprint-toggle]");
+		for (const node of buttons) {
+			const btn = node as HTMLButtonElement;
+			if (btn.getAttribute("data-ep-sprint-toggle") !== courseId) continue;
+			btn.setAttribute("aria-pressed", String(isSprint));
+			const courseName =
+				btn.getAttribute("data-ep-course-name") ??
+				snapshot?.state.courses.find((c) => c.id === courseId)?.name ??
+				"";
+			btn.title = formatSprintToggleTooltip(courseName, isSprint);
+		}
+	}
+
+	function handleToggleCourseSprint(courseId: string, nextPace: CourseLearningPace): void {
+		if (mountSignal.aborted || !snapshot) return;
+		const existingCourse = snapshot.state.courses.find((c) => c.id === courseId);
+		if (!existingCourse) return;
+		if (!confirmedPaceByCourse.has(courseId)) {
+			confirmedPaceByCourse.set(courseId, existingCourse.learningPace);
+		}
+		const mySeq = ++paceWriteSeqCounter;
+		pendingPaceByCourse.set(courseId, { pace: nextPace, writeSeq: mySeq });
+		snapshot = applyPendingPacesToSnapshot(snapshot);
+		syncSprintButtonsInDom(courseId, nextPace);
+
+		const prevQueue = paceWriteQueueByCourse.get(courseId) ?? Promise.resolve();
+		const task = prevQueue
+			.catch(() => undefined)
+			.then(async () => {
+				if (mountSignal.aborted) return;
+				try {
+					const next = await ctx.call<PlannerSnapshot>("set-course-learning-pace", {
+						courseId,
+						learningPace: nextPace,
+					});
+					if (mountSignal.aborted) return;
+					const latest = pendingPaceByCourse.get(courseId);
+					if (latest && latest.writeSeq === mySeq) {
+						const savedCourse = next.state.courses.find((c) => c.id === courseId);
+						confirmedPaceByCourse.set(courseId, savedCourse?.learningPace);
+						pendingPaceByCourse.delete(courseId);
+						selfPaceRevisions.add(next.state.revision);
+						const merged = applyPendingPacesToSnapshot(next);
+						const active = typeof document !== "undefined" ? document.activeElement : null;
+						const focusedOnSprint = Boolean(
+							active &&
+								typeof (active as Element).getAttribute === "function" &&
+								(active as Element).getAttribute("data-ep-sprint-toggle") !== null,
+						);
+						if (focusedOnSprint) {
+							if (!snapshot || merged.state.revision >= snapshot.state.revision) {
+								requestSeq += 1;
+								snapshot = merged;
+								loading = false;
+							}
+							syncSprintButtonsInDom(courseId, savedCourse?.learningPace);
+						} else {
+							adoptSnapshot(merged);
+						}
+					}
+				} catch (error) {
+					if (mountSignal.aborted) return;
+					const latest = pendingPaceByCourse.get(courseId);
+					if (latest && latest.writeSeq === mySeq) {
+						pendingPaceByCourse.delete(courseId);
+						const fallbackPace = confirmedPaceByCourse.get(courseId);
+						if (snapshot) {
+							snapshot = {
+								...snapshot,
+								state: {
+									...snapshot.state,
+									courses: snapshot.state.courses.map((c) => {
+										if (c.id !== courseId) return c;
+										const restored = { ...c };
+										if (fallbackPace !== undefined) restored.learningPace = fallbackPace;
+										else delete restored.learningPace;
+										return restored;
+									}),
+								},
+							};
+						}
+						syncSprintButtonsInDom(courseId, fallbackPace);
+						setError(error);
+					}
+				}
+			});
+		const tracked = task.finally(() => {
+			if (paceWriteQueueByCourse.get(courseId) === tracked) {
+				paceWriteQueueByCourse.delete(courseId);
+			}
+		});
+		paceWriteQueueByCourse.set(courseId, tracked);
+	}
+
 	async function handleLaunchSmart(
 		target: PracticeTarget,
 		sessionKind: "practice" | "teach",
@@ -1430,6 +1801,17 @@ export function mountPlannerView(
 		errorBanner = null;
 		render();
 		try {
+			// Race-free Sprint -> Tanulás: await pending pace write for this course BEFORE Teach launch (Practice isolated!)
+			if (sessionKind === "teach" && target.kind === "topic") {
+				const targetCourseId = snapshot?.state.topics.find((t) => t.id === target.topicId)?.courseId;
+				if (targetCourseId) {
+					const pendingWrite = paceWriteQueueByCourse.get(targetCourseId);
+					if (pendingWrite) {
+						await pendingWrite;
+					}
+				}
+			}
+			if (mountSignal.aborted) return;
 			await launchSmartSession(
 				{
 					call: (op, input) => ctx.call(op, input),
@@ -1500,16 +1882,22 @@ export function mountPlannerView(
 		if (snapshot && next.state.revision < snapshot.state.revision) {
 			return;
 		}
+		for (const course of next.state.courses) {
+			if (!pendingPaceByCourse.has(course.id)) {
+				confirmedPaceByCourse.set(course.id, course.learningPace);
+			}
+		}
+		const merged = applyPendingPacesToSnapshot(next);
 		requestSeq += 1;
-		snapshot = next;
+		snapshot = merged;
 		loading = false;
-		if (selected?.kind === "course" && !next.state.courses.some((c) => c.id === selected!.id)) {
+		if (selected?.kind === "course" && !merged.state.courses.some((c) => c.id === selected!.id)) {
 			selected = null;
-		} else if (selected?.kind === "path" && !next.smartDashboard.syncedPaths.some((p) => p.id === selected!.id)) {
+		} else if (selected?.kind === "path" && !merged.smartDashboard.syncedPaths.some((p) => p.id === selected!.id)) {
 			selected = null;
 		}
 		if (!selected) {
-			selected = pickDefaultSelection(next);
+			selected = pickDefaultSelection(merged);
 		}
 		render();
 	}
@@ -1560,8 +1948,10 @@ export function mountPlannerView(
 			{
 				title,
 				content: (dialogContainer, dialogSignal) => {
-					const root = createEl("div", { className: "ep-dialog" });
-					root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+					const root = createEl("div", { className: "ep-dialog ep-dialog-course" });
+					const headerEl = createEl("div", { className: "ep-dialog-header" });
+					headerEl.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+					root.appendChild(headerEl);
 
 					const inlineError = createEl("div", { className: "ep-inline-error" });
 					inlineError.hidden = true;
@@ -1653,7 +2043,23 @@ export function mountPlannerView(
 					);
 					paletteRow.appendChild(hexInput);
 
-					// Fázis 4: Opcionális összekapcsolt Learning Path (konténer-egyesítés, 0 dupla vizsga!)
+					const learningPaceSelect = createEl("select", { className: "ep-select" });
+					learningPaceSelect.append(
+						createEl("option", { text: "Alapértelmezett", attrs: { value: "" } }),
+						createEl("option", { text: "Normál", attrs: { value: "normal" } }),
+						createEl("option", { text: "Sprint", attrs: { value: "sprint" } }),
+					);
+					learningPaceSelect.value = editing?.learningPace ?? "";
+
+					const learningDepthSelect = createEl("select", { className: "ep-select" });
+					learningDepthSelect.append(
+						createEl("option", { text: "Alapértelmezett", attrs: { value: "" } }),
+						createEl("option", { text: "Alapgerinc", attrs: { value: "core" } }),
+						createEl("option", { text: "Mélyítés", attrs: { value: "deep" } }),
+					);
+					learningDepthSelect.value = editing?.learningDepth ?? "";
+
+					// Advanced fields inside collapsed <details class="ep-course-advanced">
 					const availablePaths = snapshot?.smartDashboard.availableLearningPaths ?? [];
 					const linkedPathSelect = createEl("select", { className: "ep-select" });
 					linkedPathSelect.appendChild(createEl("option", { text: "Nincs összekapcsolva", attrs: { value: "" } }));
@@ -1680,7 +2086,6 @@ export function mountPlannerView(
 						linkedPathSelect.appendChild(missingOpt);
 					}
 
-					// Fázis 4 (W4): Opcionális Mistracker tárgynév-aliasok (vesszővel elválasztva)
 					const aliasesInput = createEl("input", {
 						className: "ep-input",
 						attrs: {
@@ -1706,151 +2111,205 @@ export function mountPlannerView(
 						signal: dialogSignal,
 					});
 
-					const learningDepthSelect = createEl("select", { className: "ep-select" });
-					learningDepthSelect.append(
-						createEl("option", { text: "Alapértelmezett (nincs beállítva)", attrs: { value: "" } }),
-						createEl("option", { text: "Alapgerinc (core — vizsgaképes mag)", attrs: { value: "core" } }),
-						createEl("option", { text: "Mélyítés (deep — mechanisztikus)", attrs: { value: "deep" } }),
-					);
-					learningDepthSelect.value = editing?.learningDepth ?? "";
-
-					const learningPaceSelect = createEl("select", { className: "ep-select" });
-					learningPaceSelect.append(
-						createEl("option", { text: "Alapértelmezett (nincs beállítva)", attrs: { value: "" } }),
-						createEl("option", { text: "Normál (~30 mp felidézés)", attrs: { value: "normal" } }),
-						createEl("option", { text: "Sprint (0 predict, 1 kör/blokk)", attrs: { value: "sprint" } }),
-					);
-					learningPaceSelect.value = editing?.learningPace ?? "";
-
-					const form = createEl("div", { className: "ep-form" });
+					const form = createEl("div", { className: "ep-form ep-dialog-body" });
 					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tantárgy neve" }), nameInput));
-					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga dátuma" }), dateInput));
 
-					const twoCol = createEl("div", { className: "ep-form-grid" });
-					twoCol.appendChild(
+					const dateBufferGrid = createEl("div", { className: "ep-form-grid" });
+					dateBufferGrid.append(
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Vizsga dátuma" }), dateInput),
 						createEl("label", { className: "ep-field" }, createEl("span", { text: "Ismétlési puffer (nap)" }), bufferInput),
 					);
-					twoCol.appendChild(
+					form.appendChild(dateBufferGrid);
+
+					form.appendChild(
 						createEl(
 							"div",
 							{ className: "ep-field" },
 							createEl("span", { text: "Napi tételcél" }),
 							createEl(
-								"label",
-								{ className: "ep-check-row ep-small" },
-								autoTargetCheck,
-								createEl("span", { text: "Automatikus (0 — GPS)" }),
+								"div",
+								{ className: "ep-course-target-row" },
+								createEl(
+									"label",
+									{ className: "ep-check-row ep-small" },
+									autoTargetCheck,
+									createEl("span", { text: "Automatikus (0 — GPS)" }),
+								),
+								targetInput,
 							),
-							targetInput,
 						),
 					);
-					form.appendChild(twoCol);
+
 					form.appendChild(createEl("div", { className: "ep-field" }, createEl("span", { text: "Szín" }), paletteRow));
-					if (availablePaths.length > 0 || editing?.linkedPathId) {
-						form.appendChild(
-							createEl(
-								"label",
-								{ className: "ep-field" },
-								createEl("span", { text: "Összekapcsolt Learning Path (opcionális)" }),
-								linkedPathSelect,
-							),
-						);
-					}
-					form.appendChild(
-						createEl(
-							"label",
-							{ className: "ep-field" },
-							createEl("span", { text: "Mistracker tárgynév-aliasok (opcionális)" }),
-							aliasesInput,
-						),
-					);
+					form.appendChild(createEl("hr", { className: "ep-dialog-divider" }));
+
 					const profileGrid = createEl("div", { className: "ep-form-grid" });
 					profileGrid.append(
 						createEl(
 							"label",
 							{ className: "ep-field" },
-							createEl("span", { text: "Tanulási mélység (opcionális)" }),
-							learningDepthSelect,
+							createEl("span", { text: "Tanulási tempó" }),
+							learningPaceSelect,
 						),
 						createEl(
 							"label",
 							{ className: "ep-field" },
-							createEl("span", { text: "Tanulási tempó (opcionális)" }),
-							learningPaceSelect,
+							createEl("span", { text: "Tanulási mélység" }),
+							learningDepthSelect,
 						),
 					);
 					form.appendChild(profileGrid);
 					form.appendChild(
+						createEl("p", {
+							className: "ep-muted ep-small ep-profile-helper",
+							text: "A Sprint mód tömörebben, felesleges körök nélkül tanít a teljes tananyag megtartásával. A Gyakorlás változatlan marad.",
+						}),
+					);
+
+					// Collapsed Haladó beállítások
+					const advancedDetails = createEl("details", { className: "ep-course-advanced" });
+					advancedDetails.open = false;
+					advancedDetails.appendChild(
+						createEl("summary", {
+							className: "ep-course-advanced-summary ep-small",
+							text: "Haladó beállítások",
+						}),
+					);
+					const advBody = createEl("div", { className: "ep-course-advanced-body" });
+					if (availablePaths.length > 0 || editing?.linkedPathId) {
+						advBody.appendChild(
+							createEl(
+								"label",
+								{ className: "ep-field" },
+								createEl("span", { text: "Összekapcsolt Learning Path" }),
+								linkedPathSelect,
+							),
+						);
+					}
+					advBody.appendChild(
 						createEl(
 							"label",
 							{ className: "ep-field" },
-							createEl("span", { text: "Tantárgyi irányelvek (opcionális)" }),
+							createEl("span", { text: "Mistracker tárgynév-aliasok" }),
+							aliasesInput,
+						),
+					);
+					advBody.appendChild(
+						createEl(
+							"label",
+							{ className: "ep-field" },
+							createEl("span", { text: "Tantárgyi irányelvek" }),
 							courseNotesInput,
 							courseNotesMeta,
 						),
 					);
+					advancedDetails.appendChild(advBody);
+					form.appendChild(advancedDetails);
 					root.appendChild(form);
 
+					const initialSnap = {
+						name: nameInput.value,
+						examDate: dateInput.value,
+						bufferDays: bufferInput.value,
+						autoTarget: autoTargetCheck.checked,
+						targetVal: targetInput.value,
+						color: hexInput.value.trim().toLowerCase(),
+						pace: learningPaceSelect.value,
+						depth: learningDepthSelect.value,
+						linkedPath: linkedPathSelect.value,
+						aliases: aliasesInput.value,
+						notes: courseNotesInput.value,
+					};
+					const isDirty = (): boolean =>
+						nameInput.value !== initialSnap.name ||
+						dateInput.value !== initialSnap.examDate ||
+						bufferInput.value !== initialSnap.bufferDays ||
+						autoTargetCheck.checked !== initialSnap.autoTarget ||
+						(!autoTargetCheck.checked && targetInput.value !== initialSnap.targetVal) ||
+						hexInput.value.trim().toLowerCase() !== initialSnap.color ||
+						learningPaceSelect.value !== initialSnap.pace ||
+						learningDepthSelect.value !== initialSnap.depth ||
+						linkedPathSelect.value !== initialSnap.linkedPath ||
+						aliasesInput.value !== initialSnap.aliases ||
+						courseNotesInput.value !== initialSnap.notes;
+
 					const footer = createEl("div", { className: "ep-dialog-footer" });
+					const footerMain = createEl("div", { className: "ep-dialog-footer-main" });
 					const cancelSlot = createEl("span");
 					const saveSlot = createEl("span");
-					footer.append(cancelSlot, saveSlot);
+					footerMain.append(cancelSlot, saveSlot);
+					footer.appendChild(footerMain);
 					root.appendChild(footer);
 					dialogContainer.appendChild(root);
 
+					let saving = false;
+					const doSave = async (): Promise<void> => {
+						if (saving) return;
+						inlineError.hidden = true;
+						const bufferDays = Number.parseInt(bufferInput.value, 10);
+						const dailyTarget = autoTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10);
+						saving = true;
+						saveBtn.update({ disabled: true });
+						requestSeq += 1;
+						try {
+							const parsedAliases = aliasesInput.value
+								.split(",")
+								.map((s) => s.trim())
+								.filter((s) => s.length > 0);
+							const linkedPathVal = linkedPathSelect.value.trim();
+							const next = await ctx.call<PlannerSnapshot>("save-course", {
+								...(editing ? { id: editing.id } : {}),
+								name: nameInput.value,
+								color: hexInput.value.trim(),
+								examDate: dateInput.value,
+								bufferDays,
+								dailyTarget,
+								courseNotes: courseNotesInput.value,
+								learningDepth: (learningDepthSelect.value as CourseLearningDepth) || null,
+								learningPace: (learningPaceSelect.value as CourseLearningPace) || null,
+								linkedPathId: linkedPathVal || null,
+								subjectAliases: parsedAliases,
+							});
+							if (!mountSignal.aborted) {
+								if (!editing && next.state.courses.length > 0) {
+									selected = { kind: "course", id: next.state.courses[next.state.courses.length - 1]!.id };
+									activeTab = "courses";
+								}
+								adoptSnapshot(next);
+							}
+							dialogHandle.dispose();
+						} catch (error) {
+							inlineError.textContent = formatErrorMessage(error);
+							inlineError.hidden = false;
+							saving = false;
+							saveBtn.update({ disabled: false });
+						}
+					};
+
+					const closeGuard = attachDialogCloseGuard({
+						ctx,
+						dialogContainer,
+						dialogRoot: root,
+						footerEl: footer,
+						dialogSignal,
+						isDirty,
+						onClose: () => dialogHandle.dispose(),
+						onSave: doSave,
+					});
+
 					ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+						{ label: "Mégse", variant: "ghost", onClick: () => closeGuard.requestClose() },
 						{ signal: dialogSignal },
 					);
 
-					let saving = false;
 					const saveBtn = ctx.ui.mountButton(
 						saveSlot,
 						{
 							label: editing ? "Mentés" : "Létrehozás",
 							variant: "default",
-							onClick: async () => {
-								if (saving) return;
-								inlineError.hidden = true;
-								const bufferDays = Number.parseInt(bufferInput.value, 10);
-								const dailyTarget = autoTargetCheck.checked ? 0 : Number.parseInt(targetInput.value, 10);
-								saving = true;
-								saveBtn.update({ disabled: true });
-								requestSeq += 1;
-								try {
-									const parsedAliases = aliasesInput.value
-										.split(",")
-										.map((s) => s.trim())
-										.filter((s) => s.length > 0);
-									const linkedPathVal = linkedPathSelect.value.trim();
-									const next = await ctx.call<PlannerSnapshot>("save-course", {
-										...(editing ? { id: editing.id } : {}),
-										name: nameInput.value,
-										color: hexInput.value.trim(),
-										examDate: dateInput.value,
-										bufferDays,
-										dailyTarget,
-										courseNotes: courseNotesInput.value,
-										learningDepth: (learningDepthSelect.value as CourseLearningDepth) || null,
-										learningPace: (learningPaceSelect.value as CourseLearningPace) || null,
-										linkedPathId: linkedPathVal || null,
-										subjectAliases: parsedAliases,
-									});
-									if (!mountSignal.aborted) {
-										if (!editing && next.state.courses.length > 0) {
-											selected = { kind: "course", id: next.state.courses[next.state.courses.length - 1]!.id };
-											activeTab = "courses";
-										}
-										adoptSnapshot(next);
-									}
-									dialogHandle.dispose();
-								} catch (error) {
-									inlineError.textContent = formatErrorMessage(error);
-									inlineError.hidden = false;
-									saving = false;
-									saveBtn.update({ disabled: false });
-								}
+							onClick: () => {
+								void doSave();
 							},
 						},
 						{ signal: dialogSignal },
@@ -2367,17 +2826,69 @@ export function mountPlannerView(
 	function openTopicDialog(course: Course, editing: Topic | null): void {
 		if (mountSignal.aborted || !snapshot) return;
 		const currentSnapshot = snapshot;
-		const title = editing ? "Tétel szerkesztése és kapcsolatok" : `Új tétel — ${course.name}`;
+		const title = editing ? "Tétel szerkesztése" : `Új tétel — ${course.name}`;
 		const dialogHandle = ctx.ui.openDialog(
 			{
 				title,
 				content: (dialogContainer, dialogSignal) => {
-					const root = createEl("div", { className: "ep-dialog ep-dialog-wide" });
-					root.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+					const root = createEl("div", { className: "ep-dialog ep-dialog-topic" });
+
+					// Fixed Header + Two-Tab Bar
+					const headerEl = createEl("div", { className: "ep-dialog-header" });
+					headerEl.appendChild(createEl("h2", { className: "ep-dialog-title", text: title }));
+					root.appendChild(headerEl);
+
+					const selectedSessions = new Set<string>(editing?.linkedSessionIds ?? []);
+					let selectedNodeIds: string[] = [...(editing?.linkedNodeIds ?? [])];
+					let initialLinkedOrder: string[] = [...(editing?.linkedSessionIds ?? [])];
+					let activeDialogTab: "basics" | "links" = "basics";
+
+					const tabBar = createEl("div", {
+						className: "ep-dialog-tabs",
+						attrs: { role: "tablist", "aria-label": "Tétel szekciók" },
+					});
+					const tabBasicsBtn = createEl("button", {
+						className: "ep-dialog-tab ep-dialog-tab-active",
+						text: "Alapok és jegyzetek",
+						attrs: {
+							type: "button",
+							role: "tab",
+							id: "ep-topic-tab-basics",
+							"aria-selected": "true",
+							"aria-controls": "ep-topic-panel-basics",
+						},
+					});
+					const formatLinksTabLabel = (): string => `Kapcsolatok (${selectedSessions.size + selectedNodeIds.length})`;
+					const tabLinksBtn = createEl("button", {
+						className: "ep-dialog-tab",
+						text: formatLinksTabLabel(),
+						attrs: {
+							type: "button",
+							role: "tab",
+							id: "ep-topic-tab-links",
+							"aria-selected": "false",
+							"aria-controls": "ep-topic-panel-links",
+						},
+					});
+					tabBar.append(tabBasicsBtn, tabLinksBtn);
+					root.appendChild(tabBar);
 
 					const inlineError = createEl("div", { className: "ep-inline-error" });
 					inlineError.hidden = true;
 					root.appendChild(inlineError);
+
+					// Scrollable Body holding sibling tabpanels (toggled via .hidden ONLY!)
+					const bodyEl = createEl("div", { className: "ep-dialog-body" });
+
+					// --- TAB 1: Alapok és jegyzetek ---
+					const panelBasics = createEl("div", {
+						className: "ep-dialog-tabpanel ep-topic-basics-panel",
+						attrs: {
+							role: "tabpanel",
+							id: "ep-topic-panel-basics",
+							"aria-labelledby": "ep-topic-tab-basics",
+						},
+					});
 
 					const titleInput = createEl("input", {
 						className: "ep-input",
@@ -2391,180 +2902,450 @@ export function mountPlannerView(
 						if (st === (editing?.status ?? "not_started")) opt.selected = true;
 						statusSelect.appendChild(opt);
 					}
+					statusSelect.value = editing?.status ?? "not_started";
 
-					const confWidget = createConfidenceSelectWidget({
+					const primaryRow = createEl("div", { className: "ep-topic-primary-row" });
+					primaryRow.append(
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Tétel címe" }), titleInput),
+						createEl("label", { className: "ep-field" }, createEl("span", { text: "Státusz" }), statusSelect),
+					);
+					panelBasics.appendChild(primaryRow);
+
+					const confWidget = createConfidenceRadioWidget({
 						value: editing?.confidence ?? 1,
-						ariaLabel: "Magabiztosság",
-						selectId: "ep-topic-confidence-select",
+						legend: "Magabiztosság",
 						signal: dialogSignal,
 					});
+					panelBasics.appendChild(confWidget.root);
 
+					// Spacious Jegyzetek with inline right char counter
+					const notesField = createEl("div", { className: "ep-field ep-notes-field" });
+					const notesHead = createEl("div", { className: "ep-notes-head" });
+					const notesLabel = createEl("label", {
+						className: "ep-notes-label",
+						text: "Jegyzetek",
+						attrs: { for: "ep-topic-notes-textarea" },
+					});
+					const notesCounterWrap = createEl("div", { className: "ep-notes-counter-wrap" });
+					const notesBudgetPill = createEl("span", {
+						className: "ep-notes-soft-pill ep-small ep-muted",
+						text: ">8k prompt-keret",
+						title: `A teljes jegyzet megmarad; a ${formatCharCount(LAUNCH_TOPIC_NOTES_BUDGET)} karakter feletti részt az AI lekéri.`,
+					});
+					const notesCounter = createEl("span", {
+						className: "ep-notes-counter ep-small ep-tabular",
+						attrs: { "data-ep-notes-counter": "true", "data-level": "quiet" },
+					});
+					notesCounterWrap.append(notesBudgetPill, notesCounter);
+					notesHead.append(notesLabel, notesCounterWrap);
+
+					const notesInput = createEl("textarea", {
+						className: "ep-textarea ep-notes-textarea",
+						attrs: {
+							id: "ep-topic-notes-textarea",
+							rows: "10",
+							maxlength: String(MAX_TOPIC_NOTES_LEN),
+							placeholder: "Kulcspontok, buktatók, saját jegyzet...",
+						},
+					});
+					notesInput.value = editing?.notes ?? "";
+
+					const syncNotesCounter = (): void => {
+						const len = notesInput.value.length;
+						const ratio = len / MAX_TOPIC_NOTES_LEN;
+						const level = ratio >= 0.95 ? "critical" : ratio >= 0.8 ? "high" : "quiet";
+						notesCounter.setAttribute("data-level", level);
+						notesCounter.textContent = `${formatCharCount(len)} / ${formatCharCount(MAX_TOPIC_NOTES_LEN)}`;
+						notesBudgetPill.hidden = len <= LAUNCH_TOPIC_NOTES_BUDGET;
+					};
+					syncNotesCounter();
+					notesInput.addEventListener("input", syncNotesCounter, { signal: dialogSignal });
+
+					notesField.append(notesHead, notesInput);
+					panelBasics.appendChild(notesField);
+
+					// Collapsed Utoljára átnézve <details>
 					const reviewedInput = createEl("input", {
 						className: "ep-input",
 						attrs: { type: "date" },
 					});
 					reviewedInput.value = editing?.lastReviewedAt ?? "";
 
-					const notesInput = createEl("textarea", {
-						className: "ep-textarea",
-						attrs: {
-							rows: "4",
-							maxlength: String(MAX_TOPIC_NOTES_LEN),
-							placeholder: "Kulcspontok, buktatók, saját jegyzet...",
-						},
+					const reviewDetails = createEl("details", { className: "ep-review-date-details" });
+					reviewDetails.open = false;
+					const formatReviewSummary = (): string => {
+						const val = reviewedInput.value.trim();
+						return `Utoljára átnézve · ${val ? formatShortHuDate(val) : "Nincs megadva"}`;
+					};
+					const reviewSummary = createEl("summary", {
+						className: "ep-review-date-summary ep-small ep-muted",
+						text: formatReviewSummary(),
 					});
-					notesInput.value = editing?.notes ?? "";
-					const topicNotesMeta = createNotesMetaRow(notesInput, {
-						maxLen: MAX_TOPIC_NOTES_LEN,
-						softBudget: LAUNCH_TOPIC_NOTES_BUDGET,
-						signal: dialogSignal,
+					const reviewControls = createEl("div", { className: "ep-review-date-controls" });
+					const clearDateBtn = createEl("button", {
+						className: "ep-btn-inline-ghost ep-small",
+						text: "Dátum törlése",
+						attrs: { type: "button" },
 					});
-
-					// Kapcsolt LearnHarness sessionök (checkbox lista + megőrzi a törölt ID-kat is, ha a felhasználó nem veszi ki)
-					const selectedSessions = new Set<string>(editing?.linkedSessionIds ?? []);
-					const sessionsBox = createEl("div", { className: "ep-picker-box" });
-					const knownSessionIds = new Set(currentSnapshot.availableSessions.map((s) => s.id));
-					if (currentSnapshot.availableSessions.length === 0 && selectedSessions.size === 0) {
-						sessionsBox.appendChild(createEl("span", { className: "ep-muted ep-small", text: "Még nincs mentett LearnHarness session." }));
-					} else {
-						for (const session of currentSnapshot.availableSessions) {
-							const cb = createEl("input", { attrs: { type: "checkbox" } });
-							cb.checked = selectedSessions.has(session.id);
-							cb.addEventListener(
-								"change",
-								() => {
-									if (cb.checked) selectedSessions.add(session.id);
-									else selectedSessions.delete(session.id);
-								},
-								{ signal: dialogSignal },
-							);
-							const row = createEl(
-								"label",
-								{ className: "ep-check-row" },
-								cb,
-								createEl("span", { text: `${session.title} (${session.kind === "practice" ? "gyakorlás" : "tanítás"})` }),
-							);
-							sessionsBox.appendChild(row);
-						}
-						for (const missingId of [...selectedSessions]) {
-							if (knownSessionIds.has(missingId)) continue;
-							const cb = createEl("input", { attrs: { type: "checkbox" } });
-							cb.checked = true;
-							cb.addEventListener(
-								"change",
-								() => {
-									if (cb.checked) selectedSessions.add(missingId);
-									else selectedSessions.delete(missingId);
-								},
-								{ signal: dialogSignal },
-							);
-							sessionsBox.appendChild(
-								createEl(
-									"label",
-									{ className: "ep-check-row ep-muted" },
-									cb,
-									createEl("span", { text: `Törölt session (${missingId})` }),
-								),
-							);
-						}
-					}
-
-					// Kapcsolt tudásgráf fogalmak — hivatalos ctx.ui.mountKnowledgePicker!
-					let selectedNodeIds: string[] = [...(editing?.linkedNodeIds ?? [])];
-					const knowledgePickerHost = createEl("div", { className: "ep-knowledge-picker-host" });
-					const knowledgeHandle = ctx.ui.mountKnowledgePicker(
-						knowledgePickerHost,
-						{
-							value: selectedNodeIds,
-							onChange: (nextIds) => {
-								selectedNodeIds = [...nextIds];
-								knowledgeHandle.update({ value: selectedNodeIds });
-							},
+					const syncReviewSummary = (): void => {
+						reviewSummary.textContent = formatReviewSummary();
+						clearDateBtn.disabled = !reviewedInput.value.trim();
+					};
+					reviewedInput.addEventListener("change", syncReviewSummary, { signal: dialogSignal });
+					clearDateBtn.addEventListener(
+						"click",
+						() => {
+							reviewedInput.value = "";
+							syncReviewSummary();
 						},
 						{ signal: dialogSignal },
 					);
+					syncReviewSummary();
+					reviewControls.append(reviewedInput, clearDateBtn);
+					reviewDetails.append(reviewSummary, reviewControls);
+					panelBasics.appendChild(reviewDetails);
 
-					const form = createEl("div", { className: "ep-form" });
-					form.appendChild(createEl("label", { className: "ep-field" }, createEl("span", { text: "Tétel címe" }), titleInput));
-					const row2 = createEl("div", { className: "ep-form-grid" });
-					row2.append(
-						createEl("label", { className: "ep-field" }, createEl("span", { text: "Státusz" }), statusSelect),
-						createEl("label", { className: "ep-field" }, createEl("span", { text: "Utoljára átnézve" }), reviewedInput),
+					// --- TAB 2: Kapcsolatok (N) ---
+					const panelLinks = createEl("div", {
+						className: "ep-dialog-tabpanel ep-topic-links-panel",
+						attrs: {
+							role: "tabpanel",
+							id: "ep-topic-panel-links",
+							"aria-labelledby": "ep-topic-tab-links",
+						},
+					});
+					panelLinks.hidden = true;
+
+					const sessionSearchInput = createEl("input", {
+						className: "ep-input ep-session-search-input",
+						attrs: {
+							type: "search",
+							placeholder: "Keresés session cím vagy azonosító szerint...",
+							"data-ep-session-search": "true",
+							"aria-label": "Sessionök keresése",
+						},
+					});
+					const sessionsContainer = createEl("div", { className: "ep-session-groups" });
+					let otherCoursesUserOpen = false;
+					let sessionListAbort: AbortController | null = null;
+					dialogSignal.addEventListener(
+						"abort",
+						() => {
+							sessionListAbort?.abort();
+							sessionListAbort = null;
+						},
+						{ once: true },
 					);
-					form.appendChild(row2);
-					form.appendChild(
+
+					const syncLinksTabBadge = (): void => {
+						tabLinksBtn.textContent = formatLinksTabLabel();
+					};
+
+					const renderSessionRow = (
+						session: AvailableSessionSummary,
+						listSignal: AbortSignal,
+					): HTMLLabelElement => {
+						const cb = createEl("input", { attrs: { type: "checkbox" } });
+						cb.checked = selectedSessions.has(session.id);
+						cb.addEventListener(
+							"change",
+							() => {
+								if (cb.checked) selectedSessions.add(session.id);
+								else selectedSessions.delete(session.id);
+								syncLinksTabBadge();
+							},
+							{ signal: listSignal },
+						);
+						const kindLabel = session.kind === "practice" ? "gyakorlás" : "tanítás";
+						return createEl(
+							"label",
+							{ className: "ep-check-row ep-session-pick-row" },
+							cb,
+							createEl("span", { className: "ep-session-pick-title", text: session.title }),
+							createEl("span", { className: "ep-muted ep-small", text: kindLabel }),
+						);
+					};
+
+					const renderSessionGroups = (): void => {
+						sessionListAbort?.abort();
+						sessionListAbort = new AbortController();
+						const listSignal = sessionListAbort.signal;
+
+						const grouped = groupAndFilterTopicSessions({
+							sessions: currentSnapshot.availableSessions,
+							linkedSessionIds: selectedSessions,
+							initialLinkedOrder,
+							currentCourse: course,
+							courses: currentSnapshot.state.courses,
+							topics: currentSnapshot.state.topics,
+							courseMockSessions: Object.values(currentSnapshot.state.courseMockSessions ?? {}),
+							query: sessionSearchInput.value,
+						});
+
+						const blocks: HTMLElement[] = [];
+
+						// 1. Kapcsolt sessionök (including missing/deleted IDs)
+						if (grouped.linked.length > 0 || grouped.missingIds.length > 0) {
+							const linkedSec = createEl("div", { className: "ep-session-group" });
+							linkedSec.appendChild(
+								createEl("div", {
+									className: "ep-session-group-title ep-small ep-muted",
+									text: `Kapcsolt sessionök (${grouped.linked.length + grouped.missingIds.length})`,
+								}),
+							);
+							for (const s of grouped.linked) {
+								linkedSec.appendChild(renderSessionRow(s, listSignal));
+							}
+							for (const missingId of grouped.missingIds) {
+								const tail = missingId.length > 8 ? `…${missingId.slice(-8)}` : missingId;
+								const missingRow = createEl("div", { className: "ep-missing-session-row ep-small" });
+								missingRow.appendChild(
+									createEl("span", {
+										className: "ep-muted",
+										text: `Nem elérhető session · Azonosító: ${tail}`,
+										title: missingId,
+									}),
+								);
+								const rmBtn = createEl("button", {
+									className: "ep-btn-inline-ghost ep-small",
+									text: "Kapcsolat eltávolítása",
+									attrs: { type: "button" },
+								});
+								rmBtn.addEventListener(
+									"click",
+									() => {
+										selectedSessions.delete(missingId);
+										initialLinkedOrder = initialLinkedOrder.filter((id) => id !== missingId);
+										syncLinksTabBadge();
+										renderSessionGroups();
+									},
+									{ signal: listSignal },
+								);
+								missingRow.appendChild(rmBtn);
+								linkedSec.appendChild(missingRow);
+							}
+							blocks.push(linkedSec);
+						}
+
+						// 2. Aktuális tantárgy
+						if (grouped.currentCourse.length > 0) {
+							const currSec = createEl("div", { className: "ep-session-group" });
+							currSec.appendChild(
+								createEl("div", {
+									className: "ep-session-group-title ep-small ep-muted",
+									text: `Aktuális tantárgy (${course.name})`,
+								}),
+							);
+							for (const s of grouped.currentCourse) {
+								currSec.appendChild(renderSessionRow(s, listSignal));
+							}
+							blocks.push(currSec);
+						}
+
+						// 3. Más tantárgyak (collapsed by default; auto-opened during search)
+						if (grouped.otherCourses.length > 0) {
+							const otherDetails = createEl("details", { className: "ep-session-others-details" });
+							otherDetails.open = grouped.hasQuery ? true : otherCoursesUserOpen;
+							otherDetails.addEventListener(
+								"toggle",
+								() => {
+									if (!grouped.hasQuery) {
+										otherCoursesUserOpen = otherDetails.open;
+									}
+								},
+								{ signal: listSignal },
+							);
+							otherDetails.appendChild(
+								createEl("summary", {
+									className: "ep-session-others-summary ep-small ep-muted",
+									text: `Más tantárgyak (${grouped.otherCourses.length})`,
+								}),
+							);
+							const otherList = createEl("div", { className: "ep-session-group" });
+							for (const s of grouped.otherCourses) {
+								otherList.appendChild(renderSessionRow(s, listSignal));
+							}
+							otherDetails.appendChild(otherList);
+							blocks.push(otherDetails);
+						}
+
+						if (blocks.length === 0) {
+							blocks.push(
+								createEl("div", {
+									className: "ep-muted ep-small ep-session-empty",
+									text: grouped.hasQuery
+										? "Nincs a keresésnek megfelelő session."
+										: "Még nincs mentett LearnHarness session.",
+								}),
+							);
+						}
+
+						sessionsContainer.replaceChildren(...blocks);
+					};
+
+					sessionSearchInput.addEventListener(
+						"input",
+						() => {
+							if (!sessionSearchInput.value.trim()) {
+								initialLinkedOrder = [...selectedSessions];
+							}
+							renderSessionGroups();
+						},
+						{ signal: dialogSignal },
+					);
+					renderSessionGroups();
+
+					// Lazy KnowledgePicker — mounts ONLY on first activation of Tab 2!
+					let knowledgePickerMounted = false;
+					const knowledgePickerHost = createEl("div", { className: "ep-knowledge-picker-host" });
+					const ensureKnowledgePickerMounted = (): void => {
+						if (knowledgePickerMounted || dialogSignal.aborted) return;
+						knowledgePickerMounted = true;
+						const knowledgeHandle = ctx.ui.mountKnowledgePicker(
+							knowledgePickerHost,
+							{
+								value: selectedNodeIds,
+								onChange: (nextIds) => {
+									selectedNodeIds = [...nextIds];
+									knowledgeHandle.update({ value: selectedNodeIds });
+									syncLinksTabBadge();
+								},
+							},
+							{ signal: dialogSignal },
+						);
+					};
+
+					panelLinks.append(
 						createEl(
 							"div",
 							{ className: "ep-field" },
-							createEl("label", {
-								text: "Magabiztosság",
-								attrs: { for: "ep-topic-confidence-select" },
-							}),
-							confWidget.root,
+							createEl("span", { text: "Kapcsolt LearnHarness sessionök" }),
+							sessionSearchInput,
+							sessionsContainer,
 						),
-					);
-					form.appendChild(
 						createEl(
-							"label",
+							"div",
 							{ className: "ep-field" },
-							createEl("span", { text: "Jegyzetek" }),
-							notesInput,
-							topicNotesMeta,
+							createEl("span", { text: "Kapcsolt tudásgráf fogalmak" }),
+							knowledgePickerHost,
 						),
 					);
-					form.appendChild(
-						createEl("div", { className: "ep-field" }, createEl("span", { text: "Kapcsolt LearnHarness sessionök" }), sessionsBox),
-					);
-					form.appendChild(
-						createEl("div", { className: "ep-field" }, createEl("span", { text: "Kapcsolt tudásgráf fogalmak" }), knowledgePickerHost),
-					);
-					root.appendChild(form);
 
-					const footer = createEl("div", { className: "ep-dialog-footer" });
-					const cancelSlot = createEl("span");
-					const saveSlot = createEl("span");
-					footer.append(cancelSlot, saveSlot);
-					root.appendChild(footer);
-					dialogContainer.appendChild(root);
+					bodyEl.append(panelBasics, panelLinks);
+					root.appendChild(bodyEl);
 
-					ctx.ui.mountButton(
-						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+					const switchDialogTab = (nextTab: "basics" | "links"): void => {
+						if (activeDialogTab === nextTab) return;
+						activeDialogTab = nextTab;
+						const isBasics = nextTab === "basics";
+						panelBasics.hidden = !isBasics;
+						panelLinks.hidden = isBasics;
+						tabBasicsBtn.classList.toggle("ep-dialog-tab-active", isBasics);
+						tabLinksBtn.classList.toggle("ep-dialog-tab-active", !isBasics);
+						tabBasicsBtn.setAttribute("aria-selected", String(isBasics));
+						tabLinksBtn.setAttribute("aria-selected", String(!isBasics));
+						if (!isBasics) {
+							initialLinkedOrder = [...selectedSessions];
+							renderSessionGroups();
+							ensureKnowledgePickerMounted();
+						}
+					};
+
+					tabBasicsBtn.addEventListener("click", () => switchDialogTab("basics"), { signal: dialogSignal });
+					tabLinksBtn.addEventListener("click", () => switchDialogTab("links"), { signal: dialogSignal });
+					tabBar.addEventListener(
+						"keydown",
+						(ev) => {
+							const key = (ev as KeyboardEvent).key;
+							if (key === "ArrowRight" || key === "ArrowLeft") {
+								ev.preventDefault();
+								const next = activeDialogTab === "basics" ? "links" : "basics";
+								switchDialogTab(next);
+								(next === "basics" ? tabBasicsBtn : tabLinksBtn).focus();
+							}
+						},
 						{ signal: dialogSignal },
 					);
 
+					const initialTitle = editing?.title ?? "";
+					const initialStatus = editing?.status ?? "not_started";
+					const initialConf = editing?.confidence ?? 1;
+					const initialNotes = editing?.notes ?? "";
+					const initialReviewed = editing?.lastReviewedAt ?? "";
+					const initialSessionsSorted = [...(editing?.linkedSessionIds ?? [])].sort().join("\0");
+					const initialNodesSorted = [...(editing?.linkedNodeIds ?? [])].sort().join("\0");
+
+					const isDirty = (): boolean =>
+						titleInput.value !== initialTitle ||
+						statusSelect.value !== initialStatus ||
+						confWidget.getValue() !== initialConf ||
+						notesInput.value !== initialNotes ||
+						reviewedInput.value !== initialReviewed ||
+						[...selectedSessions].sort().join("\0") !== initialSessionsSorted ||
+						[...selectedNodeIds].sort().join("\0") !== initialNodesSorted;
+
+					const footer = createEl("div", { className: "ep-dialog-footer" });
+					const footerMain = createEl("div", { className: "ep-dialog-footer-main" });
+					const cancelSlot = createEl("span");
+					const saveSlot = createEl("span");
+					footerMain.append(cancelSlot, saveSlot);
+					footer.appendChild(footerMain);
+					root.appendChild(footer);
+					dialogContainer.appendChild(root);
+
 					let saving = false;
+					const doSave = async (): Promise<void> => {
+						if (saving) return;
+						inlineError.hidden = true;
+						saving = true;
+						saveBtn.update({ disabled: true });
+						requestSeq += 1;
+						try {
+							const next = await ctx.call<PlannerSnapshot>("save-topic", {
+								...(editing ? { id: editing.id } : {}),
+								courseId: course.id,
+								title: titleInput.value,
+								status: statusSelect.value as TopicStatus,
+								confidence: confWidget.getValue(),
+								notes: notesInput.value,
+								lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
+								linkedSessionIds: [...selectedSessions],
+								linkedNodeIds: selectedNodeIds,
+							});
+							if (!mountSignal.aborted) adoptSnapshot(next);
+							dialogHandle.dispose();
+						} catch (error) {
+							inlineError.textContent = formatErrorMessage(error);
+							inlineError.hidden = false;
+							saving = false;
+							saveBtn.update({ disabled: false });
+						}
+					};
+
+					const closeGuard = attachDialogCloseGuard({
+						ctx,
+						dialogContainer,
+						dialogRoot: root,
+						footerEl: footer,
+						dialogSignal,
+						isDirty,
+						onClose: () => dialogHandle.dispose(),
+						onSave: doSave,
+					});
+
+					ctx.ui.mountButton(
+						cancelSlot,
+						{ label: "Mégse", variant: "ghost", onClick: () => closeGuard.requestClose() },
+						{ signal: dialogSignal },
+					);
+
 					const saveBtn = ctx.ui.mountButton(
 						saveSlot,
 						{
 							label: editing ? "Mentés" : "Hozzáadás",
 							variant: "default",
-							onClick: async () => {
-								if (saving) return;
-								inlineError.hidden = true;
-								saving = true;
-								saveBtn.update({ disabled: true });
-								requestSeq += 1;
-								try {
-									const next = await ctx.call<PlannerSnapshot>("save-topic", {
-										...(editing ? { id: editing.id } : {}),
-										courseId: course.id,
-										title: titleInput.value,
-										status: statusSelect.value as TopicStatus,
-										confidence: confWidget.getValue(),
-										notes: notesInput.value,
-										lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
-										linkedSessionIds: [...selectedSessions],
-										linkedNodeIds: selectedNodeIds,
-									});
-									if (!mountSignal.aborted) adoptSnapshot(next);
-									dialogHandle.dispose();
-								} catch (error) {
-									inlineError.textContent = formatErrorMessage(error);
-									inlineError.hidden = false;
-									saving = false;
-									saveBtn.update({ disabled: false });
-								}
+							onClick: () => {
+								void doSave();
 							},
 						},
 						{ signal: dialogSignal },
@@ -3697,6 +4478,24 @@ export function mountPlannerView(
 			);
 			cardHeader.appendChild(selectBtn);
 
+			const cardActions = createEl("div", { className: "ep-course-card-actions" });
+			cardActions.appendChild(
+				createSprintToggleButton({
+					courseId: course.id,
+					courseName: course.name,
+					isSprint: course.learningPace === "sprint",
+					compact: true,
+					signal,
+					onToggle: handleToggleCourseSprint,
+				}),
+			);
+
+			const isCourseSlipping = Boolean(
+				snap.adaptiveRoadmap?.exams.some(
+					(e) => e.containerId === course.id && e.marginDays !== null && e.marginDays < 0,
+				),
+			);
+
 			const menuAnchor = createEl("span");
 			ctx.ui.mountButton(
 				menuAnchor,
@@ -3707,44 +4506,59 @@ export function mountPlannerView(
 					variant: "ghost",
 					size: "icon-sm",
 					onClick: () => {
+						const menuItems: Array<{ key: string; label: string; onSelect: () => void }> = [
+							{
+								key: "edit",
+								label: "Tantárgy szerkesztése",
+								onSelect: () => openCourseDialog(course),
+							},
+						];
+						if (isCourseSlipping) {
+							menuItems.push({
+								key: "ai-strategist",
+								label: "AI Stratéga",
+								onSelect: () => {
+									activeTab = "roadmap";
+									roadmapSelectedId = course.id;
+									render();
+									void handleGenerateStrategy();
+								},
+							});
+						}
+						menuItems.push(
+							{
+								key: "bulk-ai",
+								label: "Tematika import (AI / PDF)",
+								onSelect: () => openSyllabusImportDialog(course, "ai"),
+							},
+							{
+								key: "bulk-manual",
+								label: "Soronkénti beillesztés (0 AI)",
+								onSelect: () => openSyllabusImportDialog(course, "manual"),
+							},
+							{
+								key: "export-bundle",
+								label: "Vizsgacsomag export (.zip)",
+								onSelect: () => openBundleExportDialog(course.id),
+							},
+							{
+								key: "delete",
+								label: "Tantárgy törlése",
+								onSelect: () =>
+									openConfirmDeleteDialog(
+										"Tantárgy törlése",
+										`Biztosan törlöd a(z) „${course.name}” tantárgyat és az összes hozzá tartozó tételt?`,
+										async () => {
+											await runMutation("delete-course", { id: course.id });
+										},
+									),
+							},
+						);
 						ctx.ui.openMenu(
 							menuAnchor,
 							{
 								label: course.name,
-								items: [
-									{
-										key: "edit",
-										label: "Tantárgy szerkesztése",
-										onSelect: () => openCourseDialog(course),
-									},
-									{
-										key: "bulk-ai",
-										label: "Tematika import (AI / PDF)",
-										onSelect: () => openSyllabusImportDialog(course, "ai"),
-									},
-									{
-										key: "bulk-manual",
-										label: "Soronkénti beillesztés (0 AI)",
-										onSelect: () => openSyllabusImportDialog(course, "manual"),
-									},
-									{
-										key: "export-bundle",
-										label: "Vizsgacsomag export (.zip)",
-										onSelect: () => openBundleExportDialog(course.id),
-									},
-									{
-										key: "delete",
-										label: "Tantárgy törlése",
-										onSelect: () =>
-											openConfirmDeleteDialog(
-												"Tantárgy törlése",
-												`Biztosan törlöd a(z) „${course.name}” tantárgyat és az összes hozzá tartozó tételt?`,
-												async () => {
-													await runMutation("delete-course", { id: course.id });
-												},
-											),
-									},
-								],
+								items: menuItems,
 							},
 							{ signal },
 						);
@@ -3752,7 +4566,8 @@ export function mountPlannerView(
 				},
 				{ signal },
 			);
-			cardHeader.appendChild(menuAnchor);
+			cardActions.appendChild(menuAnchor);
+			cardHeader.appendChild(cardActions);
 			card.appendChild(cardHeader);
 
 			if (metrics) {
@@ -4000,41 +4815,36 @@ export function mountPlannerView(
 		const titleBlock = createEl("div");
 		const courseNotesLen = selectedCourse.courseNotes?.trim().length ?? 0;
 		const hasCourseBudgetPill = courseNotesLen > LAUNCH_COURSE_NOTES_BUDGET;
-		const hasProfilePills = Boolean(selectedCourse.learningDepth || selectedCourse.learningPace);
-		if (hasCourseBudgetPill || hasProfilePills) {
-			const headerTitleRow = createEl("div", { className: "ep-detail-title-row" });
-			headerTitleRow.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
-			if (selectedCourse.learningDepth) {
-				headerTitleRow.appendChild(
-					createEl("span", {
-						className: "ep-profile-pill",
-						text: LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth],
-						title: `Tantárgyi tanulási mélység: ${LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth]}`,
-					}),
-				);
-			}
-			if (selectedCourse.learningPace) {
-				headerTitleRow.appendChild(
-					createEl("span", {
-						className: "ep-profile-pill",
-						text: LEARNING_PACE_LABELS_HU[selectedCourse.learningPace],
-						title: `Tantárgyi tanulási tempó: ${LEARNING_PACE_LABELS_HU[selectedCourse.learningPace]}`,
-					}),
-				);
-			}
-			if (hasCourseBudgetPill) {
-				headerTitleRow.appendChild(
-					createEl("span", {
-						className: "ep-budget-pill",
-						text: "Irányelvek >4k",
-						title: `A tantárgyi irányelvek ${formatCharCount(courseNotesLen)} karakteresek (indítási keret: ${formatCharCount(LAUNCH_COURSE_NOTES_BUDGET)} kar.). A teljes szöveg megmarad; a többit az AI az exam_planner_get_context eszközzel kéri le.`,
-					}),
-				);
-			}
-			titleBlock.appendChild(headerTitleRow);
-		} else {
-			titleBlock.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
+		const headerTitleRow = createEl("div", { className: "ep-detail-heading-row" });
+		headerTitleRow.appendChild(createEl("h2", { className: "ep-detail-title", text: selectedCourse.name }));
+		headerTitleRow.appendChild(
+			createSprintToggleButton({
+				courseId: selectedCourse.id,
+				courseName: selectedCourse.name,
+				isSprint: selectedCourse.learningPace === "sprint",
+				signal,
+				onToggle: handleToggleCourseSprint,
+			}),
+		);
+		if (selectedCourse.learningDepth) {
+			headerTitleRow.appendChild(
+				createEl("span", {
+					className: "ep-profile-pill",
+					text: LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth],
+					title: `Tantárgyi tanulási mélység: ${LEARNING_DEPTH_LABELS_HU[selectedCourse.learningDepth]}`,
+				}),
+			);
 		}
+		if (hasCourseBudgetPill) {
+			headerTitleRow.appendChild(
+				createEl("span", {
+					className: "ep-budget-pill",
+					text: "Irányelvek >4k",
+					title: `A tantárgyi irányelvek ${formatCharCount(courseNotesLen)} karakteresek (indítási keret: ${formatCharCount(LAUNCH_COURSE_NOTES_BUDGET)} kar.). A teljes szöveg megmarad; a többit az AI az exam_planner_get_context eszközzel kéri le.`,
+				}),
+			);
+		}
+		titleBlock.appendChild(headerTitleRow);
 		if (selectedMetrics) {
 			const selectedLive = snap.liveSummaryByCourse[selectedCourse.id];
 			const liveText =
@@ -4391,13 +5201,75 @@ export function mountPlannerView(
 
 		const root = createEl("div", { className: "ep-root" });
 
-		// Fejléc (v3 UI-diéta: + Tárgy + egyetlen ⋮ menü)
+		// Egységes 60px fejléc: cím + inline fülek + (+ Tárgy outline + ⋮ menü), 0 globális subtitle/GPS-pill!
 		const header = createEl("header", { className: "ep-header" });
-		const headerTitle = createEl("div");
-		headerTitle.appendChild(createEl("h1", { className: "ep-title", text: "Vizsgatervező" }));
-		header.appendChild(headerTitle);
+		const headerLeft = createEl("div", { className: "ep-header-left" });
+		headerLeft.appendChild(createEl("h1", { className: "ep-title", text: "Vizsgatervező" }));
 
-		const headerActions = createEl("div", { className: "ep-action-group" });
+		if (snapshot) {
+			const visiblePathsCount = snapshot.smartDashboard.syncedPaths.filter((p) => !p.config.hidden).length;
+			const totalContainers = snapshot.state.courses.length + visiblePathsCount;
+			const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist", "aria-label": "Vizsgatervező nézetek" } });
+			const tabDefs: Array<{ id: ActiveTab; label: string }> = [
+				{ id: "today", label: "Ma" },
+				{ id: "roadmap", label: "Ütemterv" },
+				{ id: "courses", label: `Tantárgyak (${totalContainers})` },
+			];
+			const focusTabAfterRender = (nextTabId: ActiveTab): void => {
+				activeTab = nextTabId;
+				render();
+				const targetBtn = container.querySelector(`[data-ep-tab="${nextTabId}"]`) as HTMLButtonElement | null;
+				targetBtn?.focus();
+			};
+			tabDefs.forEach((tab, idx) => {
+				const isActive = activeTab === tab.id;
+				const btn = createEl("button", {
+					className: `ep-tab${isActive ? " ep-tab-active" : ""}`,
+					text: tab.label,
+					attrs: {
+						type: "button",
+						role: "tab",
+						"aria-selected": String(isActive),
+						tabindex: isActive ? "0" : "-1",
+						"data-ep-tab": tab.id,
+					},
+				});
+				btn.addEventListener(
+					"click",
+					() => {
+						if (activeTab === tab.id) return;
+						activeTab = tab.id;
+						render();
+					},
+					{ signal },
+				);
+				btn.addEventListener(
+					"keydown",
+					(ev) => {
+						const key = (ev as KeyboardEvent).key;
+						if (key === "ArrowRight") {
+							ev.preventDefault();
+							focusTabAfterRender(tabDefs[(idx + 1) % tabDefs.length]!.id);
+						} else if (key === "ArrowLeft") {
+							ev.preventDefault();
+							focusTabAfterRender(tabDefs[(idx - 1 + tabDefs.length) % tabDefs.length]!.id);
+						} else if (key === "Home") {
+							ev.preventDefault();
+							focusTabAfterRender(tabDefs[0]!.id);
+						} else if (key === "End") {
+							ev.preventDefault();
+							focusTabAfterRender(tabDefs[tabDefs.length - 1]!.id);
+						}
+					},
+					{ signal },
+				);
+				tabs.appendChild(btn);
+			});
+			headerLeft.appendChild(tabs);
+		}
+		header.appendChild(headerLeft);
+
+		const headerActions = createEl("div", { className: "ep-action-group ep-header-actions" });
 		const addCourseSlot = createEl("span");
 		const moreMenuSlot = createEl("span");
 		headerActions.append(addCourseSlot, moreMenuSlot);
@@ -4406,7 +5278,7 @@ export function mountPlannerView(
 			addCourseSlot,
 			{
 				label: "+ Tárgy",
-				variant: "default",
+				variant: "outline",
 				size: "sm",
 				onClick: () => openCourseDialog(null),
 			},
@@ -4461,85 +5333,6 @@ export function mountPlannerView(
 		);
 		header.appendChild(headerActions);
 		root.appendChild(header);
-
-		// Egyetlen nyugodt, 1-soros összegző mondat + interaktív GPS-pulzus (+ feltételes inline AI Stratéga / ×)
-		if (snapshot) {
-			const summaryWrap = createEl("div", { className: "ep-summary-wrap" });
-			summaryWrap.appendChild(
-				createEl("div", {
-					className: "ep-summary-line",
-					text: snapshot.smartDashboard.summary.text,
-				}),
-			);
-			const gpsPulseText = snapshot.smartDashboard.summary.gpsPulseText;
-			if (gpsPulseText) {
-				const pulseGroup = createEl("div", { className: "ep-gps-pulse-group" });
-				const pulseBtn = createEl("button", {
-					className: "ep-gps-pulse-pill ep-gps-pulse-btn",
-					text: gpsPulseText,
-					title: "Ütemterv megnyitása",
-					attrs: { type: "button" },
-				});
-				pulseBtn.addEventListener(
-					"click",
-					() => {
-						activeTab = "roadmap";
-						render();
-					},
-					{ signal },
-				);
-				pulseGroup.appendChild(pulseBtn);
-
-				const hasHeaderPulse = gpsPulseText.includes("csúszás");
-				const trigger = snapshot.adaptiveRoadmap?.trigger;
-				const hasActiveTrigger = Boolean(trigger && !trigger.dismissed);
-				const todayShowsTriggerBar =
-					activeTab === "today" &&
-					hasActiveTrigger &&
-					filterRedundantTriggerReasons(trigger!.reasons, hasHeaderPulse).length > 0;
-				if (hasActiveTrigger && !todayShowsTriggerBar) {
-					if (activeTab !== "roadmap") {
-						const stratSlot = createEl("span");
-						ctx.ui.mountButton(
-							stratSlot,
-							{
-								label: generatingStrategy ? "Elemzés..." : "AI Stratéga",
-								variant: "secondary",
-								size: "xs",
-								disabled: generatingStrategy || applyingStrategy,
-								onClick: () => {
-									activeTab = "roadmap";
-									render();
-									void handleGenerateStrategy();
-								},
-							},
-							{ signal },
-						);
-						pulseGroup.appendChild(stratSlot);
-					}
-					const dismissBtn = createEl("button", {
-						className: "ep-gps-dismiss-btn",
-						text: "×",
-						title: "Ütemterv jelzés elrejtése",
-						attrs: {
-							type: "button",
-							"aria-label": "Ütemterv jelzés elrejtése",
-						},
-					});
-					dismissBtn.addEventListener(
-						"click",
-						() => {
-							void handleDismissTrigger(trigger!.triggerKey);
-						},
-						{ signal },
-					);
-					pulseGroup.appendChild(dismissBtn);
-				}
-
-				summaryWrap.appendChild(pulseGroup);
-			}
-			root.appendChild(summaryWrap);
-		}
 
 		// Recovery warning banner
 		if (snapshot?.recoveryWarning) {
@@ -4691,33 +5484,6 @@ export function mountPlannerView(
 			return;
 		}
 
-		// 3 kristálytiszta szerepű fül: Ma · Ütemterv · Tantárgyak (0 Kanban, 0 hőtérkép!)
-		const visiblePathsCount = snapshot.smartDashboard.syncedPaths.filter((p) => !p.config.hidden).length;
-		const totalContainers = snapshot.state.courses.length + visiblePathsCount;
-		const tabs = createEl("nav", { className: "ep-tabs", attrs: { role: "tablist" } });
-		const tabDefs: Array<{ id: ActiveTab; label: string }> = [
-			{ id: "today", label: "Ma" },
-			{ id: "roadmap", label: "Ütemterv" },
-			{ id: "courses", label: `Tantárgyak (${totalContainers})` },
-		];
-		for (const tab of tabDefs) {
-			const btn = createEl("button", {
-				className: `ep-tab${activeTab === tab.id ? " ep-tab-active" : ""}`,
-				text: tab.label,
-				attrs: { type: "button", role: "tab", "aria-selected": String(activeTab === tab.id) },
-			});
-			btn.addEventListener(
-				"click",
-				() => {
-					activeTab = tab.id;
-					render();
-				},
-				{ signal },
-			);
-			tabs.appendChild(btn);
-		}
-		root.appendChild(tabs);
-
 		// Aktív fül tartalma
 		if (activeTab === "today") {
 			if ((snapshot.smartDashboard.overflowPracticeRows?.length ?? 0) === 0) {
@@ -4726,6 +5492,8 @@ export function mountPlannerView(
 			root.appendChild(
 				renderTodayView(ctx, snapshot, signal, {
 					launchingKeys,
+					generatingStrategy,
+					applyingStrategy,
 					overflowExpanded: todayOverflowExpanded,
 					onToggleOverflow: () => {
 						todayOverflowExpanded = !todayOverflowExpanded;
@@ -4740,6 +5508,10 @@ export function mountPlannerView(
 						render();
 					},
 					onOpenCourseMock: (courseId) => handleOpenCourseMock(courseId),
+					onOpenRoadmap: () => {
+						activeTab = "roadmap";
+						render();
+					},
 					onOpenRoadmapStrategy: () => {
 						activeTab = "roadmap";
 						render();
@@ -4749,6 +5521,7 @@ export function mountPlannerView(
 						void handleDismissTrigger(key);
 					},
 					onOpenTopicClips: (cid, tid) => openTopicClips(cid, tid),
+					onToggleCourseSprint: (cid, nextPace) => handleToggleCourseSprint(cid, nextPace),
 				}),
 			);
 		} else if (activeTab === "roadmap") {
@@ -4797,6 +5570,7 @@ export function mountPlannerView(
 								roadmapLaterExpandedIds.delete(cid);
 							}
 						},
+						onToggleCourseSprint: (cid, nextPace) => handleToggleCourseSprint(cid, nextPace),
 					},
 				),
 			);
@@ -4834,6 +5608,16 @@ export function mountPlannerView(
 
 	const unsubNotif = ctx.onNotification((event) => {
 		if (event.topic === "state-changed") {
+			const rev =
+				event.data &&
+				typeof event.data === "object" &&
+				typeof (event.data as { revision?: unknown }).revision === "number"
+					? (event.data as { revision: number }).revision
+					: null;
+			if (rev !== null && selfPaceRevisions.has(rev)) {
+				selfPaceRevisions.delete(rev);
+				return;
+			}
 			void refreshState();
 		} else if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
 			if (snapshot) {

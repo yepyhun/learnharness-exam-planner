@@ -402,3 +402,114 @@ export function createConfidenceSelectWidget(options: ConfidenceSelectWidgetOpti
 		},
 	};
 }
+
+export interface ConfidenceRadioWidgetOptions {
+	value: ConfidenceLevel;
+	name?: string;
+	legend?: string;
+	signal: AbortSignal;
+	onChange?: (next: ConfidenceLevel) => void;
+}
+
+export interface ConfidenceRadioWidgetHandle {
+	root: HTMLFieldSetElement;
+	getValue: () => ConfidenceLevel;
+	setValue: (next: ConfidenceLevel) => void;
+}
+
+let radioWidgetCounter = 0;
+
+export function createConfidenceRadioWidget(options: ConfidenceRadioWidgetOptions): ConfidenceRadioWidgetHandle {
+	let current: ConfidenceLevel = options.value;
+	radioWidgetCounter += 1;
+	const groupName = options.name ?? `ep-conf-radio-${radioWidgetCounter}`;
+	const descId = `${groupName}-desc`;
+
+	const root = createEl("fieldset", { className: "ep-conf-fieldset" });
+	const headRow = createEl("div", { className: "ep-conf-fieldset-head" });
+	const legendEl = createEl("legend", {
+		className: "ep-conf-legend",
+		text: options.legend ?? "Magabiztosság",
+	});
+	const initialEntry = getConfidenceEntry(current);
+	const shortLabelEl = createEl("span", {
+		className: "ep-conf-short-label ep-small ep-tabular",
+		text: `${current}/10 · ${initialEntry.label}`,
+		attrs: { "data-band": initialEntry.band },
+	});
+	headRow.append(legendEl, shortLabelEl);
+
+	const srDescEl = createEl("span", {
+		className: "ep-sr-only",
+		text: initialEntry.criterion,
+		attrs: { id: descId, "aria-live": "polite" },
+	});
+
+	const optionsRow = createEl("div", { className: "ep-conf-options" });
+	const inputs: Array<{ lvl: ConfidenceLevel; input: HTMLInputElement; label: HTMLLabelElement }> = [];
+
+	const syncUi = (): void => {
+		const entry = getConfidenceEntry(current);
+		shortLabelEl.textContent = `${current}/10 · ${entry.label}`;
+		shortLabelEl.setAttribute("data-band", entry.band);
+		srDescEl.textContent = entry.criterion;
+		for (const item of inputs) {
+			const isSelected = item.lvl === current;
+			item.input.checked = isSelected;
+			item.label.classList.toggle("ep-conf-radio-active", isSelected);
+		}
+	};
+
+	for (const lvl of CONFIDENCE_LEVELS) {
+		const entry = getConfidenceEntry(lvl);
+		const radio = createEl("input", {
+			className: "ep-sr-only ep-conf-radio-input",
+			attrs: {
+				type: "radio",
+				name: groupName,
+				value: String(lvl),
+				"aria-label": `${lvl}/10 — ${entry.label}`,
+				"aria-describedby": descId,
+			},
+		});
+		radio.checked = lvl === current;
+		const optLabel = createEl(
+			"label",
+			{
+				className: `ep-conf-radio-opt${lvl === current ? " ep-conf-radio-active" : ""}`,
+				title: formatConfidenceTooltip(lvl),
+				attrs: { "data-band": entry.band, "data-level": String(lvl) },
+			},
+			radio,
+			createEl("span", { className: "ep-conf-radio-num ep-tabular", text: String(lvl) }),
+		);
+		radio.addEventListener(
+			"change",
+			() => {
+				if (!radio.checked) return;
+				if (current !== lvl) {
+					current = lvl;
+					syncUi();
+					options.onChange?.(current);
+				}
+			},
+			{ signal: options.signal },
+		);
+		inputs.push({ lvl, input: radio, label: optLabel });
+		optionsRow.appendChild(optLabel);
+	}
+
+	root.append(headRow, optionsRow, srDescEl);
+	syncUi();
+
+	return {
+		root,
+		getValue: () => current,
+		setValue: (next: ConfidenceLevel) => {
+			if (isConfidenceLevel(next)) {
+				current = next;
+				syncUi();
+			}
+		},
+	};
+}

@@ -772,12 +772,12 @@ describe("v4.7.0 mountPlannerView DOM tests (EARS-02, EARS-05, EARS-06 & D1, D2,
 		});
 	});
 
-	it("D2 / EARS-02: Fejléc kattintható GPS-pill + pure-slip inline AI Stratéga & aria-label × vs. vegyes triggernél 0 dupla AI Stratéga gomb", async () => {
+	it("D2 / EARS-02 (v4.10.0): Egységes 60px fejléc (0 globális summary/GPS pill) + Ma context-strip Csúszás/AI Stratéga/elrejtés + Ütemterv 1 gomb + Tantárgyak 0 banner", async () => {
 		await withFakeDom(async () => {
 			const cAct = makeCourse({ id: "c-gps", name: "Algoritmusok", examDate: "2026-06-19" });
 			const t1 = makeTopic({ id: "t-1", courseId: cAct.id, title: "A1 Téma" });
 
-			// 1. Pure slip trigger (with active exam in adaptiveRoadmap so Ütemterv toolbar renders too!)
+			// 1. Pure slip trigger (with active exam in adaptiveRoadmap so Ütemterv controls render too!)
 			const baseSnapPure = await makeSnapshot({
 				todayIso: "2026-06-15",
 				courses: [cAct],
@@ -846,27 +846,34 @@ describe("v4.7.0 mountPlannerView DOM tests (EARS-02, EARS-05, EARS-06 & D1, D2,
 			try {
 				await new Promise((r) => setTimeout(r, 0));
 
-				const summaryWrap = container1.findAll((n) => n.className.includes("ep-summary-wrap"))[0];
-				assert.ok(summaryWrap);
-				const gpsBtn = summaryWrap.findAll((n) => n.tagName === "button" && n.className.includes("ep-gps-pulse-pill"))[0];
-				assert.ok(gpsBtn, "Fejléc GPS-pill kattintható <button>");
+				// (a) 0 legacy .ep-summary-wrap / .ep-gps-pulse-pill in global header
+				assert.equal(container1.findAll((n) => n.className.includes("ep-summary-wrap")).length, 0);
+				assert.equal(container1.findAll((n) => n.className.includes("ep-gps-pulse-pill")).length, 0);
 
-				const headerStratBtns = summaryWrap.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga");
-				assert.equal(headerStratBtns.length, 1, "Pure slip esetén 1 inline AI Stratéga a fejlécben");
+				// (b) Ma tab .ep-today-context shows clickable Csúszás + inline AI Stratéga + dismiss button inside slip popover
+				const todayCtx = container1.findAll((n) => n.className.includes("ep-today-context"))[0];
+				assert.ok(todayCtx, "Ma fülön jelen van a 44px .ep-today-context sáv");
+				const slipBtn = todayCtx.findAll((n) => n.tagName === "button" && n.className.includes("ep-today-slip-btn"))[0];
+				assert.ok(slipBtn, "Kattintható Csúszás gomb a Ma context sávban");
+				assert.ok(slipBtn.fullText.toLowerCase().includes("csúszás"));
 
-				const dismissBtn = summaryWrap.findAll((n) => n.tagName === "button" && n.getAttribute("aria-label") === "Ütemterv jelzés elrejtése")[0];
-				assert.ok(dismissBtn, "× gomb rendelkezzen aria-label-lel");
-				assert.equal(dismissBtn.title, "Ütemterv jelzés elrejtése");
+				const ctxStratBtns = todayCtx.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga");
+				assert.equal(ctxStratBtns.length, 1, "Pure slip esetén 1 kontextuális AI Stratéga a Ma context sávban");
 
-				// WARNING #3: actually click × dismiss button and assert backend triggerKey received!
+				// Open slip popover & click dismiss button -> calls dismiss-strategy-trigger with "slip-key"
+				slipBtn.click();
+				const dismissBtn = todayCtx.findAll(
+					(n) => n.tagName === "button" && n.textContent === "Figyelmeztetés elrejtése",
+				)[0];
+				assert.ok(dismissBtn, "Slip popoverben elérhető a Figyelmeztetés elrejtése gomb");
 				dismissBtn.click();
 				await new Promise((r) => setTimeout(r, 0));
-				assert.deepEqual(dismissedKeys, ["slip-key"], "× kattintás elküldi a triggerKey-t dismiss-strategy-trigger-re");
+				assert.deepEqual(dismissedKeys, ["slip-key"], "Elrejtés elküldi a triggerKey-t dismiss-strategy-trigger-re");
 
-				// 0 trigger bars on Ma tab
+				// 0 trigger bars on Ma tab for pure slip
 				assert.equal(container1.findAll((n) => n.className.includes("ep-strategy-trigger-bar")).length, 0);
 
-				// Clicking AI Stratéga sets disabled + "Elemzés..." while in-flight (both on roadmap toolbar and header when switching back to Ma)
+				// Clicking AI Stratéga sets disabled + "Elemzés..." while in-flight
 				const deferred: { resolve: ((v: unknown) => void) | null } = { resolve: null };
 				const containerBusy = new FakeNode("div");
 				const acBusy = new AbortController();
@@ -888,13 +895,13 @@ describe("v4.7.0 mountPlannerView DOM tests (EARS-02, EARS-05, EARS-06 & D1, D2,
 				try {
 					await new Promise((r) => setTimeout(r, 0));
 					const stratBtn = containerBusy
-						.findAll((n) => n.className.includes("ep-summary-wrap"))[0]!
+						.findAll((n) => n.className.includes("ep-today-context"))[0]!
 						.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga")[0]!;
 					stratBtn.click();
-					// Switch back to Ma tab while generatingStrategy is still in-flight -> header shows disabled "Elemzés..."
+					// Switch back to Ma tab while generatingStrategy is still in-flight -> context strip shows disabled "Elemzés..."
 					containerBusy.findAll((n) => n.tagName === "button" && n.textContent === "Ma")[0]?.click();
 					const busyBtn = containerBusy
-						.findAll((n) => n.className.includes("ep-summary-wrap"))[0]!
+						.findAll((n) => n.className.includes("ep-today-context"))[0]!
 						.findAll((n) => n.tagName === "button" && n.textContent === "Elemzés...")[0];
 					assert.ok(busyBtn, "generatingStrategy alatt Elemzés... címke jelenik meg");
 					assert.equal(busyBtn.disabled, true, "generatingStrategy alatt disabled=true");
@@ -905,33 +912,32 @@ describe("v4.7.0 mountPlannerView DOM tests (EARS-02, EARS-05, EARS-06 & D1, D2,
 					acBusy.abort();
 				}
 
-				// Clicking GPS pill switches to Ütemterv tab; WARNING #1 + #3: strictly 1 AI Stratéga across header + roadmap toolbar!
-				const gpsBtnFresh = container1
-					.findAll((n) => n.className.includes("ep-summary-wrap"))[0]!
-					.findAll((n) => n.tagName === "button" && n.className.includes("ep-gps-pulse-pill"))[0]!;
-				gpsBtnFresh.click();
-				const roadmapTab = container1.findAll((n) => n.tagName === "button" && n.textContent === "Ütemterv")[0];
-				assert.equal(roadmapTab?.getAttribute("aria-selected"), "true");
+				// (c) Ütemterv tab has strictly 1 AI Stratéga button (0 duplication)
+				const roadmapTabBtn = container1.findAll((n) => n.tagName === "button" && n.textContent === "Ütemterv")[0];
+				assert.ok(roadmapTabBtn);
+				roadmapTabBtn.click();
+				const roadmapTabAfter = container1.findAll((n) => n.tagName === "button" && n.textContent === "Ütemterv")[0];
+				assert.equal(roadmapTabAfter?.getAttribute("aria-selected"), "true");
 				const allStratBtnsOnRoadmap = container1.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga");
 				assert.equal(
 					allStratBtnsOnRoadmap.length,
 					1,
-					"Ütemterv fülön összesen pontosan 1 AI Stratéga gomb jelenhet meg (0 duplikáció a fejlécben)",
+					"Ütemterv fülön összesen pontosan 1 AI Stratéga gomb jelenhet meg (0 duplikáció)",
 				);
-				const headerStratOnRoadmap = container1
-					.findAll((n) => n.className.includes("ep-summary-wrap"))[0]!
-					.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga");
-				assert.equal(headerStratOnRoadmap.length, 0, "Ütemterv fülön a fejléc elnyomja az inline AI Stratéga gombot");
-				const headerDismissOnRoadmap = container1
-					.findAll((n) => n.className.includes("ep-summary-wrap"))[0]!
-					.findAll((n) => n.tagName === "button" && n.getAttribute("aria-label") === "Ütemterv jelzés elrejtése");
-				assert.equal(headerDismissOnRoadmap.length, 1, "× elrejtés gomb továbbra is elérhető marad a fejlécben");
+
+				// (d) Tantárgyak tab has 0 global banners
+				const coursesTabBtn = container1.findAll((n) => n.tagName === "button" && n.textContent.startsWith("Tantárgyak"))[0];
+				assert.ok(coursesTabBtn);
+				coursesTabBtn.click();
+				assert.equal(container1.findAll((n) => n.className.includes("ep-summary-wrap")).length, 0);
+				assert.equal(container1.findAll((n) => n.className.includes("ep-today-context")).length, 0);
+				assert.equal(container1.findAll((n) => n.className.includes("ep-strategy-trigger-bar")).length, 0);
 			} finally {
 				unmount1();
 				ac1.abort();
 			}
 
-			// 2. Mixed trigger (slip + bottleneck) on Ma tab -> 0 duplicate AI Stratéga in header!
+			// 2. Mixed trigger (slip + bottleneck) on Ma tab -> trigger bar shows ONLY bottleneck reason (slip deduplicated)
 			const snapMixed = await makeSnapshot({
 				todayIso: "2026-06-15",
 				courses: [cAct],
@@ -957,13 +963,7 @@ describe("v4.7.0 mountPlannerView DOM tests (EARS-02, EARS-05, EARS-06 & D1, D2,
 			try {
 				await new Promise((r) => setTimeout(r, 0));
 
-				const summaryWrap = container2.findAll((n) => n.className.includes("ep-summary-wrap"))[0];
-				assert.ok(summaryWrap);
-				assert.equal(
-					summaryWrap.findAll((n) => n.tagName === "button" && n.textContent === "AI Stratéga").length,
-					0,
-					"Vegyes triggernél a Ma fülön a fejléc NEM duplázhat AI Stratéga gombot",
-				);
+				assert.equal(container2.findAll((n) => n.className.includes("ep-summary-wrap")).length, 0);
 				const bars = container2.findAll((n) => n.className.includes("ep-strategy-trigger-bar"));
 				assert.equal(bars.length, 1);
 				assert.ok(bars[0]!.fullText.includes("2 elakadási góc azonosítva"));

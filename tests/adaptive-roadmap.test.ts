@@ -966,11 +966,12 @@ describe("EARS-02 & EARS-05: Multi-Exam GPS Waterfall, Anti-Starvation, Virtuál
 				totalDueTodayCount: 0,
 			});
 			const heteroText = renderText(hetero);
-			assert.ok(heteroText.includes("38–45 perc/tétel"), `Hiányzó tartomány a kapacitás-sávból: ${heteroText}`);
+			assert.ok(heteroText.includes("38–45 perc/tétel"), `Hiányzó tartomány a kapacitás-popoverből: ${heteroText}`);
 			assert.ok(heteroText.includes("~45 p/tétel (becsült)"), `Hiányzó becsült címke: ${heteroText}`);
-			assert.ok(heteroText.includes("~38 p/tétel") && !heteroText.includes("~38 p/tétel (becsült)"), `Mért sávon nem maradhat (becsült): ${heteroText}`);
+			assert.ok(heteroText.includes("~38 p/tétel") && !heteroText.includes("~38 p/tétel (becsült)"), `Mért vizsgán nem maradhat (becsült): ${heteroText}`);
+			assert.ok(heteroText.includes("tétel/nap"), `Felszíni kapacitás szöveg tétel/nap formátumban: ${heteroText}`);
 
-			// 2. Csak "done" vizsgák -> formatCapacityText fallback, 0 Infinity/NaN
+			// 2. Csak "done" vizsgák -> capacity fallback, 0 Infinity/NaN
 			const onlyDone = simulateMultiExamRoadmap({
 				todayIso: "2026-06-01",
 				exams: [

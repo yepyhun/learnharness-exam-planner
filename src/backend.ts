@@ -289,7 +289,7 @@ function buildRoadmapInputsFromDashboard(opts: {
 	exams: RoadmapExamInput[];
 	calibration: ReturnType<typeof computeUserPaceCalibration>;
 	validTargetKeys: Set<string>;
-	topicMetaByKey: Map<string, { title: string; containerName: string; notes?: string }>;
+	topicMetaByKey: Map<string, { title: string; containerId?: string; containerName: string; containerColor?: string; notes?: string }>;
 } {
 	const { state, todayIso, dashInternal, telemetryEntries } = opts;
 	const weights = opts.effortWeightsOverride ?? state.roadmapOverlay?.effortWeights ?? {};
@@ -347,7 +347,7 @@ function buildRoadmapInputsFromDashboard(opts: {
 	};
 
 	const validTargetKeys = new Set<string>();
-	const topicMetaByKey = new Map<string, { title: string; containerName: string; notes?: string }>();
+	const topicMetaByKey = new Map<string, { title: string; containerId?: string; containerName: string; containerColor?: string; notes?: string }>();
 	const exams: RoadmapExamInput[] = [];
 
 	const makeTopicItem = (
@@ -361,7 +361,9 @@ function buildRoadmapInputsFromDashboard(opts: {
 		validTargetKeys.add(key);
 		topicMetaByKey.set(key, {
 			title: p.title,
+			containerId: p.containerId,
 			containerName: p.containerName,
+			containerColor: p.containerColor,
 			...(p.notes || p.goal ? { notes: p.notes || p.goal } : {}),
 		});
 
@@ -1664,6 +1666,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 				propositions,
 			};
 		}),
+	);
+
+	unregisters.push(
+		ctx.handle("set-course-learning-pace", (rawInput) =>
+			store.transact((tx) => {
+				const input = asInputObject(rawInput);
+				const resolved = resolveRequestToday(input.todayIso);
+				tx.setCourseLearningPace(input.courseId, input.learningPace, resolved.todayIso);
+				return snapshotForRequest(resolved);
+			}),
+		),
 	);
 
 	unregisters.push(

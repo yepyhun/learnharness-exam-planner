@@ -459,7 +459,7 @@ export function formatCourseLearningProfileLine(
 			parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
 		} else if (course.learningPace === "sprint") {
 			parts.push(
-				"Tempó: sprint (belépő felmérés [probe] nélkül indulj — a terv-egyeztetés maradjon meg, tiszta 1-fogalmas csomópontokkal, ne tömöríts össze külön témákat; 0 külön predict kör; minden csomópontot egyetlen kerek, ok-okozati magyarázat + 1 záró ellenőrző kvíz alatt zárj le, ne darabold 3–4 körre [kivéve hibajavításnál / rejtett tévképzetnél]; egyszerű vázlatokhoz azonnali táblázat/Mermaid a lassú háttér-ábra helyett)",
+				"Tempó: sprint — őrizd meg a választott mélység teljes tananyagát és az oksági megértést; az időt az interakciós többlet és a redundancia csökkentésén nyerd meg. Rövid tervegyeztetés után taníts gördülékeny, összefüggő magyarázati egységekben, megtartva a tiszta fogalmi csomópontokat. A felmérést és a predikciót szükség szerint építsd a tanításba, a tagolást igazítsd a kognitív terheléshez. Egyszerű szemléltetéshez használj azonnali vázlatot, táblázatot vagy Mermaid-ábrát. A megértést vizsgaszerű, önálló előhívással, magyarázattal vagy alkalmazással ellenőrizd, a hiányokat célzottan javítsd. Az önálló megértés igazolása után haladj tovább; a megszilárdítást bízd a Gyakorlás módra.",
 			);
 		}
 	}

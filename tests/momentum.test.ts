@@ -1600,7 +1600,7 @@ describe("S6: Real C-03 E2E Integration Smoke (Backend -> Debounced Event -> Mai
 				openPlannerBtn.click();
 				assert.equal(openedViewId, "planner");
 
-				// Verify renderTodayView mounts compact momentum bar with real PlannerSnapshot
+				// Verify renderTodayView hides duplicate momentum bar when pillHidden is false, shows readiness in .ep-today-context, and shows inline stealth summary when pillHidden is true
 				const fullSnap = (await rpcHandlers.get("get-state")!({ todayIso: todayKey })) as PlannerSnapshot;
 				assert.ok(fullSnap.momentum, "PlannerSnapshot includes momentum");
 				const todayEl = renderTodayView(frontendCtx, fullSnap, frontendAbort.signal, {
@@ -1610,9 +1610,22 @@ describe("S6: Real C-03 E2E Integration Smoke (Backend -> Debounced Event -> Mai
 					onOpenCoursesTab: () => undefined,
 				}) as unknown as StubElement;
 				const momBar = todayEl.findOne((el) => el.getAttribute("data-ep-momentum-bar") === "true");
-				assert.ok(momBar, "renderTodayView mounts compact momentum bar");
-				assert.ok(momBar.textContent.includes("MAI TEMPÓ"));
-				assert.ok(momBar.textContent.includes("Vizsgakészültség:"));
+				assert.equal(momBar, null, "renderTodayView omits duplicate momentum bar when sidebar widget is visible");
+				const todayCtx = todayEl.findOne((el) => el.className.includes("ep-today-context"));
+				assert.ok(todayCtx, "renderTodayView renders compact .ep-today-context strip");
+				assert.ok(todayCtx.textContent.includes("% kész"));
+				const stealthSnap: PlannerSnapshot = {
+					...fullSnap,
+					momentum: { ...fullSnap.momentum, pillHidden: true },
+				};
+				const stealthTodayEl = renderTodayView(frontendCtx, stealthSnap, frontendAbort.signal, {
+					launchingKeys: new Set(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+				}) as unknown as StubElement;
+				const stealthBtn = stealthTodayEl.findOne((el) => el.className.includes("ep-today-stealth-btn"));
+				assert.ok(stealthBtn, "Stealth mode renders compact inline summary inside .ep-today-context");
 
 				// Also verify compact bar overcharge / Bónusz rendering directly
 				const bonusBar = renderMomentumCompactBar({
@@ -2873,7 +2886,7 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				const diskRestored = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
 				assert.equal("pillHidden" in (diskRestored.momentum ?? {}), false, "pillHidden omitted when restored to false");
 
-				// 7. renderTodayView renders compact focus summary line
+				// 7. renderTodayView exposes compact focus summary inside Mai részletek popover (and omits duplicate momentum bar)
 				const fullSnap = (await rpcHandlers.get("get-state")!({ todayIso: todayKey })) as PlannerSnapshot;
 				const todayEl = renderTodayView(frontendCtx, fullSnap, frontendAbort.signal, {
 					launchingKeys: new Set(),
@@ -2881,8 +2894,9 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 					onOpenNewCourse: () => undefined,
 					onOpenCoursesTab: () => undefined,
 				}) as unknown as StubElement;
+				assert.equal(todayEl.findOne((el) => el.getAttribute("data-ep-momentum-bar") === "true"), null);
 				const focusSummary = todayEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-summary") === "true");
-				assert.ok(focusSummary, "renderTodayView renders compact focus summary");
+				assert.ok(focusSummary, "renderTodayView exposes compact focus summary in Mai részletek popover");
 				assert.ok(focusSummary.textContent.includes("Fókuszblokk:"));
 				assert.ok(focusSummary.textContent.includes("ablakváltás"));
 			} finally {

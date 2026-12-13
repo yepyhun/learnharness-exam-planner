@@ -194,4 +194,156 @@ describe("EARS-03: Karcsú AI Stratéga (effortWeights + triageAdvice, 0 claude-
 			"Nagyobb súly után az ETA nem javulhat irreálisan",
 		);
 	});
+
+	it("v4.10.0: opcionális strategyHeadline és todayAction feldolgozás, clamping, retry JSON séma és containerId/containerColor propagálás", async () => {
+		const validKeys = new Set(["topic:t1", "topic:t2"]);
+		const longHeadline = "A".repeat(200);
+		const longTodayAction = "B".repeat(220);
+
+		const parsedNew = parseStrategyResponseJson(
+			JSON.stringify({
+				strategyHeadline: `  ${longHeadline}  `,
+				todayAction: `  ${longTodayAction}  `,
+				summaryHu: "Részletes helyzetkép.",
+				triageAdvice: "Priorizáld az alapokat.",
+				effortWeights: [{ targetKey: "topic:t1", weight: 1.5, reason: "Összetett bizonyítás" }],
+			}),
+			validKeys,
+		);
+		assert.ok(parsedNew);
+		assert.equal(parsedNew.strategyHeadline?.length, 140);
+		assert.equal(parsedNew.todayAction?.length, 160);
+
+		// Backward-compatible: legacy JSON without strategyHeadline/todayAction parses cleanly with fields omitted
+		const parsedLegacy = parseStrategyResponseJson(
+			JSON.stringify({
+				summaryHu: "Régi formátumú válasz.",
+				triageAdvice: null,
+				effortWeights: [],
+			}),
+			validKeys,
+		);
+		assert.ok(parsedLegacy);
+		assert.equal(parsedLegacy.strategyHeadline, undefined);
+		assert.equal(parsedLegacy.todayAction, undefined);
+
+		// Retry JSON hint includes strategyHeadline & todayAction + containerId/containerColor propagated
+		let calls = 0;
+		const seenPrompts: string[] = [];
+		const inference: PluginInference = {
+			catalog: async () => makeCatalog(),
+			stream: async function* () {
+				throw new Error("unused");
+			},
+			complete: async (req) => {
+				calls += 1;
+				seenPrompts.push(String(req.context.messages[0]?.content ?? ""));
+				if (calls === 1) {
+					return {
+						role: "assistant",
+						stopReason: "stop",
+						content: [{ type: "text", text: "nem valid json válasz" }],
+					} as unknown as Awaited<ReturnType<PluginInference["complete"]>>;
+				}
+				return {
+					role: "assistant",
+					stopReason: "stop",
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								strategyHeadline: "Emeld a napi időt +35 perccel az Algoritmusokra",
+								todayAction: "Ma kezdd a Gráfbejárás tétellel (1,5× súly).",
+								summaryHu: "A 1. tétel nagyobb ráfordítást igényel.",
+								triageAdvice: "Koncentrálj a mag-algoritmusokra.",
+								effortWeights: [{ targetKey: "topic:t1", weight: 1.5, reason: "Több bizonyítás" }],
+							}),
+						},
+					],
+				} as unknown as Awaited<ReturnType<PluginInference["complete"]>>;
+			},
+		};
+
+		const calibration = computeUserPaceCalibration({
+			dailyActiveMinutes: new Map(),
+			completedTopicMinutes: [],
+			todayIso: "2026-06-01",
+		});
+		const buildExams = (weights: Record<string, number>): RoadmapExamInput[] => [
+			{
+				containerId: "c-alg",
+				containerName: "Algoritmusok",
+				containerColor: "#0ea5e9",
+				sourceKind: "manual",
+				examDate: "2026-06-08",
+				bufferDays: 1,
+				dailyTarget: 0,
+				items: [
+					{
+						targetKey: "topic:t1",
+						target: { kind: "topic", topicId: "t1" },
+						title: "Gráfbejárás",
+						containerId: "c-alg",
+						lifecycle: "unstarted",
+						isSecure: false,
+						effortWeight: weights["topic:t1"] ?? 1,
+						remainingWorkTEU: weights["topic:t1"] ?? 1,
+						activeMinutes: 0,
+						stuckness: 0,
+						isBottleneck: false,
+						dueDay: null,
+						dueToday: false,
+						openRetestCount: 0,
+						activeMistakeCount: 0,
+						examYieldBoost: 1,
+						lastTeachDay: null,
+					},
+				],
+			},
+		];
+
+		const baseRoadmap = simulateMultiExamRoadmap({
+			todayIso: "2026-06-01",
+			exams: buildExams({}),
+			calibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		const preview = await generateStrategyPlan(
+			{ inference, aiSettings: DEFAULT_AI_SETTINGS },
+			{
+				baseRevision: 2,
+				roadmap: baseRoadmap,
+				validTargetKeys: new Set(["topic:t1"]),
+				topicMetaByKey: new Map([
+					[
+						"topic:t1",
+						{
+							title: "Gráfbejárás",
+							containerId: "c-alg",
+							containerName: "Algoritmusok",
+							containerColor: "#0ea5e9",
+						},
+					],
+				]),
+				simulateWithWeights: (weights) =>
+					simulateMultiExamRoadmap({
+						todayIso: "2026-06-01",
+						exams: buildExams(weights),
+						calibration,
+						dailyPracticeCap: 3,
+						totalDueTodayCount: 0,
+					}),
+			},
+		);
+
+		assert.equal(calls, 2);
+		assert.ok(seenPrompts[1]?.includes("strategyHeadline"), "Retry hint must mention strategyHeadline");
+		assert.ok(seenPrompts[1]?.includes("todayAction"), "Retry hint must mention todayAction");
+		assert.equal(preview.strategyHeadline, "Emeld a napi időt +35 perccel az Algoritmusokra");
+		assert.equal(preview.todayAction, "Ma kezdd a Gráfbejárás tétellel (1,5× súly).");
+		assert.equal(preview.weightProposals[0]?.containerId, "c-alg");
+		assert.equal(preview.weightProposals[0]?.containerColor, "#0ea5e9");
+	});
 });

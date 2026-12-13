@@ -1935,6 +1935,7 @@ export interface StoreTransaction {
 	readonly state: ExamPlannerState;
 	commit(nextState: ExamPlannerState): ExamPlannerState;
 	upsertCourse(input: Record<string, unknown>, todayIso: string): Course;
+	setCourseLearningPace(courseId: unknown, learningPace: unknown, todayIso: string): Course;
 	deleteCourse(
 		idRaw: unknown,
 		opts?: { collectValidTargetKeys?: (nextState: ExamPlannerState) => Set<string> },
@@ -2199,6 +2200,33 @@ export class ExamPlannerStore {
 
 				store.commit(withStatePreserved(state, { courses: nextCourses }));
 				return savedCourse;
+			},
+
+			setCourseLearningPace(courseIdRaw: unknown, learningPaceRaw: unknown, _todayIso: string): Course {
+				const state = store.currentState;
+				if (typeof courseIdRaw !== "string" || !courseIdRaw.trim()) {
+					throw new Error("Hiányzó tantárgy azonosító.");
+				}
+				const courseId = courseIdRaw.trim();
+				const idx = state.courses.findIndex((c) => c.id === courseId);
+				if (idx === -1) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				const parsedPace = validateLearningPace(learningPaceRaw);
+				const prev = state.courses[idx]!;
+				const updated: Course = {
+					...prev,
+					updatedAt: new Date().toISOString(),
+				};
+				if (parsedPace !== undefined) {
+					updated.learningPace = parsedPace;
+				} else {
+					delete updated.learningPace;
+				}
+				const nextCourses = [...state.courses];
+				nextCourses[idx] = updated;
+				store.commit(withStatePreserved(state, { courses: nextCourses }));
+				return updated;
 			},
 
 			deleteCourse(

@@ -45,25 +45,191 @@ export function isWebSchemeUrl(raw: string): boolean {
 	return lower.startsWith(`${WEB_SCHEME_BASE}://`) || lower.startsWith(`${WEB_SCHEME_BASE}s://`);
 }
 
-export function createBookmarkSvgElement(size = 14): SVGSVGElement {
-	const mk = (tag: string): Element =>
+export function createSvgEl(
+	tag: string,
+	attrs: Record<string, string | number | undefined> = {},
+	...children: Array<Node | string | null | undefined>
+): SVGElement {
+	const el = (
 		typeof document.createElementNS === "function"
 			? document.createElementNS(SVG_XMLNS, tag)
-			: document.createElement(tag);
-	const svg = mk("svg") as SVGSVGElement;
-	svg.setAttribute("width", String(size));
-	svg.setAttribute("height", String(size));
-	svg.setAttribute("viewBox", "0 0 24 24");
-	svg.setAttribute("fill", "none");
-	svg.setAttribute("stroke", "currentColor");
-	svg.setAttribute("stroke-width", "2");
-	svg.setAttribute("stroke-linecap", "round");
-	svg.setAttribute("stroke-linejoin", "round");
-	svg.setAttribute("aria-hidden", "true");
-	const pathEl = mk("path");
-	pathEl.setAttribute("d", "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z");
-	svg.appendChild(pathEl);
-	return svg;
+			: document.createElement(tag)
+	) as unknown as SVGElement;
+	for (const [key, value] of Object.entries(attrs)) {
+		if (value === undefined) continue;
+		el.setAttribute(key, String(value));
+	}
+	for (const child of children) {
+		if (child === null || child === undefined) continue;
+		if (typeof child === "string") {
+			if (typeof document.createTextNode === "function") {
+				el.appendChild(document.createTextNode(child));
+			} else {
+				el.textContent = `${el.textContent ?? ""}${child}`;
+			}
+		} else {
+			el.appendChild(child);
+		}
+	}
+	return el;
+}
+
+export function createSprintBoltSvg(size = 14): SVGElement {
+	return createSvgEl(
+		"svg",
+		{
+			width: size,
+			height: size,
+			viewBox: "0 0 24 24",
+			fill: "none",
+			stroke: "currentColor",
+			"stroke-width": 2,
+			"stroke-linecap": "round",
+			"stroke-linejoin": "round",
+			"aria-hidden": "true",
+			class: "ep-sprint-bolt",
+		},
+		createSvgEl("polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }),
+	);
+}
+
+export function createCheckSvg(size = 14): SVGElement {
+	return createSvgEl(
+		"svg",
+		{
+			width: size,
+			height: size,
+			viewBox: "0 0 24 24",
+			fill: "none",
+			stroke: "currentColor",
+			"stroke-width": 2.25,
+			"stroke-linecap": "round",
+			"stroke-linejoin": "round",
+			"aria-hidden": "true",
+			class: "ep-sprint-check",
+		},
+		createSvgEl("polyline", { points: "20 6 9 17 4 12" }),
+	);
+}
+
+export function createSparkleSvg(size = 14): SVGElement {
+	return createSvgEl(
+		"svg",
+		{
+			width: size,
+			height: size,
+			viewBox: "0 0 24 24",
+			fill: "none",
+			stroke: "currentColor",
+			"stroke-width": 2,
+			"stroke-linecap": "round",
+			"stroke-linejoin": "round",
+			"aria-hidden": "true",
+			class: "ep-sparkle-icon",
+		},
+		createSvgEl("path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" }),
+		createSvgEl("path", { d: "M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" }),
+	);
+}
+
+export function formatSprintToggleTooltip(courseName: string, isSprint: boolean): string {
+	return isSprint
+		? `Sprint mód aktív (${courseName}): gyorsabb, tömörebb Tanulás a teljes tananyag megtartásával. Kattints a normál tempóra váltáshoz. A Gyakorlás változatlan marad.`
+		: `Sprint mód (${courseName}): gyorsabb, tömörebb Tanulás a teljes tananyag megtartásával. A Gyakorlás változatlan marad.`;
+}
+
+export interface SprintToggleButtonOptions {
+	courseId: string;
+	courseName: string;
+	isSprint: boolean;
+	compact?: boolean;
+	signal: AbortSignal;
+	onToggle: (courseId: string, nextPace: "sprint" | "normal") => void;
+}
+
+export function createSprintToggleButton(opts: SprintToggleButtonOptions): HTMLButtonElement {
+	const btn = createEl("button", {
+		className: opts.compact ? "ep-sprint-toggle ep-sprint-toggle-compact" : "ep-sprint-toggle",
+		title: formatSprintToggleTooltip(opts.courseName, opts.isSprint),
+		attrs: {
+			type: "button",
+			"aria-pressed": String(opts.isSprint),
+			"aria-label": `Sprint – ${opts.courseName}`,
+			"data-ep-sprint-toggle": opts.courseId,
+			"data-ep-course-name": opts.courseName,
+		},
+	});
+	btn.append(
+		createSprintBoltSvg(14),
+		createEl("span", { className: "ep-sprint-label", text: "Sprint" }),
+		createCheckSvg(14),
+	);
+	btn.addEventListener(
+		"click",
+		(ev) => {
+			ev?.stopPropagation?.();
+			const currentlyPressed = btn.getAttribute("aria-pressed") === "true";
+			opts.onToggle(opts.courseId, currentlyPressed ? "normal" : "sprint");
+		},
+		{ signal: opts.signal },
+	);
+	return btn;
+}
+
+const HU_MONTH_SHORT = [
+	"jan.",
+	"febr.",
+	"márc.",
+	"ápr.",
+	"máj.",
+	"jún.",
+	"júl.",
+	"aug.",
+	"szept.",
+	"okt.",
+	"nov.",
+	"dec.",
+] as const;
+
+export function formatShortHuDate(iso: string | null | undefined, referenceYear?: number): string {
+	if (!iso) return "—";
+	const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+	if (!m) return iso;
+	const year = Number.parseInt(m[1]!, 10);
+	const monthIdx = Number.parseInt(m[2]!, 10) - 1;
+	const day = Number.parseInt(m[3]!, 10);
+	const monthStr = HU_MONTH_SHORT[monthIdx];
+	if (!monthStr || day < 1 || day > 31) return iso;
+	if (referenceYear !== undefined && year !== referenceYear) {
+		return `${year}. ${monthStr} ${day}.`;
+	}
+	return `${monthStr} ${day}.`;
+}
+
+export function normalizeSearchText(value: string | null | undefined): string {
+	return String(value ?? "")
+		.normalize("NFD")
+		.replace(/\p{M}/gu, "")
+		.toLocaleLowerCase("hu-HU")
+		.trim();
+}
+
+export function createBookmarkSvgElement(size = 14): SVGSVGElement {
+	return createSvgEl(
+		"svg",
+		{
+			width: size,
+			height: size,
+			viewBox: "0 0 24 24",
+			fill: "none",
+			stroke: "currentColor",
+			"stroke-width": 2,
+			"stroke-linecap": "round",
+			"stroke-linejoin": "round",
+			"aria-hidden": "true",
+		},
+		createSvgEl("path", { d: "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" }),
+	) as unknown as SVGSVGElement;
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {
