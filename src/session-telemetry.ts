@@ -35,6 +35,7 @@ export interface ChatTelemetryEntry {
 	messageCount: number;
 	activeMinutes: number;
 	minutesByDay: Record<string, number>;
+	spansByDay?: Record<string, Array<[number, number]>>;
 	lastActiveDay: string | null;
 }
 
@@ -64,13 +65,57 @@ function isHumanInteractionMessage(m: Record<string, unknown>): boolean {
 	return false;
 }
 
+function mergeSpanTuples(rawSpans: readonly [number, number][]): Array<[number, number]> {
+	const valid: Array<[number, number]> = [];
+	for (const span of rawSpans) {
+		if (
+			Array.isArray(span) &&
+			span.length === 2 &&
+			typeof span[0] === "number" &&
+			typeof span[1] === "number" &&
+			Number.isFinite(span[0]) &&
+			Number.isFinite(span[1]) &&
+			span[1] > span[0]
+		) {
+			valid.push([span[0], span[1]]);
+		}
+	}
+	if (valid.length <= 1) return valid;
+	valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged: Array<[number, number]> = [valid[0]!];
+	for (let i = 1; i < valid.length; i += 1) {
+		const prev = merged[merged.length - 1]!;
+		const curr = valid[i]!;
+		if (curr[0] <= prev[1]) {
+			if (curr[1] > prev[1]) prev[1] = curr[1];
+		} else {
+			merged.push([curr[0], curr[1]]);
+		}
+	}
+	return merged;
+}
+
+function sumMergedSpanMs(spans: readonly [number, number][]): number {
+	const merged = mergeSpanTuples(spans);
+	let totalMs = 0;
+	for (const [startMs, endMs] of merged) {
+		totalMs += endMs - startMs;
+	}
+	return totalMs;
+}
+
 /** Torzításmentes aktív idő kizárólag messages[].timestamp (Unix ms) alapján (0 sideChats, 0 updatedAt-createdAt!). */
 export function computeChatActiveTime(
 	messages: readonly unknown[],
 	dayStartHour = DEFAULT_DAY_START_HOUR,
-): { activeMinutes: number; minutesByDay: Record<string, number>; lastActiveDay: string | null } {
+): {
+	activeMinutes: number;
+	minutesByDay: Record<string, number>;
+	spansByDay: Record<string, Array<[number, number]>>;
+	lastActiveDay: string | null;
+} {
 	if (!Array.isArray(messages) || messages.length === 0) {
-		return { activeMinutes: 0, minutesByDay: {}, lastActiveDay: null };
+		return { activeMinutes: 0, minutesByDay: {}, spansByDay: {}, lastActiveDay: null };
 	}
 
 	const points: Array<{ ts: number; role: string }> = [];
@@ -90,16 +135,21 @@ export function computeChatActiveTime(
 	}
 
 	if (!hasHumanInteraction || points.length < 2) {
-		return { activeMinutes: 0, minutesByDay: {}, lastActiveDay: null };
+		return { activeMinutes: 0, minutesByDay: {}, spansByDay: {}, lastActiveDay: null };
 	}
 
 	points.sort((a, b) => a.ts - b.ts);
 
-	const msByDay = new Map<string, number>();
-	const addMs = (ts: number, deltaMs: number) => {
-		if (deltaMs <= 0) return;
-		const day = studyDay(ts, dayStartHour);
-		msByDay.set(day, (msByDay.get(day) ?? 0) + deltaMs);
+	const rawSpansByDay = new Map<string, Array<[number, number]>>();
+	const addSpan = (dayAnchorTs: number, startMs: number, endMs: number) => {
+		if (endMs <= startMs) return;
+		const day = studyDay(dayAnchorTs, dayStartHour);
+		let list = rawSpansByDay.get(day);
+		if (!list) {
+			list = [];
+			rawSpansByDay.set(day, list);
+		}
+		list.push([startMs, endMs]);
 	};
 
 	for (let i = 1; i < points.length; i += 1) {
@@ -108,28 +158,32 @@ export function computeChatActiveTime(
 		const delta = curr.ts - prev.ts;
 		if (delta <= 0) continue;
 		if (delta <= MAX_ACTIVE_GAP_MS) {
-			addMs(curr.ts, delta);
+			addSpan(curr.ts, prev.ts, curr.ts);
 		} else {
 			// Gap > 10 min: close previous block with +2 min reading tail; idle gap = 0 min
-			addMs(prev.ts, TAIL_READ_MS);
+			addSpan(prev.ts, prev.ts, prev.ts + TAIL_READ_MS);
 		}
 	}
 
 	// Utolsó üzenet assistant esetén egyszeri +2 perc olvasási farok
 	const last = points[points.length - 1]!;
 	if (last.role === "assistant") {
-		addMs(last.ts, TAIL_READ_MS);
+		addSpan(last.ts, last.ts, last.ts + TAIL_READ_MS);
 	}
 
 	const minutesByDay: Record<string, number> = {};
+	const spansByDay: Record<string, Array<[number, number]>> = {};
 	let totalMinutes = 0;
 	let lastActiveDay: string | null = null;
 
-	const sortedDays = [...msByDay.keys()].sort((a, b) => a.localeCompare(b));
+	const sortedDays = [...rawSpansByDay.keys()].sort((a, b) => a.localeCompare(b));
 	for (const day of sortedDays) {
-		const capped = round2(Math.min(MAX_DAILY_ACTIVE_MINUTES, (msByDay.get(day) ?? 0) / 60_000));
+		const merged = mergeSpanTuples(rawSpansByDay.get(day) ?? []);
+		const dayMs = sumMergedSpanMs(merged);
+		const capped = round2(Math.min(MAX_DAILY_ACTIVE_MINUTES, dayMs / 60_000));
 		if (capped > 0) {
 			minutesByDay[day] = capped;
+			spansByDay[day] = merged;
 			totalMinutes += capped;
 			lastActiveDay = day;
 		}
@@ -138,8 +192,86 @@ export function computeChatActiveTime(
 	return {
 		activeMinutes: round2(totalMinutes),
 		minutesByDay,
+		spansByDay,
 		lastActiveDay,
 	};
+}
+
+/** Párhuzamos chatek átfedő aktív intervallumainak napra bontott uniója (legacy minutesByDay fallbackkel, max 480 perc/nap). */
+export function aggregateDailyActiveMinutes(
+	entries: Iterable<Pick<ChatTelemetryEntry, "minutesByDay" | "spansByDay">>,
+): Map<string, number> {
+	const spansByDay = new Map<string, Array<[number, number]>>();
+	const legacyMinsByDay = new Map<string, number>();
+
+	for (const entry of entries) {
+		const spanDaysForEntry = new Set<string>();
+		if (entry.spansByDay && isPlainObject(entry.spansByDay)) {
+			for (const [day, rawSpans] of Object.entries(entry.spansByDay)) {
+				if (!Array.isArray(rawSpans)) continue;
+				const validSpans = mergeSpanTuples(rawSpans);
+				if (validSpans.length === 0) continue;
+				spanDaysForEntry.add(day);
+				let acc = spansByDay.get(day);
+				if (!acc) {
+					acc = [];
+					spansByDay.set(day, acc);
+				}
+				acc.push(...validSpans);
+			}
+		}
+		if (entry.minutesByDay && isPlainObject(entry.minutesByDay)) {
+			for (const [day, mins] of Object.entries(entry.minutesByDay)) {
+				if (spanDaysForEntry.has(day)) continue;
+				if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) {
+					legacyMinsByDay.set(day, (legacyMinsByDay.get(day) ?? 0) + mins);
+				}
+			}
+		}
+	}
+
+	const allDays = new Set<string>([...spansByDay.keys(), ...legacyMinsByDay.keys()]);
+	const result = new Map<string, number>();
+	for (const day of [...allDays].sort((a, b) => a.localeCompare(b))) {
+		const spanMins = sumMergedSpanMs(spansByDay.get(day) ?? []) / 60_000;
+		const legacyMins = legacyMinsByDay.get(day) ?? 0;
+		const total = round2(Math.min(MAX_DAILY_ACTIVE_MINUTES, spanMins + legacyMins));
+		if (total > 0) {
+			result.set(day, total);
+		}
+	}
+	return result;
+}
+
+/** Egy téma vagy csoport kötött chatjeinek uniózott aktív perce (átfedés duplaszámolása nélkül, legacy fallbackkel). */
+export function unionChatActiveMinutes(
+	entries: Iterable<Pick<ChatTelemetryEntry, "activeMinutes" | "minutesByDay" | "spansByDay">>,
+): number {
+	const dailyEligible: Array<Pick<ChatTelemetryEntry, "minutesByDay" | "spansByDay">> = [];
+	let fallbackOnlyMinutes = 0;
+
+	for (const entry of entries) {
+		const hasSpans =
+			entry.spansByDay !== undefined &&
+			isPlainObject(entry.spansByDay) &&
+			Object.values(entry.spansByDay).some((arr) => Array.isArray(arr) && mergeSpanTuples(arr).length > 0);
+		const hasDailyMins =
+			entry.minutesByDay !== undefined &&
+			isPlainObject(entry.minutesByDay) &&
+			Object.values(entry.minutesByDay).some((m) => typeof m === "number" && Number.isFinite(m) && m > 0);
+
+		if (hasSpans || hasDailyMins) {
+			dailyEligible.push(entry);
+		} else if (typeof entry.activeMinutes === "number" && Number.isFinite(entry.activeMinutes) && entry.activeMinutes > 0) {
+			fallbackOnlyMinutes += entry.activeMinutes;
+		}
+	}
+
+	let total = fallbackOnlyMinutes;
+	for (const mins of aggregateDailyActiveMinutes(dailyEligible).values()) {
+		total += mins;
+	}
+	return round2(total);
 }
 
 export function computeTopicStuckness(input: {
@@ -349,12 +481,27 @@ export class SessionTelemetryCache {
 									minutesByDay[d] = m;
 								}
 							}
+							let spansByDay: Record<string, Array<[number, number]>> | undefined;
+							if (isPlainObject(rawEntry.spansByDay)) {
+								const validatedSpansByDay: Record<string, Array<[number, number]>> = {};
+								for (const [d, rawSpans] of Object.entries(rawEntry.spansByDay)) {
+									if (!Array.isArray(rawSpans)) continue;
+									const validSpans = mergeSpanTuples(rawSpans as Array<[number, number]>);
+									if (validSpans.length > 0) {
+										validatedSpansByDay[d] = validSpans;
+									}
+								}
+								if (Object.keys(validatedSpansByDay).length > 0) {
+									spansByDay = validatedSpansByDay;
+								}
+							}
 							this.entries.set(chatId, {
 								chatId,
 								updatedAt: rawEntry.updatedAt,
 								messageCount: rawEntry.messageCount,
 								activeMinutes: rawEntry.activeMinutes,
 								minutesByDay,
+								...(spansByDay !== undefined ? { spansByDay } : {}),
 								lastActiveDay: typeof rawEntry.lastActiveDay === "string" ? rawEntry.lastActiveDay : null,
 							});
 						}
@@ -469,6 +616,7 @@ export class SessionTelemetryCache {
 						messageCount: sess.messageCount,
 						activeMinutes: computed.activeMinutes,
 						minutesByDay: computed.minutesByDay,
+						...(Object.keys(computed.spansByDay).length > 0 ? { spansByDay: computed.spansByDay } : {}),
 						lastActiveDay: computed.lastActiveDay,
 					});
 					updatedAny = true;

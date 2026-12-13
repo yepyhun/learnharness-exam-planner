@@ -7,12 +7,14 @@ import type { ChatListItem, ChatRecord } from "learnharness-plugin-api";
 import {
 	MAX_ACTIVE_GAP_MS,
 	SessionTelemetryCache,
+	aggregateDailyActiveMinutes,
 	computeChatActiveTime,
 	computeCourseMinutesPerTEU,
 	computeEffectiveDailyCapacityTEU,
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
 	computeUserPaceCalibration,
+	unionChatActiveMinutes,
 } from "../src/session-telemetry.ts";
 
 const tempDirs: string[] = [];
@@ -437,5 +439,122 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 		});
 		assert.equal(cal.minutesPerTEU, 60);
 		assert.equal(cal.completedTopicsCount, 5);
+	});
+
+	it("v4.7.1 D7-telemetry (H5 + W3): computeChatActiveTime records spansByDay and cache rejects corrupt spansByDay tuples", async () => {
+		const base = new Date(2026, 5, 15, 10, 0, 0).getTime();
+		const min = 60_000;
+		const msgs = [
+			{ id: "m1", role: "user", content: "A", timestamp: base },
+			{ id: "m2", role: "assistant", content: [], timestamp: base + 4 * min },
+			{ id: "m3", role: "user", content: "B", timestamp: base + 8 * min },
+		];
+		const res = computeChatActiveTime(msgs, 4) as {
+			activeMinutes: number;
+			minutesByDay: Record<string, number>;
+			spansByDay?: Record<string, Array<[number, number]>>;
+			lastActiveDay: string | null;
+		};
+		assert.equal(res.activeMinutes, 8);
+		assert.ok(res.spansByDay && Array.isArray(res.spansByDay["2026-06-15"]), "computeChatActiveTime must return spansByDay");
+		assert.deepEqual(res.spansByDay["2026-06-15"], [[base, base + 8 * min]]);
+
+		// W3: SessionTelemetryCache.ensureLoaded must strictly validate loaded spansByDay tuples
+		const dir = makeTempDir();
+		const cachePath = path.join(dir, "session-telemetry-cache.json");
+		fs.writeFileSync(
+			cachePath,
+			JSON.stringify({
+				version: 2,
+				dayStartHour: 4,
+				entries: {
+					"chat-dirty": {
+						chatId: "chat-dirty",
+						updatedAt: "2026-06-15T10:20:00.000Z",
+						messageCount: 3,
+						activeMinutes: 8,
+						minutesByDay: { "2026-06-15": 8 },
+						spansByDay: {
+							"2026-06-15": [
+								[base, base + 8 * min],
+								[base + 5 * min, base + 2 * min], // invalid: end <= start
+								["bad", base + 10 * min], // invalid: non-number
+								[base, null], // invalid: null
+								[base], // invalid: wrong length
+							],
+						},
+						lastActiveDay: "2026-06-15",
+					},
+				},
+			}),
+			"utf8",
+		);
+		const cache = new SessionTelemetryCache(dir);
+		try {
+			const snap = cache.getSnapshot(
+				[
+					{
+						id: "chat-dirty",
+						title: "Dirty",
+						createdAt: "2026-06-15T10:00:00.000Z",
+						updatedAt: "2026-06-15T10:20:00.000Z",
+						messageCount: 3,
+						kind: "practice",
+						phase: "teach",
+						pendingQuestion: false,
+						pendingProblem: false,
+						busy: false,
+						compacting: false,
+					},
+				],
+				new Set(["chat-dirty"]),
+				() => null,
+				"2026-06-15",
+				4,
+			);
+			const entry = snap.entries.get("chat-dirty") as
+				| { spansByDay?: Record<string, Array<[number, number]>> }
+				| undefined;
+			assert.ok(entry?.spansByDay, "Valid tuple must be retained");
+			assert.deepEqual(
+				entry.spansByDay["2026-06-15"],
+				[[base, base + 8 * min]],
+				"W3: corrupt tuples must be dropped on load",
+			);
+		} finally {
+			cache.dispose();
+		}
+
+		// W3: Mixed legacy (no spansByDay) + new (spansByDay) entries union new spans + add legacy, capped at 480 min/day
+		const mixedDaily = aggregateDailyActiveMinutes([
+			{
+				minutesByDay: { "2026-06-15": 8 },
+				spansByDay: { "2026-06-15": [[base, base + 8 * min]] },
+			},
+			{
+				minutesByDay: { "2026-06-15": 8 },
+				spansByDay: { "2026-06-15": [[base + 4 * min, base + 12 * min]] },
+			},
+			{
+				// Legacy entry without spansByDay
+				minutesByDay: { "2026-06-15": 10, "2026-06-14": 500 },
+			},
+		]);
+		assert.equal(mixedDaily.get("2026-06-15"), 22, "Unioned spans (12m) + legacy (10m) = 22m");
+		assert.equal(mixedDaily.get("2026-06-14"), 480, "Per-day total must be capped at MAX_DAILY_ACTIVE_MINUTES (480)");
+
+		const unionTopicMins = unionChatActiveMinutes([
+			{
+				activeMinutes: 8,
+				minutesByDay: { "2026-06-15": 8 },
+				spansByDay: { "2026-06-15": [[base, base + 8 * min]] },
+			},
+			{
+				activeMinutes: 8,
+				minutesByDay: { "2026-06-15": 8 },
+				spansByDay: { "2026-06-15": [[base + 4 * min, base + 12 * min]] },
+			},
+		]);
+		assert.equal(unionTopicMins, 12, "unionChatActiveMinutes must union concurrent spans (12m, never 16m)");
 	});
 });

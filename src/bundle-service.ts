@@ -24,8 +24,8 @@ import {
 	isValidCalendarDate,
 	localTodayIso,
 } from "./planner.ts";
-import { validateQuestionImageRef, validateQuestionItem } from "./question-bank.ts";
-import { SourceStore, isPdfBuffer } from "./source-store.ts";
+import { validateQuestionBankForSave, validateQuestionImageRef, validateQuestionItem } from "./question-bank.ts";
+import { SourceStore, detectImageMimeFromBuffer, isPdfBuffer } from "./source-store.ts";
 import {
 	assertNotSymlinkDirectory,
 	buildPrunedStateAfterRefChange,
@@ -40,7 +40,9 @@ import {
 	validateHexColor,
 	validateLearningDepth,
 	validateLearningPace,
+	validatePlannerStateForSave,
 	validateSafePathSegment,
+	validateSourceRelPath,
 	validateTopicNotes,
 	validateTopicSourceAnchors,
 	validateTopicStatus,
@@ -51,6 +53,8 @@ import {
 	DEFAULT_DAILY_TARGET,
 	MAX_COURSES,
 	MAX_QUESTIONS_PER_CONTAINER,
+	MAX_SOURCE_RAW_BYTES,
+	MAX_SOURCE_TITLE_LEN,
 	MAX_SOURCES_PER_COURSE,
 	MAX_STYLE_PROFILE_LEN,
 	MAX_TOPICS,
@@ -77,9 +81,10 @@ interface ManifestSourceHint {
 
 interface ParsedBundleTopic {
 	id: string;
-	order: number;
+	order?: number;
+	fallbackOrder: number;
 	title: string;
-	notes: string;
+	notes?: string;
 	status?: TopicStatus;
 	confidence?: ConfidenceLevel;
 	sourceAnchors?: SourceAnchor[];
@@ -235,12 +240,14 @@ export interface ApplyImportedBundleInput {
 	qBankState: QuestionBankState;
 	todayIso: string;
 	collectValidTargetKeys: (nextState: ExamPlannerState) => Set<string>;
+	deferReplaceCleanup?: boolean;
 }
 
 export interface ApplyImportedBundleOutput {
 	nextState: ExamPlannerState;
 	nextQBankState: QuestionBankState;
 	qBankChanged: boolean;
+	cleanupReplacedFiles: () => void;
 	result: BundleImportCommitResult;
 }
 
@@ -417,14 +424,14 @@ export class ExamBundleService {
 			const title = validateTopicTitle(raw.title);
 			const order =
 				raw.order === undefined
-					? idx
+					? undefined
 					: (() => {
 							if (typeof raw.order !== "number" || !Number.isInteger(raw.order) || raw.order < 0) {
 								throw new Error(`Érvénytelen tétel order a topics.json[${idx}] elemben.`);
 							}
 							return raw.order;
 						})();
-			const notes = raw.notes === undefined ? "" : validateTopicNotes(raw.notes);
+			const notes = raw.notes === undefined ? undefined : validateTopicNotes(raw.notes);
 			const status = raw.status === undefined ? undefined : validateTopicStatus(raw.status);
 			const confidence =
 				raw.confidence === undefined ? undefined : resolveConfidenceForScale(raw.confidence, bundleConfidenceScale);
@@ -433,9 +440,10 @@ export class ExamBundleService {
 
 			parsedTopics.push({
 				id: topicId,
-				order,
+				fallbackOrder: idx,
 				title,
-				notes,
+				...(order !== undefined ? { order } : {}),
+				...(notes !== undefined ? { notes } : {}),
 				...(status !== undefined ? { status } : {}),
 				...(confidence !== undefined ? { confidence } : {}),
 				...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
@@ -608,12 +616,12 @@ export class ExamBundleService {
 		for (const pt of parsedTopics) {
 			const prev = existingTopicById.get(pt.id);
 			if (mode === "merge" && prev) {
-				// Idempotens merge: megőrzi status/confidence/lastReviewedAt/linkedSessionIds/linkedNodeIds/createdAt!
+				// Idempotens merge: megőrzi status/confidence/lastReviewedAt/linkedSessionIds/linkedNodeIds/createdAt és a kihagyott order/notes mezőket!
 				const updated: Topic = {
 					...prev,
-					order: pt.order,
+					order: pt.order !== undefined ? pt.order : prev.order,
 					title: pt.title,
-					notes: pt.notes,
+					notes: pt.notes !== undefined ? pt.notes : prev.notes,
 					...(pt.sourceAnchors !== undefined ? { sourceAnchors: pt.sourceAnchors } : {}),
 					updatedAt: nowIso,
 				};
@@ -622,11 +630,11 @@ export class ExamBundleService {
 				const created: Topic = {
 					id: pt.id,
 					courseId,
-					order: pt.order,
+					order: pt.order ?? pt.fallbackOrder,
 					title: pt.title,
 					status: pt.status ?? "not_started",
 					confidence: pt.confidence ?? 1,
-					notes: pt.notes,
+					notes: pt.notes ?? "",
 					lastReviewedAt: null,
 					linkedSessionIds: [],
 					linkedNodeIds: [],
@@ -643,8 +651,14 @@ export class ExamBundleService {
 			throw new Error(`Az összevont tételszám meghaladja a plafont (${nextTopics.length} > ${MAX_TOPICS}).`);
 		}
 
-		// Kérdésbank plafon-ellenőrzés írás előtt
+		// Kérdésbank plafon- és kereszt-kurzus ID ütközés ellenőrzése írás ELŐTT
 		const otherCourseQuestions = qBankState.questions.filter((q) => q.containerId !== courseId);
+		const otherCourseQuestionIds = new Set(otherCourseQuestions.map((q) => q.id));
+		for (const pq of parsedQuestions) {
+			if (otherCourseQuestionIds.has(pq.id)) {
+				throw new Error(`Kérdés-azonosító ütközés más tantárggyal: "${pq.id}".`);
+			}
+		}
 		const sameCourseQMap = new Map<string, ExamQuestionItem>();
 		if (mode === "merge") {
 			for (const q of qBankState.questions) {
@@ -660,7 +674,113 @@ export class ExamBundleService {
 			);
 		}
 
-		// 6. Atomi fájlrendszeri mentés (források + ábrák)
+		// Elő-validáció minden fájlrendszeri írás ELŐTT (források, ábrák, teljes question-bank és planner state)
+		for (const plan of plannedSources) {
+			const trimmedTitle = plan.title.trim();
+			if (trimmedTitle.length < 1 || trimmedTitle.length > MAX_SOURCE_TITLE_LEN) {
+				throw new Error(`A forrás címe 1 és ${MAX_SOURCE_TITLE_LEN} karakter között legyen.`);
+			}
+			if (plan.kind === "md") {
+				const rawBytes = Buffer.byteLength(plan.text, "utf8");
+				if (rawBytes < 1 || rawBytes > MAX_SOURCE_RAW_BYTES) {
+					throw new Error(`A Markdown forrás mérete 1 bájt és ${MAX_SOURCE_RAW_BYTES} bájt között lehet.`);
+				}
+				validateSourceRelPath(`sources/${courseId}/${plan.sourceId}.md`, courseId, "relPath");
+				validateSourceRelPath(`sources/${courseId}/${plan.sourceId}.index.json`, courseId, "indexRelPath");
+			} else {
+				if (
+					!Buffer.isBuffer(plan.pdfBuffer) ||
+					plan.pdfBuffer.length < 1 ||
+					plan.pdfBuffer.length > MAX_SOURCE_RAW_BYTES
+				) {
+					throw new Error(`A PDF fájl mérete 1 bájt és ${MAX_SOURCE_RAW_BYTES} bájt között lehet.`);
+				}
+				if (!isPdfBuffer(plan.pdfBuffer)) {
+					throw new Error("Érvénytelen PDF fájlfejléc (hiányzó %PDF- azonosító).");
+				}
+				validateSourceRelPath(`sources/${courseId}/${plan.sourceId}.pdf`, courseId, "relPath");
+				validateSourceRelPath(`sources/${courseId}/${plan.sourceId}.index.json`, courseId, "indexRelPath");
+				if (plan.companionMarkdown !== undefined && plan.companionMarkdown.trim().length > 0) {
+					const mdBytes = Buffer.byteLength(plan.companionMarkdown, "utf8");
+					if (mdBytes > MAX_SOURCE_RAW_BYTES) {
+						throw new Error(`A kinyert PDF szöveg meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
+					}
+					validateSourceRelPath(`sources/${courseId}/${plan.sourceId}.index.md`, courseId, "indexRelPath");
+				}
+			}
+		}
+		for (const aw of assetWrites) {
+			if (!Buffer.isBuffer(aw.data) || aw.data.length < 1 || aw.data.length > MAX_SOURCE_RAW_BYTES) {
+				throw new Error(`Az ábra mérete 1 bájt és ${MAX_SOURCE_RAW_BYTES} bájt között lehet.`);
+			}
+			if (!detectImageMimeFromBuffer(aw.data)) {
+				throw new Error(`Érvénytelen kép magic-byte fejléc: ${aw.subRelPath}`);
+			}
+		}
+
+		const nextProfiles = { ...qBankState.styleProfileByContainer };
+		if (effectiveStyleProfile !== undefined) {
+			nextProfiles[courseId] = effectiveStyleProfile;
+		} else if (mode === "replace") {
+			delete nextProfiles[courseId];
+		}
+
+		const nextQuestionsList = [...otherCourseQuestions, ...sameCourseQMap.values()];
+		const qBankChanged =
+			parsedQuestions.length > 0 ||
+			effectiveStyleProfile !== undefined ||
+			(mode === "replace" &&
+				(qBankState.questions.some((q) => q.containerId === courseId) ||
+					courseId in qBankState.styleProfileByContainer));
+
+		const nextQBankState: QuestionBankState = qBankChanged
+			? {
+					version: 1,
+					revision: qBankState.revision + 1,
+					questions: nextQuestionsList,
+					styleProfileByContainer: nextProfiles,
+				}
+			: qBankState;
+
+		if (qBankChanged) {
+			validateQuestionBankForSave(nextQBankState);
+		}
+
+		const buildNextPlannerState = (courseSources: CourseSourceRef[]): ExamPlannerState => {
+			const nextCourse: Course = {
+				id: courseId,
+				name: courseName,
+				color,
+				examDate,
+				bufferDays,
+				dailyTarget,
+				...(nextCourseNotes !== undefined ? { courseNotes: nextCourseNotes } : {}),
+				...(nextLearningDepth !== undefined ? { learningDepth: nextLearningDepth } : {}),
+				...(nextLearningPace !== undefined ? { learningPace: nextLearningPace } : {}),
+				...(courseSources.length > 0 ? { sources: courseSources } : {}),
+				...(existingCourse?.linkedPathId !== undefined ? { linkedPathId: existingCourse.linkedPathId } : {}),
+				...(existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0
+					? { subjectAliases: existingCourse.subjectAliases }
+					: {}),
+				createdAt: existingCourse?.createdAt ?? nowIso,
+				updatedAt: nowIso,
+			};
+			const nextCourses = existingCourse
+				? state.courses.map((c) => (c.id === courseId ? nextCourse : c))
+				: [...state.courses, nextCourse];
+			return buildPrunedStateAfterRefChange(
+				state,
+				{ courses: nextCourses, topics: nextTopics },
+				{
+					collectValidTargetKeys: mode === "replace" ? opts.collectValidTargetKeys : undefined,
+					pruneOverlay: mode === "replace",
+				},
+			);
+		};
+
+		validatePlannerStateForSave(buildNextPlannerState(existingSources));
+
+		// 6. Atomi fájlrendszeri mentés (források + ábrák); replace-mód törlései csak validáció/commit után futnak!
 		const importedSourceRefs: CourseSourceRef[] = [];
 		const unindexedPdfSourceIds: string[] = [];
 
@@ -693,18 +813,20 @@ export class ExamBundleService {
 			const savedRef = this.sourceStore.saveCourseAsset(courseId, aw.subRelPath, aw.data);
 			assetRefs.push(savedRef);
 		}
-		// W1: replace módban az elavult régi ábrák takarítása a kurzus assets/ mappájából
+
+		const replacedAssetRefsToDelete: string[] = [];
 		if (mode === "replace") {
 			const keptAssetsLower = new Set(assetRefs.map((r) => r.toLowerCase()));
 			for (const existingRef of this.sourceStore.listCourseAssetRefs(courseId)) {
 				if (!keptAssetsLower.has(existingRef.toLowerCase())) {
-					this.sourceStore.deleteCourseAssetFile(courseId, existingRef);
+					replacedAssetRefsToDelete.push(existingRef);
 				}
 			}
 		}
 
 		// Forrás-lista összevonása vagy cseréje
 		let nextCourseSources: CourseSourceRef[];
+		const replacedSourcesToDelete: CourseSourceRef[] = [];
 		if (mode === "merge") {
 			const byId = new Map<string, CourseSourceRef>();
 			for (const s of existingSources) byId.set(s.id, s);
@@ -715,77 +837,42 @@ export class ExamBundleService {
 			const keptIds = new Set(nextCourseSources.map((s) => s.id));
 			for (const oldSrc of existingSources) {
 				if (!keptIds.has(oldSrc.id)) {
-					this.sourceStore.deleteSourceFiles(courseId, oldSrc);
+					replacedSourcesToDelete.push(oldSrc);
 				}
 			}
 		}
 
-		const nextCourse: Course = {
-			id: courseId,
-			name: courseName,
-			color,
-			examDate,
-			bufferDays,
-			dailyTarget,
-			...(nextCourseNotes !== undefined ? { courseNotes: nextCourseNotes } : {}),
-			...(nextLearningDepth !== undefined ? { learningDepth: nextLearningDepth } : {}),
-			...(nextLearningPace !== undefined ? { learningPace: nextLearningPace } : {}),
-			...(nextCourseSources.length > 0 ? { sources: nextCourseSources } : {}),
-			...(existingCourse?.linkedPathId !== undefined ? { linkedPathId: existingCourse.linkedPathId } : {}),
-			...(existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0
-				? { subjectAliases: existingCourse.subjectAliases }
-				: {}),
-			createdAt: existingCourse?.createdAt ?? nowIso,
-			updatedAt: nowIso,
+		// Árva proposalok, mock sessionök és (replace módban) roadmapOverlay tisztítása + végleges validáció
+		const nextState = buildNextPlannerState(nextCourseSources);
+		validatePlannerStateForSave(nextState);
+
+		let cleanedUp = false;
+		const cleanupReplacedFiles = (): void => {
+			if (cleanedUp) return;
+			cleanedUp = true;
+			for (const assetRef of replacedAssetRefsToDelete) {
+				this.sourceStore.deleteCourseAssetFile(courseId, assetRef);
+			}
+			for (const oldSrc of replacedSourcesToDelete) {
+				this.sourceStore.deleteSourceFiles(courseId, oldSrc);
+			}
 		};
-
-		const nextCourses = existingCourse
-			? state.courses.map((c) => (c.id === courseId ? nextCourse : c))
-			: [...state.courses, nextCourse];
-
-		// Árva proposalok, mock sessionök és (replace módban) roadmapOverlay tisztítása
-		const nextState = buildPrunedStateAfterRefChange(
-			state,
-			{ courses: nextCourses, topics: nextTopics },
-			{
-				collectValidTargetKeys: mode === "replace" ? opts.collectValidTargetKeys : undefined,
-				pruneOverlay: mode === "replace",
-			},
-		);
-
-		const nextProfiles = { ...qBankState.styleProfileByContainer };
-		if (effectiveStyleProfile !== undefined) {
-			nextProfiles[courseId] = effectiveStyleProfile;
-		} else if (mode === "replace") {
-			delete nextProfiles[courseId];
+		if (opts.deferReplaceCleanup !== true) {
+			cleanupReplacedFiles();
 		}
-
-		const nextQuestionsList = [...otherCourseQuestions, ...sameCourseQMap.values()];
-		const qBankChanged =
-			parsedQuestions.length > 0 ||
-			effectiveStyleProfile !== undefined ||
-			(mode === "replace" &&
-				(qBankState.questions.some((q) => q.containerId === courseId) ||
-					courseId in qBankState.styleProfileByContainer));
-
-		const nextQBankState: QuestionBankState = qBankChanged
-			? {
-					version: 1,
-					revision: qBankState.revision + 1,
-					questions: nextQuestionsList,
-					styleProfileByContainer: nextProfiles,
-				}
-			: qBankState;
 
 		const budgetReport = collectOverBudgetNotes(
 			hasManifestCourseNotes ? [{ id: courseId, name: courseName, courseNotes: manifestCourseNotes }] : [],
-			parsedTopics,
+			parsedTopics
+				.filter((pt) => pt.notes !== undefined)
+				.map((pt) => ({ id: pt.id, title: pt.title, notes: pt.notes! })),
 		);
 
 		return {
 			nextState,
 			nextQBankState,
 			qBankChanged,
+			cleanupReplacedFiles,
 			result: {
 				courseId,
 				bundleId,

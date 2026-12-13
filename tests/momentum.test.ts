@@ -9054,4 +9054,46 @@ describe("v4.6.2: Wall-clock schedulePace, 0/low-activeMin upside ramp & firstAc
 		assert.equal(snap1830.paceMultiplier, 0.9);
 		assert.equal(snap1830.tier.id, "normal");
 	});
+
+	it("v4.7.1 D7 (H5): overlapping spans across concurrent chats are unioned so activeMinutes never exceeds elapsed wall-clock time", () => {
+		const todayKey = "2026-06-15";
+		const start10 = localMs(2026, 6, 15, 10, 0);
+		const min = 60_000;
+
+		const sessions: MomentumSessionInput[] = [
+			{
+				chatId: "chat-overlap-a",
+				kind: "practice",
+				messages: [
+					{ id: "a1", role: "user", content: "Start A", timestamp: start10 },
+					{ id: "a2", role: "assistant", content: [], timestamp: start10 + 4 * min },
+					{ id: "a3", role: "user", content: "End A", timestamp: start10 + 8 * min },
+				],
+			},
+			{
+				chatId: "chat-overlap-b",
+				kind: "practice",
+				messages: [
+					{ id: "b1", role: "user", content: "Start B", timestamp: start10 + 4 * min },
+					{ id: "b2", role: "assistant", content: [], timestamp: start10 + 8 * min },
+					{ id: "b3", role: "user", content: "End B", timestamp: start10 + 12 * min },
+				],
+			},
+		];
+		const roadmap = makeRoadmap({
+			todayIso: todayKey,
+			exams: [{ daysUntilExam: 10, bufferDays: 1, totalWorkTEU: 10, remainingWorkTEU: 10 }],
+		});
+
+		const snap = computeMomentumSnapshot({
+			nowMs: start10 + 12 * min,
+			todayKey,
+			sessions,
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		assert.equal(snap.focus.longestFocusBlockMinutes, 12);
+		assert.equal(snap.activeMinutes, 12, "Unioned concurrent chats (0..8m + 4..12m) must be 12 min, never 16 min");
+	});
 });

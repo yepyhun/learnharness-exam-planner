@@ -17,6 +17,10 @@ import {
 	createZipBuffer,
 	extractExamBundleZip,
 } from "../src/bundle-io.ts";
+import { ExamBundleService } from "../src/bundle-service.ts";
+import { createEmptyQuestionBankState } from "../src/question-bank.ts";
+import { SourceStore } from "../src/source-store.ts";
+import { createEmptyState } from "../src/store.ts";
 
 const tempDirs: string[] = [];
 
@@ -581,5 +585,463 @@ describe("bundle-io: constants, pure node:zlib ZIP I/O, security guards, and Bun
 				assert.deepEqual(out, entry.data);
 			}
 		}
+	});
+});
+
+describe("v4.7.1 D1 & D2: Atomic prevalidated ZIP import (C1 + W1) & lossless merge (C2)", () => {
+	function uploadAndCommitZip(service: ExamBundleService, zip: Buffer, mode: "merge" | "replace") {
+		const begin = service.beginImport({
+			totalBytes: zip.length,
+			sha256: sha256Hex(zip),
+			mode,
+		});
+		service.appendImportChunk({
+			uploadId: begin.uploadId,
+			seq: 0,
+			base64: zip.toString("base64"),
+		});
+		return service.commitUpload(begin.uploadId);
+	}
+
+	it("D1-unit (C1 + W1): cross-course dup questionId, >4 MiB qBank, and invalid source path (>128 char index.json) fail BEFORE disk writes or replace deletions", () => {
+		const dir = makeTempDir();
+		const sourceStore = new SourceStore(dir);
+		const service = new ExamBundleService(dir, sourceStore);
+
+		const origSourceRef = sourceStore.saveMarkdownSource("course-b", {
+			sourceId: "src_existing",
+			title: "Existing Notes",
+			text: "# Existing\nKeep this file intact.",
+			addedAt: "2026-06-01T08:00:00.000Z",
+		});
+		const origAssetRef = sourceStore.saveCourseAsset("course-b", "diagram_keep.png", VALID_PNG);
+		const origSourcePath = path.join(dir, "sources", "course-b", "src_existing.md");
+		const origAssetPath = path.join(dir, "assets", "course-b", "diagram_keep.png");
+
+		const baseState = createEmptyState();
+		baseState.courses.push(
+			{
+				id: "course-a",
+				name: "Physics",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				bufferDays: 2,
+				dailyTarget: 0,
+				createdAt: "2026-06-01T08:00:00.000Z",
+				updatedAt: "2026-06-01T08:00:00.000Z",
+			},
+			{
+				id: "course-b",
+				name: "Chemistry",
+				color: "#22c55e",
+				examDate: "2026-06-28",
+				bufferDays: 2,
+				dailyTarget: 0,
+				sources: [origSourceRef],
+				createdAt: "2026-06-01T08:00:00.000Z",
+				updatedAt: "2026-06-01T08:00:00.000Z",
+			},
+		);
+
+		const baseQBank = createEmptyQuestionBankState();
+		baseQBank.questions.push({
+			id: "q_shared_conflict",
+			containerId: "course-a",
+			targetKey: null,
+			text: "Existing question owned by course A",
+			questionType: "egyéb",
+			difficulty: "medium",
+			sourceName: null,
+			createdAt: "2026-06-01T08:00:00.000Z",
+		});
+
+		// Case 1: Cross-course duplicate question ID in replace mode must NOT write new source/asset or delete existing ones
+		const dupZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-dup-q",
+						course: { id: "course-b", name: "Chemistry", examDate: "2026-06-28" },
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8"),
+			},
+			{
+				path: "questions.json",
+				data: Buffer.from(
+					JSON.stringify([{ id: "q_shared_conflict", text: "Conflicting question in course B" }]),
+					"utf8",
+				),
+			},
+			{
+				path: "sources/new_notes.md",
+				data: Buffer.from("# New notes\nShould never hit disk", "utf8"),
+			},
+			{
+				path: "assets/new_fig.png",
+				data: VALID_PNG,
+			},
+		]);
+		const dupCommit = uploadAndCommitZip(service, dupZip, "replace");
+		assert.throws(
+			() =>
+				service.applyImportedBundle({
+					commitResult: dupCommit,
+					state: baseState,
+					qBankState: baseQBank,
+					todayIso: "2026-06-01",
+					collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+				}),
+			/ütközés|duplikált/i,
+		);
+		assert.equal(fs.existsSync(origSourcePath), true, "Existing source must survive failed cross-course dup import");
+		assert.equal(fs.existsSync(origAssetPath), true, "Existing asset must survive failed cross-course dup import");
+		assert.deepEqual(
+			sourceStore.listCourseAssetRefs("course-b"),
+			[origAssetRef],
+			"No new asset may be written when prevalidation fails",
+		);
+		assert.deepEqual(
+			fs.readdirSync(path.join(dir, "sources", "course-b")).sort(),
+			["src_existing.index.json", "src_existing.md"],
+			"No new source may be written when prevalidation fails",
+		);
+
+		// Case 2 (W1): sourceId whose `${sourceId}.index.json` exceeds 128 chars fails BEFORE writing earlier valid source
+		const longHintId = "s".repeat(120); // valid segment (120 <= 128), but `${longHintId}.index.json` is 131 > 128!
+		const longSrcZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-long-src",
+						course: {
+							id: "course-b",
+							name: "Chemistry",
+							examDate: "2026-06-28",
+							sources: [
+								{ id: "src_good_first", title: "Good First", bundlePath: "sources/good_first.md" },
+								{ id: longHintId, title: "Too Long Index", bundlePath: "sources/too_long.md" },
+							],
+						},
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8"),
+			},
+			{
+				path: "sources/good_first.md",
+				data: Buffer.from("# Good First\nMust not be written before W1 check", "utf8"),
+			},
+			{
+				path: "sources/too_long.md",
+				data: Buffer.from("# Too Long\nTriggers indexRelPath > 128 char segment", "utf8"),
+			},
+		]);
+		const longSrcCommit = uploadAndCommitZip(service, longSrcZip, "replace");
+		assert.throws(() =>
+			service.applyImportedBundle({
+				commitResult: longSrcCommit,
+				state: baseState,
+				qBankState: baseQBank,
+				todayIso: "2026-06-01",
+				collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+			}),
+		);
+		assert.deepEqual(
+			fs.readdirSync(path.join(dir, "sources", "course-b")).sort(),
+			["src_existing.index.json", "src_existing.md"],
+			"W1: earlier valid source must NOT be written when later source fails relPath/indexRelPath prevalidation",
+		);
+
+		// Case 3 (C1 >4 MiB qBank): oversized question bank fails BEFORE touching disk
+		const hugeQBank = createEmptyQuestionBankState();
+		const bigText = "X".repeat(1900);
+		for (let i = 0; i < 2000; i += 1) {
+			hugeQBank.questions.push({
+				id: `q_fill_${i}`,
+				containerId: `other-${Math.floor(i / 400)}`,
+				targetKey: null,
+				text: bigText,
+				questionType: "egyéb",
+				difficulty: "medium",
+				sourceName: null,
+				createdAt: "2026-06-01T08:00:00.000Z",
+			});
+		}
+		const overflowQuestions = Array.from({ length: 250 }, (_, i) => ({
+			id: `q_over_${i}`,
+			text: bigText,
+		}));
+		const overZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-over-qbank",
+						course: { id: "course-b", name: "Chemistry", examDate: "2026-06-28" },
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8"),
+			},
+			{
+				path: "questions.json",
+				data: Buffer.from(JSON.stringify(overflowQuestions), "utf8"),
+			},
+			{
+				path: "sources/never_written.md",
+				data: Buffer.from("# Never written", "utf8"),
+			},
+		]);
+		const overCommit = uploadAndCommitZip(service, overZip, "replace");
+		assert.throws(
+			() =>
+				service.applyImportedBundle({
+					commitResult: overCommit,
+					state: baseState,
+					qBankState: hugeQBank,
+					todayIso: "2026-06-01",
+					collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+				}),
+			/4 MiB/,
+		);
+		assert.deepEqual(
+			fs.readdirSync(path.join(dir, "sources", "course-b")).sort(),
+			["src_existing.index.json", "src_existing.md"],
+			"No source files may be written or deleted when >4 MiB qBank fails prevalidation",
+		);
+
+		// Case 4 (W1): invalid-magic-header asset & empty markdown source fail BEFORE writing earlier valid source
+		const badAssetZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-bad-asset",
+						course: { id: "course-b", name: "Chemistry", examDate: "2026-06-28" },
+					}),
+					"utf8",
+				),
+			},
+			{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8") },
+			{ path: "sources/valid_first.md", data: Buffer.from("# Valid\nMust not hit disk", "utf8") },
+			{ path: "assets/corrupt.png", data: Buffer.from("NOT_A_PNG_HEADER", "utf8") },
+		]);
+		assert.throws(() =>
+			service.applyImportedBundle({
+				commitResult: uploadAndCommitZip(service, badAssetZip, "replace"),
+				state: baseState,
+				qBankState: baseQBank,
+				todayIso: "2026-06-01",
+				collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+			}),
+		);
+		assert.deepEqual(
+			fs.readdirSync(path.join(dir, "sources", "course-b")).sort(),
+			["src_existing.index.json", "src_existing.md"],
+			"W1: bad asset header must reject before writing any earlier valid source",
+		);
+
+		const emptyMdZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-empty-md",
+						course: { id: "course-b", name: "Chemistry", examDate: "2026-06-28" },
+					}),
+					"utf8",
+				),
+			},
+			{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8") },
+			{ path: "sources/a_valid.md", data: Buffer.from("# Valid\nMust not hit disk", "utf8") },
+			{ path: "sources/z_empty.md", data: Buffer.alloc(0) },
+		]);
+		assert.throws(() =>
+			service.applyImportedBundle({
+				commitResult: uploadAndCommitZip(service, emptyMdZip, "replace"),
+				state: baseState,
+				qBankState: baseQBank,
+				todayIso: "2026-06-01",
+				collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+			}),
+		);
+		assert.deepEqual(
+			fs.readdirSync(path.join(dir, "sources", "course-b")).sort(),
+			["src_existing.index.json", "src_existing.md"],
+			"W1: 0-byte markdown source must reject before writing any earlier valid source",
+		);
+
+		// Case 5 (C1 deferReplaceCleanup): replace deletions wait until cleanupReplacedFiles() is called
+		const validReplaceZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-defer-cleanup",
+						course: { id: "course-b", name: "Chemistry", examDate: "2026-06-28" },
+					}),
+					"utf8",
+				),
+			},
+			{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "t-b1", title: "Bonding" }]), "utf8") },
+			{ path: "sources/fresh.md", data: Buffer.from("# Fresh", "utf8") },
+			{ path: "assets/fresh_fig.png", data: VALID_PNG },
+		]);
+		const deferredOut = service.applyImportedBundle({
+			commitResult: uploadAndCommitZip(service, validReplaceZip, "replace"),
+			state: baseState,
+			qBankState: baseQBank,
+			todayIso: "2026-06-01",
+			collectValidTargetKeys: () => new Set(["topic:t-b1"]),
+			deferReplaceCleanup: true,
+		});
+		assert.equal(fs.existsSync(origSourcePath), true, "Old source must stay on disk until cleanupReplacedFiles()");
+		assert.equal(fs.existsSync(origAssetPath), true, "Old asset must stay on disk until cleanupReplacedFiles()");
+		deferredOut.cleanupReplacedFiles();
+		assert.equal(fs.existsSync(origSourcePath), false, "Old source deleted after cleanupReplacedFiles()");
+		assert.equal(fs.existsSync(origAssetPath), false, "Old asset deleted after cleanupReplacedFiles()");
+	});
+
+	it("D2 (C2): merge preserves omitted notes & order, overwrites explicit notes/order, and replace resets omitted fields", () => {
+		const dir = makeTempDir();
+		const sourceStore = new SourceStore(dir);
+		const service = new ExamBundleService(dir, sourceStore);
+
+		const state = createEmptyState();
+		state.courses.push({
+			id: "course-c2",
+			name: "Algorithms",
+			color: "#3b82f6",
+			examDate: "2026-06-25",
+			bufferDays: 2,
+			dailyTarget: 0,
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		});
+		state.topics.push({
+			id: "t1",
+			courseId: "course-c2",
+			order: 4,
+			title: "Old Title",
+			status: "in_progress",
+			confidence: 7,
+			notes: "keep my personal notes",
+			lastReviewedAt: "2026-06-01",
+			linkedSessionIds: ["chat-1"],
+			linkedNodeIds: [],
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T09:00:00.000Z",
+		});
+
+		const qBank = createEmptyQuestionBankState();
+
+		// 1. Merge omitting notes & order -> preserves existing notes="keep my personal notes", order=4, status, confidence
+		const mergeOmitZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-c2-omit",
+						course: { id: "course-c2", name: "Algorithms", examDate: "2026-06-25" },
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t1", title: "Updated Title" }]), "utf8"),
+			},
+		]);
+		const out1 = service.applyImportedBundle({
+			commitResult: uploadAndCommitZip(service, mergeOmitZip, "merge"),
+			state,
+			qBankState: qBank,
+			todayIso: "2026-06-02",
+			collectValidTargetKeys: () => new Set(["topic:t1"]),
+		});
+		const t1AfterOmit = out1.nextState.topics.find((t) => t.id === "t1")!;
+		assert.equal(t1AfterOmit.title, "Updated Title");
+		assert.equal(t1AfterOmit.notes, "keep my personal notes");
+		assert.equal(t1AfterOmit.order, 4);
+		assert.equal(t1AfterOmit.status, "in_progress");
+		assert.equal(t1AfterOmit.confidence, 7);
+
+		// 2. Merge explicitly providing notes="" and order=2 -> overwrites intentionally
+		const mergeExplicitZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-c2-explicit",
+						course: { id: "course-c2", name: "Algorithms", examDate: "2026-06-25" },
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t1", title: "Explicit Title", notes: "", order: 2 }]), "utf8"),
+			},
+		]);
+		const out2 = service.applyImportedBundle({
+			commitResult: uploadAndCommitZip(service, mergeExplicitZip, "merge"),
+			state: out1.nextState,
+			qBankState: qBank,
+			todayIso: "2026-06-02",
+			collectValidTargetKeys: () => new Set(["topic:t1"]),
+		});
+		const t1AfterExplicit = out2.nextState.topics.find((t) => t.id === "t1")!;
+		assert.equal(t1AfterExplicit.notes, "");
+		assert.equal(t1AfterExplicit.order, 2);
+
+		// 3. Replace omitting notes & order -> resets to notes="" and order=idx (0)
+		const replaceOmitZip = createZipBuffer([
+			{
+				path: "manifest.json",
+				data: Buffer.from(
+					JSON.stringify({
+						schemaVersion: BUNDLE_SCHEMA_VERSION,
+						bundleId: "b-c2-replace",
+						course: { id: "course-c2", name: "Algorithms", examDate: "2026-06-25" },
+					}),
+					"utf8",
+				),
+			},
+			{
+				path: "topics.json",
+				data: Buffer.from(JSON.stringify([{ id: "t1", title: "Replaced Title" }]), "utf8"),
+			},
+		]);
+		const out3 = service.applyImportedBundle({
+			commitResult: uploadAndCommitZip(service, replaceOmitZip, "replace"),
+			state: out1.nextState,
+			qBankState: qBank,
+			todayIso: "2026-06-02",
+			collectValidTargetKeys: () => new Set(["topic:t1"]),
+		});
+		const t1AfterReplace = out3.nextState.topics.find((t) => t.id === "t1")!;
+		assert.equal(t1AfterReplace.notes, "");
+		assert.equal(t1AfterReplace.order, 0);
 	});
 });

@@ -1401,7 +1401,6 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		}
 	};
 
-	let totalActiveMs = 0;
 	const allEligibleSpans: NormalizedPauseInterval[] = [];
 	let passedChecks = 0;
 	let totalChecks = 0;
@@ -1416,14 +1415,10 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
 		const sessionSpans = collectSessionEligibleSpans(session, todayKey, safeHour, mergedExcluded, activeResetAtMs);
-		let sessionActiveMs = 0;
 		for (const span of sessionSpans) {
 			allEligibleSpans.push(span);
 			recordFirstActivity(span.startMs);
-			const rawDelta = span.endMs - span.startMs;
-			sessionActiveMs += Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
 		}
-		totalActiveMs += Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, sessionActiveMs);
 
 		const isPractice = session.kind === "practice";
 		if (isPractice) {
@@ -1630,6 +1625,12 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	const paceProgressTEU = chatProgressTEU;
 	const todayProgressTEU = chatProgressTEU + cardProgressTEU;
 
+	const mergedActiveSpans = mergeIntervals(allEligibleSpans);
+	let totalActiveMs = 0;
+	for (const span of mergedActiveSpans) {
+		const rawDelta = span.endMs - span.startMs;
+		totalActiveMs += Math.max(0, rawDelta - intervalOverlapMs(mergedExcluded, span.startMs, span.endMs));
+	}
 	const cappedTotalActiveMs = Math.min(MOMENTUM_MAX_DAILY_ACTIVE_MINUTES * 60_000, totalActiveMs);
 	const activeMinutes = round2(cappedTotalActiveMs / 60_000);
 	const focus = computeFocusMetrics({

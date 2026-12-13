@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +16,9 @@ import type {
 	PluginTools,
 } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
+import { BUNDLE_SCHEMA_VERSION, createZipBuffer } from "../src/bundle-io.ts";
+import { addCalendarDays } from "../src/fsrs-practice.ts";
+import { localTodayIso } from "../src/planner.ts";
 import { openCourseMockDialog } from "../src/course-mock-dialog.ts";
 import { launchTopicSession, type StorageLike } from "../src/session-launcher.ts";
 import { registerExamPlannerSettings } from "../src/settings.ts";
@@ -1361,6 +1365,626 @@ describe("v4.6.1 Roadmap Calibration E2E (D1 & D2)", () => {
 				harness.abortController.abort();
 				if (typeof dispose === "function") dispose();
 			}
+		}
+	});
+
+	it("v4.7.1 D1-integration (C1 + W2): failed bundle-import-commit leaves exam-planner.json, .bak, question-bank.json, sources & assets byte-for-byte untouched", async () => {
+		const dir = makeTempDir();
+		const harness = createBackendHarness({ dataDirectory: dir });
+		const dispose = activate(harness.ctx);
+		const VALID_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+		const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+
+		async function importZip(zip: Buffer, mode: "merge" | "replace") {
+			const begin = await harness.call<{ uploadId: string }>("bundle-import-begin", {
+				totalBytes: zip.length,
+				sha256: sha256(zip),
+				mode,
+			});
+			await harness.call("bundle-import-chunk", {
+				uploadId: begin.uploadId,
+				seq: 0,
+				base64: zip.toString("base64"),
+			});
+			return harness.call("bundle-import-commit", {
+				uploadId: begin.uploadId,
+				todayIso: "2026-06-01",
+			});
+		}
+
+		try {
+			// Seed Course A with question q_conflict
+			const zipA = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "seed-a",
+							course: { id: "course-a", name: "Physics", examDate: "2026-06-25" },
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "ta-1", title: "Mechanics" }]), "utf8") },
+				{
+					path: "questions.json",
+					data: Buffer.from(JSON.stringify([{ id: "q_conflict", text: "Course A question" }]), "utf8"),
+				},
+			]);
+			await importZip(zipA, "merge");
+
+			// Seed Course B with valid topic, question, source .md, and asset .png
+			const zipB = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "seed-b",
+							course: {
+								id: "course-b",
+								name: "Chemistry",
+								examDate: "2026-06-28",
+								sources: [{ id: "src_b_keep", title: "Keep Notes", bundlePath: "sources/keep.md" }],
+							},
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "tb-1", title: "Equilibrium" }]), "utf8") },
+				{
+					path: "questions.json",
+					data: Buffer.from(JSON.stringify([{ id: "q_b_keep", text: "Course B question" }]), "utf8"),
+				},
+				{ path: "sources/keep.md", data: Buffer.from("# Keep\nOriginal chemistry source.", "utf8") },
+				{ path: "assets/keep_diagram.png", data: VALID_PNG },
+			]);
+			await importZip(zipB, "merge");
+
+			const statePath = path.join(dir, "exam-planner.json");
+			const bakPath = path.join(dir, "exam-planner.json.bak");
+			const qBankPath = path.join(dir, "question-bank.json");
+			const srcPath = path.join(dir, "sources", "course-b", "src_b_keep.md");
+			const assetPath = path.join(dir, "assets", "course-b", "keep_diagram.png");
+
+			const stateBefore = fs.readFileSync(statePath);
+			const bakBefore = fs.readFileSync(bakPath);
+			const qBankBefore = fs.readFileSync(qBankPath);
+			const srcBefore = fs.readFileSync(srcPath);
+			const assetBefore = fs.readFileSync(assetPath);
+
+			// Attempt replace import for Course B with duplicate cross-course question ID q_conflict
+			const badReplaceZip = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "bad-replace-b",
+							course: { id: "course-b", name: "Chemistry Overwritten", examDate: "2026-06-29" },
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "tb-new", title: "New Topic" }]), "utf8") },
+				{
+					path: "questions.json",
+					data: Buffer.from(JSON.stringify([{ id: "q_conflict", text: "Duplicate cross-course ID" }]), "utf8"),
+				},
+				{ path: "sources/new_src.md", data: Buffer.from("# New", "utf8") },
+				{ path: "assets/new_diag.png", data: VALID_PNG },
+			]);
+
+			await assert.rejects(() => importZip(badReplaceZip, "replace"), /ütközés|duplikált/i);
+
+			assert.deepEqual(fs.readFileSync(statePath), stateBefore, "exam-planner.json must be byte-for-byte unchanged");
+			assert.deepEqual(fs.readFileSync(bakPath), bakBefore, "exam-planner.json.bak must be byte-for-byte unchanged");
+			assert.deepEqual(fs.readFileSync(qBankPath), qBankBefore, "question-bank.json must be byte-for-byte unchanged");
+			assert.deepEqual(fs.readFileSync(srcPath), srcBefore, "Course B source must be untouched");
+			assert.deepEqual(fs.readFileSync(assetPath), assetBefore, "Course B asset must be untouched");
+			assert.equal(fs.existsSync(path.join(dir, "assets", "course-b", "new_diag.png")), false, "New asset must not be written");
+
+			// W2 (kills M05): Mid-transaction valid external edit to question-bank.json (written AFTER store.transact enters)
+			// must reject right before questionBankStore.save AND preserve the external edit on disk byte-for-byte.
+			const midTxZip = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "mid-tx-ext-edit",
+							course: { id: "course-b", name: "Chemistry MidTx", examDate: "2026-06-29" },
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "tb-mid", title: "Thermochemistry" }]), "utf8") },
+				{ path: "questions.json", data: Buffer.from(JSON.stringify([{ id: "q_b_mid", text: "MidTx Q" }]), "utf8") },
+			]);
+			const midBegin = await harness.call<{ uploadId: string }>("bundle-import-begin", {
+				totalBytes: midTxZip.length,
+				sha256: sha256(midTxZip),
+				mode: "replace",
+			});
+			await harness.call("bundle-import-chunk", {
+				uploadId: midBegin.uploadId,
+				seq: 0,
+				base64: midTxZip.toString("base64"),
+			});
+			const parsedQBank = JSON.parse(qBankBefore.toString("utf8")) as {
+				version: number;
+				revision: number;
+				questions: Array<Record<string, unknown>>;
+				styleProfileByContainer: Record<string, string>;
+			};
+			const externalValidQBankBuf = Buffer.from(
+				JSON.stringify(
+					{
+						...parsedQBank,
+						revision: parsedQBank.revision + 1,
+						questions: [
+							...parsedQBank.questions,
+							{
+								id: "q_external_writer",
+								containerId: "course-a",
+								targetKey: null,
+								text: "Written externally mid-transaction",
+								questionType: "egyéb",
+								difficulty: "medium",
+								sourceName: null,
+								createdAt: "2026-06-01T12:00:00.000Z",
+							},
+						],
+					},
+					null,
+					"\t",
+				) + "\n",
+				"utf8",
+			);
+			let extWritten = false;
+			const midCommitInput = {
+				uploadId: midBegin.uploadId,
+				get todayIso(): string {
+					if (!extWritten) {
+						extWritten = true;
+						fs.writeFileSync(qBankPath, externalValidQBankBuf);
+					}
+					return "2026-06-01";
+				},
+			};
+			await assert.rejects(
+				() => harness.call("bundle-import-commit", midCommitInput),
+				/Külső módosítás.*question-bank\.json/i,
+			);
+			assert.equal(extWritten, true, "Mid-tx external write trigger must have fired");
+			assert.deepEqual(
+				fs.readFileSync(qBankPath),
+				externalValidQBankBuf,
+				"M05: external valid edit on question-bank.json must be preserved byte-for-byte",
+			);
+			assert.deepEqual(fs.readFileSync(statePath), stateBefore, "exam-planner.json must stay unchanged after mid-tx abort");
+			assert.deepEqual(fs.readFileSync(srcPath), srcBefore, "Course B source must survive mid-tx abort");
+			assert.deepEqual(fs.readFileSync(assetPath), assetBefore, "Course B asset must survive mid-tx abort");
+
+			// Restore clean qBank on disk & let next transact adopt it cleanly before rollback test
+			fs.writeFileSync(qBankPath, qBankBefore);
+
+			// WARNING #1 (late-commit qBank rollback): if tx.commit(applied.nextState) throws AFTER questionBankStore.save succeeds
+			// (induced via non-file directory at exam-planner.json.bak -> assertSafeChildFile throws inside store.save),
+			// question-bank.json must be rolled back to prevQBankState and replaced source/asset files must survive.
+			const rollbackZip = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "late-commit-rollback",
+							course: { id: "course-b", name: "Chemistry Rollback", examDate: "2026-06-29" },
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "tb-rb", title: "Electrochemistry" }]), "utf8") },
+				{ path: "questions.json", data: Buffer.from(JSON.stringify([{ id: "q_b_should_rollback", text: "Must roll back" }]), "utf8") },
+			]);
+			fs.unlinkSync(bakPath);
+			fs.mkdirSync(bakPath);
+			try {
+				await assert.rejects(() => importZip(rollbackZip, "replace"));
+				const qBankAfterRollback = JSON.parse(fs.readFileSync(qBankPath, "utf8")) as {
+					questions: Array<{ id: string }>;
+				};
+				const qIdsAfterRollback = qBankAfterRollback.questions.map((q) => q.id).sort();
+				assert.deepEqual(
+					qIdsAfterRollback,
+					["q_b_keep", "q_conflict"],
+					"question-bank.json must be rolled back to prevQBankState when tx.commit throws",
+				);
+				assert.deepEqual(fs.readFileSync(statePath), stateBefore, "exam-planner.json must remain untouched on tx.commit failure");
+				assert.deepEqual(fs.readFileSync(srcPath), srcBefore, "Deferred replace cleanup must NOT delete source on tx.commit failure");
+				assert.deepEqual(fs.readFileSync(assetPath), assetBefore, "Deferred replace cleanup must NOT delete asset on tx.commit failure");
+			} finally {
+				fs.rmSync(bakPath, { recursive: true, force: true });
+				fs.writeFileSync(bakPath, bakBefore);
+			}
+
+			// W2: External corrupt disk change on question-bank.json aborts BEFORE modifying/deleting Course B files
+			const externalCorrupt = Buffer.from("{corrupt-json", "utf8");
+			fs.writeFileSync(qBankPath, externalCorrupt);
+			const validReplaceZip = createZipBuffer([
+				{
+					path: "manifest.json",
+					data: Buffer.from(
+						JSON.stringify({
+							schemaVersion: BUNDLE_SCHEMA_VERSION,
+							bundleId: "replace-after-ext",
+							course: { id: "course-b", name: "Chemistry Updated", examDate: "2026-06-29" },
+						}),
+						"utf8",
+					),
+				},
+				{ path: "topics.json", data: Buffer.from(JSON.stringify([{ id: "tb-new2", title: "Kinetics" }]), "utf8") },
+				{ path: "questions.json", data: Buffer.from(JSON.stringify([{ id: "q_b_new2", text: "New Q" }]), "utf8") },
+				{ path: "assets/after_ext.png", data: VALID_PNG },
+			]);
+			await assert.rejects(() => importZip(validReplaceZip, "replace"), /Külső|kérdésbank/i);
+			assert.deepEqual(fs.readFileSync(srcPath), srcBefore, "W2: Course B source must stay untouched on external qBank change");
+			assert.deepEqual(fs.readFileSync(assetPath), assetBefore, "W2: Course B asset must stay untouched on external qBank change");
+			assert.equal(fs.existsSync(path.join(dir, "assets", "course-b", "after_ext.png")), false);
+		} finally {
+			harness.abortController.abort();
+			dispose?.();
+		}
+	});
+
+	it("v4.7.1 D4-integration (H2): get-state recommends not_started Topic B over manually understood Topic A in newMaterialRows", async () => {
+		const dir = makeTempDir();
+		const harness = createBackendHarness({ dataDirectory: dir });
+		const dispose = activate(harness.ctx);
+		const todayIso = "2026-06-01";
+		try {
+			const cRes = await harness.call("save-course", {
+				name: "Calculus",
+				color: "#3b82f6",
+				examDate: "2026-06-15",
+				bufferDays: 2,
+				dailyTarget: 1,
+				todayIso,
+			});
+			const courseId = cRes.state.courses[0]!.id;
+			await harness.call("save-topic", {
+				courseId,
+				title: "Topic A (Understood)",
+				status: "understood",
+				confidence: 9,
+				todayIso,
+			});
+			const t2 = await harness.call("save-topic", {
+				courseId,
+				title: "Topic B (Not Started)",
+				status: "not_started",
+				todayIso,
+			});
+			const topicBId = t2.state.topics.find((t) => t.title === "Topic B (Not Started)")!.id;
+
+			const snap = await harness.call("get-state", { todayIso });
+			assert.equal(snap.smartDashboard.newMaterialRows.length, 1);
+			assert.equal(
+				snap.smartDashboard.newMaterialRows[0]!.targetKey,
+				`topic:${topicBId}`,
+				"Backend get-state must recommend Topic B, not manually understood Topic A",
+			);
+		} finally {
+			harness.abortController.abort();
+			dispose?.();
+		}
+	});
+
+	it("v4.7.1 D7-integration (H5): GPS calibration unions overlapping concurrent chats (12 min, never 16 min)", async () => {
+		const dir = makeTempDir();
+		const todayIso = "2026-06-15";
+		const start10 = new Date(2026, 5, 15, 10, 0, 0).getTime();
+		const min = 60_000;
+		const sessions: ChatListItem[] = [
+			{
+				id: "chat-ov-1",
+				title: "Overlap 1",
+				createdAt: new Date(start10).toISOString(),
+				updatedAt: new Date(start10 + 8 * min).toISOString(),
+				messageCount: 3,
+				kind: "practice",
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+			{
+				id: "chat-ov-2",
+				title: "Overlap 2",
+				createdAt: new Date(start10 + 4 * min).toISOString(),
+				updatedAt: new Date(start10 + 12 * min).toISOString(),
+				messageCount: 3,
+				kind: "practice",
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+		const sessionRecords: Record<string, ChatRecord> = {
+			"chat-ov-1": {
+				...sessions[0]!,
+				messages: [
+					{ id: "m1", role: "user", content: "Start 1", timestamp: start10 },
+					{ id: "m2", role: "assistant", content: [], timestamp: start10 + 4 * min },
+					{ id: "m3", role: "user", content: "End 1", timestamp: start10 + 8 * min },
+				],
+			} as unknown as ChatRecord,
+			"chat-ov-2": {
+				...sessions[1]!,
+				messages: [
+					{ id: "n1", role: "user", content: "Start 2", timestamp: start10 + 4 * min },
+					{ id: "n2", role: "assistant", content: [], timestamp: start10 + 8 * min },
+					{ id: "n3", role: "user", content: "End 2", timestamp: start10 + 12 * min },
+				],
+			} as unknown as ChatRecord,
+		};
+
+		const harness = createBackendHarness({ dataDirectory: dir, sessions, sessionRecords });
+		const dispose = activate(harness.ctx);
+		try {
+			const cRes = await harness.call("save-course", {
+				name: "Physics",
+				color: "#ef4444",
+				examDate: "2026-06-30",
+				bufferDays: 2,
+				dailyTarget: 0,
+				todayIso,
+			});
+			const courseId = cRes.state.courses[0]!.id;
+			await harness.call("save-topic", {
+				courseId,
+				title: "Kinematics",
+				status: "in_progress",
+				confidence: 5,
+				linkedSessionIds: ["chat-ov-1", "chat-ov-2"],
+				todayIso,
+			});
+
+			let snap = await harness.call("get-state", { todayIso });
+			for (let i = 0; i < 40 && snap.adaptiveRoadmap.hydratingTelemetry; i += 1) {
+				await new Promise((r) => setTimeout(r, 10));
+				snap = await harness.call("get-state", { todayIso });
+			}
+			assert.equal(snap.adaptiveRoadmap.hydratingTelemetry, false);
+			assert.equal(
+				snap.adaptiveRoadmap.calibration.ewmaActiveDayMinutes,
+				12,
+				"Overlapping chats (0..8m + 4..12m) must union to 12 active min in GPS calibration, never 16 min",
+			);
+			const item = snap.adaptiveRoadmap.exams[0]!.remainingItems[0]!;
+			assert.equal(item.activeMinutes, 12, "Linked concurrent chats on same topic must union to 12 activeMinutes");
+		} finally {
+			harness.abortController.abort();
+			dispose?.();
+		}
+	});
+
+	it("v4.7.1 D8 (H7 + W4): exam_planner_get_context(scope='today') includes FSRS-due understood topic and caps todayPractice at 20 rows", async () => {
+		const dir = makeTempDir();
+		const todayIso = localTodayIso();
+		const examDate = addCalendarDays(todayIso, 14);
+		const oldDayIso = addCalendarDays(todayIso, -10);
+		const oldDayTs = Date.parse(`${oldDayIso}T10:00:00.000Z`);
+
+		const sessions: ChatListItem[] = [];
+		const sessionRecords: Record<string, ChatRecord> = {};
+		const makeDueChat = (chatId: string) => {
+			const item: ChatListItem = {
+				id: chatId,
+				title: `Practice ${chatId}`,
+				createdAt: `${oldDayIso}T10:00:00.000Z`,
+				updatedAt: `${oldDayIso}T10:10:00.000Z`,
+				messageCount: 4,
+				kind: "practice",
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			};
+			sessions.push(item);
+			sessionRecords[chatId] = {
+				...item,
+				messages: [
+					{
+						id: `${chatId}-p`,
+						role: "assistant",
+						timestamp: oldDayTs,
+						content: [{ type: "toolCall", id: `${chatId}-pose`, name: "problem", arguments: { statement: "Q", mode: "recall" } }],
+					},
+					{
+						id: `${chatId}-pr`,
+						role: "toolResult",
+						toolCallId: `${chatId}-pose`,
+						toolName: "problem",
+						timestamp: oldDayTs + 10_000,
+						isError: false,
+						content: [{ type: "text", text: "ok" }],
+					},
+					{
+						id: `${chatId}-cc`,
+						role: "assistant",
+						timestamp: oldDayTs + 50_000,
+						content: [
+							{
+								type: "toolCall",
+								id: `${chatId}-conc`,
+								name: "conclude",
+								arguments: { outcome: "solvedWithHints", rung: "R1", missClass: null, retest: false, verdict: "ok" },
+							},
+						],
+					},
+					{
+						id: `${chatId}-c`,
+						role: "toolResult",
+						toolCallId: `${chatId}-conc`,
+						toolName: "conclude",
+						timestamp: oldDayTs + 60_000,
+						isError: false,
+						content: [{ type: "text", text: "ok" }],
+					},
+				],
+			} as unknown as ChatRecord;
+		};
+
+		for (let i = 0; i < 23; i += 1) {
+			makeDueChat(`due-chat-${i}`);
+		}
+
+		const harness = createBackendHarness({ dataDirectory: dir, sessions, sessionRecords });
+		const dispose = activate(harness.ctx);
+		try {
+			const cRes = await harness.call("save-course", {
+				name: "Algorithms",
+				color: "#3b82f6",
+				examDate,
+				bufferDays: 2,
+				dailyTarget: 2,
+				todayIso,
+			});
+			const courseId = cRes.state.courses[0]!.id;
+			const topicIds: string[] = [];
+			for (let i = 0; i < 23; i += 1) {
+				const tRes = await harness.call("save-topic", {
+					courseId,
+					title: `Understood Due Topic ${i + 1}`,
+					status: "understood",
+					confidence: 8,
+					notes: `Key note ${i + 1}`,
+					linkedSessionIds: [`due-chat-${i}`],
+					todayIso,
+				});
+				topicIds.push(tRes.state.topics.find((t) => t.title === `Understood Due Topic ${i + 1}`)!.id);
+			}
+
+			const tools = harness.createTools({ chatId: "chat-other", mode: "teach" } as unknown as PluginToolContext);
+			const getCtx = tools.find((t) => t.name === "exam_planner_get_context")!;
+			assert.ok(getCtx);
+
+			const res = await getCtx.execute("tc-h7", { scope: "today", includeNotes: true });
+			const textBlock = res.content[0] as { type: string; text: string };
+			const payload = JSON.parse(textBlock.text) as {
+				todayFocus: Array<{ topicId: string; status: string; fsrsDueToday?: boolean }>;
+				todayPractice?: Array<{ targetKey: string; kind: string; topicId?: string }>;
+				todayPracticeTotalCount?: number;
+				todayPracticeTruncated?: boolean;
+			};
+
+			assert.ok(Array.isArray(payload.todayPractice), "todayPractice must be present when FSRS-due rows exist");
+			assert.equal(payload.todayPractice!.length, 20, "W4: todayPractice must be capped at 20 rows");
+			assert.equal(payload.todayPracticeTotalCount, 23, "W4: todayPracticeTotalCount must report full count");
+			assert.equal(payload.todayPracticeTruncated, true, "W4: todayPracticeTruncated must be true when >20 rows");
+			assert.equal(payload.todayFocus.length, 20, "W4: FSRS-due understood topics merged into todayFocus must be capped at 20");
+			assert.ok(
+				payload.todayFocus.every((f) => f.status === "understood" && f.fsrsDueToday === true),
+				"Merged FSRS-due understood topics must carry fsrsDueToday: true",
+			);
+			assert.ok(
+				payload.todayFocus.some((f) => f.topicId === topicIds[0]),
+				"FSRS-due understood topic must appear in todayFocus",
+			);
+		} finally {
+			harness.abortController.abort();
+			dispose?.();
+		}
+	});
+
+	it("v4.7.1 D9 (H8): update-momentum-state preserves state.revision so apply-strategy-plan succeeds, while real planning mutations still reject stale CAS", async () => {
+		const dir = makeTempDir();
+		const harness = createBackendHarness({ dataDirectory: dir });
+		const dispose = activate(harness.ctx);
+		const todayIso = "2026-06-15";
+		const nowMs = new Date(2026, 5, 15, 11, 0, 0).getTime();
+		try {
+			const cRes = await harness.call("save-course", {
+				name: "Physics",
+				color: "#3b82f6",
+				examDate: "2026-06-30",
+				bufferDays: 2,
+				dailyTarget: 0,
+				todayIso,
+			});
+			const courseId = cRes.state.courses[0]!.id;
+			const tRes = await harness.call("save-topic", {
+				courseId,
+				title: "Thermodynamics",
+				todayIso,
+			});
+			const topicId = tRes.state.topics[0]!.id;
+			const baseRevision = tRes.state.revision;
+
+			// Trigger momentum persistence (toggle-pause + record-away)
+			await harness.call("update-momentum-state", {
+				action: "toggle-pause",
+				nowMs,
+				todayIso,
+			});
+			await harness.call("update-momentum-state", {
+				action: "record-away",
+				awayIntervals: [{ startMs: nowMs - 120_000, endMs: nowMs - 60_000 }],
+				todayIso,
+			});
+
+			const afterMomentum = await harness.call("get-state", { todayIso });
+			assert.equal(
+				afterMomentum.state.revision,
+				baseRevision,
+				"H8: commitMomentum must NOT increment planning state.revision",
+			);
+			const diskState = JSON.parse(fs.readFileSync(path.join(dir, "exam-planner.json"), "utf8")) as {
+				revision: number;
+				momentum?: { pauses?: unknown[] };
+			};
+			assert.equal(diskState.revision, baseRevision);
+			assert.ok((diskState.momentum?.pauses?.length ?? 0) >= 1, "Momentum telemetry must still be persisted on disk");
+
+			// Strategy plan with baseRevision MUST succeed!
+			const applied = await harness.call("apply-strategy-plan", {
+				baseRevision,
+				effortWeights: { [`topic:${topicId}`]: 2.0 },
+				summaryHu: "Strategy after pause",
+				triageAdvice: null,
+				todayIso,
+			});
+			assert.deepEqual(applied.state.roadmapOverlay?.effortWeights, { [`topic:${topicId}`]: 2.0 });
+
+			// Now a real planning mutation MUST increment revision and reject stale preview!
+			const revBeforeTopicEdit = applied.state.revision;
+			const edited = await harness.call("save-topic", {
+				id: topicId,
+				courseId,
+				title: "Thermodynamics Updated",
+				todayIso,
+			});
+			assert.equal(edited.state.revision, revBeforeTopicEdit + 1);
+			await assert.rejects(
+				() =>
+					harness.call("apply-strategy-plan", {
+						baseRevision: revBeforeTopicEdit,
+						effortWeights: { [`topic:${topicId}`]: 2.2 },
+						summaryHu: "Stale preview",
+						triageAdvice: null,
+						todayIso,
+					}),
+				/A terv közben módosult, kérj új előnézetet\./,
+			);
+		} finally {
+			harness.abortController.abort();
+			dispose?.();
 		}
 	});
 });

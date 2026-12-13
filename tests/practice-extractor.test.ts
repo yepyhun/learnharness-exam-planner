@@ -945,3 +945,34 @@ describe("classifyProblemDigest shared export & defensive sanitization (EARS-06)
 		assert.equal(classifyProblemDigest({ outcome: "solved", rung: "R0", missClass: "careless", retest: false }), 3);
 	});
 });
+
+describe("v4.7.1 D6-unit (H4): aggregateDailyRatings per-day predicate support", () => {
+	it("blocks Easy(4) only on study days where predicate returns true", () => {
+		const makeDigest = (studyDay: string, id: string, ts: number): PracticeProblemDigest => ({
+			chatId: `chat-${studyDay}`,
+			concludeCallId: id,
+			timestamp: ts,
+			studyDay,
+			mode: "discrimination",
+			outcome: "solved",
+			rung: null,
+			missClass: null,
+			retest: false,
+			verdictSnippet: "correct",
+			relatedToolCallIds: [],
+		});
+		const digests: PracticeProblemDigest[] = [
+			makeDigest("2026-06-01", "c1", Date.parse("2026-06-01T10:00:00.000Z")),
+			makeDigest("2026-06-01", "c2", Date.parse("2026-06-01T10:05:00.000Z")),
+			makeDigest("2026-06-03", "c3", Date.parse("2026-06-03T10:00:00.000Z")),
+			makeDigest("2026-06-03", "c4", Date.parse("2026-06-03T10:05:00.000Z")),
+		];
+		const predicate = (day: string) => day >= "2026-06-03";
+		const ratings = aggregateDailyRatings(digests, predicate);
+		assert.equal(ratings.length, 2);
+		assert.equal(ratings[0]!.studyDay, "2026-06-01");
+		assert.equal(ratings[0]!.rating, 4, "Day before mistake must keep Easy(4)");
+		assert.equal(ratings[1]!.studyDay, "2026-06-03");
+		assert.equal(ratings[1]!.rating, 3, "Day on/after mistake must cap at Good(3)");
+	});
+});

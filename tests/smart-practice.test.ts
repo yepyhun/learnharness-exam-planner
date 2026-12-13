@@ -9,7 +9,7 @@ import { ExternalSyncReader } from "../src/external-sync.ts";
 import { calculateCourseMetrics } from "../src/planner.ts";
 import { PracticeDigestCache, type PracticeProblemDigest } from "../src/practice-extractor.ts";
 import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
-import { buildSmartDashboard, resolveFreshAppliedProposalReason } from "../src/smart-practice.ts";
+import { buildSmartDashboard, isNewMaterialCandidateTopic, resolveFreshAppliedProposalReason } from "../src/smart-practice.ts";
 import type { Course, ExamPlannerState, PlannerSnapshot, Topic, TopicProgressProposal } from "../src/types.ts";
 
 const tempDirs: string[] = [];
@@ -1771,5 +1771,294 @@ describe("v4.7.0 D1 / EARS-01: Fejléc X/Y biztos számláló aktív vizsgákbó
 		assert.equal(res.summary.secureCount, 0);
 		assert.equal(res.summary.totalTrackableCount, 17);
 		assert.match(res.summary.text, /0\/17 biztos/);
+	});
+});
+
+describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scoping in FSRS replay (H4)", () => {
+	it("D4-unit (H2): manually understood topic (order 0, 0 chats) does NOT displace not_started topic (order 1) in newMaterialRows", () => {
+		const todayIso = "2026-06-01";
+		const course: Course = {
+			id: "c-h2",
+			name: "Algorithms",
+			color: "#3b82f6",
+			examDate: "2026-06-15",
+			bufferDays: 2,
+			dailyTarget: 1,
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		};
+		const topicA: Topic = {
+			id: "t-understood",
+			courseId: course.id,
+			order: 0,
+			title: "Topic A (Understood)",
+			status: "understood",
+			confidence: 9,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: [],
+			linkedNodeIds: [],
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		};
+		const topicB: Topic = {
+			id: "t-unstarted",
+			courseId: course.id,
+			order: 1,
+			title: "Topic B (Not Started)",
+			status: "not_started",
+			confidence: 1,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: [],
+			linkedNodeIds: [],
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		};
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [course],
+			topics: [topicA, topicB],
+			proposals: [],
+			practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+		};
+		const metricsByCourse = {
+			[course.id]: calculateCourseMetrics(course, [topicA, topicB], todayIso),
+		};
+		assert.equal(metricsByCourse[course.id]!.dailyQuota, 1);
+
+		const dir = makeTempDir();
+		const res = buildSmartDashboard({
+			todayIso,
+			state,
+			metricsByCourse,
+			sessions: [],
+			sessionMap: new Map(),
+			getSession: () => null,
+			digestCache: new PracticeDigestCache(dir),
+			externalSync: new ExternalSyncReader(dir),
+		});
+
+		assert.equal(isNewMaterialCandidateTopic(topicA, { lifecycle: "unstarted" }), false);
+		assert.equal(isNewMaterialCandidateTopic(topicB, { lifecycle: "unstarted" }), true);
+		assert.equal(isNewMaterialCandidateTopic(topicB, { lifecycle: "practiced" }), false);
+		assert.equal(res.newMaterialRows.length, 1);
+		assert.equal(
+			res.newMaterialRows[0]!.targetKey,
+			"topic:t-unstarted",
+			"Manual understood topic must not steal newMaterialRows slot from not_started topic",
+		);
+	});
+
+	it("D6 (H4): new Mistracker mistake on day 3 does NOT retroactively downgrade day 1 Easy(4) FSRS stability", () => {
+		const learningDir = makeTempDir();
+		const dataDir = path.join(learningDir, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+
+		const course: Course = {
+			id: "c-h4",
+			name: "Algorithms",
+			color: "#3b82f6",
+			examDate: "2026-06-30",
+			bufferDays: 2,
+			dailyTarget: 2,
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		};
+		const topic: Topic = {
+			id: "t-h4",
+			courseId: course.id,
+			order: 0,
+			title: "Dynamic Programming",
+			status: "in_progress",
+			confidence: 6,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: ["chat-day1", "chat-day3"],
+			linkedNodeIds: [],
+			createdAt: "2026-06-01T08:00:00.000Z",
+			updatedAt: "2026-06-01T08:00:00.000Z",
+		};
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [course],
+			topics: [topic],
+			proposals: [],
+			practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+		};
+		const metricsByCourse = {
+			[course.id]: calculateCourseMetrics(course, [topic], "2026-06-03"),
+		};
+
+		const makePureSolvedChat = (chatId: string, dayIso: string, tsBase: number): ChatRecord => ({
+			id: chatId,
+			title: `${course.name} — ${topic.title}`,
+			createdAt: `${dayIso}T10:00:00.000Z`,
+			updatedAt: `${dayIso}T10:15:00.000Z`,
+			kind: "practice",
+			messages: [
+				{
+					id: `${chatId}-p1`,
+					role: "assistant",
+					timestamp: tsBase,
+					content: [{ type: "toolCall", id: `${chatId}-pose1`, name: "problem", arguments: { statement: "Q1", mode: "discrimination" } }],
+				},
+				{
+					id: `${chatId}-pr1`,
+					role: "toolResult",
+					toolCallId: `${chatId}-pose1`,
+					toolName: "problem",
+					timestamp: tsBase + 10_000,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+				},
+				{
+					id: `${chatId}-cc1`,
+					role: "assistant",
+					timestamp: tsBase + 50_000,
+					content: [
+						{
+							type: "toolCall",
+							id: `${chatId}-conc1`,
+							name: "conclude",
+							arguments: { outcome: "solved", rung: null, missClass: null, retest: false, verdict: "correct" },
+						},
+					],
+				},
+				{
+					id: `${chatId}-c1`,
+					role: "toolResult",
+					toolCallId: `${chatId}-conc1`,
+					toolName: "conclude",
+					timestamp: tsBase + 60_000,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+				},
+				{
+					id: `${chatId}-p2`,
+					role: "assistant",
+					timestamp: tsBase + 120_000,
+					content: [{ type: "toolCall", id: `${chatId}-pose2`, name: "problem", arguments: { statement: "Q2", mode: "discrimination" } }],
+				},
+				{
+					id: `${chatId}-pr2`,
+					role: "toolResult",
+					toolCallId: `${chatId}-pose2`,
+					toolName: "problem",
+					timestamp: tsBase + 130_000,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+				},
+				{
+					id: `${chatId}-cc2`,
+					role: "assistant",
+					timestamp: tsBase + 170_000,
+					content: [
+						{
+							type: "toolCall",
+							id: `${chatId}-conc2`,
+							name: "conclude",
+							arguments: { outcome: "solved", rung: null, missClass: null, retest: false, verdict: "correct" },
+						},
+					],
+				},
+				{
+					id: `${chatId}-c2`,
+					role: "toolResult",
+					toolCallId: `${chatId}-conc2`,
+					toolName: "conclude",
+					timestamp: tsBase + 180_000,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+				},
+			],
+		} as unknown as ChatRecord);
+
+		const day1Ts = Date.parse("2026-06-01T10:00:00.000Z");
+		const day3Ts = Date.parse("2026-06-03T12:00:00.000Z");
+		const chat1 = makePureSolvedChat("chat-day1", "2026-06-01", day1Ts);
+		const chat3 = makePureSolvedChat("chat-day3", "2026-06-03", day3Ts);
+
+		const listOnlyDay1: ChatListItem[] = [
+			{ id: chat1.id, title: chat1.title, createdAt: chat1.createdAt, updatedAt: chat1.updatedAt, messageCount: chat1.messages.length, kind: "practice" } as ChatListItem,
+		];
+		const mapOnlyDay1 = new Map(listOnlyDay1.map((s) => [s.id, s]));
+
+		// Log an active Mistracker entry on Day 3 (2026-06-03)
+		writeJson(path.join(learningDir, "plugins", "mistracker", "data", "mistracker.json"), {
+			version: 2,
+			revision: 1,
+			entries: {
+				"mt-day3": {
+					id: "mt-day3",
+					status: "saved",
+					chatId: "chat-day3",
+					subject: "Algorithms",
+					concept: "Dynamic Programming",
+					cause: "Mix-up",
+					whyHappened: "Forgot base case",
+					howToAvoid: "Check base case first",
+					createdAt: "2026-06-03T10:00:00.000Z",
+				},
+			},
+		});
+
+		// Evaluate on Day 3 with ONLY Day 1 practice digests: Day 1 MUST stay Easy(4) -> stability ~ 8.2956 (NOT ~ 2.3065!)
+		const resDay1Only = buildSmartDashboard({
+			todayIso: "2026-06-03",
+			state,
+			metricsByCourse,
+			sessions: listOnlyDay1,
+			sessionMap: mapOnlyDay1,
+			getSession: (id) => (id === chat1.id ? chat1 : null),
+			digestCache: new PracticeDigestCache(dataDir),
+			externalSync: new ExternalSyncReader(learningDir),
+		});
+		const proj1 = resDay1Only.projectionsByKey["topic:t-h4"]!;
+		assert.equal(proj1.activeMistakeCount, 1, "Today's activeMistakeCount must still reflect day 3 mistake");
+		assert.ok(
+			proj1.stability > 7.5,
+			`Day 1 Easy(4) stability must stay ~8.2956 even after day 3 mistake (got ${proj1.stability})`,
+		);
+
+		// Now add Day 3 pure-solved practice: Day 3 IS capped at Good(3) because mistake occurred on Day 3
+		const listBoth: ChatListItem[] = [
+			...listOnlyDay1,
+			{ id: chat3.id, title: chat3.title, createdAt: chat3.createdAt, updatedAt: chat3.updatedAt, messageCount: chat3.messages.length, kind: "practice" } as ChatListItem,
+		];
+		const mapBoth = new Map(listBoth.map((s) => [s.id, s]));
+		const resWithDay3 = buildSmartDashboard({
+			todayIso: "2026-06-03",
+			state,
+			metricsByCourse,
+			sessions: listBoth,
+			sessionMap: mapBoth,
+			getSession: (id) => (id === chat1.id ? chat1 : id === chat3.id ? chat3 : null),
+			digestCache: new PracticeDigestCache(dataDir),
+			externalSync: new ExternalSyncReader(learningDir),
+		});
+		// Compare against a clean control with NO mistake on Day 3 -> Day 3 Easy(4) would yield strictly higher stability than Good(3)
+		const cleanDir = makeTempDir();
+		const cleanDataDir = path.join(cleanDir, "plugins", "exam-planner", "data");
+		fs.mkdirSync(cleanDataDir, { recursive: true });
+		const resNoMistake = buildSmartDashboard({
+			todayIso: "2026-06-03",
+			state,
+			metricsByCourse,
+			sessions: listBoth,
+			sessionMap: mapBoth,
+			getSession: (id) => (id === chat1.id ? chat1 : id === chat3.id ? chat3 : null),
+			digestCache: new PracticeDigestCache(cleanDataDir),
+			externalSync: new ExternalSyncReader(cleanDir),
+		});
+		const projDay3WithMistake = resWithDay3.projectionsByKey["topic:t-h4"]!;
+		const projDay3Clean = resNoMistake.projectionsByKey["topic:t-h4"]!;
+		assert.equal(projDay3WithMistake.activeMistakeCount, 1);
+		assert.ok(
+			projDay3WithMistake.stability < projDay3Clean.stability,
+			`Same-day mistake must cap Day 3 rating at Good(3) (withMistake=${projDay3WithMistake.stability} < clean=${projDay3Clean.stability})`,
+		);
 	});
 });

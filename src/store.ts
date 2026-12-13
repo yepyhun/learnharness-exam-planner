@@ -1970,6 +1970,16 @@ export interface StoreTransaction {
 	): ExamPlannerState;
 }
 
+export function validatePlannerStateForSave(state: ExamPlannerState): {
+	validated: ExamPlannerState;
+	serialized: string;
+} {
+	const validated = validateStateRecordsDetailed(state, { allowOversizedNotes: true }).state;
+	assertNoForbiddenKeys(validated);
+	const serialized = JSON.stringify(validated, null, "\t") + "\n";
+	return { validated, serialized };
+}
+
 export class ExamPlannerStore {
 	readonly dataDirectory: string;
 	readonly statePath: string;
@@ -3136,14 +3146,12 @@ export class ExamPlannerStore {
 	}
 
 	save(state: ExamPlannerState): void {
-		const validated = validateStateRecordsDetailed(state, { allowOversizedNotes: true }).state;
+		const { serialized } = validatePlannerStateForSave(state);
 		assertNotSymlinkDirectory(this.dataDirectory);
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
 		assertNotSymlinkDirectory(this.dataDirectory);
 		assertSafeChildFile(this.dataDirectory, this.statePath);
 		assertSafeChildFile(this.dataDirectory, this.backupPath);
-
-		const serialized = JSON.stringify(validated, null, "\t") + "\n";
 
 		// 1. Ha van meglévő érvényes főfájl, mentsük előbb .bak-ba a csere alatti biztonságért
 		const existingStat = fs.lstatSync(this.statePath, { throwIfNoEntry: false });

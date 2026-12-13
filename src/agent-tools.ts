@@ -30,6 +30,7 @@ import {
 	type CourseSourceRef,
 	type ExamPlannerState,
 	type SavedMistakeInput,
+	type SmartPracticeRow,
 	type SyncedLearningPath,
 	type SyncedLearningPathNode,
 	type Topic,
@@ -176,6 +177,7 @@ export interface AgentToolDeps {
 	getRoadmapContext?: (todayIso?: string) => {
 		syncedPaths: readonly SyncedLearningPath[];
 		attachedPathNodes?: readonly LinkedPathNodeMatch[];
+		todayPracticeRows?: readonly SmartPracticeRow[];
 		gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
 		getExamFocus?: AgentToolDeps["getExamFocus"];
 		getTopicSessionIds?: (topicId: string) => readonly string[] | undefined;
@@ -839,7 +841,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					summaryText = totalLinked > 0 ? `Kötött téma (${totalLinked} db)` : "Nincs kötött téma";
 				}
 			} else if (resolvedScope === "today") {
-				const focus = buildTodayFocus(state.courses, state.topics, metricsByCourse).map((item) => ({
+				const MAX_TODAY_PRACTICE_CONTEXT_ROWS = 20;
+				const focus: Array<Record<string, unknown> & { topicId: string }> = buildTodayFocus(
+					state.courses,
+					state.topics,
+					metricsByCourse,
+				).map((item) => ({
 					courseId: item.courseId,
 					courseName: item.courseName,
 					examDate: item.examDate,
@@ -852,10 +859,70 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					confidenceLabel: getConfidenceEntry(item.topic.confidence).label,
 					...(includeNotes && item.topic.notes ? formatContextTopicNotes(item.topic.notes, "snippet") : {}),
 				}));
+				const focusByTopicId = new Map<string, Record<string, unknown> & { topicId: string }>(
+					focus.map((entry) => [entry.topicId, entry]),
+				);
+				const topicsById = new Map<string, Topic>(state.topics.map((t) => [t.id, t]));
+				const allPracticeRows = roadmap?.todayPracticeRows ?? [];
+				const cappedPracticeRows = allPracticeRows.slice(0, MAX_TODAY_PRACTICE_CONTEXT_ROWS);
+				const todayPracticeTruncated = allPracticeRows.length > MAX_TODAY_PRACTICE_CONTEXT_ROWS;
+
+				for (const row of cappedPracticeRows) {
+					if (row.target.kind !== "topic") continue;
+					const existing = focusByTopicId.get(row.target.topicId);
+					if (existing) {
+						existing.fsrsDueToday = true;
+						if (row.reasonTag) {
+							existing.reasonTag = row.reasonTag;
+						}
+						continue;
+					}
+					const topic = topicsById.get(row.target.topicId);
+					if (!topic) continue;
+					const course = coursesById.get(topic.courseId);
+					const metrics = course ? metricsByCourse[course.id] : undefined;
+					if (!course || !metrics) continue;
+					const mergedEntry: Record<string, unknown> & { topicId: string } = {
+						courseId: course.id,
+						courseName: course.name,
+						examDate: course.examDate,
+						daysUntilExam: metrics.daysUntilExam,
+						paceStatus: metrics.paceStatus,
+						topicId: topic.id,
+						title: topic.title,
+						status: topic.status,
+						confidence: topic.confidence,
+						confidenceLabel: getConfidenceEntry(topic.confidence).label,
+						...(includeNotes && topic.notes ? formatContextTopicNotes(topic.notes, "snippet") : {}),
+						fsrsDueToday: true,
+						...(row.reasonTag ? { reasonTag: row.reasonTag } : {}),
+					};
+					focus.push(mergedEntry);
+					focusByTopicId.set(topic.id, mergedEntry);
+				}
+
+				const todayPractice = cappedPracticeRows.map((row) => ({
+					targetKey: row.targetKey,
+					kind: row.target.kind,
+					...(row.target.kind === "topic"
+						? { topicId: row.target.topicId }
+						: { pathId: row.target.pathId, nodeId: row.target.nodeId }),
+					title: row.title,
+					containerName: row.containerName,
+					daysUntilExam: row.daysUntilExam,
+					reasonTag: row.reasonTag,
+					activeMistakeCount: row.activeMistakeCount,
+					openRetestCount: row.openRetestCount,
+				}));
+
 				payload = {
 					scope: "today",
 					todayIso,
 					todayFocus: focus,
+					...(todayPractice.length > 0 ? { todayPractice } : {}),
+					...(todayPracticeTruncated
+						? { todayPracticeTotalCount: allPracticeRows.length, todayPracticeTruncated: true }
+						: {}),
 					coursesOverview: courseOverview,
 					learningPathsOverview,
 				};

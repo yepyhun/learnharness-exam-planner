@@ -869,12 +869,7 @@ export class QuestionBankStore {
 	}
 
 	save(state: QuestionBankState): void {
-		const validated = validateQuestionBankState(state);
-		assertNoForbiddenKeys(validated);
-		const serialized = JSON.stringify(validated, null, "\t") + "\n";
-		if (Buffer.byteLength(serialized, "utf8") > MAX_QUESTION_BANK_BYTES) {
-			throw new Error("A kérdésbank meghaladja a 4 MiB méretkorlátot.");
-		}
+		const { serialized } = validateQuestionBankForSave(state);
 
 		assertNotSymlinkDirectory(this.dataDirectory);
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
@@ -900,6 +895,19 @@ export class QuestionBankStore {
 		this.lastFingerprint = fingerprintFromBuffer(Buffer.from(serialized, "utf8"), savedStat?.mtimeMs ?? Date.now());
 		writeFileAtomicSync(this.dataDirectory, this.backupPath, serialized);
 	}
+}
+
+export function validateQuestionBankForSave(state: QuestionBankState): {
+	validated: QuestionBankState;
+	serialized: string;
+} {
+	const validated = validateQuestionBankState(state);
+	assertNoForbiddenKeys(validated);
+	const serialized = JSON.stringify(validated, null, "\t") + "\n";
+	if (Buffer.byteLength(serialized, "utf8") > MAX_QUESTION_BANK_BYTES) {
+		throw new Error("A kérdésbank meghaladja a 4 MiB méretkorlátot.");
+	}
+	return { validated, serialized };
 }
 
 export function summarizeQuestionBank(state: QuestionBankState): QuestionBankSummary {

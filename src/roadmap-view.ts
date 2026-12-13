@@ -36,7 +36,8 @@ export function partitionRoadmapItemsByDay(
 		return { today: [], tomorrow: [], later: [] };
 	}
 
-	const tomorrowIso = parseCalendarDate(todayIso) ? addCalendarDays(todayIso, 1) : null;
+	const hasValidToday = parseCalendarDate(todayIso) !== null;
+	const tomorrowIso = hasValidToday ? addCalendarDays(todayIso, 1) : null;
 
 	let todayNewQuota: number;
 	let tomorrowNewQuota: number;
@@ -78,6 +79,20 @@ export function partitionRoadmapItemsByDay(
 				tomorrowIdx.push(i);
 				assigned.add(i);
 			}
+		}
+	}
+
+	// 2b. fázis: jövőbeli FSRS cooldown tételek (dueToday !== true && dueDay > todayIso) -> közvetlenül laterIdx-be, kvóta fogyasztása nélkül
+	for (let i = 0; i < items.length; i += 1) {
+		if (assigned.has(i)) continue;
+		const item = items[i]!;
+		if (
+			item.dueToday !== true &&
+			item.dueDay !== null &&
+			(hasValidToday ? item.dueDay > todayIso : item.lifecycle !== "unstarted")
+		) {
+			laterIdx.push(i);
+			assigned.add(i);
 		}
 	}
 

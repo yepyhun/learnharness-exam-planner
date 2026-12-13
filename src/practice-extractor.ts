@@ -352,10 +352,12 @@ export interface AggregatedDailyPractice extends DailyPracticeRating {
 	hasOpenRetest: boolean;
 }
 
+export type ActiveMistakesForDay = boolean | ((studyDay: string) => boolean);
+
 /** Idempotens (topicKey, studyDay) -> napi FSRS rating (1..4) aggregáció. */
 export function aggregateDailyRatings(
 	digests: readonly PracticeProblemDigest[],
-	hasActiveMistakes: boolean,
+	hasActiveMistakes: ActiveMistakesForDay,
 ): AggregatedDailyPractice[] {
 	if (digests.length === 0) return [];
 	const resolvedIds = collectResolvedCallIds(digests);
@@ -420,12 +422,14 @@ export function aggregateDailyRatings(
 			}
 		}
 
+		const dayHasActiveMistakes =
+			typeof hasActiveMistakes === "function" ? hasActiveMistakes(day) : hasActiveMistakes;
 		let rating: PracticeRating;
 		if (hasUnresolvedFail || failCount / n >= 0.5) {
 			rating = 1;
 		} else if (hasAnyFail || hasUnresolvedHintRetest || hardOrFailCount / n >= 0.4 || maxRungRank >= 2) {
 			rating = 2;
-		} else if (n >= 2 && allPureSolved && hasHighOrderMode && !hasActiveMistakes) {
+		} else if (n >= 2 && allPureSolved && hasHighOrderMode && !dayHasActiveMistakes) {
 			rating = 4;
 		} else {
 			rating = 3;

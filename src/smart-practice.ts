@@ -280,6 +280,20 @@ function collectDigestsForSessionIds(
 	return out.sort((a, b) => a.timestamp - b.timestamp);
 }
 
+export function isNewMaterialCandidateTopic(
+	topic: Pick<Topic, "status">,
+	projection: Pick<PracticeTopicProjection, "lifecycle"> | undefined,
+): boolean {
+	return topic.status !== "understood" && projection?.lifecycle === "unstarted";
+}
+
+function parseMistakeStudyDay(createdAt: unknown, dayStartHour: number): string | null {
+	if (typeof createdAt !== "string" || !createdAt.trim()) return null;
+	const parsedMs = Date.parse(createdAt);
+	if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) return null;
+	return studyDay(parsedMs, dayStartHour);
+}
+
 function computeTopicDetails(opts: {
 	target: PracticeTarget;
 	title: string;
@@ -336,8 +350,15 @@ function computeTopicDetails(opts: {
 	}
 	const activeMistakeCount = activeMistracker.length + opts.activeNodeErrors.length;
 
-	// 3. Végleges FSRS-6 replay (aktív hibák blokkolják Easy-t!)
-	const finalDaily = aggregateDailyRatings(opts.digests, activeMistakeCount > 0);
+	// 3. Végleges FSRS-6 replay (időbeli szűréssel: a jövőbeli hibák nem írják át a korábbi tiszta Easy(4) napokat!)
+	const activeMistrackerDays = activeMistracker.map((entry) =>
+		parseMistakeStudyDay(entry.createdAt, opts.practiceSettings.dayStartHour),
+	);
+	const hasActiveMistakeOnDay = (day: string): boolean => {
+		if (opts.activeNodeErrors.length > 0 && day >= opts.todayIso) return true;
+		return activeMistrackerDays.some((mDay) => mDay === null || mDay <= day);
+	};
+	const finalDaily = aggregateDailyRatings(opts.digests, hasActiveMistakeOnDay);
 	const schedule = replayFsrs(finalDaily, {
 		retention: opts.practiceSettings.targetRetention,
 		dayStart: opts.practiceSettings.dayStartHour,
@@ -781,10 +802,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		const unstarted = input.state.topics
 			.filter((t) => t.courseId === course.id)
 			.sort((a, b) => a.order - b.order)
-			.filter((t) => {
-				const p = projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })];
-				return p && p.lifecycle === "unstarted";
-			});
+			.filter((t) => isNewMaterialCandidateTopic(t, projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })]));
 		const take = unstarted.slice(0, Math.min(3, Math.max(1, metrics.dailyQuota)));
 		take.forEach((topic, idx) => {
 			newMaterialCandidates.push({

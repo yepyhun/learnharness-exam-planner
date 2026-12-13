@@ -163,6 +163,7 @@ interface SimExamState {
 	lastDayPriorityMass: number;
 	todayShare: number;
 	hasUnstarted: boolean;
+	hasActionableNewSlotItem: boolean;
 }
 
 export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): AdaptiveRoadmapSnapshot {
@@ -194,12 +195,16 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		let computedTotalWork = 0;
 		let remWork = 0;
 		let hasUnstarted = false;
+		let hasActionableNewSlotItem = false;
 		for (const item of ex.items) {
 			const w = Number.isFinite(item.effortWeight) && item.effortWeight > 0 ? item.effortWeight : 1;
 			computedTotalWork += w;
 			const rw = Number.isFinite(item.remainingWorkTEU) && item.remainingWorkTEU > 0 ? item.remainingWorkTEU : 0;
 			remWork += rw;
-			if (item.lifecycle === "unstarted") hasUnstarted = true;
+			if (!item.isSecure && item.lifecycle === "unstarted") hasUnstarted = true;
+			if (!item.isSecure && !item.dueToday && !(item.dueDay !== null && item.dueDay > input.todayIso)) {
+				hasActionableNewSlotItem = true;
+			}
 		}
 		const totalWork =
 			typeof ex.totalWorkTEUOverride === "number" &&
@@ -232,6 +237,7 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 			lastDayPriorityMass: 0,
 			todayShare: 0,
 			hasUnstarted,
+			hasActionableNewSlotItem,
 		};
 	});
 
@@ -288,9 +294,10 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 				? activeToday.reduce((acc, s) => acc + s.remainingWork * s.minutesPerTEU, 0) / sumRem
 				: safeCalMinPerTeu;
 
-		const dayFreqD = activeToday.some(
-			(s) => s.daysUntilExam >= 0 && s.daysUntilExam <= SPRINT_WINDOW_DAYS,
-		)
+		const dayFreqD = activeToday.some((s) => {
+			const remDays = s.daysUntilExam - d;
+			return remDays >= 0 && remDays <= SPRINT_WINDOW_DAYS;
+		})
 			? 1.0
 			: safeBaseFreq;
 		const dayMinD = Math.max(0.25 * refMinD, effectiveMins * dayFreqD);
@@ -436,7 +443,7 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 
 	// Diszkrét napi UI darabszám & Deficit Round-Robin rotáció
 	const totalNewSlots = Math.min(5, Math.max(1, Math.round(newCapacityToday)));
-	const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.initialRemainingTEU > 1e-6);
+	const eligibleForSlots = activeFutureStates.filter((s) => s.hasUnstarted || s.hasActionableNewSlotItem);
 	const slotMap = allocateDiscreteDailySlots(eligibleForSlots, totalNewSlots);
 
 	const projections = states

@@ -1370,3 +1370,223 @@ describe("v4.7.0 D3 & D6 / EARS-04: Ütemterv bemeneti sorrend, 3-fázisú napi 
 		}
 	});
 });
+
+describe("v4.7.1 D3 & D5: Same-day FSRS cooldown (H1 + NIT #1) & monotonic sprint simulation (H3)", () => {
+	it("D3 (H1 + NIT #1): practiced cooldown item (dueDay >= today+2) goes to later without stealing today quota or todayNewSlots", () => {
+		const todayIso = "2026-06-01";
+		const cooldownItem: RoadmapTopicItem = {
+			...makeItems("exam-a", 1, {
+				lifecycle: "practiced",
+				isSecure: false,
+				remainingWorkTEU: 0.35,
+				dueToday: false,
+				dueDay: "2026-06-03",
+			})[0]!,
+			targetKey: "topic:cooldown_1",
+			title: "Cooldown Practiced Topic",
+		};
+		const unstartedItem: RoadmapTopicItem = {
+			...makeItems("exam-a", 1, {
+				lifecycle: "unstarted",
+				isSecure: false,
+				remainingWorkTEU: 1.0,
+				dueToday: false,
+				dueDay: null,
+			})[0]!,
+			targetKey: "topic:unstarted_1",
+			title: "Unstarted Topic",
+		};
+
+		const singleSim = simulateMultiExamRoadmap({
+			todayIso,
+			calibration: {
+				...defaultCalibration,
+				effectiveActiveDayMinutes: 45,
+				effectiveStudyFreq: 1.0,
+				minutesPerTEU: 45,
+				effectiveDailyCapacityTEU: 1.0,
+			},
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			exams: [
+				{
+					containerId: "exam-a",
+					containerName: "Algorithms",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-15",
+					bufferDays: 1,
+					dailyTarget: 0,
+					items: [cooldownItem, unstartedItem],
+				},
+			],
+		});
+		const buckets = partitionRoadmapItemsByDay(singleSim.exams[0]!, todayIso);
+		assert.equal(
+			buckets.today.length + buckets.tomorrow.length + buckets.later.length,
+			singleSim.exams[0]!.remainingItems.length,
+			"Lossless partition invariant",
+		);
+		assert.equal(
+			buckets.today.some((it) => it.targetKey === "topic:cooldown_1"),
+			false,
+			"Cooldown item (dueDay >= today+2) must NEVER land in Ma",
+		);
+		assert.equal(
+			buckets.tomorrow.some((it) => it.targetKey === "topic:cooldown_1"),
+			false,
+			"Cooldown item (dueDay >= today+2) must NEVER land in Holnap",
+		);
+		assert.equal(
+			buckets.later.some((it) => it.targetKey === "topic:cooldown_1"),
+			true,
+			"Cooldown item (dueDay >= today+2) must land in További napok",
+		);
+		assert.equal(
+			buckets.today.some((it) => it.targetKey === "topic:unstarted_1"),
+			true,
+			"Unstarted item must take today's slot instead of cooldown item",
+		);
+
+		// Multi-exam slot non-theft: Exam A has strictly higher DRR priority (closer exam, 10d since teach, 3 cooldown items)
+		// so if falsely eligible, Exam A would beat Exam B for the sole daily slot (kills M08 & M09).
+		const cooldownItemsA: RoadmapTopicItem[] = makeItems("exam-a", 3, {
+			lifecycle: "practiced",
+			isSecure: false,
+			remainingWorkTEU: 0.35,
+			dueToday: false,
+			dueDay: "2026-06-03",
+		});
+		const secureUnstartedEdge: RoadmapTopicItem = {
+			...makeItems("exam-a", 1, {
+				lifecycle: "unstarted",
+				isSecure: true,
+				remainingWorkTEU: 0,
+				dueToday: false,
+				dueDay: null,
+			})[0]!,
+			targetKey: "topic:secure_edge",
+			title: "Secure Edge",
+		};
+		const runSlotNonTheft = (examAItems: RoadmapTopicItem[]) =>
+			simulateMultiExamRoadmap({
+				todayIso,
+				calibration: {
+					...defaultCalibration,
+					effectiveActiveDayMinutes: 45,
+					effectiveStudyFreq: 1.0,
+					minutesPerTEU: 45,
+					effectiveDailyCapacityTEU: 1.0,
+				},
+				dailyPracticeCap: 3,
+				totalDueTodayCount: 0,
+				exams: [
+					{
+						containerId: "exam-a",
+						containerName: "Exam Cooldown Only",
+						containerColor: "#ef4444",
+						sourceKind: "manual",
+						examDate: "2026-06-04",
+						bufferDays: 0,
+						dailyTarget: 0,
+						daysSinceLastTeachActivity: 10,
+						items: examAItems,
+					},
+					{
+						containerId: "exam-b",
+						containerName: "Exam Unstarted",
+						containerColor: "#22c55e",
+						sourceKind: "manual",
+						examDate: "2026-06-20",
+						bufferDays: 0,
+						dailyTarget: 0,
+						daysSinceLastTeachActivity: 0,
+						items: makeItems("exam-b", 3),
+					},
+				],
+			});
+
+		// (a) Cooldown-only Exam A (kills M08: eligibleForSlots)
+		const simCooldownOnly = runSlotNonTheft(cooldownItemsA);
+		assert.equal(
+			simCooldownOnly.exams.find((e) => e.containerId === "exam-a")!.todayNewSlots,
+			0,
+			"Cooldown-only high-DRR exam must NOT steal todayNewSlots",
+		);
+		assert.equal(
+			simCooldownOnly.exams.find((e) => e.containerId === "exam-b")!.todayNewSlots,
+			1,
+			"Exam B with unstarted items must receive the daily slot",
+		);
+
+		// (b) Cooldown + secure-unstarted edge item on Exam A (kills M09: !item.isSecure guard on hasUnstarted)
+		const simWithSecureEdge = runSlotNonTheft([...cooldownItemsA, secureUnstartedEdge]);
+		assert.equal(
+			simWithSecureEdge.exams.find((e) => e.containerId === "exam-a")!.todayNewSlots,
+			0,
+			"Cooldown + secure-unstarted high-DRR exam must NOT steal todayNewSlots",
+		);
+		assert.equal(
+			simWithSecureEdge.exams.find((e) => e.containerId === "exam-b")!.todayNewSlots,
+			1,
+			"Exam B must still receive the daily slot when Exam A only has cooldown + secure unstarted item",
+		);
+	});
+
+	it("D5 (H3): sprint window activates dynamically on simulated day d (8-day exam finishes monotonically vs 7-day exam)", () => {
+		const todayIso = "2026-06-01";
+		const calibration = {
+			...defaultCalibration,
+			effectiveActiveDayMinutes: 45,
+			effectiveStudyFreq: 0.5,
+			minutesPerTEU: 45,
+			effectiveDailyCapacityTEU: 0.5,
+		};
+
+		const sim8 = simulateMultiExamRoadmap({
+			todayIso,
+			calibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			exams: [
+				{
+					containerId: "exam-8d",
+					containerName: "Physics",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-09", // 8 days away (> SPRINT_WINDOW_DAYS = 7)
+					bufferDays: 0,
+					dailyTarget: 0,
+					items: makeItems("exam-8d", 6),
+				},
+			],
+		});
+		const sim7 = simulateMultiExamRoadmap({
+			todayIso,
+			calibration,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			exams: [
+				{
+					containerId: "exam-7d",
+					containerName: "Physics",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-08", // 7 days away (== SPRINT_WINDOW_DAYS)
+					bufferDays: 0,
+					dailyTarget: 0,
+					items: makeItems("exam-7d", 6),
+				},
+			],
+		});
+
+		const p8 = sim8.exams[0]!;
+		const p7 = sim7.exams[0]!;
+		assert.ok(p8.marginDays !== null && p7.marginDays !== null);
+		assert.ok(
+			p8.marginDays >= p7.marginDays,
+			`8-day exam margin (${p8.marginDays}) must be >= 7-day exam margin (${p7.marginDays})`,
+		);
+		assert.ok(p8.marginDays >= 0, `8-day exam with 6 topics should finish on time (got marginDays=${p8.marginDays})`);
+	});
+});

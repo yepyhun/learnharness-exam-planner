@@ -58,10 +58,13 @@ import { QuestionUsageStore } from "./question-usage.ts";
 import { generateStrategyPlan, roundEffortWeight } from "./roadmap-strategist.ts";
 import {
 	SessionTelemetryCache,
+	aggregateDailyActiveMinutes,
 	computeCourseMinutesPerTEU,
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
 	computeUserPaceCalibration,
+	unionChatActiveMinutes,
+	type ChatTelemetryEntry,
 } from "./session-telemetry.ts";
 import {
 	buildCourseMockMetadata,
@@ -69,6 +72,7 @@ import {
 	collectCourseSavedMistakes,
 	collectTopicSavedMistakes,
 	getTargetExamFocus,
+	isNewMaterialCandidateTopic,
 	prepareCourseMockPracticeLaunch,
 	prepareSmartPracticeLaunch,
 	resolveFreshAppliedProposalReason,
@@ -248,7 +252,10 @@ function buildRoadmapInputsFromDashboard(opts: {
 	state: ExamPlannerState;
 	todayIso: string;
 	dashInternal: ReturnType<typeof buildInternalDashboardContext>;
-	telemetryEntries: ReadonlyMap<string, { activeMinutes: number; minutesByDay: Record<string, number>; lastActiveDay: string | null }>;
+	telemetryEntries: ReadonlyMap<
+		string,
+		Pick<ChatTelemetryEntry, "activeMinutes" | "minutesByDay" | "spansByDay" | "lastActiveDay">
+	>;
 	effortWeightsOverride?: Readonly<Record<string, number>>;
 }): {
 	exams: RoadmapExamInput[];
@@ -259,13 +266,8 @@ function buildRoadmapInputsFromDashboard(opts: {
 	const { state, todayIso, dashInternal, telemetryEntries } = opts;
 	const weights = opts.effortWeightsOverride ?? state.roadmapOverlay?.effortWeights ?? {};
 
-	// 1. Összes napi aktív perc összegyűjtése a telemetria cache-ből
-	const dailyActiveMinutes = new Map<string, number>();
-	for (const entry of telemetryEntries.values()) {
-		for (const [day, mins] of Object.entries(entry.minutesByDay)) {
-			dailyActiveMinutes.set(day, (dailyActiveMinutes.get(day) ?? 0) + mins);
-		}
-	}
+	// 1. Összes napi aktív perc összegyűjtése a telemetria cache-ből (átfedő párhuzamos chatek uniózásával)
+	const dailyActiveMinutes = aggregateDailyActiveMinutes(telemetryEntries.values());
 
 	// 2. Tétel-szintű aktív percek és konténer-szintű lezárt témák perc-listája (lejárt kizárva a globális kalibrációból)
 	const activeMinutesByKey = new Map<string, number>();
@@ -275,10 +277,14 @@ function buildRoadmapInputsFromDashboard(opts: {
 		state.topics.filter((t) => t.status === "understood").map((t) => t.id),
 	);
 	for (const [key, ctx] of dashInternal.contextsByKey.entries()) {
-		let sum = 0;
+		const linkedEntries: Array<
+			Pick<ChatTelemetryEntry, "activeMinutes" | "minutesByDay" | "spansByDay">
+		> = [];
 		for (const sid of ctx.projection.linkedSessionIds) {
-			sum += telemetryEntries.get(sid)?.activeMinutes ?? 0;
+			const entry = telemetryEntries.get(sid);
+			if (entry) linkedEntries.push(entry);
 		}
+		const sum = unionChatActiveMinutes(linkedEntries);
 		activeMinutesByKey.set(key, sum);
 		const isCompleted =
 			ctx.projection.lifecycle === "practiced" ||
@@ -582,7 +588,9 @@ function buildSnapshot(
 		const unstarted = state.topics
 			.filter((t) => t.courseId === course.id)
 			.sort((a, b) => a.order - b.order)
-			.filter((t) => smartDashboard.projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })]?.lifecycle === "unstarted");
+			.filter((t) =>
+				isNewMaterialCandidateTopic(t, smartDashboard.projectionsByKey[targetKeyOf({ kind: "topic", topicId: t.id })]),
+			);
 		unstarted.slice(0, Math.min(3, Math.max(1, m.dailyQuota))).forEach((topic, idx) => {
 			newMatCandidates.push({
 				targetKey: targetKeyOf({ kind: "topic", topicId: topic.id }),
@@ -1027,7 +1035,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 		},
 		enqueue: (task) => store.transact(() => task()),
 		commitMomentum: (nextMomentum) => {
-			store.commit(withStatePreserved(store.getState(), { momentum: nextMomentum }), { emitStateChanged: false });
+			const cur = store.getState();
+			store.commit(withStatePreserved(cur, { revision: cur.revision, momentum: nextMomentum }), {
+				emitStateChanged: false,
+			});
 		},
 		getRoadmapContext: (req) => {
 			const snap = snapshotFor(req.todayIso, {
@@ -1321,6 +1332,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 							}
 							return {
 								syncedPaths: snapshot.smartDashboard.syncedPaths,
+								todayPracticeRows: [
+									...snapshot.smartDashboard.heroPracticeRows,
+									...(snapshot.smartDashboard.overflowPracticeRows ?? []),
+								],
 								attachedPathNodes: dashboard.inheritedFallbackNodes.map(({ course, rawPath, moduleTitle, node }) => ({
 									pathId: rawPath.id,
 									pathTitle: rawPath.title,
@@ -2773,6 +2788,21 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
 					throw new Error("Hiányzó uploadId.");
 				}
+				const assertImportSaveSafe = (): void => {
+					if (ctx.signal.aborted) {
+						throw new Error("A plugin deaktiválva lett, a vizsgacsomag importja megszakítva.");
+					}
+					if (store.hasExternalDiskChange()) {
+						throw new Error(
+							"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
+						);
+					}
+					if (questionBankStore.hasExternalDiskChange()) {
+						throw new Error(
+							"Külső módosítás észlelve a question-bank.json fájlban a mentés előtt; a felülírás megszakítva.",
+						);
+					}
+				};
 				const { todayIso } = resolveRequestToday(input.todayIso);
 				const commitResult = bundleService.commitUpload(input.uploadId.trim());
 				const applied = bundleService.applyImportedBundle({
@@ -2781,11 +2811,28 @@ export function activate(ctx: PluginBackendContext): () => void {
 					qBankState,
 					todayIso,
 					collectValidTargetKeys: collectCurrentValidTargetKeys,
+					deferReplaceCleanup: true,
 				});
-				tx.commit(applied.nextState);
+				const prevQBankState = qBankState;
 				if (applied.qBankChanged) {
-					commitQuestionBank(applied.nextQBankState);
+					assertImportSaveSafe();
+					questionBankStore.save(applied.nextQBankState);
+					qBankState = applied.nextQBankState;
+					try {
+						tx.commit(applied.nextState);
+					} catch (err) {
+						try {
+							questionBankStore.save(prevQBankState);
+							qBankState = prevQBankState;
+						} catch {
+							// best-effort rollback
+						}
+						throw err;
+					}
+				} else {
+					tx.commit(applied.nextState);
 				}
+				applied.cleanupReplacedFiles();
 				return applied.result;
 			}),
 		),
