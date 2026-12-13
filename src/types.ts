@@ -1098,6 +1098,14 @@ export interface PluginCardLoadCount {
 	totalActiveCards?: number;
 }
 
+export interface ActiveCourseCardBreakdownItem {
+	courseId: string;
+	courseName: string;
+	flashcardsDue: number;
+	imageOcclusionDue: number;
+	totalDue: number;
+}
+
 export interface ExternalCardLoadSummary {
 	imageOcclusion: PluginCardLoadCount;
 	flashcards: PluginCardLoadCount;
@@ -1108,6 +1116,7 @@ export interface ExternalCardLoadSummary {
 	lapsedCardCount?: number;
 	strongCount?: number;
 	totalActiveCards?: number;
+	activeCourseBreakdown?: ActiveCourseCardBreakdownItem[];
 }
 
 export interface AvailableLearningPathOption {

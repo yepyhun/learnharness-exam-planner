@@ -636,6 +636,22 @@ export function renderTodayView(
 					}),
 				);
 			}
+			const activeBreakdown = (cardLoad.activeCourseBreakdown ?? []).filter((item) => item.totalDue > 0);
+			if (activeBreakdown.length > 0) {
+				for (const item of activeBreakdown) {
+					const courseParts: string[] = [];
+					if (item.imageOcclusionDue > 0) courseParts.push(`Képkitakarás: ${item.imageOcclusionDue}`);
+					if (item.flashcardsDue > 0) courseParts.push(`Flashcards: ${item.flashcardsDue}`);
+					const detailSuffix = courseParts.length > 0 ? ` (${courseParts.join(" · ")})` : "";
+					cardSection.appendChild(
+						createEl("div", {
+							className: "ep-popover-row ep-small ep-muted",
+							attrs: { "data-ep-card-course-breakdown": item.courseId },
+							text: `• ${item.courseName}: ${item.totalDue}${detailSuffix}`,
+						}),
+					);
+				}
+			}
 			const summaryBits: string[] = [];
 			if (totalReviewedCards > 0) summaryBits.push(`Ma: ${totalReviewedCards} kártya`);
 			if (showIo && showFc) summaryBits.push(`Összesen esedékes: ${cardLoad.totalDueToday}`);

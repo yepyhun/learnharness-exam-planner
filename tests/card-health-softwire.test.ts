@@ -1957,3 +1957,621 @@ describe("S7: C-03 Real disk E2E on built dist/backend.cjs (plugin-message -> mo
 		}
 	});
 });
+
+describe("S8: v4.10.1 Expired-course card exclusion & active per-course breakdown", () => {
+	it("excludes expired course IO deck (Tier 1 & Tier 2) from active summary while preserving historical courseHealth and today reviews", () => {
+		const root = makeTempDir("ep-expired-io-");
+		const now = new Date(2026, 5, 10, 14, 0, 0);
+		const nowMs = now.getTime();
+		const todayReviewAt = new Date(2026, 5, 10, 10, 0, 0).getTime();
+
+		const expiredCards = Array.from({ length: 20 }, (_, idx) => ({
+			id: `io-exp-new-${idx}`,
+			deckId: "iod-exp",
+			schedule: makeSchedule({ state: 0 }),
+		}));
+		expiredCards.push(
+			{
+				id: "io-exp-due-t2",
+				deckId: "iod-exp",
+				schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+			},
+			{
+				id: "io-exp-due-t1",
+				noteId: "note-exp-t1",
+				deckId: "iod-mixed",
+				schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+			} as (typeof expiredCards)[number],
+		);
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "iod-exp", name: "Statisztika", newLimit: 20 },
+				{ id: "iod-mixed", name: "Általános ábrák", newLimit: 20 },
+			],
+			notes: [{ id: "note-exp-t1", externalKey: "ep:course-exp:img-1" }],
+			cards: expiredCards,
+			logs: [
+				{ id: "log-1", cardId: "io-exp-due-t2", deckId: "iod-exp", rating: 3, stateBefore: 2, studyDay: "2026-06-10", reviewedAt: todayReviewAt },
+			],
+		});
+
+		const reader = new ExternalCardSyncReader(root);
+		const proj = reader.readSnapshotProjection({
+			now,
+			courses: [{ id: "course-exp", name: "Statisztika", expired: true }],
+			topics: [],
+		});
+
+		assert.equal(proj.summary.imageOcclusion.status, "ok");
+		assert.equal(proj.summary.imageOcclusion.dueNewCount, 0);
+		assert.equal(proj.summary.imageOcclusion.dueReviewCount, 0);
+		assert.equal(proj.summary.imageOcclusion.totalDueToday, 0);
+		assert.equal(proj.summary.imageOcclusion.totalCards, 0);
+		assert.equal(proj.summary.imageOcclusion.totalActiveCards, 0);
+		assert.equal(proj.summary.totalDueToday, 0);
+		// Reviews actually performed today stay intact for Momentum!
+		assert.equal(proj.summary.imageOcclusion.reviewedTodayCount, 1);
+		assert.equal(proj.summary.reviewedTodayCount, 1);
+		assert.equal(proj.summary.activeCourseBreakdown, undefined);
+
+		// Historical course health for expired course is preserved!
+		const expHealth = proj.courseHealthByCourseId.get("course-exp");
+		assert.ok(expHealth, "Expired course must retain historical courseHealth");
+		assert.equal(expHealth.totalCards, 22);
+		assert.equal(expHealth.imageOcclusionDue, 2);
+		assert.equal(expHealth.reviewedTodayCount, 1);
+	});
+
+	it("excludes expired course FC props/decks while keeping active course + unbound deck cards included", () => {
+		const root = makeTempDir("ep-expired-fc-");
+		const now = new Date(2026, 5, 10, 14, 0, 0);
+		const nowMs = now.getTime();
+
+		writeJson(fcStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "fd-exp-name", name: "Statisztika", newLimit: 20, propositionIds: ["p-exp-new", "p-exp-due"] },
+				{ id: "fd-exp-sess", name: "Session Exp", sourceId: "sess-exp", newLimit: 20, propositionIds: ["p-exp-t2"] },
+				{ id: "fd-act-name", name: "Közgazdaságtan", newLimit: 20, propositionIds: ["p-act-due", "p-act-new"] },
+				{ id: "fd-unbound", name: "Általános pakli", newLimit: 20, propositionIds: ["p-unbound-due", "p-unbound-new"] },
+			],
+			propositions: {
+				"p-exp-t1": {
+					id: "p-exp-t1",
+					origin: "graph",
+					cues: [{ id: "q1", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-exp-t2": {
+					id: "p-exp-t2",
+					origin: "manual",
+					cues: [{ id: "q2", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 3, stability: 1, lapses: 1, due: nowMs - 1_000 }),
+				},
+				"p-exp-new": {
+					id: "p-exp-new",
+					origin: "manual",
+					cues: [{ id: "q3", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+				"p-exp-due": {
+					id: "p-exp-due",
+					origin: "manual",
+					cues: [{ id: "q4", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 5, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-act-due": {
+					id: "p-act-due",
+					origin: "graph",
+					cues: [{ id: "q5", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 5, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-act-new": {
+					id: "p-act-new",
+					origin: "manual",
+					cues: [{ id: "q6", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+				"p-unbound-due": {
+					id: "p-unbound-due",
+					origin: "manual",
+					cues: [{ id: "q7", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 5, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-unbound-new": {
+					id: "p-unbound-new",
+					origin: "manual",
+					cues: [{ id: "q8", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+			},
+			reviews: [],
+		});
+
+		const reader = new ExternalCardSyncReader(root);
+		const proj = reader.readSnapshotProjection({
+			now,
+			courses: [
+				{ id: "c-exp", name: "Statisztika", expired: true },
+				{ id: "c-act", name: "Közgazdaságtan", expired: false },
+			],
+			topics: [
+				{
+					id: "t-exp",
+					courseId: "c-exp",
+					linkedNodeIds: ["p-exp-t1"],
+					linkedSessionIds: ["sess-exp"],
+					derivedNodeIds: [],
+				},
+			],
+		});
+
+		// Active (2) + Unbound (2) = 4 total cards, 2 dueReview, 2 dueNew, 4 totalDueToday!
+		assert.equal(proj.summary.flashcards.totalCards, 4);
+		assert.equal(proj.summary.flashcards.dueReviewCount, 2);
+		assert.equal(proj.summary.flashcards.dueNewCount, 2);
+		assert.equal(proj.summary.flashcards.totalDueToday, 4);
+		assert.equal(proj.summary.flashcards.relearningCount, 0);
+		assert.equal(proj.summary.totalDueToday, 4);
+
+		// Expired course STILL keeps full historical FC health (4 cards, 3 review-due)!
+		const expHealth = proj.courseHealthByCourseId.get("c-exp");
+		assert.ok(expHealth);
+		assert.equal(expHealth.totalCards, 4);
+		assert.equal(expHealth.flashcardsDue, 3);
+		assert.equal(expHealth.relearningCount, 1);
+
+		// activeCourseBreakdown contains ONLY active course Közgazdaságtan (2 due: 1 review + 1 new)
+		assert.deepEqual(proj.summary.activeCourseBreakdown, [
+			{
+				courseId: "c-act",
+				courseName: "Közgazdaságtan",
+				flashcardsDue: 2,
+				imageOcclusionDue: 0,
+				totalDue: 2,
+			},
+		]);
+	});
+
+	it("keeps shared cards belonging to BOTH an expired course and an active course included", () => {
+		const root = makeTempDir("ep-shared-card-");
+		const now = new Date(2026, 5, 10, 14, 0, 0);
+		const nowMs = now.getTime();
+
+		writeJson(fcStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [{ id: "fd-shared", name: "Közös pakli", newLimit: 10, propositionIds: ["p-shared"] }],
+			propositions: {
+				"p-shared": {
+					id: "p-shared",
+					origin: "graph",
+					cues: [{ id: "q1", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+			},
+			reviews: [],
+		});
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [{ id: "iod-shared", name: "Kvantitatív", newLimit: 10 }],
+			cards: [
+				{ id: "ioc-shared", deckId: "iod-shared", schedule: makeSchedule({ state: 0 }) },
+			],
+			logs: [],
+		});
+
+		const reader = new ExternalCardSyncReader(root);
+		const proj = reader.readSnapshotProjection({
+			now,
+			courses: [
+				{ id: "c-exp", name: "Statisztika", subjectAliases: ["Kvantitatív"], expired: true },
+				{ id: "c-act", name: "Közgazdaságtan", subjectAliases: ["Kvantitatív"], expired: false },
+			],
+			topics: [
+				{ id: "t-exp", courseId: "c-exp", linkedNodeIds: ["p-shared"], linkedSessionIds: [], derivedNodeIds: [] },
+				{ id: "t-act", courseId: "c-act", linkedNodeIds: ["p-shared"], linkedSessionIds: [], derivedNodeIds: [] },
+			],
+		});
+
+		assert.equal(proj.summary.flashcards.totalDueToday, 1);
+		assert.equal(proj.summary.imageOcclusion.totalDueToday, 1);
+		assert.equal(proj.summary.totalDueToday, 2);
+		assert.deepEqual(proj.summary.activeCourseBreakdown, [
+			{
+				courseId: "c-act",
+				courseName: "Közgazdaságtan",
+				flashcardsDue: 1,
+				imageOcclusionDue: 1,
+				totalDue: 2,
+			},
+		]);
+	});
+
+	it("backend flags expired courses via daysUntilExam < 0, builds activeCourseBreakdown, and today-view renders per-course lines cleanly", async () => {
+		const root = makeTempDir("ep-backend-expired-");
+		const dataDir = path.join(root, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const todayIso = "2026-06-10";
+		const nowMs = new Date(2026, 5, 10, 12, 0, 0).getTime();
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "iod-exp", name: "Statisztika", newLimit: 20 },
+				{ id: "iod-act", name: "Közgazdaságtan", newLimit: 20 },
+			],
+			cards: [
+				...Array.from({ length: 20 }, (_, i) => ({
+					id: `io-exp-${i}`,
+					deckId: "iod-exp",
+					schedule: makeSchedule({ state: 0 }),
+				})),
+				{
+					id: "io-act-due",
+					deckId: "iod-act",
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				{
+					id: "io-act-new",
+					deckId: "iod-act",
+					schedule: makeSchedule({ state: 0 }),
+				},
+			],
+			logs: [],
+		});
+
+		writeJson(fcStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "fd-act-1", name: "Közgazdaságtan", newLimit: 10, propositionIds: ["p-kozg-due"] },
+				{ id: "fd-act-2", name: "Algoritmusok", newLimit: 10, propositionIds: ["p-alg-due", "p-alg-new"] },
+			],
+			propositions: {
+				"p-kozg-due": {
+					id: "p-kozg-due",
+					origin: "manual",
+					cues: [{ id: "q1", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-alg-due": {
+					id: "p-alg-due",
+					origin: "manual",
+					cues: [{ id: "q2", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-alg-new": {
+					id: "p-alg-new",
+					origin: "manual",
+					cues: [{ id: "q3", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+			},
+			reviews: [],
+		});
+
+		const h = createBackendHarness({ dataDirectory: dataDir, learningDirectory: root });
+		try {
+			const cExpSnap = await h.call<PlannerSnapshot>("save-course", {
+				name: "Statisztika",
+				color: "#64748b",
+				examDate: "2026-06-05",
+				todayIso,
+			});
+			const expId = cExpSnap.state.courses.find((c) => c.name === "Statisztika")!.id;
+
+			const cAct1Snap = await h.call<PlannerSnapshot>("save-course", {
+				name: "Közgazdaságtan",
+				color: "#3b82f6",
+				examDate: "2026-06-20",
+				todayIso,
+			});
+			const act1Id = cAct1Snap.state.courses.find((c) => c.name === "Közgazdaságtan")!.id;
+
+			const cAct2Snap = await h.call<PlannerSnapshot>("save-course", {
+				name: "Algoritmusok",
+				color: "#10b981",
+				examDate: "2026-06-25",
+				todayIso,
+			});
+			const act2Id = cAct2Snap.state.courses.find((c) => c.name === "Algoritmusok")!.id;
+
+			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso });
+			const load = snap.smartDashboard.externalCardLoad!;
+			assert.equal(load.imageOcclusion.totalDueToday, 2, "Expired Statisztika 20 IO cards must be excluded");
+			assert.equal(load.flashcards.totalDueToday, 3);
+			assert.equal(load.totalDueToday, 5);
+			assert.deepEqual(load.activeCourseBreakdown, [
+				{
+					courseId: act1Id,
+					courseName: "Közgazdaságtan",
+					flashcardsDue: 1,
+					imageOcclusionDue: 2,
+					totalDue: 3,
+				},
+				{
+					courseId: act2Id,
+					courseName: "Algoritmusok",
+					flashcardsDue: 2,
+					imageOcclusionDue: 0,
+					totalDue: 2,
+				},
+			]);
+
+			// Historical courseHealth for expired course stays intact for Tantárgyak inspection!
+			assert.equal(snap.liveSummaryByCourse[expId]?.cardHealth?.totalCards, 20);
+
+			// Render today-view and verify trigger + Mai részletek popover separation!
+			await withFakeDocument(() => {
+				const ac = new AbortController();
+				const mockCtx = {
+					ui: {
+						mountBadge: (el: FakeDomNode, opts: { text: string }) => {
+							el.textContent = opts.text;
+							return { dispose: () => undefined, update: () => undefined };
+						},
+						mountButton: (el: FakeDomNode, opts: { label: string }) => {
+							el.textContent = opts.label;
+							return { dispose: () => undefined, update: () => undefined };
+						},
+					},
+				} as unknown as PluginFrontendContext;
+				const callbacks = {
+					launchingKeys: new Set<string>(),
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+					onOpenCoursesTab: () => undefined,
+				};
+
+				const viewEl = renderTodayView(mockCtx, snap, ac.signal, callbacks) as unknown as FakeDomNode;
+				const trigger = viewEl.findAll((n) => n.getAttribute("data-ep-card-details-trigger") === "true")[0];
+				assert.ok(trigger);
+				assert.equal(trigger.fullText, "Kártyák: 5 ˅");
+
+				const popover = viewEl.findAll((n) => n.getAttribute("data-ep-today-details-popover") === "true")[0];
+				assert.ok(popover);
+				const popText = popover.fullText;
+				assert.ok(popText.includes("• Közgazdaságtan: 3 (Képkitakarás: 2 · Flashcards: 1)"), `Unexpected popover text: ${popText}`);
+				assert.ok(popText.includes("• Algoritmusok: 2 (Flashcards: 2)"), `Unexpected popover text: ${popText}`);
+				assert.equal(popText.includes("Statisztika"), false, "Expired course must not appear in Mai részletek popover");
+				assert.equal(EMOJI_RE.test(popText), false, "Popover must contain 0 emojis");
+				ac.abort();
+			});
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("keeps exam-day course (daysUntilExam === 0) active in backend externalCardLoad and activeCourseBreakdown", async () => {
+		const root = makeTempDir("ep-exam-day-zero-");
+		const dataDir = path.join(root, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const todayIso = "2026-06-10";
+		const nowMs = new Date(2026, 5, 10, 12, 0, 0).getTime();
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "iod-today", name: "Mikroökonómia", newLimit: 10 },
+				{ id: "iod-yest", name: "Statisztika", newLimit: 10 },
+			],
+			cards: [
+				{
+					id: "io-today-due",
+					deckId: "iod-today",
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				{ id: "io-today-new", deckId: "iod-today", schedule: makeSchedule({ state: 0 }) },
+				{ id: "io-yest-new-1", deckId: "iod-yest", schedule: makeSchedule({ state: 0 }) },
+				{ id: "io-yest-new-2", deckId: "iod-yest", schedule: makeSchedule({ state: 0 }) },
+			],
+			logs: [],
+		});
+
+		writeJson(fcStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "fd-today", name: "Mikroökonómia", newLimit: 10, propositionIds: ["p-today-due"] },
+				{ id: "fd-yest", name: "Statisztika", newLimit: 10, propositionIds: ["p-yest-due"] },
+			],
+			propositions: {
+				"p-today-due": {
+					id: "p-today-due",
+					origin: "manual",
+					cues: [{ id: "q1", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				"p-yest-due": {
+					id: "p-yest-due",
+					origin: "manual",
+					cues: [{ id: "q2", question: "Q", answer: "A" }],
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+			},
+			reviews: [],
+		});
+
+		const h = createBackendHarness({ dataDirectory: dataDir, learningDirectory: root });
+		try {
+			const cTodaySnap = await h.call<PlannerSnapshot>("save-course", {
+				name: "Mikroökonómia",
+				color: "#3b82f6",
+				examDate: "2026-06-10",
+				todayIso,
+			});
+			const examDayId = cTodaySnap.state.courses.find((c) => c.name === "Mikroökonómia")!.id;
+
+			const cYestSnap = await h.call<PlannerSnapshot>("save-course", {
+				name: "Statisztika",
+				color: "#64748b",
+				examDate: "2026-06-09",
+				todayIso,
+			});
+			const yesterdayId = cYestSnap.state.courses.find((c) => c.name === "Statisztika")!.id;
+
+			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso });
+			assert.equal(snap.metricsByCourse[examDayId]?.daysUntilExam, 0);
+			assert.equal(snap.metricsByCourse[yesterdayId]?.daysUntilExam, -1);
+
+			const load = snap.smartDashboard.externalCardLoad!;
+			assert.equal(load.imageOcclusion.totalDueToday, 2, "Exam-day (daysUntilExam === 0) IO cards must remain included");
+			assert.equal(load.flashcards.totalDueToday, 1, "Exam-day (daysUntilExam === 0) FC cards must remain included");
+			assert.equal(load.totalDueToday, 3);
+			assert.deepEqual(load.activeCourseBreakdown, [
+				{
+					courseId: examDayId,
+					courseName: "Mikroökonómia",
+					flashcardsDue: 1,
+					imageOcclusionDue: 2,
+					totalDue: 3,
+				},
+			]);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("retains unbound IO decks/cards in active summary while omitting them from activeCourseBreakdown", () => {
+		const root = makeTempDir("ep-unbound-io-");
+		const now = new Date(2026, 5, 10, 14, 0, 0);
+		const nowMs = now.getTime();
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [
+				{ id: "iod-exp", name: "Statisztika", newLimit: 20 },
+				{ id: "iod-act", name: "Közgazdaságtan", newLimit: 20 },
+				{ id: "iod-unbound", name: "Általános ábrák", newLimit: 20 },
+			],
+			cards: [
+				{ id: "io-exp-1", deckId: "iod-exp", schedule: makeSchedule({ state: 0 }) },
+				{ id: "io-exp-2", deckId: "iod-exp", schedule: makeSchedule({ state: 0 }) },
+				{
+					id: "io-act-due",
+					deckId: "iod-act",
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				{
+					id: "io-unbound-due",
+					deckId: "iod-unbound",
+					schedule: makeSchedule({ state: 2, stability: 4, dueDay: "2026-06-10", due: nowMs - 1_000 }),
+				},
+				{ id: "io-unbound-new", deckId: "iod-unbound", schedule: makeSchedule({ state: 0 }) },
+			],
+			logs: [],
+		});
+
+		const reader = new ExternalCardSyncReader(root);
+		const proj = reader.readSnapshotProjection({
+			now,
+			courses: [
+				{ id: "c-exp", name: "Statisztika", expired: true },
+				{ id: "c-act", name: "Közgazdaságtan", expired: false },
+			],
+			topics: [],
+		});
+
+		// Active (1) + Unbound (2) = 3 totalCards, 2 dueReview, 1 dueNew, 3 totalDueToday; expired (2) excluded!
+		assert.equal(proj.summary.imageOcclusion.totalCards, 3);
+		assert.equal(proj.summary.imageOcclusion.totalActiveCards, 3);
+		assert.equal(proj.summary.imageOcclusion.dueReviewCount, 2);
+		assert.equal(proj.summary.imageOcclusion.dueNewCount, 1);
+		assert.equal(proj.summary.imageOcclusion.totalDueToday, 3);
+		assert.equal(proj.summary.totalDueToday, 3);
+		assert.deepEqual(proj.summary.activeCourseBreakdown, [
+			{
+				courseId: "c-act",
+				courseName: "Közgazdaságtan",
+				flashcardsDue: 0,
+				imageOcclusionDue: 1,
+				totalDue: 1,
+			},
+		]);
+	});
+
+	it("prevents expired-only new cards from stealing tight newLimit slots from active cards in mixed IO and FC decks", () => {
+		const root = makeTempDir("ep-mixed-cap-");
+		const now = new Date(2026, 5, 10, 14, 0, 0);
+
+		writeJson(ioStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			decks: [{ id: "iod-mix", name: "Vegyes ábrák", newLimit: 1 }],
+			notes: [
+				{ id: "n-exp", externalKey: "ep:c-exp:img-1" },
+				{ id: "n-act", externalKey: "ep:c-act:img-2" },
+			],
+			// Expired card deliberately placed BEFORE active card inside the same newLimit: 1 deck!
+			cards: [
+				{ id: "io-exp-first", noteId: "n-exp", deckId: "iod-mix", schedule: makeSchedule({ state: 0 }) },
+				{ id: "io-act-second", noteId: "n-act", deckId: "iod-mix", schedule: makeSchedule({ state: 0 }) },
+			],
+			logs: [],
+		});
+
+		writeJson(fcStorePath(root), {
+			version: 1,
+			settings: { dayStart: 4 },
+			// Expired prop deliberately placed BEFORE active prop inside the same newLimit: 1 deck!
+			decks: [{ id: "fd-mix", name: "Vegyes pakli", newLimit: 1, propositionIds: ["p-exp-first", "p-act-second"] }],
+			propositions: {
+				"p-exp-first": {
+					id: "p-exp-first",
+					origin: "graph",
+					cues: [{ id: "q1", question: "Q1", answer: "A1" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+				"p-act-second": {
+					id: "p-act-second",
+					origin: "graph",
+					cues: [{ id: "q2", question: "Q2", answer: "A2" }],
+					schedule: makeSchedule({ state: 0 }),
+				},
+			},
+			reviews: [],
+		});
+
+		const reader = new ExternalCardSyncReader(root);
+		const proj = reader.readSnapshotProjection({
+			now,
+			courses: [
+				{ id: "c-exp", name: "Statisztika", expired: true },
+				{ id: "c-act", name: "Közgazdaságtan", expired: false },
+			],
+			topics: [
+				{ id: "t-exp", courseId: "c-exp", linkedNodeIds: ["p-exp-first"], linkedSessionIds: [], derivedNodeIds: [] },
+				{ id: "t-act", courseId: "c-act", linkedNodeIds: ["p-act-second"], linkedSessionIds: [], derivedNodeIds: [] },
+			],
+		});
+
+		assert.equal(proj.summary.imageOcclusion.totalCards, 1);
+		assert.equal(proj.summary.imageOcclusion.dueNewCount, 1, "Expired IO card must not steal newLimit=1 slot");
+		assert.equal(proj.summary.imageOcclusion.totalDueToday, 1);
+
+		assert.equal(proj.summary.flashcards.totalCards, 1);
+		assert.equal(proj.summary.flashcards.dueNewCount, 1, "Expired FC prop must not steal newLimit=1 slot");
+		assert.equal(proj.summary.flashcards.totalDueToday, 1);
+
+		assert.equal(proj.summary.totalDueToday, 2);
+		assert.deepEqual(proj.summary.activeCourseBreakdown, [
+			{
+				courseId: "c-act",
+				courseName: "Közgazdaságtan",
+				flashcardsDue: 1,
+				imageOcclusionDue: 1,
+				totalDue: 2,
+			},
+		]);
+	});
+});

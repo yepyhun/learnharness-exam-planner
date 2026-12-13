@@ -862,7 +862,12 @@ function buildSnapshot(
 			: new Date(momentumNowMs);
 	const cardProjection = externalCardSync.readSnapshotProjection({
 		now: cardLoadNow,
-		courses: state.courses,
+		courses: state.courses.map((course) => ({
+			id: course.id,
+			name: course.name,
+			subjectAliases: course.subjectAliases,
+			expired: (metricsByCourse[course.id]?.daysUntilExam ?? 0) < 0,
+		})),
 		topics: state.topics.map((topic) => ({
 			id: topic.id,
 			courseId: topic.courseId,

@@ -5,6 +5,7 @@ import { dayBounds, studyDay } from "./fsrs-practice.ts";
 import { assertNoForbiddenKeys, isPlainObject, validateSafePathSegment } from "./store.ts";
 import {
 	DEFAULT_DAY_START_HOUR,
+	type ActiveCourseCardBreakdownItem,
 	type CourseCardHealth,
 	type ExternalCardLoadSummary,
 	type PluginCardLoadCount,
@@ -12,6 +13,7 @@ import {
 } from "./types.ts";
 
 export type {
+	ActiveCourseCardBreakdownItem,
 	CourseCardHealth,
 	ExternalCardLoadSummary,
 	PluginCardLoadCount,
@@ -49,6 +51,7 @@ export interface CourseCardHealthInput {
 	id: string;
 	name: string;
 	subjectAliases?: readonly string[];
+	expired?: boolean;
 }
 
 export interface ExternalCardProjection {
@@ -529,11 +532,13 @@ interface ImageOcclusionProjectionResult {
 	count: PluginCardLoadCount;
 	today: string;
 	todayReviewCountByCardId: Map<string, number>;
+	dueNewCardKeys: Set<string>;
 }
 
 function projectImageOcclusion(
 	model: NormalizedImageOcclusionStore,
 	nowMs: number,
+	excludedCards?: ReadonlySet<NormalizedIoCard>,
 ): ImageOcclusionProjectionResult {
 	const today = studyDay(nowMs, model.dayStart);
 	const newIntroducedTodayByDeck = new Map<string, number>();
@@ -556,17 +561,34 @@ function projectImageOcclusion(
 		}
 	}
 
+	const remainingNewByDeck = new Map<string, number>();
+	for (const [deckId, newLimit] of model.deckLimits) {
+		const introToday = newIntroducedTodayByDeck.get(deckId) ?? 0;
+		remainingNewByDeck.set(deckId, Math.max(0, newLimit - introToday));
+	}
+
 	let dueReviewCount = 0;
+	let dueNewCount = 0;
 	let strongCount = 0;
 	let relearningCount = 0;
 	let lapsedCardCount = 0;
-	const newCardsByDeck = new Map<string, number>();
+	let excludedCount = 0;
+	const dueNewCardKeys = new Set<string>();
 
 	for (const card of model.cardsInValidDecks) {
+		if (excludedCards?.has(card)) {
+			excludedCount += 1;
+			continue;
+		}
 		const schedule = card.schedule;
 		const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, today);
 		if (schedule.state === 0) {
-			newCardsByDeck.set(card.deckId, (newCardsByDeck.get(card.deckId) ?? 0) + 1);
+			const remaining = remainingNewByDeck.get(card.deckId) ?? 0;
+			if (remaining > 0) {
+				remainingNewByDeck.set(card.deckId, remaining - 1);
+				dueNewCount += 1;
+				dueNewCardKeys.add(card.dedupKey);
+			}
 		} else if (isDue) {
 			dueReviewCount += 1;
 		}
@@ -581,12 +603,7 @@ function projectImageOcclusion(
 		}
 	}
 
-	let dueNewCount = 0;
-	for (const [deckId, newLimit] of model.deckLimits) {
-		const newInDeck = newCardsByDeck.get(deckId) ?? 0;
-		const introToday = newIntroducedTodayByDeck.get(deckId) ?? 0;
-		dueNewCount += Math.min(newInDeck, Math.max(0, newLimit - introToday));
-	}
+	const totalCards = Math.max(0, model.totalActiveCount - excludedCount);
 
 	return {
 		count: {
@@ -594,17 +611,18 @@ function projectImageOcclusion(
 			dueReviewCount,
 			dueNewCount,
 			totalDueToday: dueReviewCount + dueNewCount,
-			totalCards: model.totalActiveCount,
+			totalCards,
 			warnings: [],
 			reviewedTodayCount,
 			againTodayCount,
 			relearningCount,
 			lapsedCardCount,
 			strongCount,
-			totalActiveCards: model.totalActiveCount,
+			totalActiveCards: totalCards,
 		},
 		today,
 		todayReviewCountByCardId,
+		dueNewCardKeys,
 	};
 }
 
@@ -612,21 +630,25 @@ interface FlashcardsProjectionResult {
 	count: PluginCardLoadCount;
 	today: string;
 	todayReviewCountByPropId: Map<string, number>;
+	dueNewPropIds: Set<string>;
 }
 
 function projectFlashcards(
 	model: NormalizedFlashcardsStore,
 	nowMs: number,
+	excludedPropIds?: ReadonlySet<string>,
 ): FlashcardsProjectionResult {
 	const today = studyDay(nowMs, model.dayStart);
 	const { start: dayStartMs, end: dayEndMs } = dayBounds(nowMs, model.dayStart);
 
-	const totalCards = model.activePropsById.size;
+	let totalCards = 0;
 	let dueReviewCount = 0;
 	let strongCount = 0;
 	let relearningCount = 0;
 	let lapsedCardCount = 0;
 	for (const prop of model.activePropsById.values()) {
+		if (excludedPropIds?.has(prop.id)) continue;
+		totalCards += 1;
 		const schedule = prop.schedule;
 		const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, today);
 		if (isDue) {
@@ -675,16 +697,17 @@ function projectFlashcards(
 	}
 
 	let dueNewCount = 0;
+	const dueNewPropIds = new Set<string>();
 	if (model.validDecks.length > 0) {
 		// Megegyezik a flashcards/src/backend.cjs next-review többpaklis determinisztikus szimulációjával
 		const simulated = new Map(usedByDeck);
-		const introduced = new Set<string>();
 		for (const deck of model.validDecks) {
 			for (const propId of deck.propositionIds) {
 				if ((simulated.get(deck.id) ?? 0) >= deck.newLimit) break;
+				if (excludedPropIds?.has(propId)) continue;
 				const prop = model.activePropsById.get(propId);
-				if (!prop || prop.schedule.state !== 0 || introduced.has(propId)) continue;
-				introduced.add(propId);
+				if (!prop || prop.schedule.state !== 0 || dueNewPropIds.has(propId)) continue;
+				dueNewPropIds.add(propId);
 				dueNewCount += 1;
 				const memberDecks = model.propToDeckIds.get(propId) ?? [];
 				for (const memberDeckId of memberDecks) {
@@ -695,11 +718,15 @@ function projectFlashcards(
 			}
 		}
 	} else {
-		let newPropCount = 0;
+		const remainingLimit = Math.max(0, DEFAULT_NEW_LIMIT - introducedTodayTotal);
 		for (const prop of model.activePropsById.values()) {
-			if (prop.schedule.state === 0) newPropCount += 1;
+			if (dueNewPropIds.size >= remainingLimit) break;
+			if (excludedPropIds?.has(prop.id)) continue;
+			if (prop.schedule.state === 0) {
+				dueNewPropIds.add(prop.id);
+				dueNewCount += 1;
+			}
 		}
-		dueNewCount = Math.min(newPropCount, Math.max(0, DEFAULT_NEW_LIMIT - introducedTodayTotal));
 	}
 
 	return {
@@ -719,12 +746,14 @@ function projectFlashcards(
 		},
 		today,
 		todayReviewCountByPropId,
+		dueNewPropIds,
 	};
 }
 
 function buildExternalCardLoadSummary(
 	imageOcclusion: PluginCardLoadCount,
 	flashcards: PluginCardLoadCount,
+	activeCourseBreakdown?: ActiveCourseCardBreakdownItem[],
 ): ExternalCardLoadSummary {
 	const summary: ExternalCardLoadSummary = {
 		imageOcclusion,
@@ -744,6 +773,9 @@ function buildExternalCardLoadSummary(
 			(imageOcclusion.strongCount ?? 0) + (flashcards.strongCount ?? 0);
 		summary.totalActiveCards =
 			(imageOcclusion.totalActiveCards ?? 0) + (flashcards.totalActiveCards ?? 0);
+	}
+	if (activeCourseBreakdown && activeCourseBreakdown.length > 0) {
+		summary.activeCourseBreakdown = activeCourseBreakdown;
 	}
 	return summary;
 }
@@ -774,27 +806,71 @@ function buildNormalizedCourseNameSet(course: CourseCardHealthInput): Set<string
 	return set;
 }
 
-function computeTopicAndCourseCardHealth(input: {
-	nowMs: number;
-	ioModel: NormalizedImageOcclusionStore | null;
-	ioProjection: ImageOcclusionProjectionResult | null;
-	fcModel: NormalizedFlashcardsStore | null;
-	fcProjection: FlashcardsProjectionResult | null;
-	courses: readonly CourseCardHealthInput[];
-	topics: readonly TopicCardHealthInput[];
-}): {
-	topicHealthByTopicId: Map<string, TopicCardHealth>;
-	courseHealthByCourseId: Map<string, CourseCardHealth>;
-} {
-	const { nowMs, ioModel, ioProjection, fcModel, fcProjection, courses, topics } = input;
-	const topicHealthByTopicId = new Map<string, TopicCardHealth>();
-	const courseHealthByCourseId = new Map<string, CourseCardHealth>();
-	const courseTopicFcPropIds = new Map<string, Set<string>>();
+interface CourseMatchSpec {
+	course: CourseCardHealthInput;
+	expired: boolean;
+	safeCourseId: string | null;
+	normNames: Set<string>;
+}
 
-	// 1. Topic Card Health — kizárólag Core Flashcards (0 image-occlusion találgatás)
-	if (fcModel && fcProjection) {
+interface CourseIoMatchBucket {
+	cardsByKey: Map<string, NormalizedIoCard>;
+	realCardIds: Set<string>;
+}
+
+interface ResolvedCardOwnership {
+	topicFcPropIdsByTopicId: Map<string, Set<string>>;
+	courseFcPropIdsByCourseId: Map<string, Set<string>>;
+	courseIoByCourseId: Map<string, CourseIoMatchBucket>;
+	excludedFcPropIds: Set<string>;
+	excludedIoCards: Set<NormalizedIoCard>;
+}
+
+function buildCourseMatchSpecs(courses: readonly CourseCardHealthInput[]): CourseMatchSpec[] {
+	return courses.map((course) => ({
+		course,
+		expired: course.expired === true,
+		safeCourseId: safeCourseSegment(course.id),
+		normNames: buildNormalizedCourseNameSet(course),
+	}));
+}
+
+function matchesIoCardCourse(
+	ioModel: NormalizedImageOcclusionStore,
+	card: NormalizedIoCard,
+	spec: CourseMatchSpec,
+): boolean {
+	const noteCourseSeg = card.noteId ? ioModel.noteExternalCourseIdByNoteId.get(card.noteId) : undefined;
+	if (spec.safeCourseId !== null && noteCourseSeg === spec.safeCourseId) {
+		return true;
+	}
+	const hasEpKey = card.noteId ? ioModel.noteHasEpExternalKey.has(card.noteId) : false;
+	if (!hasEpKey && spec.normNames.size > 0) {
+		const deckNorm = ioModel.deckNormNames.get(card.deckId) ?? "";
+		if (deckNorm.length > 0 && spec.normNames.has(deckNorm)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function resolveCardOwnership(input: {
+	ioModel: NormalizedImageOcclusionStore | null;
+	fcModel: NormalizedFlashcardsStore | null;
+	courseSpecs: readonly CourseMatchSpec[];
+	topics: readonly TopicCardHealthInput[];
+}): ResolvedCardOwnership {
+	const { ioModel, fcModel, courseSpecs, topics } = input;
+	const topicFcPropIdsByTopicId = new Map<string, Set<string>>();
+	const courseFcPropIdsByCourseId = new Map<string, Set<string>>();
+	const courseIoByCourseId = new Map<string, CourseIoMatchBucket>();
+	const excludedFcPropIds = new Set<string>();
+	const excludedIoCards = new Set<NormalizedIoCard>();
+
+	// 1. Flashcards: Topic (Tier 1 + Tier 2) és Course (topic union + deck name/alias)
+	if (fcModel) {
 		const tier1ClaimedPropIds = new Set<string>();
-		const topicPropIdsByTopicId = new Map<string, Set<string>>();
+		const courseTopicFcPropIds = new Map<string, Set<string>>();
 
 		// Tier 1: aktív graph-origin prop, prop.id ∈ (linkedNodeIds ∪ derivedNodeIds)
 		for (const topic of topics) {
@@ -813,12 +889,12 @@ function computeTopicAndCourseCardHealth(input: {
 					tier1ClaimedPropIds.add(prop.id);
 				}
 			}
-			topicPropIdsByTopicId.set(topic.id, propIds);
+			topicFcPropIdsByTopicId.set(topic.id, propIds);
 		}
 
 		// Tier 2: aktív prop bármely deckből, ahol deck.sourceId ∈ linkedSessionIds, kihagyva a globális Tier-1 propokat
 		for (const topic of topics) {
-			const propIds = topicPropIdsByTopicId.get(topic.id)!;
+			const propIds = topicFcPropIdsByTopicId.get(topic.id)!;
 			for (const sessionId of topic.linkedSessionIds) {
 				const decks = fcModel.decksBySourceId.get(sessionId);
 				if (!decks) continue;
@@ -830,14 +906,110 @@ function computeTopicAndCourseCardHealth(input: {
 					}
 				}
 			}
-
 			if (propIds.size === 0) continue;
-
 			let courseSet = courseTopicFcPropIds.get(topic.courseId);
 			if (!courseSet) {
 				courseSet = new Set<string>();
 				courseTopicFcPropIds.set(topic.courseId, courseSet);
 			}
+			for (const propId of propIds) {
+				courseSet.add(propId);
+			}
+		}
+
+		const activeFcPropIds = new Set<string>();
+		const expiredFcPropIds = new Set<string>();
+
+		for (const spec of courseSpecs) {
+			const courseFcPropIds = new Set<string>(courseTopicFcPropIds.get(spec.course.id));
+			if (spec.normNames.size > 0) {
+				for (const deck of fcModel.validDecks) {
+					if (deck.nameNorm.length === 0 || !spec.normNames.has(deck.nameNorm)) continue;
+					for (const propId of deck.propositionIds) {
+						if (fcModel.activePropsById.has(propId)) {
+							courseFcPropIds.add(propId);
+						}
+					}
+				}
+			}
+			courseFcPropIdsByCourseId.set(spec.course.id, courseFcPropIds);
+			const targetSet = spec.expired ? expiredFcPropIds : activeFcPropIds;
+			for (const propId of courseFcPropIds) {
+				targetSet.add(propId);
+			}
+		}
+
+		// Kizárólag lejárt kurzus(ok)hoz tartozó propok kizárása az aktív napi összesítőből
+		for (const propId of expiredFcPropIds) {
+			if (!activeFcPropIds.has(propId)) {
+				excludedFcPropIds.add(propId);
+			}
+		}
+	}
+
+	// 2. Image-Occlusion: egyetlen bejárás a Tier 1 + Tier 2 predikátummal (0 duplikált logika)
+	if (ioModel && courseSpecs.length > 0) {
+		for (const spec of courseSpecs) {
+			courseIoByCourseId.set(spec.course.id, {
+				cardsByKey: new Map<string, NormalizedIoCard>(),
+				realCardIds: new Set<string>(),
+			});
+		}
+
+		for (const card of ioModel.cardsInValidDecks) {
+			let matchedActive = false;
+			let matchedExpired = false;
+			for (const spec of courseSpecs) {
+				if (!matchesIoCardCourse(ioModel, card, spec)) continue;
+				if (spec.expired) matchedExpired = true;
+				else matchedActive = true;
+				const bucket = courseIoByCourseId.get(spec.course.id)!;
+				if (!bucket.cardsByKey.has(card.dedupKey)) {
+					bucket.cardsByKey.set(card.dedupKey, card);
+					if (card.id) {
+						bucket.realCardIds.add(card.id);
+					}
+				}
+			}
+			if (matchedExpired && !matchedActive) {
+				excludedIoCards.add(card);
+			}
+		}
+	}
+
+	return {
+		topicFcPropIdsByTopicId,
+		courseFcPropIdsByCourseId,
+		courseIoByCourseId,
+		excludedFcPropIds,
+		excludedIoCards,
+	};
+}
+
+function computeTopicAndCourseCardHealth(input: {
+	nowMs: number;
+	ioModel: NormalizedImageOcclusionStore | null;
+	ioProjection: ImageOcclusionProjectionResult | null;
+	fcModel: NormalizedFlashcardsStore | null;
+	fcProjection: FlashcardsProjectionResult | null;
+	courseSpecs: readonly CourseMatchSpec[];
+	topics: readonly TopicCardHealthInput[];
+	ownership: ResolvedCardOwnership;
+}): {
+	topicHealthByTopicId: Map<string, TopicCardHealth>;
+	courseHealthByCourseId: Map<string, CourseCardHealth>;
+	activeCourseBreakdown: ActiveCourseCardBreakdownItem[];
+} {
+	const { nowMs, ioModel, ioProjection, fcModel, fcProjection, courseSpecs, topics, ownership } = input;
+	const topicHealthByTopicId = new Map<string, TopicCardHealth>();
+	const courseHealthByCourseId = new Map<string, CourseCardHealth>();
+	const activeCourseBreakdown: ActiveCourseCardBreakdownItem[] = [];
+
+	// 1. Topic Card Health — kizárólag Core Flashcards (0 image-occlusion találgatás)
+	if (fcModel && fcProjection) {
+		for (const topic of topics) {
+			const propIds = ownership.topicFcPropIdsByTopicId.get(topic.id);
+			if (!propIds || propIds.size === 0) continue;
 
 			let dueCount = 0;
 			let strongCount = 0;
@@ -846,7 +1018,6 @@ function computeTopicAndCourseCardHealth(input: {
 			let reviewedTodayCount = 0;
 
 			for (const propId of propIds) {
-				courseSet.add(propId);
 				const prop = fcModel.activePropsById.get(propId)!;
 				const schedule = prop.schedule;
 				const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, fcProjection.today);
@@ -868,86 +1039,69 @@ function computeTopicAndCourseCardHealth(input: {
 		}
 	}
 
-	// 2. Course Card Health — deduped Flashcards + Image-Occlusion
+	// 2. Course Card Health (minden kurzusnak, lejártaknak is!) + Active Course Breakdown (csak aktívaknak!)
 	if (fcModel || ioModel) {
-		for (const course of courses) {
-			const courseNormNames = buildNormalizedCourseNameSet(course);
-			const safeCourseId = safeCourseSegment(course.id);
+		for (const spec of courseSpecs) {
+			const course = spec.course;
 
 			let fcTotal = 0;
 			let flashcardsDue = 0;
+			let fcBreakdownDue = 0;
 			let fcStrong = 0;
 			let fcRelearning = 0;
 			let fcLapsed = 0;
 			let fcReviewedToday = 0;
 
 			if (fcModel && fcProjection) {
-				const courseFcPropIds = new Set<string>(courseTopicFcPropIds.get(course.id));
-				if (courseNormNames.size > 0) {
-					for (const deck of fcModel.validDecks) {
-						if (deck.nameNorm.length === 0 || !courseNormNames.has(deck.nameNorm)) continue;
-						for (const propId of deck.propositionIds) {
-							if (fcModel.activePropsById.has(propId)) {
-								courseFcPropIds.add(propId);
-							}
+				const courseFcPropIds = ownership.courseFcPropIdsByCourseId.get(course.id);
+				if (courseFcPropIds) {
+					fcTotal = courseFcPropIds.size;
+					for (const propId of courseFcPropIds) {
+						const prop = fcModel.activePropsById.get(propId)!;
+						const schedule = prop.schedule;
+						const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, fcProjection.today);
+						if (isDue) {
+							flashcardsDue += 1;
+							fcBreakdownDue += 1;
+						} else if (schedule.state === 0 && fcProjection.dueNewPropIds.has(propId)) {
+							fcBreakdownDue += 1;
 						}
+						if (isCardStrong(schedule, isDue)) fcStrong += 1;
+						if (schedule.state === 3) fcRelearning += 1;
+						if (schedule.lapsed) fcLapsed += 1;
+						fcReviewedToday += fcProjection.todayReviewCountByPropId.get(propId) ?? 0;
 					}
-				}
-				fcTotal = courseFcPropIds.size;
-				for (const propId of courseFcPropIds) {
-					const prop = fcModel.activePropsById.get(propId)!;
-					const schedule = prop.schedule;
-					const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, fcProjection.today);
-					if (isDue) flashcardsDue += 1;
-					if (isCardStrong(schedule, isDue)) fcStrong += 1;
-					if (schedule.state === 3) fcRelearning += 1;
-					if (schedule.lapsed) fcLapsed += 1;
-					fcReviewedToday += fcProjection.todayReviewCountByPropId.get(propId) ?? 0;
 				}
 			}
 
 			let ioTotal = 0;
 			let imageOcclusionDue = 0;
+			let ioBreakdownDue = 0;
 			let ioStrong = 0;
 			let ioRelearning = 0;
 			let ioLapsed = 0;
 			let ioReviewedToday = 0;
 
 			if (ioModel && ioProjection) {
-				const courseIoCardsByKey = new Map<string, NormalizedIoCard>();
-				const courseIoRealCardIds = new Set<string>();
-
-				for (const card of ioModel.cardsInValidDecks) {
-					const noteCourseSeg = card.noteId ? ioModel.noteExternalCourseIdByNoteId.get(card.noteId) : undefined;
-					const tier1Match = safeCourseId !== null && noteCourseSeg === safeCourseId;
-					let tier2Match = false;
-					if (!tier1Match) {
-						const hasEpKey = card.noteId ? ioModel.noteHasEpExternalKey.has(card.noteId) : false;
-						if (!hasEpKey && courseNormNames.size > 0) {
-							const deckNorm = ioModel.deckNormNames.get(card.deckId) ?? "";
-							tier2Match = deckNorm.length > 0 && courseNormNames.has(deckNorm);
+				const bucket = ownership.courseIoByCourseId.get(course.id);
+				if (bucket) {
+					ioTotal = bucket.cardsByKey.size;
+					for (const card of bucket.cardsByKey.values()) {
+						const schedule = card.schedule;
+						const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, ioProjection.today);
+						if (isDue) {
+							imageOcclusionDue += 1;
+							ioBreakdownDue += 1;
+						} else if (schedule.state === 0 && ioProjection.dueNewCardKeys.has(card.dedupKey)) {
+							ioBreakdownDue += 1;
 						}
+						if (isCardStrong(schedule, isDue)) ioStrong += 1;
+						if (schedule.state === 3) ioRelearning += 1;
+						if (schedule.lapsed) ioLapsed += 1;
 					}
-					if (!tier1Match && !tier2Match) continue;
-					if (!courseIoCardsByKey.has(card.dedupKey)) {
-						courseIoCardsByKey.set(card.dedupKey, card);
-						if (card.id) {
-							courseIoRealCardIds.add(card.id);
-						}
+					for (const cardId of bucket.realCardIds) {
+						ioReviewedToday += ioProjection.todayReviewCountByCardId.get(cardId) ?? 0;
 					}
-				}
-
-				ioTotal = courseIoCardsByKey.size;
-				for (const card of courseIoCardsByKey.values()) {
-					const schedule = card.schedule;
-					const isDue = schedule.state !== 0 && isFsrsScheduleDue(schedule, nowMs, ioProjection.today);
-					if (isDue) imageOcclusionDue += 1;
-					if (isCardStrong(schedule, isDue)) ioStrong += 1;
-					if (schedule.state === 3) ioRelearning += 1;
-					if (schedule.lapsed) ioLapsed += 1;
-				}
-				for (const cardId of courseIoRealCardIds) {
-					ioReviewedToday += ioProjection.todayReviewCountByCardId.get(cardId) ?? 0;
 				}
 			}
 
@@ -964,10 +1118,25 @@ function computeTopicAndCourseCardHealth(input: {
 				flashcardsDue,
 				imageOcclusionDue,
 			});
+
+			if (!spec.expired) {
+				const totalDue = fcBreakdownDue + ioBreakdownDue;
+				if (totalDue > 0) {
+					activeCourseBreakdown.push({
+						courseId: course.id,
+						courseName: course.name,
+						flashcardsDue: fcBreakdownDue,
+						imageOcclusionDue: ioBreakdownDue,
+						totalDue,
+					});
+				}
+			}
 		}
 	}
 
-	return { topicHealthByTopicId, courseHealthByCourseId };
+	activeCourseBreakdown.sort((a, b) => b.totalDue - a.totalDue || a.courseName.localeCompare(b.courseName, "hu"));
+
+	return { topicHealthByTopicId, courseHealthByCourseId, activeCourseBreakdown };
 }
 
 /**
@@ -1162,8 +1331,19 @@ export class ExternalCardSyncReader {
 			normalizeFlashcardsStore,
 		);
 
-		const ioProjection = ioRead.kind === "ok" ? projectImageOcclusion(ioRead.model, nowMs) : null;
-		const fcProjection = fcRead.kind === "ok" ? projectFlashcards(fcRead.model, nowMs) : null;
+		const ioModel = ioRead.kind === "ok" ? ioRead.model : null;
+		const fcModel = fcRead.kind === "ok" ? fcRead.model : null;
+
+		const courseSpecs = buildCourseMatchSpecs(input.courses);
+		const ownership = resolveCardOwnership({
+			ioModel,
+			fcModel,
+			courseSpecs,
+			topics: input.topics,
+		});
+
+		const ioProjection = ioModel ? projectImageOcclusion(ioModel, nowMs, ownership.excludedIoCards) : null;
+		const fcProjection = fcModel ? projectFlashcards(fcModel, nowMs, ownership.excludedFcPropIds) : null;
 
 		const imageOcclusion =
 			ioRead.kind === "ok"
@@ -1178,16 +1358,17 @@ export class ExternalCardSyncReader {
 					? emptyCount("unavailable")
 					: emptyCount("error", [fcRead.warning]);
 
-		const summary = buildExternalCardLoadSummary(imageOcclusion, flashcards);
-		const { topicHealthByTopicId, courseHealthByCourseId } = computeTopicAndCourseCardHealth({
+		const { topicHealthByTopicId, courseHealthByCourseId, activeCourseBreakdown } = computeTopicAndCourseCardHealth({
 			nowMs,
-			ioModel: ioRead.kind === "ok" ? ioRead.model : null,
+			ioModel,
 			ioProjection,
-			fcModel: fcRead.kind === "ok" ? fcRead.model : null,
+			fcModel,
 			fcProjection,
-			courses: input.courses,
+			courseSpecs,
 			topics: input.topics,
+			ownership,
 		});
+		const summary = buildExternalCardLoadSummary(imageOcclusion, flashcards, activeCourseBreakdown);
 
 		return {
 			summary,
