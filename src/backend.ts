@@ -98,6 +98,19 @@ import {
 	withStatePreserved,
 } from "./store.ts";
 import {
+	StudyClipStore,
+	buildClipSearchText,
+	collectOrphanedImageIds,
+	mergeAdjacentMarkdownBlocks,
+	pruneStudyClipsForDeletedCourse,
+	pruneStudyClipsForDeletedTopic,
+	resolveMermaidBlocksFromSession,
+	sanitizeClipAlt,
+	sanitizeClipMarkdown,
+	summarizeStudyClips,
+	wrapMermaidFence,
+} from "./study-clips.ts";
+import {
 	CLAUDE_CODE_PROVIDER,
 	extractSyllabusTopics,
 	listSelectableModels,
@@ -114,8 +127,14 @@ import {
 	MAX_RAW_SOURCE_READ_BYTES,
 	MAX_SOURCE_RAW_BYTES,
 	MAX_SOURCES_PER_COURSE,
+	MAX_STUDY_CLIPS_PER_TOPIC,
+	MAX_STUDY_CLIPS_TOTAL,
+	MAX_CLIP_BLOCKS,
+	MAX_CLIP_IMAGES_PER_CLIP,
+	MAX_CLIP_TOTAL_CHARS,
 	MAX_STYLE_PROFILE_LEN,
 	QUESTION_BANK_BACKUP_FORMAT,
+	STUDY_CLIPS_VERSION,
 	type AdaptiveRoadmapSnapshot,
 	type ApplyProgressProposalResult,
 	type AvailableNodeSummary,
@@ -131,6 +150,7 @@ import {
 	type CourseMockMode,
 	type CourseMockQuestionCount,
 	type CourseSourceRef,
+	type DeleteStudyClipResult,
 	type DismissProgressProposalResult,
 	type ExamPlannerAiSettings,
 	type ExamPlannerBackupPayload,
@@ -138,13 +158,16 @@ import {
 	type ExamQuestionItem,
 	type ExportBackupResult,
 	type ExportQuestionBankResult,
+	type GetClipImageResult,
 	type GetProgressProposalResult,
 	type GetQuestionBankResult,
+	type GetStudyClipsResult,
 	type GraphContextPick,
 	type ImportBackupResult,
 	type ListAiModelsResult,
 	type MomentumPersistedState,
 	type MomentumSnapshot,
+	type MoveStudyClipResult,
 	type PlannerSnapshot,
 	type PracticeTarget,
 	type PrepareCourseMockLaunchResult,
@@ -155,10 +178,15 @@ import {
 	type ReadCourseSourceRawResult,
 	type ReadMomentumSoundResult,
 	type RecoveryWarning,
+	type ResolveClipTargetResult,
 	type ResolvedNodeRef,
 	type ResolvedSessionRef,
 	type RoadmapOverlayState,
+	type SaveStudyClipResult,
 	type StrategyPlanPreview,
+	type StudyClip,
+	type StudyClipBlock,
+	type StudyClipsState,
 	type Topic,
 	type TopicEnrichment,
 	type TopicLiveSignals,
@@ -483,6 +511,7 @@ function buildSnapshot(
 	ctx: PluginBackendContext,
 	state: ExamPlannerState,
 	qBankState: QuestionBankState,
+	studyClipsState: StudyClipsState,
 	recoveryWarning: RecoveryWarning | null,
 	todayIso: string,
 	digestCache: PracticeDigestCache,
@@ -900,6 +929,7 @@ function buildSnapshot(
 		smartDashboard,
 		adaptiveRoadmap,
 		questionBankSummary,
+		studyClipsSummary: summarizeStudyClips(studyClipsState),
 		momentum,
 	};
 	return { snapshot, dashboard: dashInternal };
@@ -912,12 +942,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const externalCardSync = new ExternalCardSyncReader(ctx.learning.directory);
 	const questionBankStore = new QuestionBankStore(ctx.dataDirectory);
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
+	const studyClipStore = new StudyClipStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
 	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 
 	const qBankLoaded = questionBankStore.load();
 	let qBankState: QuestionBankState = qBankLoaded.state;
 	let qBankRecoveryWarning: RecoveryWarning | null = qBankLoaded.recoveryWarning;
+
+	const clipsLoaded = studyClipStore.load();
+	let studyClipsState: StudyClipsState = clipsLoaded.state;
+	let studyClipsRecoveryWarning: RecoveryWarning | null = clipsLoaded.recoveryWarning;
 
 	const store = new ExamPlannerStore(ctx.dataDirectory, {
 		signal: ctx.signal,
@@ -926,21 +961,44 @@ export function activate(ctx: PluginBackendContext): () => void {
 		},
 		syncCompanion: () => {
 			const qBankReload = questionBankStore.reloadIfChangedOnDisk();
-			if (!qBankReload.changed) {
-				return { adopted: false };
-			}
-			if ("result" in qBankReload) {
-				qBankState = qBankReload.result.state;
-				if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
-					qBankRecoveryWarning = qBankReload.result.recoveryWarning;
+			const clipsReload = studyClipStore.reloadIfChangedOnDisk();
+			let adopted = false;
+			const errors: string[] = [];
+
+			if (qBankReload.changed) {
+				if ("result" in qBankReload) {
+					qBankState = qBankReload.result.state;
+					if (!qBankRecoveryWarning || qBankRecoveryWarning.corruptBackupFile === "") {
+						qBankRecoveryWarning = qBankReload.result.recoveryWarning;
+					}
+					adopted = true;
+				} else {
+					errors.push(
+						`Külső kérdésbank-változás nem olvasható biztonságosan, a mentés megszakítva: ${qBankReload.error}`,
+					);
 				}
-				return { adopted: true };
 			}
-			return { adopted: false, error: qBankReload.error };
+
+			if (clipsReload.changed) {
+				if ("result" in clipsReload) {
+					studyClipsState = clipsReload.result.state;
+					if (!studyClipsRecoveryWarning || studyClipsRecoveryWarning.corruptBackupFile === "") {
+						studyClipsRecoveryWarning = clipsReload.result.recoveryWarning;
+					}
+					adopted = true;
+				} else {
+					errors.push(
+						`Külső hasznos-részek-változás nem olvasható biztonságosan, a mentés megszakítva: ${clipsReload.error}`,
+					);
+				}
+			}
+
+			return errors.length > 0 ? { adopted, error: errors.join(" | ") } : { adopted };
 		},
 	});
 	store.load();
-	const currentRecoveryWarning = (): RecoveryWarning | null => store.getRecoveryWarning() ?? qBankRecoveryWarning;
+	const currentRecoveryWarning = (): RecoveryWarning | null =>
+		store.getRecoveryWarning() ?? qBankRecoveryWarning ?? studyClipsRecoveryWarning;
 
 	const telemetryCache = new SessionTelemetryCache(ctx.dataDirectory, {
 		signal: ctx.signal,
@@ -984,6 +1042,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			ctx,
 			store.getState(),
 			qBankState,
+			studyClipsState,
 			currentRecoveryWarning(),
 			todayIso,
 			digestCache,
@@ -1073,6 +1132,21 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}
 		questionBankStore.save(nextQBank);
 		qBankState = nextQBank;
+		ctx.events.emit("state-changed", { revision: store.getState().revision });
+	}
+
+	function commitStudyClips(nextClips: StudyClipsState, eventMeta?: Record<string, unknown>): void {
+		if (ctx.signal.aborted) {
+			throw new Error("A plugin deaktiválva lett, a hasznos részek mentése megszakítva.");
+		}
+		if (studyClipStore.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve a study-clips.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
+		}
+		studyClipStore.save(nextClips);
+		studyClipsState = nextClips;
+		ctx.events.emit("study-clips-changed", { revision: nextClips.revision, ...(eventMeta ?? {}) });
 		ctx.events.emit("state-changed", { revision: store.getState().revision });
 	}
 
@@ -1418,6 +1492,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
 				}
+				const prunedClips = pruneStudyClipsForDeletedCourse(studyClipsState, deletedId);
+				if (prunedClips.nextState !== studyClipsState) {
+					commitStudyClips(prunedClips.nextState, { courseId: deletedId });
+					studyClipStore.deleteImageFiles(prunedClips.orphanedImageIds);
+				}
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -1473,6 +1552,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const prunedQBank = pruneQuestionBankForDeletedTopic(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
+				}
+				const prunedClips = pruneStudyClipsForDeletedTopic(studyClipsState, deletedId);
+				if (prunedClips.nextState !== studyClipsState) {
+					commitStudyClips(prunedClips.nextState, { topicId: deletedId });
+					studyClipStore.deleteImageFiles(prunedClips.orphanedImageIds);
 				}
 				return snapshotForRequest(resolved);
 			}),
@@ -2534,6 +2618,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const resolved = resolveRequestToday(input.todayIso);
 				store.dismissRecoveryWarning();
 				qBankRecoveryWarning = null;
+				studyClipsRecoveryWarning = null;
 				ctx.events.emit("state-changed", { revision: tx.state.revision });
 				return snapshotForRequest(resolved);
 			}),
@@ -2938,6 +3023,363 @@ export function activate(ctx: PluginBackendContext): () => void {
 				}
 			}
 			return sourceStore.readCourseAssetsBatch(courseId, requestedRefs, metadataByRef);
+		}),
+	);
+
+	// --- v4.8.0 „Hasznos részek” (Study Clips) RPC-k ---
+	unregisters.push(
+		ctx.handle("resolve-clip-target", (rawInput): ResolveClipTargetResult => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+
+			const matched = chatId ? state.topics.filter((t) => t.linkedSessionIds.includes(chatId)) : [];
+			if (matched.length === 1) {
+				const topic = matched[0]!;
+				const course = state.courses.find((c) => c.id === topic.courseId);
+				if (course) {
+					return {
+						status: "auto",
+						courseId: course.id,
+						courseName: course.name,
+						topicId: topic.id,
+						topicTitle: topic.title,
+					};
+				}
+			}
+
+			const mockCourseId = chatId ? (state.courseMockSessions?.[chatId]?.courseId ?? null) : null;
+			const suggestedCourseId =
+				mockCourseId && state.courses.some((c) => c.id === mockCourseId)
+					? mockCourseId
+					: matched.length > 0 && state.courses.some((c) => c.id === matched[0]!.courseId)
+						? matched[0]!.courseId
+						: null;
+
+			const courses = state.courses.map((course) => ({
+				courseId: course.id,
+				courseName: course.name,
+				topics: state.topics
+					.filter((t) => t.courseId === course.id)
+					.sort((a, b) => a.order - b.order)
+					.map((t) => ({
+						topicId: t.id,
+						topicTitle: t.title,
+						order: t.order,
+					})),
+			}));
+
+			return {
+				status: "pick",
+				reason: matched.length === 0 ? "unlinked" : "ambiguous",
+				suggestedCourseId,
+				matchedTopicIds: matched.map((t) => t.id),
+				courses,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-study-clip", (rawInput) =>
+			store.transact((tx): SaveStudyClipResult => {
+				const input = asInputObject(rawInput);
+				const courseId = typeof input.courseId === "string" ? input.courseId.trim() : "";
+				const topicId = typeof input.topicId === "string" ? input.topicId.trim() : "";
+				if (!courseId || !topicId) {
+					throw new Error("Hiányzó courseId vagy topicId.");
+				}
+				const course = tx.state.courses.find((c) => c.id === courseId);
+				if (!course) {
+					throw new Error(`Nem található tantárgy: "${courseId}".`);
+				}
+				const topic = tx.state.topics.find((t) => t.id === topicId && t.courseId === courseId);
+				if (!topic) {
+					throw new Error(`Nem található tétel a megadott tantárgyban: "${topicId}".`);
+				}
+				if (studyClipsState.clips.length >= MAX_STUDY_CLIPS_TOTAL) {
+					throw new Error(`Elérted a maximális mentésszámot (${MAX_STUDY_CLIPS_TOTAL}).`);
+				}
+				const existingTopicCount = studyClipsState.clips.filter((c) => c.topicId === topicId).length;
+				if (existingTopicCount >= MAX_STUDY_CLIPS_PER_TOPIC) {
+					throw new Error(`Egy tételhez legfeljebb ${MAX_STUDY_CLIPS_PER_TOPIC} mentés tartozhat.`);
+				}
+				if (!Array.isArray(input.blocks) || input.blocks.length === 0 || input.blocks.length > MAX_CLIP_BLOCKS) {
+					throw new Error(`A mentés blokkjainak száma 1..${MAX_CLIP_BLOCKS} között kell legyen.`);
+				}
+
+				const sourceChatId =
+					typeof input.sourceChatId === "string" && input.sourceChatId.trim() ? input.sourceChatId.trim() : undefined;
+				const sourceMessageId =
+					typeof input.sourceMessageId === "string" && input.sourceMessageId.trim()
+						? input.sourceMessageId.trim()
+						: undefined;
+
+				const mermaidCache = new Map<string, string[]>();
+				const getMermaidsFor = (msgId: string): string[] => {
+					if (!sourceChatId || !msgId) return [];
+					let cached = mermaidCache.get(msgId);
+					if (!cached) {
+						cached = resolveMermaidBlocksFromSession((id) => ctx.learning.getSession(id), sourceChatId, msgId);
+						mermaidCache.set(msgId, cached);
+					}
+					return cached;
+				};
+
+				const writtenImageIds: string[] = [];
+				try {
+					const rawResolved: StudyClipBlock[] = [];
+					let imageCount = 0;
+
+					for (const item of input.blocks) {
+						if (!isPlainObject(item) || typeof item.kind !== "string") {
+							throw new Error("Érvénytelen bejövő clip blokk.");
+						}
+						if (item.kind === "markdown") {
+							const md = sanitizeClipMarkdown(item.markdown);
+							if (md) {
+								rawResolved.push({ kind: "markdown", markdown: md });
+							}
+						} else if (item.kind === "mermaid-ref") {
+							const idx =
+								typeof item.index === "number" && Number.isSafeInteger(item.index) && item.index >= 0
+									? item.index
+									: -1;
+							const msgId =
+								typeof item.sourceMessageId === "string" && item.sourceMessageId.trim()
+									? item.sourceMessageId.trim()
+									: (sourceMessageId ?? "");
+							const mermaids = idx >= 0 ? getMermaidsFor(msgId) : [];
+							const src = idx >= 0 && idx < mermaids.length ? mermaids[idx] : undefined;
+							if (src) {
+								rawResolved.push({ kind: "markdown", markdown: wrapMermaidFence(src) });
+							} else if (typeof item.fallbackText === "string" && item.fallbackText.trim()) {
+								const fb = sanitizeClipMarkdown(item.fallbackText);
+								if (fb) rawResolved.push({ kind: "markdown", markdown: fb });
+							}
+						} else if (item.kind === "image-upload") {
+							imageCount += 1;
+							if (imageCount > MAX_CLIP_IMAGES_PER_CLIP) {
+								throw new Error(`Egy mentés legfeljebb ${MAX_CLIP_IMAGES_PER_CLIP} képet tartalmazhat.`);
+							}
+							const savedImg = studyClipStore.saveImage(item.dataBase64 as string);
+							writtenImageIds.push(savedImg.imageId);
+							const imgBlock: StudyClipBlock = {
+								kind: "image",
+								imageId: savedImg.imageId,
+								mime: savedImg.mime,
+							};
+							if (typeof item.width === "number" && Number.isFinite(item.width) && item.width > 0) {
+								imgBlock.width = Math.round(item.width);
+							}
+							if (typeof item.height === "number" && Number.isFinite(item.height) && item.height > 0) {
+								imgBlock.height = Math.round(item.height);
+							}
+							const alt = sanitizeClipAlt(item.alt);
+							if (alt) imgBlock.alt = alt;
+							rawResolved.push(imgBlock);
+						} else {
+							throw new Error(`Ismeretlen bejövő clip blokk típus: ${item.kind}`);
+						}
+					}
+
+					const mergedBlocks = mergeAdjacentMarkdownBlocks(rawResolved);
+					if (mergedBlocks.length === 0) {
+						throw new Error("Üres kijelölés nem menthető.");
+					}
+					if (mergedBlocks.length > MAX_CLIP_BLOCKS) {
+						throw new Error(`A mentés legfeljebb ${MAX_CLIP_BLOCKS} blokkot tartalmazhat.`);
+					}
+					const totalChars = mergedBlocks.reduce(
+						(sum, b) => sum + (b.kind === "markdown" ? b.markdown.length : 0),
+						0,
+					);
+					if (totalChars > MAX_CLIP_TOTAL_CHARS) {
+						throw new Error(`A mentés szövege meghaladja a(z) ${MAX_CLIP_TOTAL_CHARS} karakteres korlátot.`);
+					}
+
+					const now = new Date().toISOString();
+					const clip: StudyClip = {
+						id: randomUUID(),
+						courseId,
+						topicId,
+						blocks: mergedBlocks,
+						searchText: buildClipSearchText(mergedBlocks),
+						...(sourceChatId ? { sourceChatId } : {}),
+						...(sourceMessageId ? { sourceMessageId } : {}),
+						createdAt: now,
+						updatedAt: now,
+					};
+
+					const nextClipsState: StudyClipsState = {
+						version: STUDY_CLIPS_VERSION,
+						revision: studyClipsState.revision + 1,
+						clips: [...studyClipsState.clips, clip],
+					};
+					commitStudyClips(nextClipsState, { courseId, topicId, clipId: clip.id });
+
+					return {
+						clip,
+						courseName: course.name,
+						topicTitle: topic.title,
+						summary: summarizeStudyClips(studyClipsState),
+					};
+				} catch (err) {
+					if (writtenImageIds.length > 0) {
+						studyClipStore.deleteImageFiles(writtenImageIds);
+					}
+					throw err;
+				}
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("get-study-clips", (rawInput): GetStudyClipsResult => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			const courseId = typeof input.courseId === "string" ? input.courseId.trim() : "";
+			if (!courseId) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const topicOrderById = new Map<string, number>();
+			for (const t of state.topics) {
+				if (t.courseId === courseId) {
+					topicOrderById.set(t.id, t.order);
+				}
+			}
+			const clips = studyClipsState.clips
+				.filter((c) => c.courseId === courseId)
+				.slice()
+				.sort((a, b) => {
+					const oa = topicOrderById.get(a.topicId) ?? Number.MAX_SAFE_INTEGER;
+					const ob = topicOrderById.get(b.topicId) ?? Number.MAX_SAFE_INTEGER;
+					if (oa !== ob) return oa - ob;
+					return a.createdAt.localeCompare(b.createdAt);
+				});
+			return {
+				courseId,
+				clips,
+				summary: summarizeStudyClips(studyClipsState),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("move-study-clip", (rawInput) =>
+			store.transact((tx): MoveStudyClipResult => {
+				const input = asInputObject(rawInput);
+				const clipId = typeof input.clipId === "string" ? input.clipId.trim() : "";
+				const targetCourseId = typeof input.targetCourseId === "string" ? input.targetCourseId.trim() : "";
+				const targetTopicId = typeof input.targetTopicId === "string" ? input.targetTopicId.trim() : "";
+				if (!clipId || !targetCourseId || !targetTopicId) {
+					throw new Error("Hiányzó clipId, targetCourseId vagy targetTopicId.");
+				}
+				const targetCourse = tx.state.courses.find((c) => c.id === targetCourseId);
+				if (!targetCourse) {
+					throw new Error(`Nem található cél tantárgy: "${targetCourseId}".`);
+				}
+				const targetTopic = tx.state.topics.find(
+					(t) => t.id === targetTopicId && t.courseId === targetCourseId,
+				);
+				if (!targetTopic) {
+					throw new Error(`Nem található cél tétel a megadott tantárgyban: "${targetTopicId}".`);
+				}
+
+				const idx = studyClipsState.clips.findIndex((c) => c.id === clipId);
+				if (idx === -1) {
+					throw new Error(`Nem található mentés: "${clipId}".`);
+				}
+				const existing = studyClipsState.clips[idx]!;
+				if (existing.courseId !== targetCourseId || existing.topicId !== targetTopicId) {
+					const targetCount = studyClipsState.clips.filter((c) => c.topicId === targetTopicId).length;
+					if (targetCount >= MAX_STUDY_CLIPS_PER_TOPIC) {
+						throw new Error(`A cél tétel elérte a maximális mentésszámot (${MAX_STUDY_CLIPS_PER_TOPIC}).`);
+					}
+				}
+
+				const updated: StudyClip = {
+					...existing,
+					courseId: targetCourseId,
+					topicId: targetTopicId,
+					updatedAt: new Date().toISOString(),
+				};
+				const nextClips = studyClipsState.clips.slice();
+				nextClips[idx] = updated;
+				commitStudyClips(
+					{
+						version: STUDY_CLIPS_VERSION,
+						revision: studyClipsState.revision + 1,
+						clips: nextClips,
+					},
+					{ courseId: targetCourseId, topicId: targetTopicId, clipId },
+				);
+
+				return {
+					clip: updated,
+					summary: summarizeStudyClips(studyClipsState),
+				};
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("delete-study-clip", (rawInput) =>
+			store.transact((): DeleteStudyClipResult => {
+				const input = asInputObject(rawInput);
+				const clipId = typeof input.clipId === "string" ? input.clipId.trim() : "";
+				if (!clipId) {
+					throw new Error("Hiányzó clipId.");
+				}
+				const removed = studyClipsState.clips.find((c) => c.id === clipId);
+				if (!removed) {
+					return {
+						deleted: false,
+						clipId,
+						summary: summarizeStudyClips(studyClipsState),
+					};
+				}
+				const remaining = studyClipsState.clips.filter((c) => c.id !== clipId);
+				const orphanedImageIds = collectOrphanedImageIds([removed], remaining);
+				commitStudyClips(
+					{
+						version: STUDY_CLIPS_VERSION,
+						revision: studyClipsState.revision + 1,
+						clips: remaining,
+					},
+					{ courseId: removed.courseId, topicId: removed.topicId, clipId },
+				);
+				studyClipStore.deleteImageFiles(orphanedImageIds);
+
+				return {
+					deleted: true,
+					clipId,
+					summary: summarizeStudyClips(studyClipsState),
+				};
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("get-clip-image", (rawInput): GetClipImageResult => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const input = asInputObject(rawInput);
+			const imageId = typeof input.imageId === "string" ? input.imageId.trim() : "";
+			if (!imageId) {
+				throw new Error("Hiányzó imageId.");
+			}
+			let expectedMime: GetClipImageResult["mime"] | undefined;
+			for (const clip of studyClipsState.clips) {
+				for (const block of clip.blocks) {
+					if (block.kind === "image" && block.imageId === imageId) {
+						expectedMime = block.mime;
+						break;
+					}
+				}
+				if (expectedMime) break;
+			}
+			return studyClipStore.readImage(imageId, expectedMime);
 		}),
 	);
 

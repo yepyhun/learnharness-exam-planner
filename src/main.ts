@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { registerStudyClipCapture } from "./clip-capture.ts";
 import { registerMomentumTopBar } from "./momentum-ui.ts";
 import { registerExamPlannerSettings } from "./settings.ts";
 import { registerExamPlannerToolRenderers } from "./tool-card.ts";
@@ -28,12 +29,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
 	});
 
 	const momentumController = registerMomentumTopBar(ctx);
+	const clipCaptureController = registerStudyClipCapture(ctx);
 	const unregisterToolRenderers = registerExamPlannerToolRenderers(ctx);
 	const unregisterSettings = registerExamPlannerSettings(ctx);
 
 	return () => {
 		unregisterSettings();
 		unregisterToolRenderers();
+		clipCaptureController.dispose();
 		momentumController.dispose();
 		unregisterPlacement();
 		unregisterAction();

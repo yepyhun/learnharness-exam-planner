@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { ClipImageBlobCache, renderStudyClipsPanel, type ClipsViewState } from "./clips-view.ts";
 import { formatConfidenceOption } from "./confidence.ts";
 import { createConfidencePill, createConfidenceSelectWidget } from "./confidence-ui.ts";
 import { openCourseMockDialog } from "./course-mock-dialog.ts";
@@ -74,14 +75,19 @@ import {
 	STATIC_SPARKLES_SVG,
 	STATIC_TARGET_SVG,
 	TOPIC_STATUS_META,
+	base64ToUint8,
 	copyTextWithDialogFallback,
+	createBookmarkSvgElement,
 	createEl,
 	formatDaysUntilExam,
 	formatErrorMessage,
+	uint8ToBase64,
 } from "./ui-helpers.ts";
 
+export { base64ToUint8, uint8ToBase64 };
+
 type ActiveTab = "today" | "roadmap" | "courses";
-type CourseSubTab = "topics" | "questions";
+type CourseSubTab = "topics" | "clips" | "questions";
 export type SelectedContainer = { kind: "course"; id: string } | { kind: "path"; id: string } | null;
 
 const BOILERPLATE_NOTES_RE =
@@ -344,25 +350,6 @@ export type HandoffFetchLike = (
 		signal?: AbortSignal;
 	},
 ) => Promise<HandoffFetchResponseLike>;
-
-export function uint8ToBase64(bytes: Uint8Array): string {
-	const block = 0x8000;
-	let binary = "";
-	for (let i = 0; i < bytes.length; i += block) {
-		const slice = bytes.subarray(i, Math.min(i + block, bytes.length));
-		binary += String.fromCharCode(...slice);
-	}
-	return btoa(binary);
-}
-
-export function base64ToUint8(b64: string): Uint8Array {
-	const binary = atob(b64);
-	const out = new Uint8Array(binary.length);
-	for (let i = 0; i < binary.length; i += 1) {
-		out[i] = binary.charCodeAt(i);
-	}
-	return out;
-}
 
 export async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
 	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -708,6 +695,12 @@ export function mountPlannerView(
 	let activeTab: ActiveTab = "today";
 	let courseSubTab: CourseSubTab = "topics";
 	let selected: SelectedContainer = null;
+	const clipsViewState: ClipsViewState = {
+		focusedTopicId: null,
+		weakOnly: false,
+		search: "",
+	};
+	const clipBlobCache = new ClipImageBlobCache(40);
 	let roadmapSelectedId: string | null = null;
 	let whatIfMinutes: number | null = null;
 	let strategyPreview: StrategyPlanPreview | null = null;
@@ -3320,12 +3313,16 @@ export function mountPlannerView(
 			(d) => !manualNodeIds.has(d.id),
 		);
 		const totalConceptCount = resolvedNodes.length + uniqueDerivedNodes.length;
+		const topicClipCount = snap.studyClipsSummary?.countByTopic?.[topic.id] ?? 0;
 		const hasTopicDetails = Boolean(
-			notesMeta.hiddenNotes || resolvedSessions.length > 0 || totalConceptCount > 0,
+			notesMeta.hiddenNotes || resolvedSessions.length > 0 || totalConceptCount > 0 || topicClipCount > 0,
 		);
 
 		if (hasTopicDetails) {
 			const summaryBits: string[] = [];
+			if (topicClipCount > 0) {
+				summaryBits.push(`Hasznos részek (${topicClipCount})`);
+			}
 			if (totalConceptCount > 0) {
 				summaryBits.push(`Kapcsolt fogalmak (${totalConceptCount})`);
 			}
@@ -3360,6 +3357,25 @@ export function mountPlannerView(
 			);
 
 			const detailsBody = createEl("div", { className: "ep-topic-details-body" });
+			if (topicClipCount > 0) {
+				const clipsRow = createEl("div", { className: "ep-topic-details-chips" });
+				const clipsBtn = createEl("button", {
+					className: "ep-link-chip ep-topic-clips-btn",
+					title: "Ugrás a tétel mentett hasznos részeihez",
+					attrs: { type: "button", "data-ep-topic-clips-btn": "true" },
+				});
+				clipsBtn.appendChild(createBookmarkSvgElement(12));
+				clipsBtn.appendChild(createEl("span", { text: `Hasznos részek (${topicClipCount})` }));
+				clipsBtn.addEventListener(
+					"click",
+					() => {
+						openTopicClips(course.id, topic.id);
+					},
+					{ signal },
+				);
+				clipsRow.appendChild(clipsBtn);
+				detailsBody.appendChild(clipsRow);
+			}
 			if (notesMeta.hiddenNotes) {
 				detailsBody.appendChild(
 					createEl("div", {
@@ -3427,16 +3443,28 @@ export function mountPlannerView(
 		return card;
 	}
 
+	function openTopicClips(courseId: string, topicId: string): void {
+		activeTab = "courses";
+		selected = { kind: "course", id: courseId };
+		courseSubTab = "clips";
+		clipsViewState.focusedTopicId = topicId;
+		clipsViewState.weakOnly = false;
+		clipsViewState.search = "";
+		render();
+	}
+
 	function renderContainerSubTabs(
 		topicCount: number,
 		questionCount: number,
 		signal: AbortSignal,
+		opts: { includeClips?: boolean; clipCount?: number } = {},
 	): HTMLElement {
 		const bar = createEl("div", { className: "ep-subtabs", attrs: { role: "tablist" } });
-		const defs: Array<{ id: CourseSubTab; label: string }> = [
-			{ id: "topics", label: `Tételek (${topicCount})` },
-			{ id: "questions", label: `Vizsgakérdések (${questionCount})` },
-		];
+		const defs: Array<{ id: CourseSubTab; label: string }> = [{ id: "topics", label: `Tételek (${topicCount})` }];
+		if (opts.includeClips) {
+			defs.push({ id: "clips", label: `Hasznos részek (${opts.clipCount ?? 0})` });
+		}
+		defs.push({ id: "questions", label: `Vizsgakérdések (${questionCount})` });
 		for (const def of defs) {
 			const btn = createEl("button", {
 				className: `ep-subtab${courseSubTab === def.id ? " ep-subtab-active" : ""}`,
@@ -3457,6 +3485,9 @@ export function mountPlannerView(
 	}
 
 	function renderPathDetail(sp: SyncedLearningPath, snap: PlannerSnapshot, signal: AbortSignal): HTMLElement {
+		if (courseSubTab === "clips") {
+			courseSubTab = "topics";
+		}
 		const detail = createEl("div", { className: "ep-course-detail" });
 		const detailHeader = createEl("div", { className: "ep-detail-header" });
 		const titleBlock = createEl("div");
@@ -3656,6 +3687,9 @@ export function mountPlannerView(
 			selectBtn.addEventListener(
 				"click",
 				() => {
+					if (selected?.kind !== "course" || selected.id !== course.id) {
+						clipsViewState.focusedTopicId = null;
+					}
 					selected = { kind: "course", id: course.id };
 					render();
 				},
@@ -3791,6 +3825,8 @@ export function mountPlannerView(
 			selectBtn.addEventListener(
 				"click",
 				() => {
+					if (courseSubTab === "clips") courseSubTab = "topics";
+					clipsViewState.focusedTopicId = null;
 					selected = { kind: "path", id: sp.id };
 					render();
 				},
@@ -4216,7 +4252,41 @@ export function mountPlannerView(
 			detail.appendChild(sourcesWrap);
 		}
 
-		detail.appendChild(renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal));
+		const courseClipCount = snap.studyClipsSummary?.countByCourse?.[selectedCourse.id] ?? 0;
+		detail.appendChild(
+			renderContainerSubTabs(allTopicsOfCourse.length, courseQCount, signal, {
+				includeClips: true,
+				clipCount: courseClipCount,
+			}),
+		);
+
+		if (courseSubTab === "clips") {
+			detail.appendChild(
+				renderStudyClipsPanel(
+					ctx,
+					{
+						course: selectedCourse,
+						allCourses: snap.state.courses,
+						allTopics: snap.state.topics,
+						projectionsByKey: snap.smartDashboard.projectionsByKey,
+						targetRetention: snap.practiceSettings.targetRetention,
+						viewState: clipsViewState,
+						blobCache: clipBlobCache,
+						onSummaryChanged: (summary, msg) => {
+							if (snapshot) {
+								snapshot = { ...snapshot, studyClipsSummary: summary };
+							}
+							if (msg) showInfo(msg);
+						},
+						onError: setError,
+					},
+					signal,
+				),
+			);
+			layout.appendChild(detail);
+			wrapper.appendChild(layout);
+			return wrapper;
+		}
 
 		if (courseSubTab === "questions") {
 			const courseTargets = allTopicsOfCourse.map((t) => ({
@@ -4678,6 +4748,7 @@ export function mountPlannerView(
 					onDismissStrategyTrigger: (key) => {
 						void handleDismissTrigger(key);
 					},
+					onOpenTopicClips: (cid, tid) => openTopicClips(cid, tid),
 				}),
 			);
 		} else if (activeTab === "roadmap") {
@@ -4747,6 +4818,7 @@ export function mountPlannerView(
 	}
 
 	const onMountAbort = () => {
+		clipBlobCache.revokeAll();
 		renderAbort?.abort();
 		renderAbort = null;
 		if (appEventDebounce) {

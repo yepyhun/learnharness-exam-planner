@@ -13,6 +13,7 @@ import {
 	STATIC_PLAY_SVG,
 	STATIC_PLUS_SVG,
 	STATIC_TARGET_SVG,
+	createBookmarkSvgElement,
 	createEl,
 	formatDaysUntilExam,
 } from "./ui-helpers.ts";
@@ -38,6 +39,7 @@ export interface TodayViewCallbacks {
 	onOpenCourseMock?: (courseId: string) => void;
 	onOpenRoadmapStrategy?: () => void;
 	onDismissStrategyTrigger?: (triggerKey: string) => void;
+	onOpenTopicClips?: (courseId: string, topicId: string) => void;
 	overflowExpanded?: boolean;
 	onToggleOverflow?: () => void;
 }
@@ -203,6 +205,38 @@ export function describePracticeRowUrgency(row: SmartPracticeRow, todayIso: stri
 	};
 }
 
+function createTopicClipCountButton(
+	target: PracticeTarget,
+	topicCourseById: ReadonlyMap<string, string>,
+	clipCountByTopic: Readonly<Record<string, number>>,
+	signal: AbortSignal,
+	callbacks: TodayViewCallbacks,
+): HTMLElement | null {
+	if (target.kind !== "topic") return null;
+	const count = clipCountByTopic[target.topicId] ?? 0;
+	if (count <= 0) return null;
+	const courseId = topicCourseById.get(target.topicId);
+	if (!courseId) return null;
+	const btn = createEl("button", {
+		className: "ep-clip-count-btn",
+		title: `Hasznos részek megnyitása (${count})`,
+		attrs: {
+			type: "button",
+			"aria-label": `Hasznos részek megnyitása (${count})`,
+		},
+	});
+	btn.appendChild(createBookmarkSvgElement(12));
+	btn.appendChild(createEl("span", { text: String(count) }));
+	btn.addEventListener(
+		"click",
+		() => {
+			callbacks.onOpenTopicClips?.(courseId, target.topicId);
+		},
+		{ signal },
+	);
+	return btn;
+}
+
 function renderPracticeRow(
 	ctx: PluginFrontendContext,
 	row: SmartPracticeRow,
@@ -210,6 +244,8 @@ function renderPracticeRow(
 	signal: AbortSignal,
 	callbacks: TodayViewCallbacks,
 	variant: "primary" | "secondary",
+	clipCountByTopic: Readonly<Record<string, number>> = {},
+	topicCourseById: ReadonlyMap<string, string> = new Map(),
 ): HTMLElement {
 	const { displayTitle } = formatCleanPracticeTitle(row.title);
 	const urgency = describePracticeRowUrgency(row, todayIso);
@@ -237,6 +273,10 @@ function renderPracticeRow(
 	);
 
 	const actionSlot = createEl("span", { className: "ep-hero-row-action" });
+	const clipBtn = createTopicClipCountButton(row.target, topicCourseById, clipCountByTopic, signal, callbacks);
+	if (clipBtn) {
+		actionSlot.appendChild(clipBtn);
+	}
 	const isLaunching = callbacks.launchingKeys.has(row.targetKey);
 	ctx.ui.mountButton(
 		actionSlot,
@@ -311,6 +351,8 @@ function renderNewMaterialRow(
 	signal: AbortSignal,
 	callbacks: TodayViewCallbacks,
 	isNextPrimary = false,
+	clipCountByTopic: Readonly<Record<string, number>> = {},
+	topicCourseById: ReadonlyMap<string, string> = new Map(),
 ): HTMLElement {
 	const { displayTitle } = formatCleanPracticeTitle(row.title);
 	const el = createEl("div", {
@@ -329,7 +371,11 @@ function renderNewMaterialRow(
 	);
 	el.appendChild(info);
 
-	const btnSlot = createEl("span");
+	const btnSlot = createEl("span", { className: "ep-compact-row-actions" });
+	const clipBtn = createTopicClipCountButton(row.target, topicCourseById, clipCountByTopic, signal, callbacks);
+	if (clipBtn) {
+		btnSlot.appendChild(clipBtn);
+	}
 	const isLaunching = callbacks.launchingKeys.has(row.targetKey);
 	ctx.ui.mountButton(
 		btnSlot,
@@ -355,6 +401,8 @@ export function renderTodayView(
 ): HTMLElement {
 	const section = createEl("section", { className: "ep-section ep-today-view" });
 	const dash = snap.smartDashboard;
+	const clipCountByTopic = snap.studyClipsSummary?.countByTopic ?? {};
+	const topicCourseById = new Map(snap.state.topics.map((t) => [t.id, t.courseId]));
 	const visiblePaths = dash.syncedPaths.filter((p) => !p.config.hidden);
 
 	if (snap.state.courses.length === 0 && visiblePaths.length === 0) {
@@ -503,7 +551,7 @@ export function renderTodayView(
 		);
 		const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
 		for (const row of dash.tomorrowRows.slice(0, 6)) {
-			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary", clipCountByTopic, topicCourseById));
 		}
 		tomorrowBox.appendChild(tList);
 		return tomorrowBox;
@@ -538,7 +586,7 @@ export function renderTodayView(
 
 		const list = createEl("div", { className: "ep-compact-list" });
 		dash.newMaterialRows.forEach((row, idx) => {
-			list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, idx === 0));
+			list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, idx === 0, clipCountByTopic, topicCourseById));
 		});
 		newHero.appendChild(list);
 		section.appendChild(newHero);
@@ -648,7 +696,7 @@ export function renderTodayView(
 		} else {
 			const heroList = createEl("div", { className: "ep-hero-list" });
 			for (const row of dash.heroPracticeRows) {
-				heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary"));
+				heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary", clipCountByTopic, topicCourseById));
 			}
 			heroCard.appendChild(heroList);
 
@@ -675,7 +723,7 @@ export function renderTodayView(
 					attrs: { "data-ep-overflow-list": "true" },
 				});
 				for (const row of overflowRows) {
-					overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary"));
+					overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary", clipCountByTopic, topicCourseById));
 				}
 				overflowList.hidden = !expanded;
 
@@ -720,7 +768,7 @@ export function renderTodayView(
 
 			const list = createEl("div", { className: "ep-compact-list" });
 			for (const row of dash.newMaterialRows) {
-				list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks));
+				list.appendChild(renderNewMaterialRow(ctx, row, signal, callbacks, false, clipCountByTopic, topicCourseById));
 			}
 			newPanel.appendChild(list);
 			section.appendChild(newPanel);

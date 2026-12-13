@@ -3431,3 +3431,427 @@ button[data-plugin-action="exam-planner/exam-planner-momentum-top-bar"][role="me
 		transform: none;
 	}
 }
+
+/* --- v4.8.0 „Hasznos részek” (Study Clips) --- */
+
+.ep-clip-hover-btn {
+	position: fixed;
+	z-index: 60;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--card);
+	color: var(--foreground);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease, color 140ms ease;
+}
+
+.ep-clip-hover-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-clip-hover-btn:focus-visible,
+.ep-clip-toast-undo:focus-visible,
+.ep-clip-count-btn:focus-visible,
+.ep-clips-toggle:focus-visible,
+.ep-clip-source-btn:focus-visible,
+.ep-clips-pager-btn:focus-visible {
+	outline: 2px solid var(--lh-accent, #3b82f6);
+	outline-offset: 2px;
+}
+
+.ep-clip-toast {
+	position: fixed;
+	bottom: 20px;
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 80;
+	display: inline-flex;
+	align-items: center;
+	gap: 0.75rem;
+	max-width: min(92vw, 540px);
+	padding: 0.55rem 0.9rem;
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--lh-success, #22c55e);
+	border-radius: 10px;
+	background: var(--card);
+	color: var(--foreground);
+	font-size: 0.85rem;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.ep-clip-toast-error {
+	border-left-color: var(--lh-error, #ef4444);
+}
+
+.ep-clip-toast-msg {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.ep-clip-toast-undo {
+	flex-shrink: 0;
+	padding: 0.2rem 0.55rem;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: transparent;
+	color: var(--lh-accent, #3b82f6);
+	font-size: 0.8rem;
+	font-weight: 600;
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, transform 120ms ease;
+}
+
+.ep-clip-toast-undo:active {
+	transform: scale(0.97);
+}
+
+.ep-clip-count-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.22rem;
+	padding: 0.16rem 0.42rem;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: transparent;
+	color: var(--muted-foreground);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.ep-clip-count-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-compact-row-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+	flex-shrink: 0;
+}
+
+.ep-topic-clips-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+}
+
+.ep-clips-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 0.85rem;
+	min-width: 0;
+}
+
+.ep-clips-inner {
+	display: flex;
+	flex-direction: column;
+	gap: 0.85rem;
+	min-width: 0;
+}
+
+.ep-clips-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem;
+	min-width: 0;
+}
+
+.ep-clips-topic-select {
+	min-width: 160px;
+	max-width: 280px;
+	flex: 1 1 180px;
+}
+
+.ep-clips-toggle {
+	padding: 0.36rem 0.65rem;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: transparent;
+	color: var(--muted-foreground);
+	font-size: 0.8rem;
+	font-weight: 500;
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.ep-clips-toggle:active {
+	transform: scale(0.97);
+}
+
+.ep-clips-toggle-active {
+	border-color: var(--lh-warning, #f59e0b);
+	color: var(--foreground);
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 14%, transparent);
+}
+
+.ep-clips-search {
+	min-width: 140px;
+	flex: 1 1 160px;
+}
+
+.ep-clips-paste-slot {
+	flex-shrink: 0;
+}
+
+.ep-clips-inline-toast {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+	padding: 0.5rem 0.75rem;
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--lh-success, #22c55e);
+	border-radius: 8px;
+	background: var(--card);
+	font-size: 0.83rem;
+}
+
+.ep-clips-empty {
+	padding: 1.5rem 1rem;
+	text-align: center;
+}
+
+.ep-clips-empty-title {
+	font-weight: 600;
+	margin-bottom: 0.35rem;
+}
+
+.ep-clips-flip-header {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.75rem;
+	padding: 0.35rem 0.15rem;
+	border-bottom: 1px solid var(--border);
+	min-width: 0;
+}
+
+.ep-clips-flip-title-wrap {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem;
+	min-width: 0;
+}
+
+.ep-clips-flip-title {
+	margin: 0;
+	font-size: 1rem;
+	font-weight: 600;
+	color: var(--foreground);
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.ep-clips-weak-dot {
+	font-size: 0.72rem;
+	padding: 0.1rem 0.45rem;
+	border-radius: 999px;
+	color: var(--lh-warning, #f59e0b);
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 14%, transparent);
+	white-space: nowrap;
+}
+
+.ep-clips-flip-counter {
+	flex-shrink: 0;
+	font-size: 0.82rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	color: var(--muted-foreground);
+}
+
+.ep-clips-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	min-width: 0;
+}
+
+.ep-clip-card {
+	display: flex;
+	flex-direction: column;
+	gap: 0.55rem;
+	padding: 0.85rem 1rem;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--card);
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.ep-clip-body {
+	display: flex;
+	flex-direction: column;
+	gap: 0.65rem;
+	min-width: 0;
+}
+
+.ep-clip-md {
+	min-width: 0;
+	overflow-x: auto;
+	overflow-wrap: anywhere;
+}
+
+.ep-clip-img-wrap {
+	display: flex;
+	justify-content: center;
+	min-width: 0;
+}
+
+.ep-clip-img {
+	max-width: 100%;
+	max-height: 420px;
+	object-fit: contain;
+	border-radius: 8px;
+	border: 1px solid var(--border);
+	cursor: zoom-in;
+}
+
+.ep-clip-lightbox {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	align-items: center;
+}
+
+.ep-clip-lightbox-img {
+	max-width: 100%;
+	max-height: 78vh;
+	object-fit: contain;
+	border-radius: 8px;
+}
+
+.ep-clip-lightbox-caption {
+	text-align: center;
+	overflow-wrap: anywhere;
+}
+
+.ep-clip-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	padding-top: 0.35rem;
+	border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.ep-clip-source-btn {
+	padding: 0.15rem 0.45rem;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--muted-foreground);
+	font-size: 0.78rem;
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.ep-clip-source-btn:active {
+	transform: scale(0.97);
+}
+
+.ep-clips-pager {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+	padding-top: 0.35rem;
+}
+
+.ep-clips-pager-btn {
+	padding: 0.4rem 0.75rem;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--card);
+	color: var(--foreground);
+	font-size: 0.83rem;
+	font-weight: 500;
+	cursor: pointer;
+	transform: scale(1);
+	transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.ep-clips-pager-btn:active:not(:disabled) {
+	transform: scale(0.97);
+}
+
+.ep-clips-pager-btn:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+.ep-clip-picker-dialog {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	min-width: min(88vw, 360px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+	.ep-clip-hover-btn:hover {
+		background: var(--accent, var(--card));
+		border-color: var(--lh-accent, #3b82f6);
+		color: var(--lh-accent, #3b82f6);
+	}
+
+	.ep-clip-toast-undo:hover {
+		background: color-mix(in srgb, var(--lh-accent, #3b82f6) 12%, transparent);
+	}
+
+	.ep-clip-count-btn:hover {
+		background: var(--accent, var(--card));
+		color: var(--foreground);
+		border-color: var(--foreground);
+	}
+
+	.ep-clips-toggle:hover {
+		background: var(--accent, var(--card));
+		color: var(--foreground);
+	}
+
+	.ep-clip-source-btn:hover {
+		background: var(--accent, var(--card));
+		color: var(--foreground);
+	}
+
+	.ep-clips-pager-btn:hover:not(:disabled) {
+		background: var(--accent, var(--card));
+		border-color: var(--foreground);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ep-clip-hover-btn,
+	.ep-clip-toast-undo,
+	.ep-clip-count-btn,
+	.ep-clips-toggle,
+	.ep-clip-source-btn,
+	.ep-clips-pager-btn {
+		transition-duration: 0ms;
+		transform: none;
+	}
+
+	.ep-clip-hover-btn:active,
+	.ep-clip-toast-undo:active,
+	.ep-clip-count-btn:active,
+	.ep-clips-toggle:active,
+	.ep-clip-source-btn:active,
+	.ep-clips-pager-btn:active {
+		transform: none;
+	}
+}

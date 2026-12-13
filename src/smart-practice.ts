@@ -31,9 +31,13 @@ import {
 	formatLaunchCourseNotes,
 	formatLaunchNotes,
 	formatSavedMistakesBlock,
+	isTopicWeakForReview,
 	sanitizeMistakeField,
 	truncateCleanAtBoundary,
+	type TopicWeaknessCheckInput,
 } from "./planner.ts";
+
+export { isTopicWeakForReview, type TopicWeaknessCheckInput };
 import {
 	PracticeDigestCache,
 	aggregateDailyRatings,
@@ -69,6 +73,7 @@ import {
 	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
 	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	type AvailableLearningPathOption,
+	type ConfidenceLevel,
 	type Course,
 	type CourseMetrics,
 	type CourseMockMetadataResult,
@@ -100,6 +105,7 @@ import {
 	type TopicEvidenceLevel,
 	type TopicEvidenceSummary,
 	type TopicProgressProposal,
+	type TopicStatus,
 	type UnboundMistakeSummary,
 } from "./types.ts";
 
@@ -1649,16 +1655,21 @@ export function buildCourseMockMetadata(opts: {
 		const rToday = proj?.rToday ?? null;
 		const openRetestCount = proj?.openRetestCount ?? 0;
 		const reps = proj?.reps ?? 0;
-		const hasTeachActivity = proj ? proj.lifecycle !== "unstarted" : false;
+		const lifecycle: PracticeTopicProjection["lifecycle"] = proj?.lifecycle ?? "unstarted";
+		const hasTeachActivity = lifecycle !== "unstarted";
 		const hasStudyActivity =
 			topic.status !== "not_started" || topic.confidence > 1 || reps > 0 || hasTeachActivity;
-		const isWeak =
-			topic.status === "needs_review" ||
-			(hasStudyActivity && topic.confidence <= 5) ||
-			activeMistakeCount > 0 ||
-			recentWindowMistakeCount > 0 ||
-			openRetestCount > 0 ||
-			(rExamSkip !== null && rExamSkip < practiceSettings.targetRetention);
+		const isWeak = isTopicWeakForReview({
+			status: topic.status,
+			confidence: topic.confidence,
+			reps,
+			lifecycle,
+			activeMistakeCount,
+			recentWindowMistakeCount,
+			openRetestCount,
+			rExamSkip,
+			targetRetention: practiceSettings.targetRetention,
+		});
 
 		const weaknessScore = computeMockTopicWeaknessScore({
 			status: topic.status,

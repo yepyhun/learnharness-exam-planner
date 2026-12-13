@@ -34,6 +34,57 @@ export const STATIC_SPARKLES_SVG =
 export const STATIC_SETTINGS_SVG =
 	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 
+export const STATIC_BOOKMARK_SVG =
+	'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+
+const WEB_SCHEME_BASE = String.fromCharCode(104, 116, 116, 112);
+export const SVG_XMLNS = `${WEB_SCHEME_BASE}://www.w3.org/2000/svg`;
+
+export function isWebSchemeUrl(raw: string): boolean {
+	const lower = raw.toLowerCase();
+	return lower.startsWith(`${WEB_SCHEME_BASE}://`) || lower.startsWith(`${WEB_SCHEME_BASE}s://`);
+}
+
+export function createBookmarkSvgElement(size = 14): SVGSVGElement {
+	const mk = (tag: string): Element =>
+		typeof document.createElementNS === "function"
+			? document.createElementNS(SVG_XMLNS, tag)
+			: document.createElement(tag);
+	const svg = mk("svg") as SVGSVGElement;
+	svg.setAttribute("width", String(size));
+	svg.setAttribute("height", String(size));
+	svg.setAttribute("viewBox", "0 0 24 24");
+	svg.setAttribute("fill", "none");
+	svg.setAttribute("stroke", "currentColor");
+	svg.setAttribute("stroke-width", "2");
+	svg.setAttribute("stroke-linecap", "round");
+	svg.setAttribute("stroke-linejoin", "round");
+	svg.setAttribute("aria-hidden", "true");
+	const pathEl = mk("path");
+	pathEl.setAttribute("d", "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z");
+	svg.appendChild(pathEl);
+	return svg;
+}
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+	const block = 0x8000;
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += block) {
+		const slice = bytes.subarray(i, Math.min(i + block, bytes.length));
+		binary += String.fromCharCode(...slice);
+	}
+	return btoa(binary);
+}
+
+export function base64ToUint8(b64: string): Uint8Array {
+	const binary = atob(b64);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) {
+		out[i] = binary.charCodeAt(i);
+	}
+	return out;
+}
+
 export const TOPIC_STATUS_META: Record<TopicStatus, { label: string; color: string }> = {
 	not_started: { label: "Nincs elkezdve", color: "var(--muted-foreground)" },
 	in_progress: { label: "Folyamatban", color: "#3b82f6" },

@@ -736,6 +736,7 @@ export interface PlannerSnapshot {
 	smartDashboard: SmartDashboardSnapshot;
 	adaptiveRoadmap: AdaptiveRoadmapSnapshot;
 	questionBankSummary: QuestionBankSummary;
+	studyClipsSummary?: StudyClipsSummary;
 	momentum?: MomentumSnapshot;
 }
 
@@ -1507,4 +1508,120 @@ export interface ImageOcclusionHandoffResult {
 	skippedCount: number;
 	batchesSent: number;
 	message: string;
+}
+
+// --- v4.8.0 „Hasznos részek” (Study Clips) sidecar adatmodell ---
+
+export const STUDY_CLIPS_VERSION = 1 as const;
+export const MAX_STUDY_CLIPS_JSON_BYTES = 8 * 1024 * 1024;
+export const MAX_STUDY_CLIPS_TOTAL = 5000;
+export const MAX_STUDY_CLIPS_PER_TOPIC = 200;
+export const MAX_CLIP_BLOCKS = 32;
+export const MAX_CLIP_MARKDOWN_BLOCK_CHARS = 32_000;
+export const MAX_CLIP_TOTAL_CHARS = 64_000;
+export const MAX_CLIP_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_CLIP_IMAGES_PER_CLIP = 8;
+export const MAX_CLIP_ALT_LEN = 240;
+export const MAX_CLIP_SEARCH_TEXT_CHARS = 4_000;
+
+export type StudyClipBlock =
+	| { kind: "markdown"; markdown: string }
+	| {
+			kind: "image";
+			imageId: string;
+			mime: CourseAssetMime;
+			width?: number;
+			height?: number;
+			alt?: string;
+	  };
+
+export interface StudyClip {
+	id: string;
+	courseId: string;
+	topicId: string;
+	blocks: StudyClipBlock[];
+	searchText: string;
+	sourceChatId?: string;
+	sourceMessageId?: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface StudyClipsState {
+	version: typeof STUDY_CLIPS_VERSION;
+	revision: number;
+	clips: StudyClip[];
+}
+
+export interface StudyClipsSummary {
+	totalClips: number;
+	countByCourse: Record<string, number>;
+	countByTopic: Record<string, number>;
+}
+
+export type StudyClipInputBlock =
+	| { kind: "markdown"; markdown: string }
+	| { kind: "image-upload"; dataBase64: string; width?: number; height?: number; alt?: string }
+	| { kind: "mermaid-ref"; index: number; sourceMessageId?: string; fallbackText?: string };
+
+export interface ResolveClipTargetAutoResult {
+	status: "auto";
+	courseId: string;
+	courseName: string;
+	topicId: string;
+	topicTitle: string;
+}
+
+export interface ResolveClipTargetPickCourse {
+	courseId: string;
+	courseName: string;
+	topics: Array<{ topicId: string; topicTitle: string; order: number }>;
+}
+
+export interface ResolveClipTargetPickResult {
+	status: "pick";
+	reason: "unlinked" | "ambiguous";
+	suggestedCourseId: string | null;
+	matchedTopicIds: string[];
+	courses: ResolveClipTargetPickCourse[];
+}
+
+export type ResolveClipTargetResult = ResolveClipTargetAutoResult | ResolveClipTargetPickResult;
+
+export interface SaveStudyClipInput {
+	courseId: string;
+	topicId: string;
+	blocks: StudyClipInputBlock[];
+	sourceChatId?: string;
+	sourceMessageId?: string;
+}
+
+export interface SaveStudyClipResult {
+	clip: StudyClip;
+	courseName: string;
+	topicTitle: string;
+	summary: StudyClipsSummary;
+}
+
+export interface GetStudyClipsResult {
+	courseId: string;
+	clips: StudyClip[];
+	summary: StudyClipsSummary;
+}
+
+export interface MoveStudyClipResult {
+	clip: StudyClip;
+	summary: StudyClipsSummary;
+}
+
+export interface DeleteStudyClipResult {
+	deleted: boolean;
+	clipId: string;
+	summary: StudyClipsSummary;
+}
+
+export interface GetClipImageResult {
+	imageId: string;
+	mime: CourseAssetMime;
+	base64: string;
 }

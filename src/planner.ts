@@ -16,6 +16,7 @@ import {
 	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
 	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	type CompactMistakeContextItem,
+	type ConfidenceLevel,
 	type Course,
 	type CourseMetrics,
 	type CourseSourceRef,
@@ -23,6 +24,7 @@ import {
 	type OverBudgetCourseInfo,
 	type OverBudgetTopicInfo,
 	type PaceStatus,
+	type PracticeTopicProjection,
 	type SavedMistakeInput,
 	type SourceAnchor,
 	type TodayFocusItem,
@@ -1045,4 +1047,31 @@ export function buildSessionTitle(courseName: string, topicTitle: string, maxLen
 	const raw = cleanCourse && cleanTopic ? `${cleanCourse}: ${cleanTopic}` : cleanTopic || cleanCourse || "Vizsgafelkészülés";
 	if (raw.length <= maxLen) return raw;
 	return `${raw.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export interface TopicWeaknessCheckInput {
+	status: TopicStatus;
+	confidence: ConfidenceLevel;
+	reps: number;
+	lifecycle: PracticeTopicProjection["lifecycle"];
+	activeMistakeCount: number;
+	recentWindowMistakeCount?: number;
+	openRetestCount: number;
+	rExamSkip: number | null;
+	targetRetention: number;
+}
+
+/** Kanonikus gyengeség-predikátum (buildCourseMockMetadata + clips-view közös forrása, böngészőben is biztonságos). */
+export function isTopicWeakForReview(input: TopicWeaknessCheckInput): boolean {
+	const hasTeachActivity = input.lifecycle !== "unstarted";
+	const hasStudyActivity =
+		input.status !== "not_started" || input.confidence > 1 || input.reps > 0 || hasTeachActivity;
+	return (
+		input.status === "needs_review" ||
+		(hasStudyActivity && input.confidence <= 5) ||
+		input.activeMistakeCount > 0 ||
+		(input.recentWindowMistakeCount ?? 0) > 0 ||
+		input.openRetestCount > 0 ||
+		(input.rExamSkip !== null && input.rExamSkip < input.targetRetention)
+	);
 }
