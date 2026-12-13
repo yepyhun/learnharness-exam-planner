@@ -27,24 +27,30 @@ import {
 	type MomentumSessionInput,
 } from "../src/momentum.ts";
 import {
+	FOCUS_TIER_THRESHOLDS_SEC,
 	MOMENTUM_SOUND_COOLDOWN_MS,
 	advanceLiveFocusClock,
 	buildProgressRingSvg,
+	classifySwitchTone,
 	computeLiveFocusClockSeconds,
 	computeMomentumRingGeometry,
 	createFocusTelemetryTracker,
 	createInitialLiveFocusClockState,
-	formatCompactScheduleLag,
+	formatDailyPaceStatus,
 	formatFocusClockHuman,
 	formatScheduleConstraintLine,
+	formatSidebarMultiplier,
 	formatTodayRealityLine,
 	playMomentumChime,
 	playMomentumCue,
 	readLiveFocusClock,
 	reconcileLiveFocusClock,
 	registerMomentumTopBar,
+	resolveFocusTier,
+	resolveSidebarFocusTitle,
 	selectMomentumSoundCue,
 } from "../src/momentum-ui.ts";
+import { SVG_XMLNS } from "../src/ui-helpers.ts";
 import { validateMomentumState } from "../src/store.ts";
 import type {
 	AdaptiveRoadmapSnapshot,
@@ -2808,8 +2814,25 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		assert.equal(topBarSvg.includes('cx="13.5" cy="2.5"'), true);
 	});
 
-	it("EARS-2: mounted sidebar updates luminous ring DOM in-place across 0.59x -> 1.05x -> 2.80x -> paused with 0 SVGs, 0 legacy tachometer nodes, and clean centered tierEl", async () => {
+	it("EARS-2: mounted Co-Hero sidebar updates 90x90 luminous pace ring + Focus Block DOM in-place across 0,59× -> 1,05× -> 2,80× -> paused with 0 SVGs in hero/focusBox, SVG_XMLNS corner icons (setAttribute class only), and clean centered tierEl", async () => {
 		await withStubDocument(async () => {
+			// Spy on document.createElementNS to verify SVG_XMLNS and forbid SVGElement.className setter!
+			const nsCalls: Array<{ ns: string; tag: string }> = [];
+			const docObj = (globalThis as unknown as { document: Record<string, unknown> }).document;
+			docObj.createElementNS = (ns: string, tag: string) => {
+				nsCalls.push({ ns, tag });
+				const el = new StubElement(tag);
+				Object.defineProperty(el, "className", {
+					get: () => ({ baseVal: el.getAttribute("class") ?? "" }),
+					set: () => {
+						throw new TypeError("SVGElement.className setter is forbidden; use setAttribute('class', ...)");
+					},
+				});
+				return el;
+			};
+			const hasClass = (el: StubElement, cls: string) =>
+				typeof el.className === "string" && el.className.includes(cls);
+
 			const snap059 = makeSnap({
 				paceMultiplier: 0.59,
 				pacePct: 59,
@@ -2821,9 +2844,35 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 			const h = mountSidebarHarness(snap059);
 			try {
 				await new Promise((r) => setTimeout(r, 20));
-				assert.equal(h.container.findAll((el) => el.tagName === "SVG").length, 0, "sidebar must contain 0 SVG elements");
 
-				// Zero legacy tachometer DOM nodes
+				const card = h.container.findOne((el) => hasClass(el, "ep-mom-sb-card"))!;
+				const hero = h.container.findOne((el) => hasClass(el, "ep-mom-sb-hero"))!;
+				const focusBox = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-focus-box") === "true")!;
+				const pauseBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!;
+				const hideBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!;
+				const ringStage = h.container.findOne((el) => hasClass(el, "ep-mom-sb-ring-stage"))!;
+				const glow = h.container.findOne((el) => hasClass(el, "ep-mom-sb-glow"))!;
+				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
+				const center = h.container.findOne((el) => hasClass(el, "ep-mom-sb-center"))!;
+				const multEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
+				const tierEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
+				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
+				const barFill = h.container.findOne((el) => hasClass(el, "ep-mom-bar-fill"))!;
+
+				assert.equal(card.tagName, "ARTICLE", "Co-Hero sidebar card must be semantic <article>");
+				assert.equal(hero.findAll((el) => el.tagName === "SVG").length, 0, "Top Hero pace ring must contain 0 SVG elements");
+				assert.equal(focusBox.findAll((el) => el.tagName === "SVG").length, 0, "Co-Hero Focus Block must contain 0 SVG elements");
+				const pauseSvgs = pauseBtn.findAll((el) => el.tagName === "SVG");
+				const hideSvgs = hideBtn.findAll((el) => el.tagName === "SVG");
+				assert.equal(pauseSvgs.length, 2, "pauseBtn mounts 2 SVG icons (pause + play)");
+				assert.equal(hideSvgs.length, 1, "hideBtn mounts 1 SVG icon (close X)");
+				for (const svg of [...pauseSvgs, ...hideSvgs]) {
+					assert.equal(svg.getAttribute("class"), "ep-mom-sb-icon", "SVG class must be set via setAttribute('class', ...)");
+				}
+				assert.ok(nsCalls.length >= 3, "SVG corner icons must be built via document.createElementNS");
+				assert.equal(nsCalls.every((c) => c.ns === SVG_XMLNS), true, "all SVG nodes must use SVG_XMLNS");
+
+				// Zero legacy tachometer or obsolete v4.8 sidebar DOM nodes
 				const legacyClasses = [
 					"ep-mom-sb-gauge",
 					"ep-mom-sb-pace-track",
@@ -2836,26 +2885,25 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 					"ep-mom-sb-pointer",
 					"ep-mom-sb-sub",
 					"ep-mom-sb-tier-row",
+					"ep-mom-sb-row-primary",
+					"ep-mom-sb-caption",
+					"ep-mom-sb-pause-icon",
+					"ep-mom-sb-hide-icon",
 				];
 				for (const cls of legacyClasses) {
 					assert.equal(
-						h.container.findOne((el) => el.className.split(/\s+/).includes(cls)),
+						h.container.findOne((el) => {
+							const c = el.tagName === "SVG" || el.tagName === "PATH" || el.tagName === "RECT" || el.tagName === "LINE"
+								? (el.getAttribute("class") ?? "")
+								: el.className;
+							return c.split(/\s+/).includes(cls);
+						}),
 						null,
-						`legacy tachometer node .${cls} must not exist`,
+						`legacy node .${cls} must not exist`,
 					);
 				}
 
-				const card = h.container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
-				const hero = h.container.findOne((el) => el.className.includes("ep-mom-sb-hero"))!;
-				const ringStage = h.container.findOne((el) => el.className.includes("ep-mom-sb-ring-stage"))!;
-				const glow = h.container.findOne((el) => el.className.includes("ep-mom-sb-glow"))!;
-				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
-				const center = h.container.findOne((el) => el.className.includes("ep-mom-sb-center"))!;
-				const multEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
-				const tierEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
-				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
-
-				assert.ok(card && hero && ringStage && glow && ring && center && multEl && tierEl && clockEl, "all luminous ring refs must exist");
+				assert.ok(card && hero && focusBox && ringStage && glow && ring && center && multEl && tierEl && clockEl, "all Co-Hero refs must exist");
 				assert.equal(center.children.length, 1, ".ep-mom-sb-center must contain ONLY multEl");
 				assert.equal(center.children[0], multEl, ".ep-mom-sb-center sole child must be multEl");
 				assert.equal(tierEl.parentNode, hero, "tierEl must sit directly inside .ep-mom-sb-hero below .ep-mom-sb-ring-stage");
@@ -2864,10 +2912,10 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				assert.equal(hero.children[1], tierEl, ".ep-mom-sb-hero child 1 must be tierEl");
 				assert.equal(tierEl.className.includes("ep-mom-tier-badge"), false, "tierEl must NOT carry .ep-mom-tier-badge pill class");
 				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
-				assert.equal(multEl.textContent, "0.59x");
+				assert.equal(multEl.textContent, "0,59×");
 				assert.equal(tierEl.textContent, "Nagyon húzz bele!");
 
-				// Transition -> 1.05x accelerated (in-place DOM identity preserved)
+				// Transition -> 1,05× accelerated (in-place DOM identity preserved)
 				h.emitSnap(
 					makeSnap({
 						paceMultiplier: 1.05,
@@ -2878,17 +2926,17 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 						isOvercharged: false,
 					}),
 				);
-				assert.equal(h.container.findOne((el) => el.className.includes("ep-mom-sb-card")), card);
+				assert.equal(h.container.findOne((el) => hasClass(el, "ep-mom-sb-card")), card);
 				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true"), ring);
 				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null), tierEl);
 				assert.equal(h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
 				assert.equal(ring.style["--ep-ring-deg"], "234deg");
 				assert.equal(ring.style["--ep-ring-color"], "#0d9488");
 				assert.equal(card.style["--ep-ring-color"], "#0d9488");
-				assert.equal(multEl.textContent, "1.05x");
+				assert.equal(multEl.textContent, "1,05×");
 				assert.equal(tierEl.textContent, "Gyorsított ↑");
 
-				// Transition -> 2.80x godlike overcharged
+				// Transition -> 2,80× godlike overcharged + 00:30 focus: barFill MUST NOT carry .ep-mom-bar-godlike shimmer!
 				h.emitSnap(
 					makeSnap({
 						paceMultiplier: 2.8,
@@ -2897,13 +2945,17 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 						todayProgressPct: 140,
 						todayRingPct: 100,
 						isOvercharged: true,
+						focus: { currentFocusBlockMinutes: 0.5, longestFocusBlockMinutes: 0.5, interruptionCount: 0, awayMinutes: 0 },
 					}),
 				);
 				assert.equal(ring.style["--ep-ring-deg"], "360deg");
 				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
+				assert.equal(multEl.textContent, "2,80×");
 				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), true);
 				assert.equal(card.className.includes("ep-mom-sb-card-overcharged"), true);
 				assert.equal(tierEl.className.includes("ep-mom-tier-badge"), false);
+				assert.equal(barFill.className.includes("ep-mom-bar-godlike"), false, "godlike daily pace at 00:30 focus must have 0 shimmer on sidebar barFill");
+				assert.equal(barFill.style.backgroundColor, "#ca8a04");
 
 				// Transition -> paused
 				h.emitSnap(
@@ -2922,14 +2974,15 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				assert.equal(card.className.includes("ep-mom-sb-card-paused"), true);
 				assert.equal(card.className.includes("ep-mom-sb-card-godlike"), false);
 				assert.equal(card.className.includes("ep-mom-sb-card-overcharged"), false);
-				assert.equal(h.container.findAll((el) => el.tagName === "SVG").length, 0);
+				assert.equal(hero.findAll((el) => el.tagName === "SVG").length, 0);
+				assert.equal(focusBox.findAll((el) => el.tagName === "SVG").length, 0);
 			} finally {
 				h.dispose();
 			}
 		});
 	});
 
-	it("EARS-3: break-ui edge matrix (warmup, schedule-lag Line-2 swap, friction dot, 240% overcharged gold, paused, stealth)", async () => {
+	it("EARS-3: break-ui edge matrix (warmup, permanent Ablakváltások ma during schedule lag, plain Hungarian status, friction dot, 240% overcharged gold, >=100:00 compact clock, paused, stealth)", async () => {
 		await withStubDocument(async () => {
 			const h = mountSidebarHarness(makeSnap({ isWarmup: true, todayProgressPct: 0, todayRingPct: 0, isOvercharged: false }));
 			try {
@@ -2939,18 +2992,23 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				const pctEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pct") === "true")!;
 				const ring = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
 				const frictionDot = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
-				const captionEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-caption") === "true")!;
+				const switchesRow = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-switches") === "true")!;
+				const interruptsEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true")!;
 				const scheduleEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-schedule") === "true")!;
+				const clockEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
 				const cardsEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
 
 				// Warmup + 0%
 				assert.equal(tierEl.textContent, "Bemelegítés");
 				assert.equal(pctEl.textContent, "Ma 0%");
 				assert.equal(ring.style["--ep-ring-deg"], "0deg");
-				assert.equal(captionEl.style.display, "");
-				assert.equal(scheduleEl.style.display, "none");
+				assert.equal(scheduleEl.textContent, "Bemelegítés");
+				assert.notEqual(switchesRow.style.display, "none", "Ablakváltások ma row must be visible at warmup");
+				assert.equal(interruptsEl.textContent, "0");
+				assert.equal(interruptsEl.getAttribute("data-tone"), "clean");
+				assert.equal(cardsEl.style.display, "none");
 
-				// Schedule-constrained 0.59x + 49% -> mutually exclusive Line-2 swap (caption hidden, schedule shown) + friction dot + cards
+				// Schedule-constrained 0,59× + 49% -> Ablakváltások ma STAYS VISIBLE, status is plain Hungarian (NEVER "Nap 83% · kész 49%"), full detail in title tooltip
 				const constrainedSnap = makeSnap({
 					paceMultiplier: 0.59,
 					pacePct: 59,
@@ -2965,20 +3023,24 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 					scheduleDonePct: 49,
 					helperFriction: { active: true, minutes: 7, message: "Rövid ismétlés javasolt" },
 					externalCardsToday: { reviewedCount: 12, dueCount: 5, relearningCount: 0, againCount: 1 },
+					focus: { currentFocusBlockMinutes: 100, longestFocusBlockMinutes: 100, interruptionCount: 5, awayMinutes: 6 },
 				});
-				assert.equal(formatCompactScheduleLag(constrainedSnap), "Nap 83% · kész 49%");
 				h.emitSnap(constrainedSnap);
 				assert.equal(pctEl.textContent, "Ma 49%");
 				assert.equal(ring.style["--ep-ring-deg"], "176.4deg");
 				assert.equal(frictionDot.getAttribute("data-active"), "true");
 				assert.equal(frictionDot.style.display, "");
-				assert.equal(captionEl.style.display, "none", "captionEl must hide when schedule lag occupies Line 2");
-				assert.equal(scheduleEl.style.display, "", "scheduleEl must show in Line 2 when constrained");
-				assert.equal(scheduleEl.textContent, "Nap 83% · kész 49%");
+				assert.notEqual(switchesRow.style.display, "none", "Ablakváltások ma MUST NEVER hide during schedule lag");
+				assert.equal(interruptsEl.textContent, "5");
+				assert.equal(interruptsEl.getAttribute("data-tone"), "warn");
+				assert.equal(scheduleEl.textContent.includes("Nap 83%"), false, "cryptic Nap X% · kész Y% must never appear in sidebar");
+				assert.equal(scheduleEl.textContent, "A terv mögött jársz");
 				assert.equal(scheduleEl.title, formatScheduleConstraintLine(constrainedSnap));
+				assert.equal(clockEl.textContent, "100:00");
+				assert.equal(clockEl.getAttribute("data-compact"), "true", ">=100:00 must set data-compact='true'");
 				assert.equal(cardsEl.title, "Kártyák ma: 12 átismételve · 5 esedékes · 1 újra");
 
-				// Unconstrained 240% overcharged -> clamped 360deg gold ring, Line-2 swaps back to captionEl
+				// Unconstrained 240% overcharged -> clamped 360deg gold ring, Túlteljesítve status, cards hidden when absent
 				const unconstrained240 = makeSnap({
 					paceMultiplier: 1.15,
 					pacePct: 115,
@@ -2990,20 +3052,26 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 					studyPaceMultiplier: 1.15,
 					scheduleElapsedPct: 70,
 					scheduleDonePct: 100,
+					externalCardsToday: undefined,
+					focus: { currentFocusBlockMinutes: 12, longestFocusBlockMinutes: 100, interruptionCount: 2, awayMinutes: 1 },
 				});
-				assert.equal(formatCompactScheduleLag(unconstrained240), null);
 				h.emitSnap(unconstrained240);
 				assert.equal(pctEl.textContent, "240% · Bónusz");
 				assert.equal(ring.style["--ep-ring-deg"], "360deg");
 				assert.equal(ring.style["--ep-ring-color"], "#ca8a04");
-				assert.equal(captionEl.style.display, "", "captionEl must restore when unconstrained");
-				assert.equal(scheduleEl.style.display, "none");
+				assert.equal(scheduleEl.textContent, "Túlteljesítve");
+				assert.equal(scheduleEl.title, "Túlteljesítve");
+				assert.equal(interruptsEl.textContent, "2");
+				assert.equal(interruptsEl.getAttribute("data-tone"), "neutral");
+				assert.equal(clockEl.getAttribute("data-compact"), "false");
+				assert.equal(cardsEl.style.display, "none", "cards row hides cleanly when absent");
 
-				// Paused state -> .ep-mom-sb-mult-paused, muted ring
+				// Paused state -> .ep-mom-sb-mult-paused, muted ring, Szüneteltetve status
 				h.emitSnap(makeSnap({ paused: true, paceMultiplier: 1.15, todayProgressPct: 100, todayRingPct: 100 }));
 				assert.equal(multEl.textContent, MOMENTUM_PAUSED_LABEL);
 				assert.equal(multEl.className.includes("ep-mom-sb-mult-paused"), true);
 				assert.equal(tierEl.textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(scheduleEl.textContent, "Szüneteltetve");
 				assert.equal(ring.style["--ep-ring-color"], "var(--muted-foreground)");
 
 				// Stealth mode: 0 text, smooth hollow ring + center dot, ZERO notch
@@ -3024,7 +3092,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		});
 	});
 
-	it("EARS-4: direct sibling pauseBtn & hideBtn on card, 0 nested interactives, click toggles pause without popover, and busy sync", async () => {
+	it("EARS-4: direct sibling trigger (aria-haspopup=dialog), pauseBtn & hideBtn on <article> card, 0 nested interactives, SVG icon toggle & busy sync without opening modal", async () => {
 		await withStubDocument(async () => {
 			let resolveGate: (() => void) | null = null;
 			let currentSnap = makeSnap({ paused: false, paceMultiplier: 1.05, pacePct: 105, tierId: "accelerated" });
@@ -3046,14 +3114,21 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				const triggerBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
 				const pauseBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!;
 				const hideBtn = h.container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!;
+				const contentLayer = h.container.findOne((el) => el.className.includes("ep-mom-sb-content"))!;
+				const announceEl = h.container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-announce") === "true")!;
 
-				assert.ok(pauseBtn, "pause button must be mounted");
+				assert.ok(pauseBtn && hideBtn && contentLayer && announceEl, "all sibling card layers must be mounted");
+				assert.equal(card.tagName, "ARTICLE");
 				assert.equal(pauseBtn.tagName, "BUTTON");
 				assert.equal(pauseBtn.getAttribute("type"), "button");
+				assert.equal(triggerBtn.getAttribute("aria-haspopup"), "dialog");
 				assert.equal(pauseBtn.parentNode, card, "pauseBtn must be direct sibling child of card");
 				assert.equal(hideBtn.parentNode, card, "hideBtn must be direct sibling child of card");
 				assert.equal(triggerBtn.parentNode, card, "triggerBtn must be direct sibling child of card");
-				assert.equal(card.children.length, 3, "card has exactly 3 direct sibling children: trigger, pause, hide");
+				assert.equal(contentLayer.parentNode, card, "contentLayer must be direct sibling child of card");
+				assert.equal(announceEl.parentNode, card, "sr-only announceEl must be direct sibling child of card");
+				assert.equal(card.children.length, 5, "card has 5 direct children: trigger, pause, hide, content, announce");
+				assert.equal(triggerBtn.children.length, 0, "overlay triggerBtn has 0 nested children");
 				assert.equal(
 					triggerBtn.findAll((el) => el !== triggerBtn && (el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT")).length,
 					0,
@@ -3063,7 +3138,12 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				assert.equal(pauseBtn.getAttribute("aria-pressed"), "false");
 				assert.equal(pauseBtn.getAttribute("aria-label"), "Tempó szüneteltetése");
 				assert.equal(pauseBtn.title, "Tempó szüneteltetése");
-				assert.ok(pauseBtn.findOne((el) => el.className.includes("ep-mom-sb-pause-icon")));
+				const [pauseSvg, playSvg] = pauseBtn.findAll((el) => el.tagName === "SVG");
+				assert.ok(pauseSvg && playSvg);
+				assert.equal(pauseSvg.getAttribute("class"), "ep-mom-sb-icon");
+				assert.equal(playSvg.getAttribute("class"), "ep-mom-sb-icon");
+				assert.equal(pauseSvg.style.display, "");
+				assert.equal(playSvg.style.display, "none");
 
 				// Click pauseBtn -> dispatches toggle-pause, disables controls while busy, NEVER opens popover
 				pauseBtn.click();
@@ -3074,7 +3154,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				assert.equal(h.updateCalls.length, 1);
 				assert.equal(h.updateCalls[0]!.action, "toggle-pause");
 
-				// Resolve -> flips to paused state and re-enables controls
+				// Resolve -> flips to paused state, toggles SVG display, and re-enables controls
 				resolveGate!();
 				await new Promise((r) => setTimeout(r, 25));
 				assert.equal(pauseBtn.disabled, false);
@@ -3083,6 +3163,8 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				assert.equal(pauseBtn.getAttribute("aria-pressed"), "true");
 				assert.equal(pauseBtn.getAttribute("aria-label"), "Folytatás");
 				assert.equal(pauseBtn.title, "Folytatás");
+				assert.equal(pauseSvg.style.display, "none");
+				assert.equal(playSvg.style.display, "");
 				assert.equal(h.getOpenDialogCount(), 0);
 			} finally {
 				h.dispose();
@@ -3090,7 +3172,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		});
 	});
 
-	it("EARS-5: Emil CSS hygiene audit, light theme overrides, ghost controls opacity: 0 at rest, and zero legacy tachometer CSS", () => {
+	it("EARS-5: Emil CSS hygiene audit, 5-tier Dark/Light focus palettes, Living Amber GPU-only keyframes, paired masks, ghost controls & reduced-motion fallback", () => {
 		const cssRaw = fs.readFileSync(path.resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
 		const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
 
@@ -3102,7 +3184,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		assert.match(ringPropMatch![1]!, /syntax:\s*"<angle>"/);
 		assert.equal(/@property\s+--ep-pace-deg\b/.test(css), false, "@property --ep-pace-deg must be deleted");
 
-		// Zero legacy tachometer CSS tokens or classes
+		// Zero legacy tachometer or obsolete v4.8 sidebar CSS selectors
 		for (const legacy of [
 			"--ep-dial-track",
 			"--ep-dial-tick",
@@ -3117,17 +3199,25 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 			".ep-mom-sb-sub",
 			".ep-mom-sb-tier-row",
 			".ep-mom-sb-stealth-notch",
+			".ep-mom-sb-caption",
+			".ep-mom-sb-row-primary",
+			".ep-mom-sb-pause-icon",
+			".ep-mom-sb-hide-icon",
 		]) {
-			assert.equal(css.includes(legacy), false, `legacy tachometer CSS token/selector must be deleted: ${legacy}`);
+			assert.equal(css.includes(legacy), false, `legacy/obsolete CSS token/selector must be deleted: ${legacy}`);
 		}
+		assert.equal(/\.ep-mom-sb-focus\s*\{/.test(css), false, "obsolete .ep-mom-sb-focus rule must be deleted");
 
-		// 2. Paired -webkit-mask-image and mask-image present on radial ring mask
+		// 2. Paired -webkit-mask-image and mask-image present on BOTH radial ring mask AND linear aurora mask
 		assert.match(css, /-webkit-mask-image:\s*radial-gradient\(/);
 		assert.match(css, /(?<!-webkit-)mask-image:\s*radial-gradient\(/);
+		assert.match(css, /-webkit-mask-image:\s*linear-gradient\(/);
+		assert.match(css, /(?<!-webkit-)mask-image:\s*linear-gradient\(/);
 
-		// 3. Parse top-level and @media-nested CSS rules to inspect every .ep-mom-sb-* rule
+		// 3. Parse top-level, @media-nested, and @keyframes CSS blocks
 		type RuleEntry = { selector: string; body: string; media: string | null };
 		const rules: RuleEntry[] = [];
+		const keyframes = new Map<string, string>();
 		const parseBlocks = (src: string, media: string | null) => {
 			let i = 0;
 			while (i < src.length) {
@@ -3146,6 +3236,9 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 				const body = src.slice(open + 1, j - 1);
 				if (header.startsWith("@media")) {
 					parseBlocks(body, header);
+				} else if (header.startsWith("@keyframes")) {
+					const name = header.replace(/^@keyframes\s+/, "").trim();
+					keyframes.set(name, body);
 				} else if (!header.startsWith("@")) {
 					rules.push({ selector: header, body, media });
 				}
@@ -3155,7 +3248,7 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		parseBlocks(css, null);
 
 		const sbRules = rules.filter((r) => r.selector.includes(".ep-mom-sb-"));
-		assert.ok(sbRules.length >= 15, "expected comprehensive .ep-mom-sb-* ruleset");
+		assert.ok(sbRules.length >= 30, "expected comprehensive Co-Hero .ep-mom-sb-* ruleset");
 
 		for (const r of sbRules) {
 			assert.equal(/transition\s*:\s*all\b/i.test(r.body), false, `transition: all forbidden in ${r.selector}`);
@@ -3171,10 +3264,47 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 			}
 		}
 
-		// 4. Light theme overrides under .light .ep-mom-sb-card
+		// 3b. Living Amber & celebration keyframes hygiene (strict GPU-only transform + opacity, 0 scale(0), 0 ease-in)
+		for (const kfName of ["ep-amber-rise", "ep-amber-drift", "ep-focus-unlock", "ep-diamond-unlock"]) {
+			const body = keyframes.get(kfName);
+			assert.ok(body, `@keyframes ${kfName} must exist`);
+			assert.equal(/scale\(\s*0\s*\)/i.test(body!), false, `scale(0) forbidden in @keyframes ${kfName}`);
+			assert.equal(/\bease-in\b(?!-out)/i.test(body!), false, `standalone ease-in forbidden in @keyframes ${kfName}`);
+		}
+		for (const amberKf of ["ep-amber-rise", "ep-amber-drift"]) {
+			const body = keyframes.get(amberKf)!;
+			assert.equal(/\b(filter|box-shadow|background-position|width|height|top|left)\s*:/i.test(body), false, `${amberKf} must animate ONLY transform and opacity`);
+			const propMatches = [...body.matchAll(/([a-z-]+)\s*:/gi)].map((m) => m[1]!.toLowerCase());
+			assert.ok(propMatches.length > 0, `${amberKf} must declare properties`);
+			for (const prop of propMatches) {
+				assert.ok(prop === "transform" || prop === "opacity", `${amberKf} found non-GPU property: ${prop}`);
+			}
+		}
+
+		// 4. Dark + .light overrides for card, all 5 focus tiers (0..4), and all 3 switch tones
 		const lightCard = sbRules.find((r) => r.selector.trim() === ".light .ep-mom-sb-card");
 		assert.ok(lightCard, ".light .ep-mom-sb-card override rule required");
 		assert.match(lightCard!.body, /--ep-glow-opacity:\s*0\.11/);
+		for (const tier of ["0", "1", "2", "3", "4"]) {
+			assert.ok(
+				sbRules.some((r) => !r.selector.includes(".light") && r.selector.includes(`data-focus-tier="${tier}"`)),
+				`Dark palette rule required for data-focus-tier="${tier}"`,
+			);
+			assert.ok(
+				sbRules.some((r) => r.selector.includes(".light") && r.selector.includes(`data-focus-tier="${tier}"`)),
+				`Light palette override required for data-focus-tier="${tier}"`,
+			);
+		}
+		for (const tone of ["clean", "neutral", "warn"]) {
+			assert.ok(
+				sbRules.some((r) => !r.selector.includes(".light") && r.selector.includes(`data-tone="${tone}"`)),
+				`Dark switch tone required for data-tone="${tone}"`,
+			);
+			assert.ok(
+				sbRules.some((r) => r.selector.includes(".light") && r.selector.includes(`data-tone="${tone}"`)),
+				`Light switch tone override required for data-tone="${tone}"`,
+			);
+		}
 
 		// 5. Ghost controls opacity: 0 at rest under @media (hover: hover) and (pointer: fine)
 		const ghostAtRest = sbRules.find(
@@ -3190,8 +3320,8 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		assert.ok(ghostAtRest && /opacity:\s*0\b/.test(ghostAtRest.body), "ghost controls must default to opacity: 0 at rest on hover-capable devices");
 
 		// 6. Tactile :active press scales present
-		const triggerActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-trigger:active"));
-		assert.ok(triggerActive && /scale\(0\.985\)/.test(triggerActive.body), ".ep-mom-sb-trigger:active scale(0.985) required");
+		const triggerActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-trigger:active") && r.selector.includes(".ep-mom-sb-content"));
+		assert.ok(triggerActive && /scale\(0\.985\)/.test(triggerActive.body), ".ep-mom-sb-trigger:active ~ .ep-mom-sb-content scale(0.985) required");
 		const pauseActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-pause:active"));
 		const hideActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-hide:active"));
 		const stealthActive = sbRules.find((r) => r.selector.includes(".ep-mom-sb-stealth:active"));
@@ -3199,13 +3329,24 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 		assert.ok(hideActive && /scale\(0\.95\)/.test(hideActive.body), ".ep-mom-sb-hide:active scale(0.95) required");
 		assert.ok(stealthActive && /scale\(0\.95\)/.test(stealthActive.body), ".ep-mom-sb-stealth:active scale(0.95) required");
 
-		// 7. Nuanced prefers-reduced-motion: reduce disables ring/bar transitions while preserving gentle opacity/color transitions
+		// 7. Nuanced prefers-reduced-motion: reduce disables ring/bar/aurora/celebration/diamond animations while preserving gentle 160ms ease color/opacity transitions
 		const reducedRules = rules.filter((r) => r.media !== null && r.media.includes("prefers-reduced-motion: reduce"));
 		const reducedSb = reducedRules.filter((r) => r.selector.includes(".ep-mom-sb-"));
-		assert.ok(reducedSb.length >= 2, "prefers-reduced-motion must include sidebar rules");
+		assert.ok(reducedSb.length >= 4, "prefers-reduced-motion must include sidebar rules");
 		const reducedBodyJoined = reducedSb.map((r) => r.body).join("\n");
+		const reducedSelJoined = reducedSb.map((r) => r.selector).join("\n");
 		assert.match(reducedBodyJoined, /color\s+160ms\s+ease/);
 		assert.match(reducedBodyJoined, /opacity\s+160ms\s+ease/);
+		for (const reqSel of [
+			".ep-mom-sb-ring",
+			".ep-mom-sb-bar-track .ep-mom-bar-fill",
+			".ep-mom-sb-aurora::before",
+			".ep-mom-sb-aurora::after",
+			".ep-mom-sb-celebration",
+			".ep-mom-sb-diamond-core",
+		]) {
+			assert.equal(reducedSelJoined.includes(reqSel), true, `prefers-reduced-motion must cover ${reqSel}`);
+		}
 		const reducedTransformDisable = reducedSb.find(
 			(r) =>
 				r.selector.includes(".ep-mom-sb-ring") &&
@@ -3215,6 +3356,686 @@ describe("Sidebar Luminous Ring v2 Geometry, Minimalist DOM & Break-UI Edge Matr
 			reducedTransformDisable && /transition:\s*none/.test(reducedTransformDisable.body),
 			"prefers-reduced-motion must disable ring and bar transitions",
 		);
+	});
+});
+
+describe("Exam Planner v4.9.0 — Co-Hero Pure Helpers, 5-Tier Focus Ladder & Anti-Spam Celebration State Machine", () => {
+	it("V490-1: pure helpers edge cases (resolveFocusTier, resolveSidebarFocusTitle, classifySwitchTone, formatDailyPaceStatus, formatSidebarMultiplier)", () => {
+		assert.deepEqual([...FOCUS_TIER_THRESHOLDS_SEC], [240, 480, 900, 1800]);
+
+		// resolveFocusTier boundaries
+		const tierCases: Array<[number, 0 | 1 | 2 | 3 | 4, string, 0 | 1 | 2 | 3 | 4, number | null, string, number, number, string]> = [
+			[-5, 0, "Fókusz", 0, 4, "4 percnél új szint", 0, 0, ""],
+			[Number.NaN, 0, "Fókusz", 0, 4, "4 percnél új szint", 0, 0, ""],
+			[0, 0, "Fókusz", 0, 4, "4 percnél új szint", 0, 0, ""],
+			[239, 0, "Fókusz", 0, 4, "4 percnél új szint", 0, 0, ""],
+			[240, 1, "Fókusz", 1, 8, "8 percnél új szint", 460, 0.12, "4 perc megszakítás nélküli fókusz"],
+			[479, 1, "Fókusz", 1, 8, "8 percnél új szint", 460, 0.12, "4 perc megszakítás nélküli fókusz"],
+			[480, 2, "Stabil fókusz", 2, 15, "15 percnél új szint", 500, 0.16, "Stabil fókusz — 8 perc"],
+			[899, 2, "Stabil fókusz", 2, 15, "15 percnél új szint", 500, 0.16, "Stabil fókusz — 8 perc"],
+			[900, 3, "Mély fókusz", 3, 30, "30 percnél új szint", 560, 0.21, "Mély fókusz — 15 perc"],
+			[1799, 3, "Mély fókusz", 3, 30, "30 percnél új szint", 560, 0.21, "Mély fókusz — 15 perc"],
+			[1800, 4, "Csúcsfókusz", 4, null, "", 640, 0.30, "Csúcsfókusz — 30 perc"],
+			[7200, 4, "Csúcsfókusz", 4, null, "", 640, 0.30, "Csúcsfókusz — 30 perc"],
+		];
+		for (const [sec, tier, title, diamonds, nextMin, nextCaption, dur, peak, ann] of tierCases) {
+			const meta = resolveFocusTier(sec);
+			assert.equal(meta.tier, tier, `sec=${sec} tier`);
+			assert.equal(meta.title, title, `sec=${sec} title`);
+			assert.equal(meta.earnedDiamonds, diamonds, `sec=${sec} diamonds`);
+			assert.equal(meta.nextThresholdMinutes, nextMin, `sec=${sec} nextMin`);
+			assert.equal(meta.nextCaption, nextCaption, `sec=${sec} nextCaption`);
+			assert.equal(meta.unlockDurationMs, dur, `sec=${sec} dur`);
+			assert.equal(meta.unlockPeakOpacity, peak, `sec=${sec} peak`);
+			assert.equal(meta.announcement, ann, `sec=${sec} announcement`);
+		}
+
+		// resolveSidebarFocusTitle
+		const t3 = resolveFocusTier(900);
+		const t0 = resolveFocusTier(0);
+		assert.equal(resolveSidebarFocusTitle(t3, { paused: false, isRunning: true, totalSeconds: 900 }), "Mély fókusz");
+		assert.equal(resolveSidebarFocusTitle(t3, { paused: true, isRunning: false, totalSeconds: 900 }), MOMENTUM_PAUSED_LABEL);
+		assert.equal(resolveSidebarFocusTitle(t3, { paused: false, isRunning: false, totalSeconds: 900 }), "Inaktív");
+		assert.equal(resolveSidebarFocusTitle(t0, { paused: false, isRunning: false, totalSeconds: 0 }), "Fókusz");
+
+		// classifySwitchTone
+		assert.equal(classifySwitchTone(-1), "clean");
+		assert.equal(classifySwitchTone(Number.NaN), "clean");
+		assert.equal(classifySwitchTone(0), "clean");
+		assert.equal(classifySwitchTone(1), "neutral");
+		assert.equal(classifySwitchTone(4), "neutral");
+		assert.equal(classifySwitchTone(5), "warn");
+		assert.equal(classifySwitchTone(42), "warn");
+
+		// formatDailyPaceStatus precedence
+		const baseStatus = {
+			todayProgressPct: 50,
+			todayTargetMinutes: 90,
+			scheduleElapsedPct: 50,
+			scheduleDonePct: 50,
+			isWarmup: false,
+			isOvercharged: false,
+			paused: false,
+		};
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, todayTargetMinutes: 0 }), "Nincs napi cél");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, todayTargetMinutes: Number.NaN }), "Nincs napi cél");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, paused: true }), "Szüneteltetve");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, todayProgressPct: 100, isOvercharged: false }), "Mai cél teljesítve");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, todayProgressPct: 120, isOvercharged: true }), "Túlteljesítve");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, isWarmup: true }), "Bemelegítés");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: undefined }), "Mai tempó");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleDonePct: undefined }), "Mai tempó");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: 60, scheduleDonePct: 56 }), "A terv mögött jársz");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: 60, scheduleDonePct: 57 }), "Időben vagy");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: 60, scheduleDonePct: 60 }), "Időben vagy");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: 60, scheduleDonePct: 63 }), "Időben vagy");
+		assert.equal(formatDailyPaceStatus({ ...baseStatus, scheduleElapsedPct: 60, scheduleDonePct: 64 }), "Előnyben vagy");
+
+		// formatSidebarMultiplier
+		assert.equal(formatSidebarMultiplier(0), "0,00×");
+		assert.equal(formatSidebarMultiplier(0.3), "0,30×");
+		assert.equal(formatSidebarMultiplier(1.04), "1,04×");
+		assert.equal(formatSidebarMultiplier(4.5), "3,00×");
+		assert.equal(formatSidebarMultiplier(Number.NaN), "1,00×");
+	});
+
+	it("V490-2: live 4m/8m/15m/30m crossings celebrate once with exact CSS vars/diamonds/announcement, clean up on animationend, and handle single-tick multi-tier jump & distraction reset", async () => {
+		await withStubDocument(async () => {
+			const t0 = 1_781_000_000_000;
+			let fakeNow = t0;
+			let registeredWidget: PluginView | null = null;
+			const notifListeners: Array<(e: PluginNotification) => void> = [];
+			const abort = new AbortController();
+			const mountAbort = new AbortController();
+			const container = new StubElement("div");
+
+			const startSnap = makeSnap({
+				computedAtMs: t0,
+				isWarmup: false,
+				paused: false,
+				focus: { currentFocusBlockMinutes: 3.95, longestFocusBlockMinutes: 3.95, interruptionCount: 0, awayMinutes: 0 },
+			});
+			let serverSnap = startSnap;
+
+			const docListeners = new Map<string, Array<() => void>>();
+			const docTarget = {
+				visibilityState: "visible",
+				hasFocus: () => true,
+				addEventListener: (type: string, fn: () => void, opts?: { signal?: AbortSignal }) => {
+					if (opts?.signal?.aborted) return;
+					const list = docListeners.get(type) ?? [];
+					list.push(fn);
+					docListeners.set(type, list);
+				},
+			};
+
+			const mockCtx = {
+				manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.9.0", minAppVersion: "0.7.0" },
+				signal: abort.signal,
+				cleanup: () => undefined,
+				registerView: () => () => undefined,
+				registerAction: () => () => undefined,
+				placeAction: () => () => undefined,
+				refreshActions: () => undefined,
+				registerSidebarWidget: (w: PluginView) => {
+					registeredWidget = w;
+					return () => undefined;
+				},
+				registerSettings: () => () => undefined,
+				registerToolRenderer: () => () => undefined,
+				call: async (op: string) => {
+					if (op === "get-momentum") return serverSnap;
+					return serverSnap;
+				},
+				onNotification: (l: (e: PluginNotification) => void) => {
+					notifListeners.push(l);
+					return () => undefined;
+				},
+				onAppEvent: () => () => undefined,
+				onResync: () => () => undefined,
+				app: {
+					pathname: () => "/chat/session-alpha",
+					openSession: () => undefined,
+					openHome: () => undefined,
+					openView: () => undefined,
+					openSettings: () => undefined,
+				},
+				ui: {
+					mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+					mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+					openDialog: () => ({ update: () => undefined, dispose: () => undefined }),
+				},
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerMomentumTopBar(mockCtx, {
+				liveTickMs: 0,
+				clockTickMs: 15,
+				awaySafetyFlushMs: 0,
+				routePollMs: 0,
+				bootTelemetryDelayMs: 0,
+				now: () => fakeNow,
+				windowTarget: null,
+				documentTarget: docTarget,
+			});
+
+			try {
+				(registeredWidget as unknown as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+				await new Promise((r) => setTimeout(r, 25));
+
+				const card = container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
+				const focusBox = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-focus-box") === "true")!;
+				const focusTitle = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-focus-title") === "true")!;
+				const celebration = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-celebration") === "true")!;
+				const nextEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-next") === "true")!;
+				const announceEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-announce") === "true")!;
+				const interruptsEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true")!;
+				const diamonds = container.findAll((el) => el.className.split(/\s+/).includes("ep-mom-sb-diamond"));
+				const diamondCores = container.findAll((el) => el.className.split(/\s+/).includes("ep-mom-sb-diamond-core"));
+				assert.equal(diamonds.length, 4);
+				assert.equal(diamondCores.length, 4);
+
+				// 03:57 -> Tier 0, 0 diamonds, no celebration
+				assert.equal(card.getAttribute("data-focus-tier"), "0");
+				assert.equal(celebration.className.includes("is-playing"), false);
+
+				// Live tick 03:57 -> 04:00 (Tier 0 -> 1)
+				fakeNow = t0 + 3_000;
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(card.getAttribute("data-focus-tier"), "1");
+				assert.equal(focusBox.getAttribute("data-focus-tier"), "1");
+				assert.equal(diamonds[0]!.getAttribute("data-earned"), "true");
+				assert.equal(diamonds[1]!.getAttribute("data-earned"), "false");
+				assert.equal(focusTitle.textContent, "Fókusz");
+				assert.equal(nextEl.textContent, "8 percnél új szint");
+				assert.equal(celebration.className.includes("is-playing"), true);
+				assert.equal(celebration.getAttribute("data-celebrate-tier"), "1");
+				assert.equal(celebration.style["--ep-unlock-duration"], "460ms");
+				assert.equal(celebration.style["--ep-unlock-peak"], "0.12");
+				assert.equal(diamondCores[0]!.className.includes("ep-mom-sb-diamond-unlock"), true);
+				assert.equal(announceEl.textContent, "4 perc megszakítás nélküli fókusz");
+
+				// Fire animationend -> removes is-playing immediately
+				for (const fn of celebration.listeners.get("animationend") ?? []) fn();
+				assert.equal(celebration.className.includes("is-playing"), false);
+
+				// Live tick -> 08:00 (Tier 1 -> 2, Stabil fókusz)
+				fakeNow = t0 + 243_000;
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(card.getAttribute("data-focus-tier"), "2");
+				assert.equal(focusTitle.textContent, "Stabil fókusz");
+				assert.equal(diamonds.filter((d) => d.getAttribute("data-earned") === "true").length, 2);
+				assert.equal(nextEl.textContent, "15 percnél új szint");
+				assert.equal(celebration.className.includes("is-playing"), true);
+				assert.equal(celebration.getAttribute("data-celebrate-tier"), "2");
+				assert.equal(celebration.style["--ep-unlock-duration"], "500ms");
+				assert.equal(celebration.style["--ep-unlock-peak"], "0.16");
+				for (const fn of celebration.listeners.get("animationend") ?? []) fn();
+
+				// Backend confirms 8m progress (opens fresh 10m unconfirmed budget), then live tick -> 15:00 (Tier 2 -> 3, Mély fókusz)
+				const confirm8m = makeSnap({
+					computedAtMs: fakeNow,
+					isWarmup: false,
+					paused: false,
+					focus: { currentFocusBlockMinutes: 8, longestFocusBlockMinutes: 8, interruptionCount: 0, awayMinutes: 0 },
+				});
+				serverSnap = confirm8m;
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: confirm8m });
+				fakeNow += 420_000; // +7m -> 15:00
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(card.getAttribute("data-focus-tier"), "3");
+				assert.equal(focusTitle.textContent, "Mély fókusz");
+				assert.equal(diamonds.filter((d) => d.getAttribute("data-earned") === "true").length, 3);
+				assert.equal(nextEl.textContent, "30 percnél új szint");
+				assert.equal(celebration.className.includes("is-playing"), true);
+				assert.equal(celebration.getAttribute("data-celebrate-tier"), "3");
+				assert.equal(celebration.style["--ep-unlock-duration"], "560ms");
+				assert.equal(celebration.style["--ep-unlock-peak"], "0.21");
+				for (const fn of celebration.listeners.get("animationend") ?? []) fn();
+
+				// Backend confirms 15m -> 24m progress as study continues, then live tick -> 30:00 (Tier 3 -> 4, Csúcsfókusz, nextEl hidden, 640ms / 0.30)
+				const confirm15m = makeSnap({
+					computedAtMs: fakeNow,
+					isWarmup: false,
+					paused: false,
+					focus: { currentFocusBlockMinutes: 15, longestFocusBlockMinutes: 15, interruptionCount: 0, awayMinutes: 0 },
+				});
+				serverSnap = confirm15m;
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: confirm15m });
+				fakeNow += 540_000; // +9m -> 24:00
+				const confirm24m = makeSnap({
+					computedAtMs: fakeNow,
+					isWarmup: false,
+					paused: false,
+					focus: { currentFocusBlockMinutes: 24, longestFocusBlockMinutes: 24, interruptionCount: 0, awayMinutes: 0 },
+				});
+				serverSnap = confirm24m;
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: confirm24m });
+				fakeNow += 360_000; // +6m -> 30:00
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(card.getAttribute("data-focus-tier"), "4");
+				assert.equal(focusTitle.textContent, "Csúcsfókusz");
+				assert.equal(diamonds.filter((d) => d.getAttribute("data-earned") === "true").length, 4);
+				assert.equal(nextEl.style.display, "none");
+				assert.equal(celebration.className.includes("is-playing"), true);
+				assert.equal(celebration.getAttribute("data-celebrate-tier"), "4");
+				assert.equal(celebration.style["--ep-unlock-duration"], "640ms");
+				assert.equal(celebration.style["--ep-unlock-peak"], "0.3");
+				assert.equal(announceEl.textContent, "Csúcsfókusz — 30 perc");
+				for (const fn of celebration.listeners.get("animationend") ?? []) fn();
+
+				// Distraction reset: 30:00 -> 00:00, interruptionCount 0 -> 3 => Tier 0, 0 diamonds, Fókusz, announceEl="", no celebration
+				const resetSnap = makeSnap({
+					computedAtMs: fakeNow,
+					isWarmup: false,
+					paused: false,
+					focus: { currentFocusBlockMinutes: 0, longestFocusBlockMinutes: 30, interruptionCount: 3, awayMinutes: 2 },
+				});
+				serverSnap = resetSnap;
+				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: resetSnap });
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(card.getAttribute("data-focus-tier"), "0");
+				assert.equal(diamonds.filter((d) => d.getAttribute("data-earned") === "true").length, 0);
+				assert.equal(focusTitle.textContent, "Fókusz");
+				assert.equal(nextEl.style.display, "");
+				assert.equal(nextEl.textContent, "4 percnél új szint");
+				assert.equal(interruptsEl.textContent, "3");
+				assert.equal(interruptsEl.getAttribute("data-tone"), "neutral");
+				assert.equal(announceEl.textContent, "");
+				assert.equal(celebration.className.includes("is-playing"), false);
+
+				// Single-tick multi-threshold jump (00:00 -> 09:00 crossing 4m + 8m simultaneously): exactly 1 celebration with data-celebrate-tier="2"
+				fakeNow += 540_000;
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(card.getAttribute("data-focus-tier"), "2");
+				assert.equal(celebration.className.includes("is-playing"), true);
+				assert.equal(celebration.getAttribute("data-celebrate-tier"), "2");
+				assert.equal(announceEl.textContent, "Stabil fókusz — 8 perc");
+			} finally {
+				mountAbort.abort();
+				ctrl.dispose();
+				abort.abort();
+			}
+		});
+	});
+
+	it("V490-3: anti-spam celebration guards (initial hydrate @ 32:00, modal open/close, pause->resume, hidden->visible no-leak, checkpointedMs routine hydrate vs catch-up, stealth restore, reduced-motion, null/minimal documentTarget)", async () => {
+		await withStubDocument(async () => {
+			// Helper for anti-spam scenarios
+			async function createAntiSpamHarness(opts: {
+				initialFocusMin: number;
+				documentTarget?: { visibilityState?: string; hasFocus?: () => boolean; addEventListener?: (t: string, fn: () => void, o?: { signal?: AbortSignal }) => void } | null;
+			}) {
+				const t0 = 1_782_000_000_000;
+				let fakeNow = t0;
+				let registeredWidget: PluginView | null = null;
+				const notifListeners: Array<(e: PluginNotification) => void> = [];
+				const resyncListeners: Array<() => void> = [];
+				const abort = new AbortController();
+				const mountAbort = new AbortController();
+				const container = new StubElement("div");
+				let dialogAbort: AbortController | null = null;
+				let serverSnap = makeSnap({
+					computedAtMs: t0,
+					isWarmup: false,
+					paused: false,
+					focus: { currentFocusBlockMinutes: opts.initialFocusMin, longestFocusBlockMinutes: opts.initialFocusMin, interruptionCount: 0, awayMinutes: 0 },
+				});
+
+				const mockCtx = {
+					manifest: { apiVersion: 1, id: "exam-planner", name: "Vizsgatervező", version: "4.9.0", minAppVersion: "0.7.0" },
+					signal: abort.signal,
+					cleanup: () => undefined,
+					registerView: () => () => undefined,
+					registerAction: () => () => undefined,
+					placeAction: () => () => undefined,
+					refreshActions: () => undefined,
+					registerSidebarWidget: (w: PluginView) => {
+						registeredWidget = w;
+						return () => undefined;
+					},
+					registerSettings: () => () => undefined,
+					registerToolRenderer: () => () => undefined,
+					call: async (op: string, input?: unknown) => {
+						if (op === "get-momentum") return { ...serverSnap, computedAtMs: fakeNow };
+						if (op === "update-momentum-state") {
+							const p = (input ?? {}) as Record<string, unknown>;
+							if (p.action === "toggle-pause") {
+								serverSnap = { ...serverSnap, paused: !serverSnap.paused, computedAtMs: fakeNow };
+							} else if (p.action === "toggle-hidden") {
+								serverSnap = { ...serverSnap, pillHidden: Boolean(p.pillHidden), computedAtMs: fakeNow };
+							}
+							return serverSnap;
+						}
+						return serverSnap;
+					},
+					onNotification: (l: (e: PluginNotification) => void) => {
+						notifListeners.push(l);
+						return () => undefined;
+					},
+					onAppEvent: () => () => undefined,
+					onResync: (l: () => void) => {
+						resyncListeners.push(l);
+						return () => undefined;
+					},
+					app: {
+						pathname: () => "/chat/session-beta",
+						openSession: () => undefined,
+						openHome: () => undefined,
+						openView: () => undefined,
+						openSettings: () => undefined,
+					},
+					ui: {
+						mountButton: () => ({ update: () => undefined, dispose: () => undefined }),
+						mountBadge: () => ({ update: () => undefined, dispose: () => undefined }),
+						openDialog: (props: PluginDialogProps) => {
+							dialogAbort?.abort();
+							dialogAbort = new AbortController();
+							const dlg = new StubElement("div");
+							if (typeof props.content === "function") {
+								props.content(dlg as unknown as HTMLElement, dialogAbort.signal);
+							}
+							return {
+								update: () => undefined,
+								dispose: () => {
+									dialogAbort?.abort();
+									props.onClose?.();
+								},
+							};
+						},
+					},
+				} as unknown as PluginFrontendContext;
+
+				const ctrl = registerMomentumTopBar(mockCtx, {
+					liveTickMs: 0,
+					clockTickMs: 15,
+					awaySafetyFlushMs: 0,
+					routePollMs: 0,
+					bootTelemetryDelayMs: 0,
+					now: () => fakeNow,
+					windowTarget: null,
+					documentTarget: opts.documentTarget,
+				});
+				(registeredWidget as unknown as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
+				await new Promise((r) => setTimeout(r, 30));
+
+				return {
+					t0,
+					container,
+					getNow: () => fakeNow,
+					setNow: (ms: number) => {
+						fakeNow = ms;
+					},
+					advanceMs: (ms: number) => {
+						fakeNow += ms;
+					},
+					setServerSnap: (s: MomentumSnapshot) => {
+						serverSnap = s;
+					},
+					emitSnap: (s: MomentumSnapshot) => {
+						serverSnap = s;
+						for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: s });
+					},
+					card: () => container.findOne((el) => el.className.includes("ep-mom-sb-card"))!,
+					focusTitle: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-focus-title") === "true")!,
+					celebration: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-celebration") === "true")!,
+					diamonds: () => container.findAll((el) => el.className.split(/\s+/).includes("ep-mom-sb-diamond")),
+					triggerBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!,
+					pauseBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!,
+					hideBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true")!,
+					stealthBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-stealth") === "true")!,
+					closeDialog: () => {
+						dialogAbort?.abort();
+					},
+					dispose: () => {
+						dialogAbort?.abort();
+						mountAbort.abort();
+						ctrl.dispose();
+						abort.abort();
+					},
+				};
+			}
+
+			// 1. Initial hydrate directly at 32:00 -> Tier 4 + 4 diamonds immediately, 0 celebration!
+			const h1 = await createAntiSpamHarness({ initialFocusMin: 32, documentTarget: null });
+			try {
+				assert.equal(h1.card().getAttribute("data-focus-tier"), "4");
+				assert.equal(h1.diamonds().filter((d) => d.getAttribute("data-earned") === "true").length, 4);
+				assert.equal(h1.celebration().className.includes("is-playing"), false, "initial hydrate @ 32:00 must NOT celebrate");
+			} finally {
+				h1.dispose();
+			}
+
+			// 2. Modal open/close @ 18:42, Pause (3 diamonds preserved, Szünet, data-running=false) -> Resume, Stealth hide -> restore @ 16:00: ALL 0 celebrations!
+			// Also verifies stub documentTarget without addEventListener does not throw.
+			const h2 = await createAntiSpamHarness({
+				initialFocusMin: 18.7,
+				documentTarget: { visibilityState: "visible", hasFocus: () => true },
+			});
+			try {
+				assert.equal(h2.card().getAttribute("data-focus-tier"), "3");
+				assert.equal(h2.celebration().className.includes("is-playing"), false);
+
+				// Modal open/close
+				h2.triggerBtn().click();
+				await new Promise((r) => setTimeout(r, 25));
+				h2.closeDialog();
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h2.celebration().className.includes("is-playing"), false, "modal open/close must NOT celebrate");
+
+				// Pause -> diamonds preserved, title Szünet, data-running=false, data-paused=true
+				h2.pauseBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h2.card().getAttribute("data-running"), "false");
+				assert.equal(h2.card().getAttribute("data-paused"), "true");
+				assert.equal(h2.focusTitle().textContent, MOMENTUM_PAUSED_LABEL);
+				assert.equal(h2.diamonds().filter((d) => d.getAttribute("data-earned") === "true").length, 3, "earned diamonds must stay visible during pause");
+
+				// Resume -> 0 celebration
+				h2.pauseBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h2.card().getAttribute("data-running"), "true");
+				assert.equal(h2.celebration().className.includes("is-playing"), false, "pause->resume must NOT celebrate");
+
+				// Stealth hide -> restore -> Tier 3 set silently, 0 celebration!
+				h2.hideBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				h2.stealthBtn().click();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h2.card().getAttribute("data-focus-tier"), "3");
+				assert.equal(h2.celebration().className.includes("is-playing"), false, "stealth restore must NOT celebrate");
+			} finally {
+				h2.dispose();
+			}
+
+			// 3. visibilitychange hidden -> visible crossing 4m suppresses celebration WITHOUT leaking suppression to next live 07:59->08:00 crossing!
+			const visListeners: Array<() => void> = [];
+			const visDoc = {
+				visibilityState: "visible",
+				hasFocus: () => true,
+				addEventListener: (type: string, fn: () => void, opts?: { signal?: AbortSignal }) => {
+					if (type === "visibilitychange" && !opts?.signal?.aborted) visListeners.push(fn);
+				},
+			};
+			const h3 = await createAntiSpamHarness({ initialFocusMin: 3.5, documentTarget: visDoc });
+			try {
+				// Hide tab -> backend advances past 4:00 (5.0m) -> return visible
+				visDoc.visibilityState = "hidden";
+				for (const fn of [...visListeners]) fn();
+				h3.advanceMs(90_000);
+				h3.emitSnap(
+					makeSnap({
+						computedAtMs: h3.getNow(),
+						isWarmup: false,
+						paused: false,
+						focus: { currentFocusBlockMinutes: 5.0, longestFocusBlockMinutes: 5.0, interruptionCount: 0, awayMinutes: 0 },
+					}),
+				);
+				visDoc.visibilityState = "visible";
+				for (const fn of [...visListeners]) fn();
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h3.card().getAttribute("data-focus-tier"), "1");
+				assert.equal(h3.celebration().className.includes("is-playing"), false, "hidden->visible catch-up must NOT celebrate");
+
+				// Now live-study to 08:00 -> MUST celebrate (no leaked suppression flag!)
+				h3.advanceMs(180_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h3.card().getAttribute("data-focus-tier"), "2");
+				assert.equal(h3.celebration().className.includes("is-playing"), true, "subsequent live 07:59->08:00 crossing MUST celebrate after hidden->visible");
+				assert.equal(h3.celebration().getAttribute("data-celebrate-tier"), "2");
+			} finally {
+				h3.dispose();
+			}
+
+			// 3b. M3a immediate post-visible crossing (ZERO intermediate setTimeout between visible and advanceMs):
+			//     reaching 07:57 (7.95m) while hidden -> dispatch "visible" -> immediately advance +3s to 08:00 -> MUST celebrate!
+			const visListenersB: Array<() => void> = [];
+			const visDocB = {
+				visibilityState: "visible",
+				hasFocus: () => true,
+				addEventListener: (type: string, fn: () => void, opts?: { signal?: AbortSignal }) => {
+					if (type === "visibilitychange" && !opts?.signal?.aborted) visListenersB.push(fn);
+				},
+			};
+			const h3b = await createAntiSpamHarness({ initialFocusMin: 3.5, documentTarget: visDocB });
+			try {
+				visDocB.visibilityState = "hidden";
+				for (const fn of [...visListenersB]) fn();
+				h3b.advanceMs(267_000);
+				h3b.emitSnap(
+					makeSnap({
+						computedAtMs: h3b.getNow(),
+						isWarmup: false,
+						paused: false,
+						focus: { currentFocusBlockMinutes: 7.95, longestFocusBlockMinutes: 7.95, interruptionCount: 0, awayMinutes: 0 },
+					}),
+				);
+				visDocB.visibilityState = "visible";
+				for (const fn of [...visListenersB]) fn();
+				// Immediately advance +3s to 08:00 with ZERO intermediate setTimeout!
+				h3b.advanceMs(3_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h3b.card().getAttribute("data-focus-tier"), "2");
+				assert.equal(
+					h3b.celebration().className.includes("is-playing"),
+					true,
+					"immediate post-visible crossing (07:57 -> visible -> +3s = 08:00) must celebrate with 0 flag leak",
+				);
+			} finally {
+				h3b.dispose();
+			}
+
+			// 4. checkpointedMs: routine background hydrate/momentum-updated >2s later at 03:55 does NOT suppress live 03:59->04:00,
+			//    AND routine emitSnap(3.5) right at exact 04:00 (before next timer tick) MUST celebrate (kills M2),
+			//    whereas a genuine backend catch-up jump (>2s ahead of checkpointedMs) DOES suppress!
+			const h4 = await createAntiSpamHarness({ initialFocusMin: 3.5, documentTarget: null });
+			try {
+				// Advance 25s live to 03:55, then routine backend flush confirms 3.5m (same checkpointedMs!)
+				h4.advanceMs(25_000);
+				h4.emitSnap(
+					makeSnap({
+						computedAtMs: h4.getNow(),
+						isWarmup: false,
+						paused: false,
+						focus: { currentFocusBlockMinutes: 3.5, longestFocusBlockMinutes: 3.5, interruptionCount: 0, awayMinutes: 0 },
+					}),
+				);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h4.card().getAttribute("data-focus-tier"), "0");
+
+				// Live crossing 03:55 -> 04:00 MUST celebrate!
+				h4.advanceMs(5_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h4.card().getAttribute("data-focus-tier"), "1");
+				assert.equal(h4.celebration().className.includes("is-playing"), true, "routine background hydrate must NOT suppress subsequent live 03:59->04:00 crossing");
+				for (const fn of h4.celebration().listeners.get("animationend") ?? []) fn();
+
+				// Real backend catch-up jump from 04:00 -> 10:00 (>2s ahead of checkpointedMs) MUST NOT celebrate!
+				h4.emitSnap(
+					makeSnap({
+						computedAtMs: h4.getNow(),
+						isWarmup: false,
+						paused: false,
+						focus: { currentFocusBlockMinutes: 10.0, longestFocusBlockMinutes: 10.0, interruptionCount: 0, awayMinutes: 0 },
+					}),
+				);
+				await new Promise((r) => setTimeout(r, 25));
+				assert.equal(h4.card().getAttribute("data-focus-tier"), "2");
+				assert.equal(h4.celebration().className.includes("is-playing"), false, "real backend catch-up jump >2s must NOT celebrate");
+			} finally {
+				h4.dispose();
+			}
+
+			// 4b. M2 exact boundary: start at 3.5m (03:30), advance +30s to exact 04:00 BEFORE next timer tick,
+			//     then emit routine emitSnap(3.5) -> checkpointedMs matches 04:00 so celebration MUST fire!
+			const h4b = await createAntiSpamHarness({ initialFocusMin: 3.5, documentTarget: null });
+			try {
+				h4b.advanceMs(30_000);
+				h4b.emitSnap(
+					makeSnap({
+						computedAtMs: h4b.getNow(),
+						isWarmup: false,
+						paused: false,
+						focus: { currentFocusBlockMinutes: 3.5, longestFocusBlockMinutes: 3.5, interruptionCount: 0, awayMinutes: 0 },
+					}),
+				);
+				assert.equal(h4b.card().getAttribute("data-focus-tier"), "1");
+				assert.equal(
+					h4b.celebration().className.includes("is-playing"),
+					true,
+					"routine emitSnap(3.5) at exact 04:00 before timer tick must celebrate (checkpointedMs guard)",
+				);
+			} finally {
+				h4b.dispose();
+			}
+
+			// 4c. M9 explicit documentTarget: null MUST NOT fall back to globalThis.document (even when global document is hidden!)
+			const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+			const prevGlobalVis = globalDoc.visibilityState;
+			const prevGlobalAddListener = globalDoc.addEventListener;
+			let globalVisSub = 0;
+			globalDoc.visibilityState = "hidden";
+			globalDoc.addEventListener = (type: string) => {
+				if (type === "visibilitychange") globalVisSub += 1;
+			};
+			try {
+				const h4c = await createAntiSpamHarness({ initialFocusMin: 3.95, documentTarget: null });
+				try {
+					h4c.advanceMs(5_000);
+					await new Promise((r) => setTimeout(r, 30));
+					assert.equal(globalVisSub, 0, "explicit documentTarget: null must never subscribe to globalThis.document");
+					assert.equal(h4c.card().getAttribute("data-focus-tier"), "1");
+					assert.equal(
+						h4c.celebration().className.includes("is-playing"),
+						true,
+						"explicit documentTarget: null must ignore globalThis.document.visibilityState='hidden' and celebrate",
+					);
+				} finally {
+					h4c.dispose();
+				}
+			} finally {
+				if (prevGlobalVis === undefined) delete globalDoc.visibilityState;
+				else globalDoc.visibilityState = prevGlobalVis;
+				if (prevGlobalAddListener === undefined) delete globalDoc.addEventListener;
+				else globalDoc.addEventListener = prevGlobalAddListener;
+			}
+
+			// 5. prefers-reduced-motion: reduce mock -> 03:59 -> 04:00 updates Tier 1 cleanly with is-playing=false!
+			const prevMatchMedia = (globalThis as { matchMedia?: unknown }).matchMedia;
+			(globalThis as { matchMedia?: unknown }).matchMedia = (q: string) => ({
+				matches: q.includes("prefers-reduced-motion: reduce"),
+			});
+			const h5 = await createAntiSpamHarness({ initialFocusMin: 3.95, documentTarget: null });
+			try {
+				h5.advanceMs(5_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h5.card().getAttribute("data-focus-tier"), "1");
+				assert.equal(h5.celebration().className.includes("is-playing"), false, "prefers-reduced-motion: reduce must never play celebration animation");
+			} finally {
+				h5.dispose();
+				if (prevMatchMedia === undefined) delete (globalThis as { matchMedia?: unknown }).matchMedia;
+				else (globalThis as { matchMedia?: unknown }).matchMedia = prevMatchMedia;
+			}
+		});
 	});
 });
 
@@ -3358,7 +4179,7 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 				(registeredWidget as PluginView).mount(container as unknown as HTMLElement, mountAbort.signal);
 
 				const clockEl = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
-				const liveDot = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!;
+				const sidebarCard = () => container.findOne((el) => el.className.includes("ep-mom-sb-card"))!;
 				const triggerBtn = () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!;
 
 				// 1. Pre-hydration guard: even with active route & advancing clock, placeholder MUST remain frozen at 00:00
@@ -3366,9 +4187,9 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 				await new Promise((r) => setTimeout(r, 35));
 				assert.equal(clockEl().textContent, "00:00", "pre-hydration clock must stay at 00:00");
 				assert.equal(
-					liveDot().className.includes("ep-mom-live-dot-frozen"),
-					true,
-					"pre-hydration live dot must be frozen",
+					sidebarCard().getAttribute("data-running"),
+					"false",
+					"pre-hydration sidebar card must be frozen (data-running=false)",
 				);
 
 				// 2. Hydrate with fresh post-reset warmup snapshot -> clock ticks live during warmup!
@@ -3383,18 +4204,18 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 				resolveHydrate!(warmupSnap);
 				await new Promise((r) => setTimeout(r, 25));
 
-				// Advance 10s while active -> sidebar clock shows 00:10 with active dot
+				// Advance 10s while active -> sidebar clock shows 00:10 with running=true
 				fakeNow = hydratedAt + 10_000;
 				await new Promise((r) => setTimeout(r, 35));
 				assert.equal(clockEl().textContent, "00:10", "warmup sidebar clock must tick live after hydration");
-				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), false);
+				assert.equal(sidebarCard().getAttribute("data-running"), "true");
 
 				// 3. Blur window for 60s -> clock freezes while away
 				hasFocus = false;
 				for (const fn of winListeners.get("blur") ?? []) fn();
 				fakeNow = hydratedAt + 70_000; // 60s inactive gap
 				await new Promise((r) => setTimeout(r, 35));
-				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(sidebarCard().getAttribute("data-running"), "false");
 
 				// 4. Focus window again and study 5 more seconds (total active = 10s + 5s = 15s, NOT 75s!)
 				hasFocus = true;
@@ -3403,7 +4224,7 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 				await new Promise((r) => setTimeout(r, 40));
 
 				assert.equal(clockEl().textContent, "00:15", "sidebar clock must exclude the 60s inactive gap (10s+5s=15s, not 75s)");
-				assert.equal(liveDot().className.includes("ep-mom-live-dot-frozen"), false);
+				assert.equal(sidebarCard().getAttribute("data-running"), "true");
 
 				// Popover clock must also reflect 15 mp (excluding the 60s away gap)
 				triggerBtn().click();
@@ -3587,7 +4408,7 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 			getMomentumCalls: () => getMomentumCalls,
 			updatePayloads,
 			sidebarClock: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!,
-			sidebarDot: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!,
+			sidebarCard: () => container.findOne((el) => el.className.includes("ep-mom-sb-card"))!,
 			triggerBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true")!,
 			pauseBtn: () => container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pause") === "true")!,
 			popClock: () => dialogEl.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!,
@@ -3740,20 +4561,20 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 				h.advanceMs(45_000);
 				await new Promise((r) => setTimeout(r, 30));
 				assert.equal(h.sidebarClock().textContent, "03:00", "AI thinking must freeze at 03:00, not reset to 02:00");
-				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "false");
 
 				// turn-settled -> still 03:00 (0s leaked from AI thinking!)
 				h.emitAppEvent({ type: "turn-settled", chatId: "c1" });
 				await new Promise((r) => setTimeout(r, 25));
 				assert.equal(h.sidebarClock().textContent, "03:00", "0s of AI thinking must leak after turn-settled");
-				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), false);
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "true");
 
 				// blur +8s (<15s micro-glance) -> frozen at 03:00
 				h.blur();
 				h.advanceMs(8_000);
 				await new Promise((r) => setTimeout(r, 25));
 				assert.equal(h.sidebarClock().textContent, "03:00");
-				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "false");
 
 				// focus +30s active -> 03:30 (210s); record-telemetry flushes microGlances with computedAtMs=now, cur=2.0, interruptionCount=0
 				h.focus();
@@ -3872,7 +4693,7 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 				h.advanceMs(1_200_000);
 				await new Promise((r) => setTimeout(r, 25));
 				assert.equal(h.sidebarClock().textContent, "03:00", "20m pause must stay frozen at 03:00");
-				assert.equal(h.sidebarDot().className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "false");
 
 				// Resume + 15s active -> 03:15 / 3 p 15 mp
 				h.pauseBtn().click();

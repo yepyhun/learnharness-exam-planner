@@ -4323,9 +4323,12 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				const card = container.findOne((el) => el.className.includes("ep-mom-sb-card"));
 				const triggerBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar") === "true");
 				const hideBtn = container.findOne((el) => el.getAttribute("data-ep-momentum-hide") === "true");
-				assert.ok(card && triggerBtn && hideBtn, "expanded sidebar card + sibling trigger & hide buttons must mount");
-				assert.equal(card.tagName, "DIV");
+				const hero = container.findOne((el) => el.className.includes("ep-mom-sb-hero"));
+				const focusBox = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-focus-box") === "true");
+				assert.ok(card && triggerBtn && hideBtn && hero && focusBox, "expanded Co-Hero sidebar card + sibling trigger & hide buttons must mount");
+				assert.equal(card.tagName, "ARTICLE");
 				assert.equal(triggerBtn.tagName, "BUTTON");
+				assert.equal(triggerBtn.getAttribute("aria-haspopup"), "dialog");
 				assert.equal(hideBtn.tagName, "BUTTON");
 				assert.equal(triggerBtn.parentNode, card, "trigger button must be direct child of card");
 				assert.equal(hideBtn.parentNode, card, "hide button must be sibling child of card (not nested inside trigger)");
@@ -4334,16 +4337,19 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 					0,
 					"0 nested interactive controls inside trigger button",
 				);
-				assert.equal(container.findAll((el) => el.tagName === "SVG").length, 0, "pure CSS ring uses 0 SVG elements");
+				assert.equal(hero.findAll((el) => el.tagName === "SVG").length, 0, "pure CSS pace ring hero uses 0 SVG elements");
+				assert.equal(focusBox.findAll((el) => el.tagName === "SVG").length, 0, "Co-Hero focus box uses 0 SVG elements");
+				assert.equal(hideBtn.findAll((el) => el.tagName === "SVG").length, 1, "hide corner button uses 1 SVG icon");
 
 				const ring = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-ring") === "true")!;
 				const frictionDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-friction") === "true")!;
 				const multEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-mult") === "true")!;
 				const tierBadge = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-tier") !== null)!;
 				const pctEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-pct") === "true")!;
+				const scheduleEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-schedule") === "true")!;
+				const interruptsEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true")!;
 				const barTrack = container.findOne((el) => el.getAttribute("role") === "progressbar")!;
 				const barFill = container.findOne((el) => el.className.includes("ep-mom-bar-fill"))!;
-				const liveDot = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-live-dot") === "true")!;
 				const clockEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true")!;
 				const cardsEl = container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-cards") === "true")!;
 
@@ -4380,16 +4386,21 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				assert.equal(container.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-clock") === "true"), clockEl);
 				assert.equal(ring.style.getPropertyValue("--ep-ring-deg"), "360deg");
 				assert.equal(ring.style.getPropertyValue("--ep-ring-color"), "#ca8a04");
-				assert.equal(multEl.textContent, "1.45x");
+				assert.equal(multEl.textContent, "1,45×");
 				assert.equal(tierBadge.textContent, "GODLIKE tempó ↑");
 				assert.equal(pctEl.textContent, "112% · Bónusz");
+				assert.equal(scheduleEl.textContent, "Túlteljesítve");
+				assert.equal(interruptsEl.textContent, "2");
+				assert.equal(interruptsEl.getAttribute("data-tone"), "neutral");
 				assert.equal(barTrack.getAttribute("aria-valuenow"), "100");
 				assert.equal(barFill.style.width, "100%");
+				assert.equal(barFill.className.includes("ep-mom-bar-godlike"), false, "sidebar bar must NOT carry infinite shimmer class");
 				assert.equal(frictionDot.style.display, "");
 				assert.equal(cardsEl.style.display, "");
 				assert.equal(cardsEl.textContent, "Kártyák ma: 4 átismételve · 2 esedékes · 1 újratanulás");
 				assert.equal(clockEl.textContent, "10:00");
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false);
+				assert.equal(card.getAttribute("data-focus-tier"), "2");
+				assert.equal(card.getAttribute("data-running"), "true");
 
 				// Live 1s clock ticks in-place
 				clock += 3_000;
@@ -4398,15 +4409,15 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 
 				// Instant freeze on AI turn-started -> unfreeze on turn-settled
 				for (const l of appEventListeners) l({ type: "turn-started", chatId });
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "turn-started must freeze sidebar dot immediately");
+				assert.equal(card.getAttribute("data-running"), "false", "turn-started must freeze sidebar running state immediately");
 				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "turn-settled must unfreeze sidebar dot immediately");
+				assert.equal(card.getAttribute("data-running"), "true", "turn-settled must unfreeze sidebar running state immediately");
 
 				// Instant freeze on window blur -> unfreeze on focus (telemetry.onActiveChange)
 				win.dispatch("blur");
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true, "blur must freeze sidebar dot immediately");
+				assert.equal(card.getAttribute("data-running"), "false", "blur must freeze sidebar running state immediately");
 				win.dispatch("focus");
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), false, "focus must unfreeze sidebar dot immediately");
+				assert.equal(card.getAttribute("data-running"), "true", "focus must unfreeze sidebar running state immediately");
 
 				// Paused state + clearing friction & external cards in-place
 				const pausedSnap: MomentumSnapshot = {
@@ -4420,7 +4431,8 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				assert.equal(tierBadge.textContent, MOMENTUM_PAUSED_LABEL);
 				assert.equal(frictionDot.style.display, "none");
 				assert.equal(cardsEl.style.display, "none");
-				assert.equal(liveDot.className.includes("ep-mom-live-dot-frozen"), true);
+				assert.equal(card.getAttribute("data-running"), "false");
+				assert.equal(card.getAttribute("data-paused"), "true");
 				assert.equal(refreshCalls, 0, "sidebar mode must NEVER call ctx.refreshActions");
 			} finally {
 				mountAbort.abort();
@@ -4641,7 +4653,8 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				const restoredCard2 = container2.findOne((el) => el.className.includes("ep-mom-sb-card"));
 				const interrupts2 = container2.findOne((el) => el.getAttribute("data-ep-momentum-sidebar-interrupts") === "true");
 				assert.ok(restoredCard2, "1-click stealth click must restore expanded card");
-				assert.ok(interrupts2?.textContent.includes("1 ablakváltás"), "away recorded during stealth appears on restore");
+				assert.equal(interrupts2?.textContent, "1", "away recorded during stealth appears on restore");
+				assert.equal(interrupts2?.getAttribute("data-tone"), "neutral");
 
 				// Stale abort race: Mount #3 BEFORE aborting Mount #2 -> aborting Mount #2 must NEVER clobber Mount #3!
 				const container3 = new StubElement("div");
@@ -4661,7 +4674,7 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 					focus: { currentFocusBlockMinutes: 5, longestFocusBlockMinutes: 10, interruptionCount: 1, awayMinutes: 0.3 },
 				};
 				for (const l of notifListeners) l({ pluginId: "exam-planner", topic: "momentum-updated", data: snapForMount3 });
-				assert.equal(mult3.textContent, "1.25x", "mount #3 must keep receiving updates after stale mount #2 abort");
+				assert.equal(mult3.textContent, "1,25×", "mount #3 must keep receiving updates after stale mount #2 abort");
 				assert.equal(clock3.textContent, "05:00");
 				clock += 2_000;
 				await new Promise((r) => setTimeout(r, 45));

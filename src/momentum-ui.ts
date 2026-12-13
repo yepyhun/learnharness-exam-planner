@@ -26,7 +26,7 @@ import {
 	type MomentumTierId,
 	type ReadMomentumSoundResult,
 } from "./types.ts";
-import { createEl } from "./ui-helpers.ts";
+import { SVG_XMLNS, createEl } from "./ui-helpers.ts";
 
 export const MOMENTUM_SOUND_COOLDOWN_MS = 120_000;
 const RING_RADIUS = 6;
@@ -656,9 +656,144 @@ export function formatScheduleConstraintLine(snap: MomentumSnapshot): string | n
 	return `Nap ${snap.scheduleElapsedPct}%-a eltelt, ${snap.scheduleDonePct}% kész · aktív tempód: ${formatMultiplier(snap.studyPaceMultiplier)}`;
 }
 
-export function formatCompactScheduleLag(snap: MomentumSnapshot): string | null {
-	if (formatScheduleConstraintLine(snap) === null) return null;
-	return `Nap ${snap.scheduleElapsedPct}% · kész ${snap.scheduleDonePct}%`;
+export const FOCUS_TIER_THRESHOLDS_SEC = [240, 480, 900, 1800] as const;
+
+export type FocusTierLevel = 0 | 1 | 2 | 3 | 4;
+export type FocusSwitchTone = "clean" | "neutral" | "warn";
+
+export interface FocusTierMeta {
+	readonly tier: FocusTierLevel;
+	readonly title: string;
+	readonly earnedDiamonds: 0 | 1 | 2 | 3 | 4;
+	readonly nextThresholdMinutes: 4 | 8 | 15 | 30 | null;
+	readonly nextCaption: string;
+	readonly unlockDurationMs: number;
+	readonly unlockPeakOpacity: number;
+	readonly announcement: string;
+}
+
+const FOCUS_TIER_METAS: readonly FocusTierMeta[] = [
+	{
+		tier: 0,
+		title: "Fókusz",
+		earnedDiamonds: 0,
+		nextThresholdMinutes: 4,
+		nextCaption: "4 percnél új szint",
+		unlockDurationMs: 0,
+		unlockPeakOpacity: 0,
+		announcement: "",
+	},
+	{
+		tier: 1,
+		title: "Fókusz",
+		earnedDiamonds: 1,
+		nextThresholdMinutes: 8,
+		nextCaption: "8 percnél új szint",
+		unlockDurationMs: 460,
+		unlockPeakOpacity: 0.12,
+		announcement: "4 perc megszakítás nélküli fókusz",
+	},
+	{
+		tier: 2,
+		title: "Stabil fókusz",
+		earnedDiamonds: 2,
+		nextThresholdMinutes: 15,
+		nextCaption: "15 percnél új szint",
+		unlockDurationMs: 500,
+		unlockPeakOpacity: 0.16,
+		announcement: "Stabil fókusz — 8 perc",
+	},
+	{
+		tier: 3,
+		title: "Mély fókusz",
+		earnedDiamonds: 3,
+		nextThresholdMinutes: 30,
+		nextCaption: "30 percnél új szint",
+		unlockDurationMs: 560,
+		unlockPeakOpacity: 0.21,
+		announcement: "Mély fókusz — 15 perc",
+	},
+	{
+		tier: 4,
+		title: "Csúcsfókusz",
+		earnedDiamonds: 4,
+		nextThresholdMinutes: null,
+		nextCaption: "",
+		unlockDurationMs: 640,
+		unlockPeakOpacity: 0.30,
+		announcement: "Csúcsfókusz — 30 perc",
+	},
+];
+
+export function resolveFocusTier(totalSeconds: number): FocusTierMeta {
+	const safe = typeof totalSeconds === "number" && Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+	if (safe >= FOCUS_TIER_THRESHOLDS_SEC[3]) return FOCUS_TIER_METAS[4]!;
+	if (safe >= FOCUS_TIER_THRESHOLDS_SEC[2]) return FOCUS_TIER_METAS[3]!;
+	if (safe >= FOCUS_TIER_THRESHOLDS_SEC[1]) return FOCUS_TIER_METAS[2]!;
+	if (safe >= FOCUS_TIER_THRESHOLDS_SEC[0]) return FOCUS_TIER_METAS[1]!;
+	return FOCUS_TIER_METAS[0]!;
+}
+
+export function resolveSidebarFocusTitle(
+	tierMeta: FocusTierMeta,
+	state: { paused: boolean; isRunning: boolean; totalSeconds: number },
+): string {
+	if (state.paused) return MOMENTUM_PAUSED_LABEL;
+	if (!state.isRunning && state.totalSeconds > 0) return "Inaktív";
+	return tierMeta.title;
+}
+
+export function classifySwitchTone(interruptionCount: number): FocusSwitchTone {
+	const safe =
+		typeof interruptionCount === "number" && Number.isFinite(interruptionCount)
+			? Math.max(0, Math.floor(interruptionCount))
+			: 0;
+	if (safe === 0) return "clean";
+	if (safe <= 4) return "neutral";
+	return "warn";
+}
+
+export function formatDailyPaceStatus(
+	snap: Pick<
+		MomentumSnapshot,
+		| "todayProgressPct"
+		| "todayTargetMinutes"
+		| "scheduleElapsedPct"
+		| "scheduleDonePct"
+		| "isWarmup"
+		| "isOvercharged"
+		| "paused"
+	>,
+): string {
+	if (!(Number.isFinite(snap.todayTargetMinutes) && snap.todayTargetMinutes > 0)) {
+		return "Nincs napi cél";
+	}
+	if (snap.paused) {
+		return "Szüneteltetve";
+	}
+	if (snap.todayProgressPct >= 100) {
+		return snap.isOvercharged ? "Túlteljesítve" : "Mai cél teljesítve";
+	}
+	if (snap.isWarmup) {
+		return "Bemelegítés";
+	}
+	if (
+		typeof snap.scheduleElapsedPct !== "number" ||
+		!Number.isFinite(snap.scheduleElapsedPct) ||
+		typeof snap.scheduleDonePct !== "number" ||
+		!Number.isFinite(snap.scheduleDonePct)
+	) {
+		return "Mai tempó";
+	}
+	const delta = snap.scheduleDonePct - snap.scheduleElapsedPct;
+	if (delta < -3) return "A terv mögött jársz";
+	if (delta > 3) return "Előnyben vagy";
+	return "Időben vagy";
+}
+
+export function formatSidebarMultiplier(paceMultiplier: number): string {
+	const safe = clampNum(finiteOr(paceMultiplier, 1.0), 0, 3.0);
+	return `${safe.toFixed(2).replace(".", ",")}×`;
 }
 
 export function formatMomentumExternalCardsLine(
@@ -1413,26 +1548,45 @@ type FrontendContextWithSidebarWidget = PluginFrontendContext & {
 	registerSidebarWidget?: SidebarWidgetRegistrar;
 };
 
+function createSvgNode(tag: string, attrs?: Record<string, string>): Element {
+	const el =
+		typeof document.createElementNS === "function"
+			? document.createElementNS(SVG_XMLNS, tag)
+			: document.createElement(tag);
+	if (attrs) {
+		for (const [key, val] of Object.entries(attrs)) {
+			el.setAttribute(key, val);
+		}
+	}
+	return el;
+}
+
 interface SidebarExpandedRefs {
-	card: HTMLDivElement;
+	card: HTMLElement;
 	triggerBtn: HTMLButtonElement;
 	pauseBtn: HTMLButtonElement;
+	pauseIconSvg: HTMLElement;
+	playIconSvg: HTMLElement;
 	hideBtn: HTMLButtonElement;
 	glow: HTMLSpanElement;
 	ring: HTMLDivElement;
 	frictionDot: HTMLSpanElement;
 	multEl: HTMLSpanElement;
 	tierEl: HTMLSpanElement;
+	focusBox: HTMLDivElement;
+	celebration: HTMLDivElement;
+	focusTitleEl: HTMLSpanElement;
+	diamonds: readonly HTMLSpanElement[];
+	diamondCores: readonly HTMLSpanElement[];
+	clockEl: HTMLDivElement;
+	nextEl: HTMLSpanElement;
+	interruptsEl: HTMLSpanElement;
 	pctEl: HTMLSpanElement;
-	liveDot: HTMLSpanElement;
-	clockEl: HTMLSpanElement;
+	scheduleEl: HTMLSpanElement;
 	barTrack: HTMLDivElement;
 	barFill: HTMLDivElement;
-	captionEl: HTMLDivElement;
-	minutesEl: HTMLSpanElement;
-	interruptsEl: HTMLSpanElement;
-	scheduleEl: HTMLDivElement;
 	cardsEl: HTMLDivElement;
+	announceEl: HTMLSpanElement;
 }
 
 export interface MomentumTopBarController {
@@ -1480,6 +1634,11 @@ export function registerMomentumTopBar(
 	let sidebarClockTimer: ReturnType<typeof setInterval> | null = null;
 	let sidebarRefs: SidebarExpandedRefs | null = null;
 	let sidebarStealthBtn: HTMLButtonElement | null = null;
+	let sidebarPrevFocusTier: FocusTierLevel | null = null;
+	let sidebarPrevRunning = false;
+	let sidebarSuppressNextCelebration = false;
+	let sidebarCelebrationTimer: ReturnType<typeof setTimeout> | null = null;
+	let sidebarDiamondTimer: ReturnType<typeof setTimeout> | null = null;
 	let lastRenderedPopoverSig = "";
 	let actionBusy = false;
 	let pendingWaveHighlight = false;
@@ -1558,9 +1717,35 @@ export function registerMomentumTopBar(
 		}
 	}
 
+	const sidebarDocTarget: FocusTelemetryDocumentLike | null =
+		options.documentTarget !== undefined
+			? options.documentTarget
+			: typeof globalThis.document !== "undefined"
+				? (globalThis.document as unknown as FocusTelemetryDocumentLike)
+				: null;
+
+	function isSidebarDocVisible(): boolean {
+		if (!sidebarDocTarget || typeof sidebarDocTarget.visibilityState !== "string") return true;
+		return sidebarDocTarget.visibilityState !== "hidden";
+	}
+
+	function clearSidebarCelebrationTimers(): void {
+		if (sidebarCelebrationTimer !== null) {
+			clearTimeout(sidebarCelebrationTimer);
+			sidebarCelebrationTimer = null;
+		}
+		if (sidebarDiamondTimer !== null) {
+			clearTimeout(sidebarDiamondTimer);
+			sidebarDiamondTimer = null;
+		}
+	}
+
 	function clearSidebarMount(expectedToken?: number): void {
 		if (expectedToken !== undefined && expectedToken !== sidebarMountToken) return;
 		stopSidebarClockTimer();
+		clearSidebarCelebrationTimers();
+		sidebarPrevFocusTier = null;
+		sidebarPrevRunning = false;
 		sidebarContainer = null;
 		sidebarSignal = null;
 		sidebarRenderedMode = null;
@@ -1618,12 +1803,139 @@ export function registerMomentumTopBar(
 		}
 	}
 
+	function triggerSidebarCelebration(refs: SidebarExpandedRefs, tierMeta: FocusTierMeta): void {
+		clearSidebarCelebrationTimers();
+		setCssVar(refs.celebration, "--ep-unlock-duration", `${tierMeta.unlockDurationMs}ms`);
+		setCssVar(refs.celebration, "--ep-unlock-peak", String(tierMeta.unlockPeakOpacity));
+		refs.celebration.setAttribute("data-celebrate-tier", String(tierMeta.tier));
+		refs.celebration.className = "ep-mom-sb-celebration";
+		void refs.celebration.offsetWidth;
+		refs.celebration.className = "ep-mom-sb-celebration is-playing";
+
+		const coreIdx = tierMeta.tier - 1;
+		for (let i = 0; i < refs.diamondCores.length; i += 1) {
+			refs.diamondCores[i]!.className = "ep-mom-sb-diamond-core";
+		}
+		const targetCore =
+			coreIdx >= 0 && coreIdx < refs.diamondCores.length ? refs.diamondCores[coreIdx]! : null;
+		if (targetCore) {
+			void targetCore.offsetWidth;
+			targetCore.className = "ep-mom-sb-diamond-core ep-mom-sb-diamond-unlock";
+			sidebarDiamondTimer = setTimeout(() => {
+				sidebarDiamondTimer = null;
+				if (sidebarRefs === refs) {
+					targetCore.className = "ep-mom-sb-diamond-core";
+				}
+			}, 320);
+			(sidebarDiamondTimer as { unref?: () => void }).unref?.();
+		}
+
+		if (tierMeta.announcement) {
+			refs.announceEl.textContent = tierMeta.announcement;
+		}
+
+		sidebarCelebrationTimer = setTimeout(() => {
+			sidebarCelebrationTimer = null;
+			if (sidebarRefs === refs) {
+				refs.celebration.className = "ep-mom-sb-celebration";
+			}
+		}, tierMeta.unlockDurationMs + 80);
+		(sidebarCelebrationTimer as { unref?: () => void }).unref?.();
+	}
+
 	function updateSidebarClockDom(): void {
 		if (!sidebarRefs || !sidebarSignal || sidebarSignal.aborted || displaySnapshot.pillHidden) return;
+		const refs = sidebarRefs;
 		const now = nowFn();
 		const clockState = readLiveFocusClock(focusClockState, now, isFocusClockTickingFor(baseSnapshot));
-		sidebarRefs.clockEl.textContent = formatFocusClockMMSS(clockState.totalSeconds);
-		sidebarRefs.liveDot.className = `ep-mom-live-dot${clockState.isLiveTicking ? "" : " ep-mom-live-dot-frozen"}`;
+		const tierMeta = resolveFocusTier(clockState.totalSeconds);
+
+		const clockText = formatFocusClockMMSS(clockState.totalSeconds);
+		if (refs.clockEl.textContent !== clockText) {
+			refs.clockEl.textContent = clockText;
+		}
+
+		const compactStr = clockState.totalSeconds >= 6000 ? "true" : "false";
+		if (refs.clockEl.getAttribute("data-compact") !== compactStr) {
+			refs.clockEl.setAttribute("data-compact", compactStr);
+		}
+
+		const runningStr = clockState.isLiveTicking ? "true" : "false";
+		if (refs.card.getAttribute("data-running") !== runningStr) {
+			refs.card.setAttribute("data-running", runningStr);
+		}
+		if (refs.focusBox.getAttribute("data-running") !== runningStr) {
+			refs.focusBox.setAttribute("data-running", runningStr);
+		}
+
+		const pausedStr = displaySnapshot.paused ? "true" : "false";
+		if (refs.card.getAttribute("data-paused") !== pausedStr) {
+			refs.card.setAttribute("data-paused", pausedStr);
+		}
+		if (refs.focusBox.getAttribute("data-paused") !== pausedStr) {
+			refs.focusBox.setAttribute("data-paused", pausedStr);
+		}
+
+		const focusTitle = resolveSidebarFocusTitle(tierMeta, {
+			paused: displaySnapshot.paused,
+			isRunning: clockState.isLiveTicking,
+			totalSeconds: clockState.totalSeconds,
+		});
+		if (refs.focusTitleEl.textContent !== focusTitle) {
+			refs.focusTitleEl.textContent = focusTitle;
+		}
+
+		if (tierMeta.tier !== sidebarPrevFocusTier) {
+			const tierStr = String(tierMeta.tier);
+			refs.card.setAttribute("data-focus-tier", tierStr);
+			refs.focusBox.setAttribute("data-focus-tier", tierStr);
+			for (let i = 0; i < refs.diamonds.length; i += 1) {
+				const earnedStr = i < tierMeta.earnedDiamonds ? "true" : "false";
+				if (refs.diamonds[i]!.getAttribute("data-earned") !== earnedStr) {
+					refs.diamonds[i]!.setAttribute("data-earned", earnedStr);
+				}
+			}
+			if (refs.nextEl.textContent !== tierMeta.nextCaption) {
+				refs.nextEl.textContent = tierMeta.nextCaption;
+			}
+			const nextDisplay = tierMeta.nextCaption ? "" : "none";
+			if (refs.nextEl.style.display !== nextDisplay) {
+				refs.nextEl.style.display = nextDisplay;
+			}
+
+			const shouldPlayCelebration =
+				hasHydrated &&
+				sidebarPrevFocusTier !== null &&
+				tierMeta.tier > sidebarPrevFocusTier &&
+				sidebarPrevRunning &&
+				clockState.isLiveTicking &&
+				isSidebarDocVisible() &&
+				!sidebarSuppressNextCelebration &&
+				!prefersReducedMotion();
+
+			if (shouldPlayCelebration) {
+				triggerSidebarCelebration(refs, tierMeta);
+			} else if (tierMeta.tier === 0) {
+				clearSidebarCelebrationTimers();
+				if (refs.celebration.className !== "ep-mom-sb-celebration") {
+					refs.celebration.className = "ep-mom-sb-celebration";
+				}
+				for (let i = 0; i < refs.diamondCores.length; i += 1) {
+					if (refs.diamondCores[i]!.className !== "ep-mom-sb-diamond-core") {
+						refs.diamondCores[i]!.className = "ep-mom-sb-diamond-core";
+					}
+				}
+				if (refs.announceEl.textContent !== "") {
+					refs.announceEl.textContent = "";
+				}
+			}
+		}
+
+		sidebarPrevFocusTier = tierMeta.tier;
+		sidebarPrevRunning = clockState.isLiveTicking;
+		if (hasHydrated && isSidebarDocVisible()) {
+			sidebarSuppressNextCelebration = false;
+		}
 	}
 
 	function ensureSidebarClockTimer(): void {
@@ -1647,6 +1959,22 @@ export function registerMomentumTopBar(
 
 	const bootId = options.bootId ?? resolveTabBootId(options.sessionStorageTarget);
 	const bootTelemetryDelayMs = options.bootTelemetryDelayMs ?? BOOT_TELEMETRY_DELAY_MS;
+
+	// Registered BEFORE createFocusTelemetryTracker so hidden->visible catch-up suppresses celebration without leaking to next live tick
+	if (sidebarDocTarget && typeof sidebarDocTarget.addEventListener === "function") {
+		sidebarDocTarget.addEventListener(
+			"visibilitychange",
+			() => {
+				if (!isSidebarDocVisible()) {
+					sidebarSuppressNextCelebration = true;
+				} else {
+					sidebarSuppressNextCelebration = true;
+					updateSidebarClockDom();
+				}
+			},
+			{ signal: ctx.signal },
+		);
+	}
 
 	const telemetry = createFocusTelemetryTracker({
 		getPathname: safeGetPathname,
@@ -1728,13 +2056,25 @@ export function registerMomentumTopBar(
 	}
 
 	function createSidebarExpandedRefs(signal: AbortSignal): SidebarExpandedRefs {
-		const card = createEl("div", { className: "ep-mom-sb-card" });
+		clearSidebarCelebrationTimers();
+		sidebarPrevFocusTier = null;
+		sidebarPrevRunning = false;
+
+		const card = createEl("article", {
+			className: "ep-mom-sb-card",
+			attrs: {
+				"data-focus-tier": "0",
+				"data-running": "false",
+				"data-paused": "false",
+			},
+		});
 
 		const triggerBtn = createEl("button", {
 			className: "ep-mom-sb-trigger",
 			attrs: {
 				type: "button",
 				"data-ep-momentum-sidebar": "true",
+				"aria-haspopup": "dialog",
 				"aria-label": "Napi tempó és haladás megnyitása",
 			},
 		});
@@ -1747,109 +2087,6 @@ export function registerMomentumTopBar(
 			{ signal },
 		);
 
-		// Calm Minimalist Luminous Ring Hero (90x90px ring + centered tier label below, 0 SVG)
-		const hero = createEl("div", { className: "ep-mom-sb-hero" });
-		const ringStage = createEl("div", { className: "ep-mom-sb-ring-stage" });
-
-		const glow = createEl("span", {
-			className: "ep-mom-sb-glow",
-			attrs: { "aria-hidden": "true" },
-		});
-
-		const ring = createEl("div", {
-			className: "ep-mom-sb-ring",
-			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" },
-		});
-
-		const center = createEl("div", { className: "ep-mom-sb-center" });
-		const multEl = createEl("span", {
-			className: "ep-mom-sb-mult ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-mult": "true" },
-		});
-		center.appendChild(multEl);
-
-		const frictionDot = createEl("span", {
-			className: "ep-mom-sb-friction-dot",
-			attrs: {
-				"aria-hidden": "true",
-				"data-ep-momentum-sidebar-friction": "true",
-				"data-active": "false",
-			},
-		});
-		frictionDot.style.display = "none";
-
-		ringStage.append(glow, ring, center, frictionDot);
-
-		const tierEl = createEl("span", {
-			className: "ep-mom-sb-tier",
-			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
-		});
-		hero.append(ringStage, tierEl);
-
-		// Minimal 2-line + 3px bar footer
-		const footer = createEl("div", { className: "ep-mom-sb-footer" });
-
-		const rowPrimary = createEl("div", { className: "ep-mom-sb-row-primary" });
-		const pctEl = createEl("span", {
-			className: "ep-mom-sb-pct ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-pct": "true" },
-		});
-		const focusEl = createEl("span", {
-			className: "ep-mom-sb-focus ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-focus": "true" },
-		});
-		const liveDot = createEl("span", {
-			className: "ep-mom-live-dot",
-			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-live-dot": "true" },
-		});
-		const clockEl = createEl("span", {
-			text: "00:00",
-			attrs: { "data-ep-momentum-sidebar-clock": "true" },
-		});
-		focusEl.append(liveDot, clockEl);
-		rowPrimary.append(pctEl, focusEl);
-
-		const barTrack = createEl("div", {
-			className: "ep-mom-bar-track ep-mom-bar-track-compact ep-mom-sb-bar-track",
-			attrs: {
-				role: "progressbar",
-				"aria-valuemin": "0",
-				"aria-valuemax": "100",
-				"aria-valuenow": "0",
-				"aria-label": "Mai cél haladás: 0%",
-			},
-		});
-		const barFill = createEl("div", { className: "ep-mom-bar-fill" });
-		barTrack.appendChild(barFill);
-
-		const captionEl = createEl("div", {
-			className: "ep-mom-sb-caption ep-muted ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-caption": "true" },
-		});
-		const minutesEl = createEl("span", {
-			attrs: { "data-ep-momentum-sidebar-minutes": "true" },
-		});
-		const interruptsEl = createEl("span", {
-			className: "ep-mom-sb-interrupts",
-			attrs: { "data-ep-momentum-sidebar-interrupts": "true" },
-		});
-		captionEl.append(minutesEl, interruptsEl);
-
-		const scheduleEl = createEl("div", {
-			className: "ep-mom-sb-schedule ep-muted ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-schedule": "true" },
-		});
-		scheduleEl.style.display = "none";
-
-		const cardsEl = createEl("div", {
-			className: "ep-mom-sb-cards ep-muted ep-tabular",
-			attrs: { "data-ep-momentum-sidebar-cards": "true" },
-		});
-		cardsEl.style.display = "none";
-
-		footer.append(rowPrimary, barTrack, captionEl, scheduleEl, cardsEl);
-		triggerBtn.append(hero, footer);
-
 		const pauseBtn = createEl("button", {
 			className: "ep-mom-sb-pause",
 			title: "Tempó szüneteltetése",
@@ -1860,12 +2097,29 @@ export function registerMomentumTopBar(
 				"aria-label": "Tempó szüneteltetése",
 			},
 		});
-		pauseBtn.appendChild(
-			createEl("span", {
-				className: "ep-mom-sb-pause-icon",
-				attrs: { "aria-hidden": "true" },
-			}),
+		const pauseIconSvg = createSvgNode("svg", {
+			class: "ep-mom-sb-icon",
+			width: "14",
+			height: "14",
+			viewBox: "0 0 16 16",
+			fill: "currentColor",
+			"aria-hidden": "true",
+		}) as unknown as HTMLElement;
+		pauseIconSvg.append(
+			createSvgNode("rect", { x: "4", y: "3", width: "2.5", height: "10", rx: "1" }),
+			createSvgNode("rect", { x: "9.5", y: "3", width: "2.5", height: "10", rx: "1" }),
 		);
+		const playIconSvg = createSvgNode("svg", {
+			class: "ep-mom-sb-icon",
+			width: "14",
+			height: "14",
+			viewBox: "0 0 16 16",
+			fill: "currentColor",
+			"aria-hidden": "true",
+		}) as unknown as HTMLElement;
+		playIconSvg.append(createSvgNode("path", { d: "M5 3.4 L12.5 8 L5 12.6 Z" }));
+		playIconSvg.style.display = "none";
+		pauseBtn.append(pauseIconSvg, playIconSvg);
 		pauseBtn.addEventListener(
 			"click",
 			(e) => {
@@ -1888,12 +2142,22 @@ export function registerMomentumTopBar(
 				"aria-label": "Elrejtés",
 			},
 		});
-		hideBtn.appendChild(
-			createEl("span", {
-				className: "ep-mom-sb-hide-icon",
-				attrs: { "aria-hidden": "true" },
-			}),
+		const hideIconSvg = createSvgNode("svg", {
+			class: "ep-mom-sb-icon",
+			width: "14",
+			height: "14",
+			viewBox: "0 0 16 16",
+			fill: "none",
+			stroke: "currentColor",
+			"stroke-width": "1.6",
+			"stroke-linecap": "round",
+			"aria-hidden": "true",
+		});
+		hideIconSvg.append(
+			createSvgNode("path", { d: "M4 4 L12 12" }),
+			createSvgNode("path", { d: "M12 4 L4 12" }),
 		);
+		hideBtn.appendChild(hideIconSvg);
 		hideBtn.addEventListener(
 			"click",
 			(e) => {
@@ -1908,28 +2172,222 @@ export function registerMomentumTopBar(
 			{ signal },
 		);
 
-		card.append(triggerBtn, pauseBtn, hideBtn);
+		const content = createEl("div", { className: "ep-mom-sb-content" });
+
+		// 1. Top Hero: Full 90x90px Luminous Pace Ring (0,30× primary, 0 SVG)
+		const hero = createEl("div", { className: "ep-mom-sb-hero" });
+		const ringStage = createEl("div", { className: "ep-mom-sb-ring-stage" });
+
+		const glow = createEl("span", {
+			className: "ep-mom-sb-glow",
+			attrs: { "aria-hidden": "true" },
+		});
+
+		const ring = createEl("div", {
+			className: "ep-mom-sb-ring",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-ring": "true" },
+		});
+
+		const center = createEl("div", { className: "ep-mom-sb-center" });
+		const multEl = createEl("span", {
+			className: "ep-mom-sb-mult ep-tabular",
+			text: "1,00×",
+			attrs: { "data-ep-momentum-sidebar-mult": "true" },
+		});
+		center.appendChild(multEl);
+
+		const frictionDot = createEl("span", {
+			className: "ep-mom-sb-friction-dot",
+			attrs: {
+				"aria-hidden": "true",
+				"data-ep-momentum-sidebar-friction": "true",
+				"data-active": "false",
+			},
+		});
+		frictionDot.style.display = "none";
+
+		ringStage.append(glow, ring, center, frictionDot);
+
+		const tierEl = createEl("span", {
+			className: "ep-mom-sb-tier",
+			text: "Bemelegítés",
+			attrs: { "data-ep-momentum-sidebar-tier": "normal" },
+		});
+		hero.append(ringStage, tierEl);
+
+		// 2. Co-Hero: Elevated Gamified Focus Block (5-tier ladder, 4 diamonds, GPU Living Amber @ 30m+, 0 SVG)
+		const focusBox = createEl("div", {
+			className: "ep-mom-sb-focus-box",
+			attrs: {
+				"data-ep-momentum-sidebar-focus-box": "true",
+				"data-focus-tier": "0",
+				"data-running": "false",
+				"data-paused": "false",
+			},
+		});
+		const ambient = createEl("div", {
+			className: "ep-mom-sb-ambient",
+			attrs: { "aria-hidden": "true" },
+		});
+		const aurora = createEl("div", {
+			className: "ep-mom-sb-aurora",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-aurora": "true" },
+		});
+		const celebration = createEl("div", {
+			className: "ep-mom-sb-celebration",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-celebration": "true" },
+		});
+		celebration.addEventListener(
+			"animationend",
+			() => {
+				if (sidebarCelebrationTimer !== null) {
+					clearTimeout(sidebarCelebrationTimer);
+					sidebarCelebrationTimer = null;
+				}
+				celebration.className = "ep-mom-sb-celebration";
+			},
+			{ signal },
+		);
+
+		const focusInner = createEl("div", { className: "ep-mom-sb-focus-inner" });
+		const focusHead = createEl("div", { className: "ep-mom-sb-focus-head" });
+		const focusTitleEl = createEl("span", {
+			className: "ep-mom-sb-focus-title",
+			text: "Fókusz",
+			attrs: { "data-ep-momentum-sidebar-focus-title": "true" },
+		});
+		const diamondsWrap = createEl("div", {
+			className: "ep-mom-sb-diamonds",
+			attrs: { "aria-hidden": "true", "data-ep-momentum-sidebar-diamonds": "true" },
+		});
+		const diamonds: HTMLSpanElement[] = [];
+		const diamondCores: HTMLSpanElement[] = [];
+		for (const milestone of ["4", "8", "15", "30"] as const) {
+			const diamond = createEl("span", {
+				className: "ep-mom-sb-diamond",
+				attrs: { "data-earned": "false", "data-milestone": milestone },
+			});
+			const core = createEl("span", { className: "ep-mom-sb-diamond-core" });
+			diamond.appendChild(core);
+			diamondsWrap.appendChild(diamond);
+			diamonds.push(diamond);
+			diamondCores.push(core);
+		}
+		focusHead.append(focusTitleEl, diamondsWrap);
+
+		const clockEl = createEl("div", {
+			className: "ep-mom-sb-timer ep-tabular",
+			text: "00:00",
+			attrs: {
+				role: "timer",
+				"aria-live": "off",
+				"data-ep-momentum-sidebar-clock": "true",
+				"data-compact": "false",
+			},
+		});
+		const nextEl = createEl("span", {
+			className: "ep-mom-sb-next",
+			text: "4 percnél új szint",
+			attrs: { "data-ep-momentum-sidebar-next": "true" },
+		});
+		focusInner.append(focusHead, clockEl, nextEl);
+		focusBox.append(ambient, aurora, celebration, focusInner);
+
+		// 3. Permanent Switches Row (ALWAYS visible, never hidden by schedule lag)
+		const switchesRow = createEl("div", {
+			className: "ep-mom-sb-switches",
+			attrs: { "data-ep-momentum-sidebar-switches": "true" },
+		});
+		switchesRow.appendChild(
+			createEl("span", {
+				className: "ep-mom-sb-switch-label",
+				text: "Ablakváltások ma",
+			}),
+		);
+		const interruptsEl = createEl("span", {
+			className: "ep-mom-sb-switch-count ep-tabular",
+			text: "0",
+			attrs: {
+				"data-ep-momentum-sidebar-interrupts": "true",
+				"data-tone": "clean",
+			},
+		});
+		switchesRow.appendChild(interruptsEl);
+
+		// 4. Calm Daily Footer
+		const daily = createEl("div", { className: "ep-mom-sb-daily" });
+		const dailyRow = createEl("div", { className: "ep-mom-sb-daily-row" });
+		const pctEl = createEl("span", {
+			className: "ep-mom-sb-pct ep-tabular",
+			text: "Ma 0%",
+			attrs: { "data-ep-momentum-sidebar-pct": "true" },
+		});
+		const scheduleEl = createEl("span", {
+			className: "ep-mom-sb-schedule",
+			text: "Bemelegítés",
+			attrs: { "data-ep-momentum-sidebar-schedule": "true" },
+		});
+		dailyRow.append(pctEl, scheduleEl);
+
+		const barTrack = createEl("div", {
+			className: "ep-mom-bar-track ep-mom-bar-track-compact ep-mom-sb-bar-track",
+			attrs: {
+				role: "progressbar",
+				"aria-valuemin": "0",
+				"aria-valuemax": "100",
+				"aria-valuenow": "0",
+				"aria-label": "Mai cél haladás: 0%",
+			},
+		});
+		const barFill = createEl("div", { className: "ep-mom-bar-fill" });
+		barTrack.appendChild(barFill);
+
+		const cardsEl = createEl("div", {
+			className: "ep-mom-sb-cards ep-tabular",
+			attrs: { "data-ep-momentum-sidebar-cards": "true" },
+		});
+		cardsEl.style.display = "none";
+
+		daily.append(dailyRow, barTrack, cardsEl);
+		content.append(hero, focusBox, switchesRow, daily);
+
+		const announceEl = createEl("span", {
+			className: "ep-sr-only",
+			attrs: {
+				"aria-live": "polite",
+				"aria-atomic": "true",
+				"data-ep-momentum-sidebar-announce": "true",
+			},
+		});
+
+		card.append(triggerBtn, pauseBtn, hideBtn, content, announceEl);
 
 		return {
 			card,
 			triggerBtn,
 			pauseBtn,
+			pauseIconSvg,
+			playIconSvg,
 			hideBtn,
 			glow,
 			ring,
 			frictionDot,
 			multEl,
 			tierEl,
-			pctEl,
-			liveDot,
+			focusBox,
+			celebration,
+			focusTitleEl,
+			diamonds,
+			diamondCores,
 			clockEl,
+			nextEl,
+			interruptsEl,
+			pctEl,
+			scheduleEl,
 			barTrack,
 			barFill,
-			captionEl,
-			minutesEl,
-			interruptsEl,
-			scheduleEl,
 			cardsEl,
+			announceEl,
 		};
 	}
 
@@ -2003,7 +2461,9 @@ export function registerMomentumTopBar(
 		refs.frictionDot.setAttribute("data-active", snap.helperFriction.active ? "true" : "false");
 
 		refs.multEl.className = `ep-mom-sb-mult ep-tabular${geom.isGodlike ? " ep-mom-godlike-text" : ""}${snap.paused ? " ep-mom-sb-mult-paused" : ""}`;
-		refs.multEl.textContent = snap.paused ? MOMENTUM_PAUSED_LABEL : formatMultiplier(snap.paceMultiplier);
+		refs.multEl.textContent = snap.paused
+			? MOMENTUM_PAUSED_LABEL
+			: formatSidebarMultiplier(snap.paceMultiplier);
 		refs.multEl.style.color = snap.paused
 			? "var(--muted-foreground)"
 			: geom.isGodlike
@@ -2022,33 +2482,26 @@ export function registerMomentumTopBar(
 		refs.tierEl.style.color =
 			snap.paused || geom.isWarmup ? "var(--muted-foreground)" : geom.accentColor;
 
+		const focus = snap.focus ?? EMPTY_FOCUS;
+		const switchCount = Math.max(0, Math.floor(finiteOr(focus.interruptionCount, 0)));
+		refs.interruptsEl.textContent = String(switchCount);
+		refs.interruptsEl.setAttribute("data-tone", classifySwitchTone(switchCount));
+
 		refs.pctEl.className = `ep-mom-sb-pct ep-tabular${snap.isOvercharged ? " ep-mom-bonus-text" : ""}`;
 		refs.pctEl.textContent = snap.isOvercharged
 			? `${snap.todayProgressPct}% · Bónusz`
 			: `Ma ${snap.todayProgressPct}%`;
 
+		const statusText = formatDailyPaceStatus(snap);
+		refs.scheduleEl.textContent = statusText;
+		refs.scheduleEl.title = formatScheduleConstraintLine(snap) ?? statusText;
+
 		refs.barTrack.className = `ep-mom-bar-track ep-mom-bar-track-compact ep-mom-sb-bar-track${snap.isOvercharged ? " ep-mom-bar-overcharge" : ""}`;
 		refs.barTrack.setAttribute("aria-valuenow", String(geom.todayRingPct));
 		refs.barTrack.setAttribute("aria-label", `Mai cél haladás: ${snap.todayProgressPct}%`);
-		refs.barFill.className = `ep-mom-bar-fill${geom.isGodlike ? " ep-mom-bar-godlike" : ""}${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
+		refs.barFill.className = `ep-mom-bar-fill${snap.isOvercharged ? " ep-mom-bar-fill-overcharge" : ""}`;
 		refs.barFill.style.width = `${geom.todayRingPct}%`;
 		refs.barFill.style.backgroundColor = geom.ringColor;
-
-		const focus = snap.focus ?? EMPTY_FOCUS;
-		refs.minutesEl.textContent = `${Math.round(snap.activeMinutes)} / ${snap.todayTargetMinutes} p`;
-		refs.interruptsEl.textContent = ` · ${focus.interruptionCount} ablakváltás`;
-
-		const fullScheduleLine = formatScheduleConstraintLine(snap);
-		const compactScheduleLine = formatCompactScheduleLag(snap);
-		refs.scheduleEl.textContent = compactScheduleLine ?? "";
-		refs.scheduleEl.title = fullScheduleLine ?? "";
-		if (compactScheduleLine) {
-			refs.captionEl.style.display = "none";
-			refs.scheduleEl.style.display = "";
-		} else {
-			refs.captionEl.style.display = "";
-			refs.scheduleEl.style.display = "none";
-		}
 
 		const externalCardsLine = formatMomentumExternalCardsLine(snap.externalCardsToday);
 		refs.cardsEl.textContent = externalCardsLine ?? "";
@@ -2060,11 +2513,10 @@ export function registerMomentumTopBar(
 		refs.pauseBtn.setAttribute("aria-label", pauseLabel);
 		refs.pauseBtn.title = pauseLabel;
 		refs.pauseBtn.className = `ep-mom-sb-pause${snap.paused ? " ep-mom-sb-pause-paused" : ""}`;
+		refs.pauseIconSvg.style.display = snap.paused ? "none" : "";
+		refs.playIconSvg.style.display = snap.paused ? "" : "none";
 
-		refs.triggerBtn.disabled = actionBusy;
-		refs.pauseBtn.disabled = actionBusy;
-		refs.hideBtn.disabled = actionBusy;
-
+		syncSidebarBusyState();
 		updateSidebarClockDom();
 		ensureSidebarClockTimer();
 	}
@@ -2496,7 +2948,14 @@ export function registerMomentumTopBar(
 		if (!isLiveProjection) {
 			const prevForClock = hasHydrated ? baseSnapshot : null;
 			const isTickingNext = !next.paused && !isCurrentChatAiThinking() && telemetry.getIsActive();
-			focusClockState = reconcileLiveFocusClock(focusClockState, prevForClock, next, now, isTickingNext).state;
+			const checkpointedMs = hasHydrated
+				? advanceLiveFocusClock(focusClockState, now, focusClockState.wasTicking).accumulatedMs
+				: 0;
+			const reconciledClock = reconcileLiveFocusClock(focusClockState, prevForClock, next, now, isTickingNext);
+			if (!hasHydrated || reconciledClock.state.accumulatedMs > checkpointedMs + 1_999) {
+				sidebarSuppressNextCelebration = true;
+			}
+			focusClockState = reconciledClock.state;
 			hasHydrated = true;
 			baseSnapshot = next;
 			excludedInactiveMs = 0;
@@ -2690,6 +3149,7 @@ export function registerMomentumTopBar(
 
 	const unsubResync = ctx.onResync(() => {
 		thinkingChatIds.clear();
+		sidebarSuppressNextCelebration = true;
 		focusClockState = advanceLiveFocusClock(focusClockState, nowFn(), isFocusClockTickingFor(baseSnapshot));
 		updateOpenClockDom();
 		updateSidebarClockDom();
