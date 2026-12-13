@@ -1385,12 +1385,12 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.10.2) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.10.2", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.10.3) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.10.3", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.10.2");
-		assert.equal(manifest.version, "4.10.2");
+		assert.equal(pkg.version, "4.10.3");
+		assert.equal(manifest.version, "4.10.3");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {

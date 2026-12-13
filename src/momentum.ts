@@ -427,7 +427,7 @@ export function subtractIntervals(
  * Normalizes away intervals purely in memory (0 read writes):
  * - Prunes wrong studyDay or pre-04:00 overnight startMs
  * - Clamps endMs <= min(safeNow, dayEndMs), merges overlaps
- * - Subtracts pauses and keeps only unpaused segments >= 15s (MOMENTUM_AWAY_MIN_MS)
+ * - Subtracts pauses and keeps only unpaused segments >= 10s (MOMENTUM_AWAY_MIN_MS)
  */
 export function normalizeAwayIntervals(
 	awayIntervals: readonly MomentumAwayInterval[] | undefined,
@@ -1889,7 +1889,7 @@ export function hasRollupActivity(rollup: MomentumDailyRollup): boolean {
 
 /**
  * Evaluates raw micro-glance intervals individually against day bounds and merged pauses.
- * Counts +1 iff clamped unpaused duration is in [1_000ms, 15_000ms) so a short pause inside
+ * Counts +1 iff clamped unpaused duration is in [1_000ms, 10_000ms) so a short pause inside
  * one micro-glance never splits or double-counts it.
  */
 export function countValidMicroGlances(

@@ -4040,7 +4040,7 @@ describe("Exam Planner v4.9.0 — Co-Hero Pure Helpers, 5-Tier Focus Ladder & An
 });
 
 describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration guard & inactive-gap exclusion", () => {
-	it("EARS-4: computeLiveFocusClockSeconds ticks during warmup when active & not AI-thinking, and freezes on pause/AI-thinking/away", () => {
+	it("EARS-4: computeLiveFocusClockSeconds ticks during warmup & AI-thinking when active, and freezes on pause/away", () => {
 		const t0 = 1_780_000_000_000;
 		const warmupSnap = makeSnap({
 			computedAtMs: t0,
@@ -4052,22 +4052,23 @@ describe("Momentum Reset-Clock UI Fix: warmup focus clock ticking, pre-hydration
 
 		const tick1 = computeLiveFocusClockSeconds(warmupSnap, t0 + 1_000, { isAiThinking: false, isActive: true });
 		const tick5 = computeLiveFocusClockSeconds(warmupSnap, t0 + 5_000, { isAiThinking: false, isActive: true });
-		assert.equal(tick1.isLiveTicking, true, "warmup clock must tick when active and not AI-thinking");
+		assert.equal(tick1.isLiveTicking, true, "warmup clock must tick when active");
 		assert.equal(tick1.totalSeconds, 1);
 		assert.equal(tick5.isLiveTicking, true);
 		assert.equal(tick5.totalSeconds, 5);
 
-		// Still freezes cleanly on pause / AI-thinking / away
+		// Ticks continuously while AI is streaming/thinking as long as learner is active and not paused
+		const aiRes = computeLiveFocusClockSeconds(warmupSnap, t0 + 10_000, { isAiThinking: true, isActive: true });
+		assert.equal(aiRes.isLiveTicking, true, "AI thinking must NOT freeze Focus Block clock");
+		assert.equal(aiRes.totalSeconds, 10);
+
+		// Still freezes cleanly on pause and away
 		const pausedRes = computeLiveFocusClockSeconds({ ...warmupSnap, paused: true }, t0 + 10_000, {
 			isAiThinking: false,
 			isActive: true,
 		});
 		assert.equal(pausedRes.isLiveTicking, false);
 		assert.equal(pausedRes.totalSeconds, 0);
-
-		const aiRes = computeLiveFocusClockSeconds(warmupSnap, t0 + 10_000, { isAiThinking: true, isActive: true });
-		assert.equal(aiRes.isLiveTicking, false);
-		assert.equal(aiRes.totalSeconds, 0);
 
 		const awayRes = computeLiveFocusClockSeconds(warmupSnap, t0 + 10_000, { isAiThinking: false, isActive: false });
 		assert.equal(awayRes.isLiveTicking, false);
@@ -4530,7 +4531,7 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 		});
 	});
 
-	it("D2a / EARS-02: AI thinking freeze (0s leakage), <15s micro-glance record-telemetry, and backend catch-up (cur=2.0 -> 3.5) with 0 double-counting", async () => {
+	it("D2a / EARS-02: AI streaming keeps Focus Block ticking continuously (+20s, 0 rollback on settle), <10s micro-glance record-telemetry, and backend catch-up (cur=2.0 -> 3.5) with 0 double-counting", async () => {
 		await withStubDocument(async () => {
 			const t0 = 1_780_200_000_000;
 			const baseSnap = makeSnap({
@@ -4551,25 +4552,62 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 				}),
 			});
 			try {
-				// +60s active -> 03:00 (180s)
-				h.setNow(t0 + 60_000);
+				// +30s active -> 02:30 (150s); open popover to observe both sidebar & popover live clocks
+				h.setNow(t0 + 30_000);
+				h.triggerBtn().click();
 				await new Promise((r) => setTimeout(r, 30));
-				assert.equal(h.sidebarClock().textContent, "03:00");
+				assert.equal(h.sidebarClock().textContent, "02:30");
+				assert.equal(h.popClock().textContent, "2 p 30 mp");
 
-				// turn-started -> +45s AI thinking: must freeze at 03:00 (NOT drop to 02:00 and NOT add 45s!)
+				// turn-started -> +10s AI streaming: Focus Block MUST keep ticking continuously (+10s -> 02:40 / 2 p 40 mp)!
 				h.emitAppEvent({ type: "turn-started", chatId: "c1" });
-				h.advanceMs(45_000);
+				h.advanceMs(10_000);
 				await new Promise((r) => setTimeout(r, 30));
-				assert.equal(h.sidebarClock().textContent, "03:00", "AI thinking must freeze at 03:00, not reset to 02:00");
-				assert.equal(h.sidebarCard().getAttribute("data-running"), "false");
-
-				// turn-settled -> still 03:00 (0s leaked from AI thinking!)
-				h.emitAppEvent({ type: "turn-settled", chatId: "c1" });
-				await new Promise((r) => setTimeout(r, 25));
-				assert.equal(h.sidebarClock().textContent, "03:00", "0s of AI thinking must leak after turn-settled");
+				assert.equal(h.sidebarClock().textContent, "02:40", "AI streaming must NOT freeze sidebar Focus Block clock");
+				assert.equal(h.popClock().textContent, "2 p 40 mp", "AI streaming must NOT freeze popover Focus Block clock");
 				assert.equal(h.sidebarCard().getAttribute("data-running"), "true");
 
-				// blur +8s (<15s micro-glance) -> frozen at 03:00
+				// Mid-stream non-live backend snapshot (BEFORE turn-settled) must NOT set wasTicking=false via applySnapshot's isTickingNext!
+				const midStreamSnap = makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 10,
+					focus: { currentFocusBlockMinutes: 2.0, longestFocusBlockMinutes: 2.0, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(midStreamSnap);
+				h.emitNotification("momentum-updated", midStreamSnap);
+				h.advanceMs(20_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(
+					h.sidebarClock().textContent,
+					"03:00",
+					"mid-stream non-live applySnapshot during turn-started must NOT freeze sidebar Focus Block clock",
+				);
+				assert.equal(
+					h.popClock().textContent,
+					"3 p 00 mp",
+					"mid-stream non-live applySnapshot during turn-started must NOT freeze popover Focus Block clock",
+				);
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "true");
+
+				// turn-settled + backend applySnapshot (same cur=2.0) -> stays 03:00 / 3 p 00 mp with ZERO jump-back!
+				h.emitAppEvent({ type: "turn-settled", chatId: "c1" });
+				const settledSnap = makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					paused: false,
+					activeMinutes: 10,
+					focus: { currentFocusBlockMinutes: 2.0, longestFocusBlockMinutes: 2.0, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(settledSnap);
+				h.emitNotification("momentum-updated", settledSnap);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:00", "turn-settled + applySnapshot must have 0 rollback on sidebar");
+				assert.equal(h.popClock().textContent, "3 p 00 mp", "turn-settled + applySnapshot must have 0 rollback on popover");
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "true");
+
+				// blur +8s (<10s micro-glance) -> STILL freezes cleanly at 03:00
 				h.blur();
 				h.advanceMs(8_000);
 				await new Promise((r) => setTimeout(r, 25));
@@ -4603,10 +4641,24 @@ describe("v4.6.4 Live Focus Clock Preservation across hydrate() / openPopover() 
 
 				// +10s active -> 03:40 / 3 p 40 mp
 				h.advanceMs(10_000);
-				h.triggerBtn().click();
 				await new Promise((r) => setTimeout(r, 30));
 				assert.equal(h.sidebarClock().textContent, "03:40");
 				assert.equal(h.popClock().textContent, "3 p 40 mp");
+
+				// Paused state STILL freezes Focus Block clock cleanly
+				const pausedSnap = makeSnap({
+					computedAtMs: h.getNow(),
+					isWarmup: false,
+					paused: true,
+					activeMinutes: 11.5,
+					focus: { currentFocusBlockMinutes: 3.5, longestFocusBlockMinutes: 3.5, interruptionCount: 0, awayMinutes: 0 },
+				});
+				h.setServerSnap(pausedSnap);
+				h.emitNotification("momentum-updated", pausedSnap);
+				h.advanceMs(15_000);
+				await new Promise((r) => setTimeout(r, 30));
+				assert.equal(h.sidebarClock().textContent, "03:40", "paused state must still freeze Focus Block clock");
+				assert.equal(h.sidebarCard().getAttribute("data-running"), "false");
 			} finally {
 				h.dispose();
 			}

@@ -436,19 +436,16 @@ export function formatFocusClockHuman(totalSeconds: number): string {
 
 /**
  * Computes monotonic focus-block seconds from baseSnapshot + unrounded elapsed ms so the 1s popover clock
- * never stalls or skips seconds, while freezing cleanly on pause/AI-thinking/away (ticks during warmup too).
+ * never stalls or skips seconds, ticking continuously even during AI streaming/warmup while freezing cleanly on pause/away.
  */
 export function computeLiveFocusClockSeconds(
 	baseSnapshot: MomentumSnapshot,
 	nowMs: number,
-	options: { isAiThinking: boolean; isActive: boolean },
+	options: { isAiThinking?: boolean; isActive: boolean },
 ): { totalSeconds: number; isLiveTicking: boolean } {
 	const focus = baseSnapshot.focus ?? EMPTY_FOCUS;
 	const baseSeconds = Math.max(0, Math.round(focus.currentFocusBlockMinutes * 60));
-	const frozen =
-		baseSnapshot.paused ||
-		options.isAiThinking ||
-		!options.isActive;
+	const frozen = baseSnapshot.paused || !options.isActive;
 	if (frozen || !Number.isFinite(nowMs) || nowMs <= baseSnapshot.computedAtMs) {
 		return { totalSeconds: baseSeconds, isLiveTicking: !frozen };
 	}
@@ -486,7 +483,7 @@ export function createInitialLiveFocusClockState(): LiveFocusClockState {
 
 /**
  * Advances and checkpoints the client focus clock up to `nowMs`.
- * Adds zero ms while frozen (paused, AI-thinking, or inactive) and enforces the cumulative idle cap.
+ * Adds zero ms while frozen (paused or inactive) and enforces the cumulative idle cap.
  */
 export function advanceLiveFocusClock(
 	state: LiveFocusClockState,
@@ -974,8 +971,8 @@ export interface FocusTelemetryTracker {
  * Passive focus & window-switch telemetry tracker using native window/document events + 2s visible pathname fallback.
  * - Engages ONLY on first active lesson state (`/chat/<id>` excluding `/chat/new`, focused & visible)
  * - Once engaged, `/plugins/*` while focused & visible counts as active (0 false interruptions)
- * - `onFlush` / `getPendingCount()` stay strictly for >= 15s away intervals (`record-away`)
- * - Optional `onFlushTelemetry` batches micro-glances (1s..14.999s), appOpenDelta (bootId), and lessonOpenDelta with retry-safe batchId
+ * - `onFlush` / `getPendingCount()` stay strictly for >= 10s away intervals (`record-away`)
+ * - Optional `onFlushTelemetry` batches micro-glances (1s..9.999s), appOpenDelta (bootId), and lessonOpenDelta with retry-safe batchId
  */
 export function createFocusTelemetryTracker(options: FocusTelemetryOptions): FocusTelemetryTracker {
 	const nowFn = options.now ?? (() => Date.now());
@@ -1765,7 +1762,7 @@ export function registerMomentumTopBar(
 	}
 
 	function isFocusClockTickingFor(snap: MomentumSnapshot): boolean {
-		return hasHydrated && !snap.paused && !isCurrentChatAiThinking() && telemetry.getIsActive();
+		return hasHydrated && !snap.paused && telemetry.getIsActive();
 	}
 
 	function withReconciledFocus(snap: MomentumSnapshot, nowMs: number): MomentumSnapshot {
@@ -2947,7 +2944,7 @@ export function registerMomentumTopBar(
 		const now = nowFn();
 		if (!isLiveProjection) {
 			const prevForClock = hasHydrated ? baseSnapshot : null;
-			const isTickingNext = !next.paused && !isCurrentChatAiThinking() && telemetry.getIsActive();
+			const isTickingNext = !next.paused && telemetry.getIsActive();
 			const checkpointedMs = hasHydrated
 				? advanceLiveFocusClock(focusClockState, now, focusClockState.wasTicking).accumulatedMs
 				: 0;

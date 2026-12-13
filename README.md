@@ -2,8 +2,8 @@
 
 > **Turn LearnHarness into a local-first exam command center** with two-layer FSRS-6 exam-day retrievability (`R_exam`), interleaved course-wide mock exams, a live 90px focus & pace momentum ring, 3-second study clip capture, an AI roadmap strategist, and 5 native AI tutor tools.
 
-![Version](https://img.shields.io/badge/version-v4.10.2-2563eb)
-![Tests](https://img.shields.io/badge/tests-488%20passing-16a34a)
+![Version](https://img.shields.io/badge/version-v4.10.3-2563eb)
+![Tests](https://img.shields.io/badge/tests-489%20passing-16a34a)
 ![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-0d9488)
 ![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20%7C%20v0.8.0%2B-6366f1)
 ![License](https://img.shields.io/badge/license-MPL--2.0-f59e0b)
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## Key Capabilities in v4.10.2
+## Key Capabilities in v4.10.3
 
 ### 1. Today Hub, FSRS-6 Exam-Day Retrievability (`R_exam`) & 1-Click Sprint Mode
 - **Exam-day retrievability (`R_exam`)**: Schedules topic practice with a two-layer FSRS-6 memory model that projects retention directly to each course's exam date rather than relying on generic fixed intervals.
@@ -66,7 +66,7 @@ flowchart LR
 
 ### 2. Live Focus & Pace Momentum Ring
 - **Co-hero left-sidebar widget**: Pairs a crisp `90px` zero-SVG luminous daily pace ring with a 5-tier Focus Block ladder and 4 progressive deep-focus milestone diamonds at **4, 8, 15, and 30 minutes** of uninterrupted work.
-- **Tab-switch & away tracking**: Records genuine away intervals (`record-away`), handles idle gaps cleanly, and keeps the live focus clock ticking accurately while freezing on pause, AI-thinking, or tab switch.
+- **Tab-switch & away tracking**: Records genuine away intervals (`record-away`), handles idle gaps cleanly, and keeps the live focus clock ticking continuously — including while the AI streams — while freezing on pause or tab switch.
 - **Fair daily pace & controls**: Credits progress across **Practice**, **Flashcards**, and **Image Occlusion** against a winnable exam-crunch baseline, with 1-click stealth collapse, explicit daily reset (`resetAtMs`), and optional synthesized or custom local tier-up audio cues (`<plugin-data-dir>/sounds/<cue>.mp3|wav|ogg`, max `512 KB`, cues: `very_behind`, `normal`, `accelerated`, `ultra`, `godlike`, `overcharge`).
 
 ### 3. Interleaved Course-Wide Mock Exam Studio
@@ -139,7 +139,7 @@ npm test
 - **Local-first & zero telemetry**: All state, clips, question banks, sources, and focus telemetry stay on your machine inside the plugin data directory. No analytics, no cloud sync, no external API calls.
 - **Zero external runtime dependencies**: `"dependencies": {}` in `package.json`, enforced at build time by `scripts/build.mjs` and verified by static security checks (`dist/main.js` contains `0` `node:*` imports; `dist/backend.cjs` contains `0` `fetch(` calls).
 - **Atomic, crash-resilient persistence**: Serialized store transactions, atomic temp-file writes with Windows `EPERM`/`EBUSY` retry handling, `.bak` recovery, and stale temp-file sweeps.
-- **488 automated tests**: `488` passing tests across `40` test files (`137` suites, `0` failures) covering FSRS-6 scheduling, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
+- **489 automated tests**: `489` passing tests across `40` test files (`137` suites, `0` failures) covering FSRS-6 scheduling, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
 - **FSRS-6 attribution**: Portions of `src/fsrs-practice.ts` are adapted from [`ts-fsrs@5.2.3`](https://github.com/open-spaced-repetition/ts-fsrs) (MIT License, see `FSRS-LICENSE.txt`).
 
 ---

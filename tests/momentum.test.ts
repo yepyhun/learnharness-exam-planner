@@ -1682,7 +1682,7 @@ class StubEventTarget {
 	}
 }
 
-describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", () => {
+describe("lh-7u1 S1: Micro-Glance (<10s) Neutrality, Route Scope & Engagement", () => {
 	it("parses /chat/<id> and excludes /chat/new, home, and plugin views", () => {
 		assert.equal(parseChatIdFromPathname("/chat/lesson-42"), "lesson-42");
 		assert.equal(parseChatIdFromPathname("/chat/lesson%2099?tab=1#top"), "lesson 99");
@@ -1692,7 +1692,7 @@ describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", 
 		assert.equal(parseChatIdFromPathname("/plugins/exam-planner/planner"), null);
 	});
 
-	it("tracks blur/focus/visibility/route transitions with <15s ignore, /plugins/* active continuity, /chat/new exclusion & re-queue on failure", async () => {
+	it("tracks blur/focus/visibility/route transitions with <10s ignore, /plugins/* active continuity, /chat/new exclusion & re-queue on failure", async () => {
 		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
 		const nav = new StubEventTarget();
 		win.navigation = nav;
@@ -1747,10 +1747,10 @@ describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", 
 			assert.equal(tracker.getEngaged(), true);
 			assert.equal(tracker.getIsActive(), true);
 
-			// Micro-glance (14.999s) -> 0 RPCs
+			// Micro-glance (9.999s) -> 0 RPCs
 			focused = false;
 			win.dispatch("blur");
-			clock += 14_999;
+			clock += 9_999;
 			focused = true;
 			win.dispatch("focus");
 			await new Promise((r) => setTimeout(r, 40));
@@ -1767,7 +1767,7 @@ describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", 
 			await new Promise((r) => setTimeout(r, 40));
 			assert.equal(flushed.length, 0);
 
-			// Blur while on /plugins/* for >= 15s DOES record away
+			// Blur while on /plugins/* for >= 10s DOES record away
 			currentPath = "/plugins/exam-planner/planner";
 			nav.dispatch("navigatesuccess");
 			const away1Start = clock;
@@ -1819,10 +1819,134 @@ describe("lh-7u1 S1: Micro-Glance (<15s) Neutrality, Route Scope & Engagement", 
 		assert.equal(nav.listenerCount(), 0);
 		assert.equal(doc.listenerCount(), 0);
 	});
+
+	it("v4.10.3 boundary: 9_999ms away stays micro-glance (no focus reset), 10_000ms away records real interruption & resets focus block", async () => {
+		assert.equal(MOMENTUM_AWAY_MIN_MS, 10_000);
+		const win = new StubEventTarget() as StubEventTarget & { navigation?: StubEventTarget };
+		const nav = new StubEventTarget();
+		win.navigation = nav;
+		const doc = new StubEventTarget() as StubEventTarget & { visibilityState: string; hasFocus: () => boolean };
+		doc.visibilityState = "visible";
+		let focused = true;
+		doc.hasFocus = () => focused;
+
+		let currentPath = "/chat/lesson-boundary";
+		let clock = 1_700_000_000_000;
+		const awayFlushes: MomentumAwayInterval[][] = [];
+		const telFlushes: FocusTelemetryBatch[] = [];
+
+		const tracker = createFocusTelemetryTracker({
+			getPathname: () => currentPath,
+			now: () => clock,
+			windowTarget: win,
+			documentTarget: doc,
+			debounceMs: 15,
+			safetyFlushMs: 0,
+			routePollMs: 0,
+			onFlush: async (batch) => {
+				awayFlushes.push(batch);
+				return true;
+			},
+			onFlushTelemetry: async (batch) => {
+				telFlushes.push(batch);
+				return true;
+			},
+		});
+
+		try {
+			// 9_999ms away -> micro-glance only, 0 away flushes
+			const mgStart = clock;
+			focused = false;
+			win.dispatch("blur");
+			clock += 9_999;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(awayFlushes.length, 0, "9_999ms away must NOT flush as real away");
+			assert.equal(tracker.getPendingCount(), 0);
+			assert.equal(await tracker.flushTelemetryNow(), true);
+			assert.equal(telFlushes.length, 1);
+			assert.deepEqual(telFlushes[0]!.microGlances, [{ startMs: mgStart, endMs: mgStart + 9_999 }]);
+
+			// 10_000ms away -> real away flush, 0 micro-glances
+			clock += 5_000;
+			const awayStart = clock;
+			focused = false;
+			win.dispatch("blur");
+			clock += 10_000;
+			focused = true;
+			win.dispatch("focus");
+			await new Promise((r) => setTimeout(r, 35));
+			assert.equal(awayFlushes.length, 1, "10_000ms away MUST flush as real away");
+			assert.deepEqual(awayFlushes[0], [{ startMs: awayStart, endMs: awayStart + 10_000 }]);
+		} finally {
+			tracker.dispose();
+		}
+
+		// Backend snapshot boundary: 9_999ms preserves focus block (0 interruptions), 10_000ms resets focus block (1 interruption)
+		const todayKey = "2026-06-15";
+		const base = localMs(2026, 6, 15, 10, 0);
+		const roadmap = makeRoadmap({ todayIso: todayKey });
+		const session: MomentumSessionInput = {
+			chatId: "c-boundary",
+			kind: "teach",
+			messages: makeTeachingMessages(base, [
+				{ kind: "probe_skip", offsetMin: 0 },
+				{ kind: "user", offsetMin: 2 },
+				{ kind: "check_quiz", offsetMin: 10, correct: true },
+				{ kind: "user", offsetMin: 16 },
+			]),
+		};
+		const snapBaseline = computeMomentumSnapshot({
+			nowMs: base + 18 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+		const snap9999 = computeMomentumSnapshot({
+			nowMs: base + 18 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 12 * 60_000 + 9_999 }],
+			},
+		});
+		const snap10000 = computeMomentumSnapshot({
+			nowMs: base + 18 * 60_000,
+			todayKey,
+			sessions: [session],
+			roadmap,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+			persisted: {
+				studyDay: todayKey,
+				pauses: [],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 12 * 60_000 + 10_000 }],
+			},
+		});
+		assert.equal(snap9999.focus.interruptionCount, 0, "9_999ms away must not increment interruptionCount");
+		assert.equal(
+			snap9999.focus.currentFocusBlockMinutes,
+			snapBaseline.focus.currentFocusBlockMinutes,
+			"9_999ms away must not reset Focus Block",
+		);
+		assert.equal(snap10000.focus.interruptionCount, 1, "10_000ms away must increment interruptionCount");
+		assert.ok(
+			snap10000.focus.currentFocusBlockMinutes < snapBaseline.focus.currentFocusBlockMinutes,
+			"10_000ms away must split/reset Focus Block",
+		);
+	});
 });
 
 describe("lh-7u1 S2: Pause-Aware Away Subtraction & Focus Block Splitting", () => {
-	it("subtracts pause overlap once, ignores away fully inside pause or <15s unpaused, and splits blocks cleanly", () => {
+	it("subtracts pause overlap once, ignores away fully inside pause or <10s unpaused, and splits blocks cleanly", () => {
 		const todayKey = "2026-06-15";
 		const base = localMs(2026, 6, 15, 10, 0);
 		const roadmap = makeRoadmap({ todayIso: todayKey });
@@ -1869,7 +1993,7 @@ describe("lh-7u1 S2: Pause-Aware Away Subtraction & Focus Block Splitting", () =
 		assert.equal(pausedSnap.focus.longestFocusBlockMinutes, pausedSnap.activeMinutes);
 		assert.equal(pausedSnap.focus.currentFocusBlockMinutes, pausedSnap.activeMinutes);
 
-		// 2. Partial pause overlap leaving only 10s (<15s) unpaused -> 0 interruptions
+		// 2. Partial pause overlap leaving only 8s (<10s) unpaused -> 0 interruptions
 		const partialShort = computeMomentumSnapshot({
 			nowMs: base + 28 * 60_000,
 			todayKey,
@@ -1880,7 +2004,7 @@ describe("lh-7u1 S2: Pause-Aware Away Subtraction & Focus Block Splitting", () =
 			persisted: {
 				studyDay: todayKey,
 				pauses: [{ startMs: base + 11 * 60_000, endMs: base + 15 * 60_000 }],
-				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 15 * 60_000 + 10_000 }],
+				awayIntervals: [{ startMs: base + 12 * 60_000, endMs: base + 15 * 60_000 + 8_000 }],
 			},
 		});
 		assert.equal(partialShort.focus.interruptionCount, 0);
@@ -1975,7 +2099,7 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 				mergedPauses,
 			});
 
-			// effectiveAway must be strictly disjoint from mergedPauses and every segment >= 15s
+			// effectiveAway must be strictly disjoint from mergedPauses and every segment >= 10s
 			for (const a of effectiveAway) {
 				assert.ok(a.endMs - a.startMs >= MOMENTUM_AWAY_MIN_MS);
 				for (const p of mergedPauses) {
@@ -2030,7 +2154,7 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 		}
 	});
 
-	it("Prop B (220 cases): <15s away intervals are strictly neutral on all metrics", () => {
+	it("Prop B (220 cases): <10s away intervals are strictly neutral on all metrics", () => {
 		const rng = makeRng(8202);
 		const todayKey = "2026-06-15";
 		const base = localMs(2026, 6, 15, 10, 0);
@@ -2048,12 +2172,12 @@ describe("lh-7u1 S3: 6 Seeded Property-Based Invariants (>=220 cases each)", () 
 					{ kind: "check_quiz", offsetMin: 20, correct: true },
 				]),
 			};
-			// Non-overlapping < 15s glitches spaced >= 60s apart so they don't merge into >= 15s
+			// Non-overlapping < 10s glitches spaced >= 60s apart so they don't merge into >= 10s
 			const microCount = 1 + Math.floor(rng() * 6);
 			const microAway: MomentumAwayInterval[] = [];
 			for (let k = 0; k < microCount; k += 1) {
 				const s = base + (2 + k * 3) * 60_000 + Math.floor(rng() * 10_000);
-				const dur = 1 + Math.floor(rng() * 14_999);
+				const dur = 1 + Math.floor(rng() * 9_999);
 				microAway.push({ startMs: s, endMs: s + dur });
 			}
 
@@ -2508,7 +2632,7 @@ describe("lh-7u1 S4: Backward Compat, Validation, Day Rollover & Non-Blocking re
 });
 
 describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, Stealth Toggle & lh-5ad Polishes", () => {
-	it("drives real backend+frontend E2E: telemetry -> record-away -> popover MM:SS clock -> 30s live tick -> AI freeze -> 1-click Elrejtés/restore -> lh-5ad polishes", async () => {
+	it("drives real backend+frontend E2E: telemetry -> record-away -> popover MM:SS clock -> 30s live tick -> AI continuous tick -> 1-click Elrejtés/restore -> lh-5ad polishes", async () => {
 		await withStubDocument(async () => {
 			const dataDir = makeTempDir("ep-lh7u1-e2e-");
 			let fakeNow = Date.now();
@@ -2762,10 +2886,10 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				await new Promise((r) => setTimeout(r, 40));
 				assert.equal(controller.getLatestSnapshot().focus.interruptionCount, 0);
 
-				// 3. Telemetry: blur/focus < 15s ignored, then visibilitychange >= 15s flushed -> record-away -> momentum-updated
+				// 3. Telemetry: blur/focus < 10s ignored, then visibilitychange >= 10s flushed -> record-away -> momentum-updated
 				winFocused = false;
 				win.dispatch("blur");
-				fakeNow += 10_000;
+				fakeNow += 8_000;
 				winFocused = true;
 				win.dispatch("focus");
 				await new Promise((r) => setTimeout(r, 40));
@@ -2792,7 +2916,7 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				await new Promise((r) => setTimeout(r, 60));
 				assert.ok(controller.getLatestSnapshot().focus.interruptionCount >= 1);
 
-				// 4. Open popover -> check live 1s human focus clock updates textContent ONLY (same node!), freezes on turn-started
+				// 4. Open popover -> check live 1s human focus clock updates textContent ONLY (same node!), keeps ticking on turn-started
 				fakeNow = Date.now();
 				pillAction.run({ placement: "top-bar", surface: "session", sessionId: chatId, kind: "teaching" } as unknown as PluginActionContext);
 				await new Promise((r) => setTimeout(r, 35));
@@ -2834,19 +2958,21 @@ describe("lh-7u1 S5, S6 & S7: Real C-03 E2E Telemetry, 30s Live Tick, 1s Clock, 
 				releaseHeldRecordAway = null;
 				await new Promise((r) => setTimeout(r, 35));
 
-				// "turn-started" freezes clock & sets frozen dot class
+				// "turn-started" keeps Focus Block clock ticking smoothly (AI streaming does NOT freeze Focus Block)
 				const clockAfterSound = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-focus-clock") === "true")!;
 				const dotAfterSound = getDialogContainer()!.findOne((el) => el.getAttribute("data-ep-momentum-live-dot") === "true")!;
 				for (const l of appEventListeners) l({ type: "turn-started", chatId });
-				assert.ok(dotAfterSound.className.includes("ep-mom-live-dot-frozen"));
-				const frozenText = clockAfterSound.textContent;
+				assert.equal(dotAfterSound.className.includes("ep-mom-live-dot-frozen"), false);
+				const beforeAiText = clockAfterSound.textContent;
 				fakeNow += 5_000;
 				await new Promise((r) => setTimeout(r, 35));
-				assert.equal(clockAfterSound.textContent, frozenText, "turn-started must freeze 1s clock");
+				assert.notEqual(clockAfterSound.textContent, beforeAiText, "turn-started must keep 1s Focus Block clock ticking");
 
-				// "turn-settled" unfreezes
+				// "turn-settled" keeps ticking with zero jump-back
+				const settledBeforeText = clockAfterSound.textContent;
 				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
 				assert.equal(dotAfterSound.className.includes("ep-mom-live-dot-frozen"), false);
+				assert.equal(clockAfterSound.textContent, settledBeforeText);
 
 				// 5. Polish #3: debounced state-changed cancelled when momentum-updated arrives first
 				const getMomBefore = rpcCallLog.filter((c) => c.op === "get-momentum").length;
@@ -3331,7 +3457,7 @@ describe("lh-7bc S1: Multi-Day Rollover, Post-RPC Capture, Deleted-Chat Fallback
 });
 
 describe("lh-7bc S2: Counters, Boot/Batch Dedup, Individual Pause Subtraction & lh-7u1 Contract", () => {
-	it("deduplicates bootId & batchId, counts lesson opens accurately, buffers 1s..14.999s micro-glances without triggering away onFlush, and subtracts pauses individually", async () => {
+	it("deduplicates bootId & batchId, counts lesson opens accurately, buffers 1s..9.999s micro-glances without triggering away onFlush, and subtracts pauses individually", async () => {
 		// 1. resolveTabBootId: reuses sessionStorage key across reloads, distinct across tabs, fail-silent when unavailable
 		const tabStore = new Map<string, string>();
 		const mockStorage = {
@@ -3368,7 +3494,7 @@ describe("lh-7bc S2: Counters, Boot/Batch Dedup, Individual Pause Subtraction & 
 					{ startMs: t0, endMs: t0 + 999 }, // <1s -> 0
 					{ startMs: t0 + 20_000, endMs: t0 + 30_000 }, // 10s with 2s pause inside -> 8s unpaused -> +1 (NOT 2!)
 					{ startMs: t0 + 40_000, endMs: t0 + 48_000 }, // 8s completely paused -> 0
-					{ startMs: t0 + 60_000, endMs: t0 + 75_000 }, // 15s -> not a micro-glance -> 0
+					{ startMs: t0 + 60_000, endMs: t0 + 70_000 }, // 10s -> not a micro-glance -> 0
 				],
 				{
 					dayStartMs: dayStart,
@@ -3431,7 +3557,7 @@ describe("lh-7bc S2: Counters, Boot/Batch Dedup, Individual Pause Subtraction & 
 			currentPath = "/chat/a#sec2";
 			win.dispatch("hashchange");
 			nav.dispatch("navigatesuccess");
-			// Micro-glance 5s (<15s) -> buffered in telemetry, NOT away onFlush, 0 immediate RPC!
+			// Micro-glance 5s (<10s) -> buffered in telemetry, NOT away onFlush, 0 immediate RPC!
 			win.dispatch("blur");
 			clock += 5_000;
 			win.dispatch("focus");
@@ -3454,7 +3580,7 @@ describe("lh-7bc S2: Counters, Boot/Batch Dedup, Individual Pause Subtraction & 
 
 			await new Promise((r) => setTimeout(r, 40));
 			assert.equal(awayFlushes.length, 0, "micro-glances must NEVER call away onFlush");
-			assert.equal(tracker.getPendingCount(), 0, "getPendingCount stays strictly for >=15s away");
+			assert.equal(tracker.getPendingCount(), 0, "getPendingCount stays strictly for >=10s away");
 			assert.equal(telFlushes.length, 0, "micro-glances must NOT trigger immediate RPC on return");
 
 			// Flush telemetry -> first fails, retry sends EXACT same batchId!
@@ -3941,7 +4067,7 @@ describe("lh-7bc S5: Real C-03 E2E On-Disk focus-report.json Pipeline", () => {
 				// Wait for coalesced boot telemetry (appOpen=1, lessonOpen=1)
 				await new Promise((r) => setTimeout(r, 50));
 
-				// 1. Micro-glance (4s) + real >=15s away (25s) + pagehide flush
+				// 1. Micro-glance (4s) + real >=10s away (25s) + pagehide flush
 				win.dispatch("blur");
 				clock += 4_000;
 				win.dispatch("focus");
@@ -4421,11 +4547,15 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				await new Promise((r) => setTimeout(r, 45));
 				assert.equal(clockEl.textContent, "10:03");
 
-				// Instant freeze on AI turn-started -> unfreeze on turn-settled
+				// AI turn-started -> turn-settled keeps sidebar Focus Block clock running smoothly (0 freeze, 0 rollback)
 				for (const l of appEventListeners) l({ type: "turn-started", chatId });
-				assert.equal(card.getAttribute("data-running"), "false", "turn-started must freeze sidebar running state immediately");
+				assert.equal(card.getAttribute("data-running"), "true", "turn-started must NOT freeze sidebar Focus Block running state");
+				clock += 2_000;
+				await new Promise((r) => setTimeout(r, 45));
+				assert.equal(clockEl.textContent, "10:05");
 				for (const l of appEventListeners) l({ type: "turn-settled", chatId });
-				assert.equal(card.getAttribute("data-running"), "true", "turn-settled must unfreeze sidebar running state immediately");
+				assert.equal(card.getAttribute("data-running"), "true", "turn-settled must keep sidebar running state active");
+				assert.equal(clockEl.textContent, "10:05");
 
 				// Instant freeze on window blur -> unfreeze on focus (telemetry.onActiveChange)
 				win.dispatch("blur");
@@ -4642,7 +4772,7 @@ describe("lh-it1 S3..S6: Sidebar Widget, In-Place Updates, 1-Click 36x36 Stealth
 				const persistedHidden = JSON.parse(fs.readFileSync(path.join(dataDir, "exam-planner.json"), "utf8")) as ExamPlannerState;
 				assert.equal(persistedHidden.momentum?.pillHidden, true);
 
-				// Telemetry MUST stay active while hidden (record >=15s away)
+				// Telemetry MUST stay active while hidden (record >=10s away)
 				win.dispatch("blur");
 				clock += 20_000;
 				win.dispatch("focus");
