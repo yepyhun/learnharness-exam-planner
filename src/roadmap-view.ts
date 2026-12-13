@@ -2,15 +2,16 @@ import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { buildClientWhatIfInputs, simulateMultiExamRoadmap } from "./adaptive-roadmap.ts";
 import { addCalendarDays } from "./fsrs-practice.ts";
 import { diffCalendarDays, parseCalendarDate } from "./planner.ts";
-import type {
-	AdaptiveRoadmapSnapshot,
-	EffortWeightProposal,
-	ExamEtaDiffRow,
-	PlannerSnapshot,
-	PracticeTarget,
-	RoadmapExamProjection,
-	RoadmapTopicItem,
-	StrategyPlanPreview,
+import {
+	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
+	type AdaptiveRoadmapSnapshot,
+	type EffortWeightProposal,
+	type ExamEtaDiffRow,
+	type PlannerSnapshot,
+	type PracticeTarget,
+	type RoadmapExamProjection,
+	type RoadmapTopicItem,
+	type StrategyPlanPreview,
 } from "./types.ts";
 import {
 	STATIC_PLAY_SVG,
@@ -901,7 +902,7 @@ export function renderRoadmapView(
 
 	const sliderDefaultMins = Math.max(
 		45,
-		Math.min(240, Math.round(baseRoadmap.calibration.effectiveActiveDayMinutes / 5) * 5),
+		Math.min(MAX_DAILY_MOMENTUM_BUDGET_MINUTES, Math.round(baseRoadmap.calibration.effectiveActiveDayMinutes / 5) * 5),
 	);
 	let currentWhatIfMinutes: number | null = viewState.whatIfMinutes;
 	let currentSelectedId: string | null = viewState.selectedContainerId;
@@ -962,7 +963,7 @@ export function renderRoadmapView(
 		attrs: {
 			type: "range",
 			min: "45",
-			max: "240",
+			max: String(MAX_DAILY_MOMENTUM_BUDGET_MINUTES),
 			step: "5",
 			"aria-label": "Napi aktív tanulási idő (perc)",
 		},

@@ -16,10 +16,11 @@ import {
 } from "../src/momentum-engine.ts";
 import { extractChatPracticeDigests } from "../src/practice-extractor.ts";
 import { computeMomentumSnapshot, type MomentumSessionInput } from "../src/momentum.ts";
-import { resolvePracticeSettings } from "../src/store.ts";
+import { resolvePracticeSettings, validateMomentumState } from "../src/store.ts";
 import {
 	EXAM_PLANNER_STATE_VERSION,
 	FOCUS_REPORT_FILENAME,
+	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_MOMENTUM_SEEN_BATCH_IDS,
 	type AdaptiveRoadmapSnapshot,
 	type ExamPlannerState,
@@ -1222,5 +1223,35 @@ describe("EARS-02 (A2a): slimMomentumSessionRecord equivalence & MomentumSession
 			cache,
 		});
 		assert.equal(getSessionCalls, unsafeCallsBefore + 1);
+	});
+
+	it("EARS-ME-09: MAX_DAILY_MOMENTUM_BUDGET_MINUTES is 480 (8h); 480 accepted by store & engine, 481 rejected", async () => {
+		assert.equal(MAX_DAILY_MOMENTUM_BUDGET_MINUTES, 480);
+
+		const validated = validateMomentumState({
+			studyDay: "2026-05-10",
+			pauses: [],
+			dailyMinutesBudget: 480,
+		});
+		assert.equal(validated.dailyMinutesBudget, 480);
+
+		assert.throws(
+			() =>
+				validateMomentumState({
+					studyDay: "2026-05-10",
+					pauses: [],
+					dailyMinutesBudget: 481,
+				}),
+			/30 és 480 perc/,
+		);
+
+		const h = createHarness({ nowMs: localMs(2026, 5, 10, 12, 0) });
+		await h.engine.dispatchAction({ action: "set-budget", dailyMinutesBudget: 480 });
+		assert.equal(h.getState().momentum?.dailyMinutesBudget, 480);
+
+		await assert.rejects(
+			() => h.engine.dispatchAction({ action: "set-budget", dailyMinutesBudget: 481 }),
+			/30 és 480 perc/,
+		);
 	});
 });

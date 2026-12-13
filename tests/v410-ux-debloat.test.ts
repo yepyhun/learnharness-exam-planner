@@ -2139,4 +2139,86 @@ describe("v4.10.0 UX De-Bloat, 1-Click Sprint, Two-Tab Dialogs & 2-Second Strate
 		assert.ok(rmSection.includes(".ep-exam-menu-item"));
 		assert.ok(rmSection.includes(".ep-today-slip-btn:active"));
 	});
+
+	it("T12: What-If slider supports 8h (480 min) max and preserves >240 min effectiveActiveDayMinutes", async () => {
+		const cal = {
+			...computeUserPaceCalibration({
+				dailyActiveMinutes: new Map(),
+				completedTopicMinutes: [],
+				todayIso: "2026-06-01",
+			}),
+			effectiveActiveDayMinutes: 360,
+		};
+		const roadmap = simulateMultiExamRoadmap({
+			todayIso: "2026-06-01",
+			exams: [
+				{
+					containerId: "c-1",
+					containerName: "Algoritmusok",
+					containerColor: "#3b82f6",
+					sourceKind: "manual",
+					examDate: "2026-06-15",
+					bufferDays: 1,
+					dailyTarget: 0,
+					items: makeRoadmapItems("c-1", 10),
+				},
+			],
+			calibration: cal,
+			dailyPracticeCap: 3,
+			totalDueTodayCount: 0,
+		});
+
+		await withFakeDom(() => {
+			const minimalSnap = {
+				todayIso: "2026-06-01",
+				practiceSettings: { dailyPracticeCap: 3, targetRetention: 0.9, dayStartHour: 4 },
+				smartDashboard: { totalDuePracticeCount: 0 },
+				adaptiveRoadmap: roadmap,
+			} as unknown as PlannerSnapshot;
+
+			const { ctx } = makeMockFrontendCtx({
+				getSnapshot: () => minimalSnap,
+				onCall: async () => minimalSnap,
+			});
+
+			const changedValues: Array<number | null> = [];
+			const ac = new AbortController();
+			const root = renderRoadmapView(
+				ctx,
+				minimalSnap,
+				{
+					selectedContainerId: "c-1",
+					whatIfMinutes: null,
+					strategyPreview: null,
+					generatingStrategy: false,
+					applyingStrategy: false,
+				},
+				ac.signal,
+				{
+					launchingKeys: new Set(),
+					onSelectContainer: () => undefined,
+					onChangeWhatIfMinutes: (mins) => changedValues.push(mins),
+					onGenerateStrategy: () => undefined,
+					onApplyStrategy: () => undefined,
+					onDismissPreview: () => undefined,
+					onResetOverlay: () => undefined,
+					onLaunchSmart: () => undefined,
+					onOpenNewCourse: () => undefined,
+				},
+			) as unknown as FakeEl;
+
+			const slider = root.findFirst((n) => n.classList.contains("ep-whatif-slider"))!;
+			const label = root.findFirst((n) => n.classList.contains("ep-whatif-label"))!;
+			assert.ok(slider && label);
+			assert.equal(slider.getAttribute("max"), "480", "What-If slider max must be 480 (8h)");
+			assert.equal(slider.value, "360", "sliderDefaultMins must not clamp 360 down to 240");
+			assert.equal(label.textContent, "360 perc");
+
+			slider.value = "480";
+			slider.dispatchEvent(new FakeEvent("input", { target: slider }));
+			assert.equal(label.textContent, "480 perc");
+			assert.equal(changedValues.at(-1), 480);
+			ac.abort();
+		});
+	});
 });
