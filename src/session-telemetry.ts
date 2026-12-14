@@ -25,9 +25,10 @@ export const PRIOR_MINUTES_PER_TEU = 45;
 export const BAYES_PRIOR_WEIGHT = 5;
 export const EWMA_ALPHA = 0.30;
 
-export const TELEMETRY_CACHE_VERSION = 2;
+export const TELEMETRY_CACHE_VERSION = 3;
 const TELEMETRY_CACHE_FILENAME = "session-telemetry-cache.json";
 const HUMAN_CUSTOM_TYPES = new Set(["practice-thinking", "plugin-problem-submission"]);
+const TEACH_GRADED_CHECK_TOOLS = new Set(["quiz", "explain"]);
 
 export interface ChatTelemetryEntry {
 	chatId: string;
@@ -37,6 +38,7 @@ export interface ChatTelemetryEntry {
 	minutesByDay: Record<string, number>;
 	spansByDay?: Record<string, Array<[number, number]>>;
 	lastActiveDay: string | null;
+	hasTeachEngagement?: boolean;
 }
 
 interface TelemetryCacheFile {
@@ -61,6 +63,54 @@ function isHumanInteractionMessage(m: Record<string, unknown>): boolean {
 	if (m.role === "user" || m.role === "toolResult") return true;
 	if (m.role === "custom" && typeof m.customType === "string" && HUMAN_CUSTOM_TYPES.has(m.customType)) {
 		return true;
+	}
+	return false;
+}
+
+function isAnsweredTeachCheckToolResult(m: Record<string, unknown>): boolean {
+	if (m.role !== "toolResult") return false;
+	if (m.isError === true) return false;
+	const details = m.details && typeof m.details === "object" ? (m.details as Record<string, unknown>) : null;
+	if (details?.dismissed === true) return false;
+	if (details?.kind === "plugin-question-cancelled") return false;
+	if (details?.kind === "plugin-question") return true;
+	if (typeof m.toolName !== "string" || !TEACH_GRADED_CHECK_TOOLS.has(m.toolName)) return false;
+	if (Array.isArray(m.content) && m.content.length === 1) {
+		const first = m.content[0] as { type?: unknown; text?: unknown } | undefined;
+		if (
+			first?.type === "text" &&
+			typeof first.text === "string" &&
+			first.text.startsWith("The question was interrupted")
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Pure structural Teach engagement detector.
+ * LearnHarness uses author-once `plan_init` (no separate plan-advance/complete tools; node progress derives
+ * from `quiz`/`explain` checks). A Teach chat counts as genuinely engaged only if the learner sent at least
+ * one follow-up `user` message after the initial launch prompt OR answered at least one non-error,
+ * non-dismissed Teach `quiz`/`explain` check.
+ */
+export function hasRealTeachEngagement(record: Pick<ChatRecord, "messages"> | null | undefined): boolean {
+	const messages = record?.messages;
+	if (!Array.isArray(messages) || messages.length === 0) return false;
+
+	let userMessageCount = 0;
+	for (const raw of messages) {
+		if (!raw || typeof raw !== "object") continue;
+		const m = raw as Record<string, unknown>;
+		if (m.role === "user") {
+			userMessageCount += 1;
+			if (userMessageCount >= 2) return true;
+			continue;
+		}
+		if (isAnsweredTeachCheckToolResult(m)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -473,7 +523,8 @@ export class SessionTelemetryCache {
 							typeof rawEntry.messageCount === "number" &&
 							typeof rawEntry.activeMinutes === "number" &&
 							Number.isFinite(rawEntry.activeMinutes) &&
-							isPlainObject(rawEntry.minutesByDay)
+							isPlainObject(rawEntry.minutesByDay) &&
+							(rawEntry.hasTeachEngagement === undefined || typeof rawEntry.hasTeachEngagement === "boolean")
 						) {
 							const minutesByDay: Record<string, number> = {};
 							for (const [d, m] of Object.entries(rawEntry.minutesByDay)) {
@@ -503,6 +554,9 @@ export class SessionTelemetryCache {
 								minutesByDay,
 								...(spansByDay !== undefined ? { spansByDay } : {}),
 								lastActiveDay: typeof rawEntry.lastActiveDay === "string" ? rawEntry.lastActiveDay : null,
+								...(typeof rawEntry.hasTeachEngagement === "boolean"
+									? { hasTeachEngagement: rawEntry.hasTeachEngagement }
+									: {}),
 							});
 						}
 					}
@@ -564,10 +618,16 @@ export class SessionTelemetryCache {
 		getSession: (id: string) => ChatRecord | null,
 		todayIso: string,
 		dayStartHour = DEFAULT_DAY_START_HOUR,
-	): { entries: Map<string, ChatTelemetryEntry>; hydrating: boolean; missingCount: number } {
+	): {
+		entries: Map<string, ChatTelemetryEntry>;
+		teachEngagementByChatId: Map<string, boolean>;
+		hydrating: boolean;
+		missingCount: number;
+	} {
 		this.ensureLoaded(dayStartHour);
 
 		const out = new Map<string, ChatTelemetryEntry>();
+		const teachEngagementByChatId = new Map<string, boolean>();
 		const missing: ChatListItem[] = [];
 
 		for (const sess of sessions) {
@@ -577,6 +637,9 @@ export class SessionTelemetryCache {
 			const cached = this.entries.get(sess.id);
 			if (cached && cached.updatedAt === sess.updatedAt && cached.messageCount === sess.messageCount) {
 				out.set(sess.id, cached);
+				if (typeof cached.hasTeachEngagement === "boolean") {
+					teachEngagementByChatId.set(sess.id, cached.hasTeachEngagement);
+				}
 			} else {
 				if (cached) out.set(sess.id, cached);
 				missing.push(sess);
@@ -589,6 +652,7 @@ export class SessionTelemetryCache {
 
 		return {
 			entries: out,
+			teachEngagementByChatId,
 			hydrating: this.hydratingPromise !== null,
 			missingCount: missing.length,
 		};
@@ -599,29 +663,39 @@ export class SessionTelemetryCache {
 		getSession: (id: string) => ChatRecord | null,
 		dayStartHour: number,
 	): void {
+		let promise!: Promise<void>;
 		const run = async (): Promise<void> => {
 			let updatedAny = false;
-			for (const sess of missing) {
-				await new Promise<void>((resolve) => setImmediate(resolve));
-				if (this.disposed || this.signal?.aborted) return;
-				if (this.dayStartHour !== dayStartHour) return;
+			try {
+				for (const sess of missing) {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					if (this.disposed || this.signal?.aborted) return;
+					if (this.dayStartHour !== dayStartHour) return;
 
-				try {
-					const record = getSession(sess.id);
-					const messages = Array.isArray(record?.messages) ? record.messages : [];
-					const computed = computeChatActiveTime(messages, dayStartHour);
-					this.entries.set(sess.id, {
-						chatId: sess.id,
-						updatedAt: sess.updatedAt,
-						messageCount: sess.messageCount,
-						activeMinutes: computed.activeMinutes,
-						minutesByDay: computed.minutesByDay,
-						...(Object.keys(computed.spansByDay).length > 0 ? { spansByDay: computed.spansByDay } : {}),
-						lastActiveDay: computed.lastActiveDay,
-					});
-					updatedAny = true;
-				} catch {
-					// Sérült/hiányzó chat nem állíthatja le a hidratálást
+					try {
+						const record = getSession(sess.id);
+						const hasReadableMessages = record !== null && record !== undefined && Array.isArray(record.messages);
+						const messages = hasReadableMessages ? record.messages : [];
+						const computed = computeChatActiveTime(messages, dayStartHour);
+						const hasTeachEngagement = hasReadableMessages ? hasRealTeachEngagement(record) : undefined;
+						this.entries.set(sess.id, {
+							chatId: sess.id,
+							updatedAt: sess.updatedAt,
+							messageCount: sess.messageCount,
+							activeMinutes: computed.activeMinutes,
+							minutesByDay: computed.minutesByDay,
+							...(Object.keys(computed.spansByDay).length > 0 ? { spansByDay: computed.spansByDay } : {}),
+							lastActiveDay: computed.lastActiveDay,
+							...(hasTeachEngagement !== undefined ? { hasTeachEngagement } : {}),
+						});
+						updatedAny = true;
+					} catch {
+						// Sérült/hiányzó chat nem állíthatja le a hidratálást
+					}
+				}
+			} finally {
+				if (this.hydratingPromise === promise) {
+					this.hydratingPromise = null;
 				}
 			}
 
@@ -636,11 +710,7 @@ export class SessionTelemetryCache {
 			}
 		};
 
-		const promise = run().finally(() => {
-			if (this.hydratingPromise === promise) {
-				this.hydratingPromise = null;
-			}
-		});
+		promise = run();
 		this.hydratingPromise = promise;
 	}
 

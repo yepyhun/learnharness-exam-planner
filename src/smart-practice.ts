@@ -250,10 +250,67 @@ export interface BuildSmartDashboardInput {
 	getSession: (id: string) => ChatRecord | null;
 	digestCache: PracticeDigestCache;
 	externalSync: ExternalSyncReader;
+	teachEngagementByChatId?: ReadonlyMap<string, boolean>;
 	questionCountByTargetKey?: Readonly<Record<string, number>>;
 	questions?: readonly ExamQuestionItem[];
 	slotAllocation?: Readonly<Record<string, number>>;
 	gpsPulseText?: string | null;
+}
+
+/** Fail-open Teach engagement check: missing/unhydrated/out-of-window chats retain legacy engaged semantics. */
+export function isEngagedTeachSession(
+	chatId: string,
+	teachEngagementByChatId?: ReadonlyMap<string, boolean>,
+): boolean {
+	if (!teachEngagementByChatId || !teachEngagementByChatId.has(chatId)) return true;
+	return teachEngagementByChatId.get(chatId) === true;
+}
+
+/** Collects all session chatIds relevant to manual topics, synced Learning Paths, and optional course mocks. */
+export function collectRelevantChatIds(
+	state: ExamPlannerState,
+	externalSync: ExternalSyncReader,
+	options?: { includeCourseMocks?: boolean },
+): Set<string> {
+	const relevantChatIds = new Set<string>();
+	const courseMap = new Map<string, Course>(state.courses.map((c) => [c.id, c]));
+	const lpResult = externalSync.readLearningPaths();
+	const rawPathById = new Map<string, RawSyncedLearningPath>(lpResult.paths.map((p) => [p.id, p]));
+
+	const linkedCourseByPathId = new Map<string, Course>();
+	for (const course of state.courses) {
+		if (course.linkedPathId && rawPathById.has(course.linkedPathId) && !linkedCourseByPathId.has(course.linkedPathId)) {
+			linkedCourseByPathId.set(course.linkedPathId, course);
+		}
+	}
+
+	for (const topic of state.topics) {
+		if (!courseMap.has(topic.courseId)) continue;
+		for (const sid of topic.linkedSessionIds) relevantChatIds.add(sid);
+	}
+
+	lpResult.paths.forEach((rawPath, idx) => {
+		const isLinked = linkedCourseByPathId.has(rawPath.id);
+		if (!isLinked) {
+			const cfg = resolvePathOverlayConfig(state, rawPath.id, idx);
+			if (cfg.hidden) return;
+		}
+		for (const mod of rawPath.modules) {
+			for (const node of mod.nodes) {
+				const nodeKey = targetKeyOf({ kind: "path-node", pathId: rawPath.id, nodeId: node.id });
+				for (const cs of node.childSessions) relevantChatIds.add(cs.chatId);
+				for (const extId of state.externalSessionLinks?.[nodeKey] ?? []) relevantChatIds.add(extId);
+			}
+		}
+	});
+
+	if (options?.includeCourseMocks && state.courseMockSessions) {
+		for (const chatId of Object.keys(state.courseMockSessions)) {
+			relevantChatIds.add(chatId);
+		}
+	}
+
+	return relevantChatIds;
 }
 
 export interface InternalTopicContext {
@@ -564,7 +621,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 						inheritedErrorsByTopicKey.set(matchedTopic.key, [...prevErrs, ...node.activeErrors]);
 					}
 					if (
-						node.childSessions.some((cs) => cs.kind !== "practice") ||
+						node.childSessions.some(
+							(cs) => cs.kind !== "practice" && isEngagedTeachSession(cs.chatId, input.teachEngagementByChatId),
+						) ||
 						node.progression === "in_progress" ||
 						node.progression === "consolidated"
 					) {
@@ -714,6 +773,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		for (const sid of linkedIds) {
 			const sess = input.sessionMap.get(sid);
 			if (!sess || sess.kind === "practice") continue;
+			if (!isEngagedTeachSession(sid, input.teachEngagementByChatId)) continue;
 			teachCount += 1;
 			const day =
 				safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??
@@ -755,11 +815,14 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		let teachSessionCount = 0;
 		let lastTeachDay: string | null = null;
 		for (const cs of item.node.childSessions) {
-			if (cs.kind !== "practice") teachSessionCount += 1;
+			if (cs.kind !== "practice" && isEngagedTeachSession(cs.chatId, input.teachEngagementByChatId)) {
+				teachSessionCount += 1;
+			}
 		}
 		for (const sid of linkedIds) {
 			const sess = input.sessionMap.get(sid);
 			if (!sess || sess.kind === "practice") continue;
+			if (!isEngagedTeachSession(sid, input.teachEngagementByChatId)) continue;
 			teachSessionCount += 1;
 			const day =
 				safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??
@@ -848,7 +911,14 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			for (const node of mod.nodes) {
 				totalNodes += 1;
 				if (cfg.hidden) {
-					if (node.progression === "unstarted" && node.childSessions.length === 0) unstartedNodes += 1;
+					if (
+						node.progression === "unstarted" &&
+						!node.childSessions.some(
+							(cs) => cs.kind === "practice" || isEngagedTeachSession(cs.chatId, input.teachEngagementByChatId),
+						)
+					) {
+						unstartedNodes += 1;
+					}
 					continue;
 				}
 				const target: PracticeTarget = { kind: "path-node", pathId: rawPath.id, nodeId: node.id };
@@ -858,11 +928,14 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 				let teachSessionCount = 0;
 				let lastTeachDay: string | null = null;
 				for (const cs of node.childSessions) {
-					if (cs.kind !== "practice") teachSessionCount += 1;
+					if (cs.kind !== "practice" && isEngagedTeachSession(cs.chatId, input.teachEngagementByChatId)) {
+						teachSessionCount += 1;
+					}
 				}
 				for (const sid of linkedIds) {
 					const sess = input.sessionMap.get(sid);
 					if (!sess || sess.kind === "practice") continue;
+					if (!isEngagedTeachSession(sid, input.teachEngagementByChatId)) continue;
 					teachSessionCount += 1;
 					const day =
 						safeStudyDayFromIso(sess.updatedAt, practiceSettings.dayStartHour) ??

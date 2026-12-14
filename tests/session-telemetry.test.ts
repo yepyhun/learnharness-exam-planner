@@ -7,6 +7,7 @@ import type { ChatListItem, ChatRecord } from "learnharness-plugin-api";
 import {
 	MAX_ACTIVE_GAP_MS,
 	SessionTelemetryCache,
+	TELEMETRY_CACHE_VERSION,
 	aggregateDailyActiveMinutes,
 	computeChatActiveTime,
 	computeCourseMinutesPerTEU,
@@ -14,6 +15,7 @@ import {
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
 	computeUserPaceCalibration,
+	hasRealTeachEngagement,
 	unionChatActiveMinutes,
 } from "../src/session-telemetry.ts";
 
@@ -386,7 +388,7 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 				version: number;
 				entries: Record<string, { activeMinutes: number }>;
 			};
-			assert.equal(persisted.version, 2);
+			assert.equal(persisted.version, TELEMETRY_CACHE_VERSION);
 			assert.equal(persisted.entries["chat-v1"]?.activeMinutes, 13);
 		} finally {
 			cache.dispose();
@@ -465,7 +467,7 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 		fs.writeFileSync(
 			cachePath,
 			JSON.stringify({
-				version: 2,
+				version: TELEMETRY_CACHE_VERSION,
 				dayStartHour: 4,
 				entries: {
 					"chat-dirty": {
@@ -556,5 +558,308 @@ describe("EARS-01: Capped Inter-Message Gap telemetria, non-blocking SessionTele
 			},
 		]);
 		assert.equal(unionTopicMins, 12, "unionChatActiveMinutes must union concurrent spans (12m, never 16m)");
+	});
+
+	it("v4.10.5: hasRealTeachEngagement distinguishes launch-only/aborted Teach chats from genuinely engaged sessions", () => {
+		const ts = new Date(2026, 5, 10, 10, 0, 0).getTime();
+
+		// Empty / null record -> false
+		assert.equal(hasRealTeachEngagement(null), false);
+		assert.equal(hasRealTeachEngagement({ messages: [] } as unknown as ChatRecord), false);
+
+		// Launch-only aborted Normal Teach (probe + list_sessions + list_propositions + exam_planner_get_context + probe_done + plan_init + plan-block, 0 replies) -> false
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "m0", role: "custom", customType: "graph-context", content: "ctx", display: true, details: {}, timestamp: ts },
+					{ id: "m1", role: "user", content: "Vizsgafelkészülés — Fizika\nTéma: Mechanika", timestamp: ts + 1000 },
+					{ id: "m2", role: "assistant", content: [{ type: "toolCall", id: "c1", name: "exam_planner_get_context", arguments: {} }], timestamp: ts + 2000 },
+					{ id: "m3", role: "toolResult", toolCallId: "c1", toolName: "exam_planner_get_context", content: [{ type: "text", text: "{}" }], isError: false, timestamp: ts + 3000 },
+					{ id: "m4", role: "toolResult", toolCallId: "c2", toolName: "list_sessions", content: [{ type: "text", text: "[]" }], isError: false, timestamp: ts + 4000 },
+					{ id: "m5", role: "toolResult", toolCallId: "c3", toolName: "list_propositions", content: [{ type: "text", text: "[]" }], isError: false, timestamp: ts + 5000 },
+					{ id: "m6", role: "toolResult", toolCallId: "c4", toolName: "probe", content: [{ type: "text", text: "{}" }], isError: false, timestamp: ts + 6000 },
+					{ id: "m7", role: "toolResult", toolCallId: "c5", toolName: "probe_done", content: [{ type: "text", text: "ok" }], isError: false, timestamp: ts + 7000 },
+					{ id: "m8", role: "custom", customType: "probe-handoff", content: "handoff", display: true, details: {}, timestamp: ts + 8000 },
+					{ id: "m9", role: "toolResult", toolCallId: "c6", toolName: "plan_init", content: [{ type: "text", text: '{"ok":true}' }], isError: false, timestamp: ts + 9000 },
+					{ id: "m10", role: "custom", customType: "plan-block", content: "", display: true, details: {}, timestamp: ts + 10000 },
+					{ id: "m11", role: "assistant", content: [{ type: "text", text: "Mehetünk így?" }], timestamp: ts + 11000 },
+				],
+			} as unknown as ChatRecord),
+			false,
+		);
+
+		// Launch-only aborted Sprint Teach (probe-skipped + plan_init + plan-block) -> false
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "s1", role: "user", content: "Vizsgafelkészülés — Algoritmusok", timestamp: ts },
+					{ id: "s2", role: "custom", customType: "probe-skipped", content: "Skip", display: true, details: { atStart: true }, timestamp: ts + 500 },
+					{ id: "s3", role: "toolResult", toolCallId: "p1", toolName: "plan_init", content: [{ type: "text", text: '{"ok":true}' }], isError: false, timestamp: ts + 2000 },
+					{ id: "s4", role: "custom", customType: "plan-block", content: "", display: true, details: {}, timestamp: ts + 2500 },
+				],
+			} as unknown as ChatRecord),
+			false,
+		);
+
+		// Failed/dismissed/interrupted quiz or explain toolResult does NOT count as engagement -> false
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "f1", role: "user", content: "Launch prompt", timestamp: ts },
+					{ id: "f2", role: "toolResult", toolCallId: "q1", toolName: "quiz", content: [{ type: "text", text: "invalid nodeId" }], isError: true, timestamp: ts + 2000 },
+					{ id: "f3", role: "toolResult", toolCallId: "q2", toolName: "explain", content: [{ type: "text", text: "dismissed" }], details: { dismissed: true }, isError: false, timestamp: ts + 3000 },
+					{ id: "f4", role: "toolResult", toolCallId: "q3", toolName: "quiz", content: [{ type: "text", text: "The question was interrupted — the learner never answered; continue without holding a result for it." }], isError: false, timestamp: ts + 4000 },
+				],
+			} as unknown as ChatRecord),
+			false,
+		);
+
+		// Learner sent at least 1 follow-up user reply (userMessageCount >= 2) -> true
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "u1", role: "user", content: "Launch prompt", timestamp: ts },
+					{ id: "u2", role: "assistant", content: [{ type: "text", text: "Plan ready." }], timestamp: ts + 2000 },
+					{ id: "u3", role: "user", content: "Mehetünk!", timestamp: ts + 5000 },
+				],
+			} as unknown as ChatRecord),
+			true,
+		);
+
+		// Learner answered Teach quiz check (even with only 1 user message) -> true
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "q1", role: "user", content: "Launch prompt", timestamp: ts },
+					{
+						id: "q2",
+						role: "toolResult",
+						toolCallId: "tc-quiz",
+						toolName: "quiz",
+						content: [{ type: "text", text: '{"answers":["a"]}' }],
+						details: { kind: "quiz", questionText: "Q?", dontKnow: false, answers: ["a"], answeredAt: "2026-06-10T10:01:00.000Z" },
+						isError: false,
+						timestamp: ts + 5000,
+					},
+				],
+			} as unknown as ChatRecord),
+			true,
+		);
+
+		// Learner answered Teach explain check (even with only 1 user message) -> true
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "ex1", role: "user", content: "Launch prompt", timestamp: ts },
+					{
+						id: "ex2",
+						role: "toolResult",
+						toolCallId: "tc-explain",
+						toolName: "explain",
+						content: [{ type: "text", text: '{"answers":["válasz"]}' }],
+						details: { kind: "explain", questionText: "Explain?", dontKnow: false, answers: ["válasz"], answeredAt: "2026-06-10T10:01:00.000Z" },
+						isError: false,
+						timestamp: ts + 5000,
+					},
+				],
+			} as unknown as ChatRecord),
+			true,
+		);
+
+		// Plugin teaching question answered -> true; cancelled/dismissed/error plugin question -> false
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "pq1", role: "user", content: "Launch prompt", timestamp: ts },
+					{
+						id: "pq2",
+						role: "toolResult",
+						toolCallId: "tc-pq",
+						toolName: "custom_plugin_teach_check",
+						content: [{ type: "text", text: '{"answer":"ok"}' }],
+						details: { kind: "plugin-question", questionId: "q-1", pluginId: "demo-plugin", typeId: "check", contractVersion: 1, answer: "ok", answeredAt: "2026-06-10T10:01:00.000Z" },
+						isError: false,
+						timestamp: ts + 5000,
+					},
+				],
+			} as unknown as ChatRecord),
+			true,
+		);
+		assert.equal(
+			hasRealTeachEngagement({
+				messages: [
+					{ id: "pqc1", role: "user", content: "Launch prompt", timestamp: ts },
+					{
+						id: "pqc2",
+						role: "toolResult",
+						toolCallId: "tc-pqc",
+						toolName: "custom_plugin_teach_check",
+						content: [{ type: "text", text: "cancelled" }],
+						details: { kind: "plugin-question-cancelled", questionId: "q-2" },
+						isError: false,
+						timestamp: ts + 5000,
+					},
+					{
+						id: "pqc3",
+						role: "toolResult",
+						toolCallId: "tc-pqd",
+						toolName: "custom_plugin_teach_check",
+						content: [{ type: "text", text: "dismissed" }],
+						details: { kind: "plugin-question", dismissed: true },
+						isError: false,
+						timestamp: ts + 6000,
+					},
+					{
+						id: "pqc4",
+						role: "toolResult",
+						toolCallId: "tc-pqe",
+						toolName: "custom_plugin_teach_check",
+						content: [{ type: "text", text: "err" }],
+						details: { kind: "plugin-question" },
+						isError: true,
+						timestamp: ts + 7000,
+					},
+				],
+			} as unknown as ChatRecord),
+			false,
+		);
+	});
+
+	it("v4.10.5: SessionTelemetryCache v3 caches hasTeachEngagement O(1), invalidates v2, and fails open for null/stale/out-of-window chats", async () => {
+		assert.equal(TELEMETRY_CACHE_VERSION, 3);
+		const dir = makeTempDir();
+		const cachePath = path.join(dir, "session-telemetry-cache.json");
+		const baseTs = new Date(2026, 5, 14, 10, 0, 0).getTime();
+
+		// Pre-seed stale v2 cache file -> must be invalidated on load
+		fs.writeFileSync(
+			cachePath,
+			JSON.stringify({
+				version: 2,
+				dayStartHour: 4,
+				entries: {
+					"chat-aborted": {
+						chatId: "chat-aborted",
+						updatedAt: "2026-06-14T10:01:00.000Z",
+						messageCount: 3,
+						activeMinutes: 3,
+						minutesByDay: { "2026-06-14": 3 },
+						lastActiveDay: "2026-06-14",
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const makeItem = (id: string, updatedAt: string, messageCount: number): ChatListItem => ({
+			id,
+			title: id,
+			createdAt: updatedAt,
+			updatedAt,
+			kind: "teach",
+			messageCount,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		});
+
+		const sessions: ChatListItem[] = [
+			makeItem("chat-aborted", "2026-06-14T10:01:00.000Z", 3),
+			makeItem("chat-engaged", "2026-06-14T10:05:00.000Z", 4),
+			makeItem("chat-unreadable", "2026-06-14T10:02:00.000Z", 2),
+			makeItem("chat-old-45d", "2026-04-20T10:00:00.000Z", 2),
+		];
+		const relevant = new Set(sessions.map((s) => s.id));
+
+		const getSession = (id: string): ChatRecord | null => {
+			if (id === "chat-aborted") {
+				return {
+					id,
+					title: id,
+					kind: "teach",
+					createdAt: "2026-06-14T10:00:00.000Z",
+					updatedAt: "2026-06-14T10:01:00.000Z",
+					messages: [
+						{ id: "m1", role: "user", content: "Launch", timestamp: baseTs },
+						{ id: "m2", role: "toolResult", toolCallId: "p1", toolName: "plan_init", content: [{ type: "text", text: "{}" }], isError: false, timestamp: baseTs + 30_000 },
+						{ id: "m3", role: "assistant", content: [{ type: "text", text: "Plan ready" }], timestamp: baseTs + 60_000 },
+					],
+				} as unknown as ChatRecord;
+			}
+			if (id === "chat-engaged") {
+				return {
+					id,
+					title: id,
+					kind: "teach",
+					createdAt: "2026-06-14T10:00:00.000Z",
+					updatedAt: "2026-06-14T10:05:00.000Z",
+					messages: [
+						{ id: "e1", role: "user", content: "Launch", timestamp: baseTs },
+						{ id: "e2", role: "assistant", content: [{ type: "text", text: "Plan ready" }], timestamp: baseTs + 60_000 },
+						{ id: "e3", role: "user", content: "Mehet", timestamp: baseTs + 120_000 },
+						{ id: "e4", role: "assistant", content: [{ type: "text", text: "Lesson" }], timestamp: baseTs + 300_000 },
+					],
+				} as unknown as ChatRecord;
+			}
+			return null;
+		};
+
+		const cache = new SessionTelemetryCache(dir);
+		try {
+			const before = cache.getSnapshot(sessions, relevant, getSession, "2026-06-15", 4);
+			assert.equal(before.teachEngagementByChatId.size, 0, "Stale v2 cache discarded; unhydrated chats omitted (fail-open)");
+			assert.equal(before.missingCount, 3, "Only chats inside 30-day window hydrate");
+
+			await cache.waitForHydration();
+			const after = cache.getSnapshot(sessions, relevant, getSession, "2026-06-15", 4);
+			assert.equal(after.hydrating, false);
+			assert.equal(after.teachEngagementByChatId.get("chat-aborted"), false);
+			assert.equal(after.teachEngagementByChatId.get("chat-engaged"), true);
+			assert.equal(after.teachEngagementByChatId.has("chat-unreadable"), false, "Null/unreadable getSession must omit engagement (fail-open)");
+			assert.equal(after.teachEngagementByChatId.has("chat-old-45d"), false, "Chats older than 30d window must be omitted (fail-open)");
+
+			// Stale session (messageCount grew) must NOT expose stale false before re-hydration
+			const grownSessions = sessions.map((s) =>
+				s.id === "chat-aborted" ? { ...s, messageCount: 5, updatedAt: "2026-06-14T10:06:00.000Z" } : s,
+			);
+			const staleSnap = cache.getSnapshot(grownSessions, relevant, getSession, "2026-06-15", 4);
+			assert.equal(
+				staleSnap.teachEngagementByChatId.has("chat-aborted"),
+				false,
+				"Stale cache entry must fail open while re-hydrating",
+			);
+			await cache.waitForHydration();
+
+			// Restore original list and persist v3 cache -> reload must hit O(1) with 0 getSession calls
+			cache.getSnapshot(sessions, relevant, getSession, "2026-06-15", 4);
+			await cache.waitForHydration();
+			cache.flushSync();
+		} finally {
+			cache.dispose();
+		}
+
+		const reloaded = new SessionTelemetryCache(dir);
+		try {
+			let fetches = 0;
+			const snap = reloaded.getSnapshot(
+				sessions,
+				relevant,
+				() => {
+					fetches += 1;
+					return null;
+				},
+				"2026-06-15",
+				4,
+			);
+			assert.equal(fetches, 0);
+			assert.equal(snap.missingCount, 0);
+			assert.equal(snap.teachEngagementByChatId.get("chat-aborted"), false);
+			assert.equal(snap.teachEngagementByChatId.get("chat-engaged"), true);
+			assert.equal(snap.teachEngagementByChatId.has("chat-unreadable"), false);
+		} finally {
+			reloaded.dispose();
+		}
 	});
 });

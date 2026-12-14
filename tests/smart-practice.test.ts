@@ -9,9 +9,15 @@ import { ExternalSyncReader } from "../src/external-sync.ts";
 import { calculateCourseMetrics } from "../src/planner.ts";
 import { PracticeDigestCache, type PracticeProblemDigest } from "../src/practice-extractor.ts";
 import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
-import { buildSmartDashboard, isNewMaterialCandidateTopic, resolveFreshAppliedProposalReason } from "../src/smart-practice.ts";
+import {
+	buildSmartDashboard,
+	isEngagedTeachSession,
+	isNewMaterialCandidateTopic,
+	resolveFreshAppliedProposalReason,
+} from "../src/smart-practice.ts";
 import type {
 	Course,
+	CourseMockMetadataResult,
 	ExamPlannerState,
 	PlannerSnapshot,
 	PrepareSmartPracticeLaunchResult,
@@ -2195,5 +2201,549 @@ describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scopi
 			dispose?.();
 			abortController.abort();
 		}
+	});
+
+	it("v4.10.5 E2E: aborted launch-only Teach chat stays unstarted (excluded from heroPracticeRows, kept in newMaterialRows) until learner engages", async () => {
+		const learningDir = makeTempDir();
+		const dataDir = path.join(learningDir, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+
+		const baseTs = new Date(2026, 5, 1, 10, 0, 0).getTime(); // 2026-06-01 10:00 (yesterday relative to 2026-06-02)
+		const min = 60_000;
+
+		const chatAbortedId = "teach-aborted-e2e";
+		const chatEngagedId = "teach-engaged-e2e";
+
+		let abortedMessages: unknown[] = [
+			{ id: "a1", role: "user", content: "Vizsgafelkészülés — Analízis\nTéma: Határérték", timestamp: baseTs },
+			{ id: "a2", role: "custom", customType: "probe-skipped", content: "Skip probe", display: true, details: { atStart: true }, timestamp: baseTs + 1000 },
+			{ id: "a3", role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "exam_planner_get_context", arguments: {} }], timestamp: baseTs + 2000 },
+			{ id: "a4", role: "toolResult", toolCallId: "tc1", toolName: "exam_planner_get_context", content: [{ type: "text", text: "{}" }], isError: false, timestamp: baseTs + 3000 },
+			{ id: "a5", role: "assistant", content: [{ type: "toolCall", id: "tc2", name: "plan_init", arguments: { mermaid: "graph TD\n a[Alap]" } }], timestamp: baseTs + 4000 },
+			{ id: "a6", role: "toolResult", toolCallId: "tc2", toolName: "plan_init", content: [{ type: "text", text: '{"ok":true}' }], isError: false, timestamp: baseTs + 5000 },
+			{ id: "a7", role: "custom", customType: "plan-block", content: "", display: true, details: { planCallId: "tc2" }, timestamp: baseTs + 6000 },
+			{ id: "a8", role: "assistant", content: [{ type: "text", text: "Mehetünk így?" }], timestamp: baseTs + 7000 },
+		];
+		let abortedUpdatedAt = "2026-06-01T10:01:00.000Z";
+
+		const engagedMessages: unknown[] = [
+			{ id: "e1", role: "user", content: "Vizsgafelkészülés — Analízis\nTéma: Folytonosság", timestamp: baseTs },
+			{ id: "e2", role: "assistant", content: [{ type: "text", text: "Kezdjük!" }], timestamp: baseTs + min },
+			{ id: "e3", role: "user", content: "Rendben, mehet!", timestamp: baseTs + 2 * min },
+			{ id: "e4", role: "assistant", content: [{ type: "text", text: "Első definíció..." }], timestamp: baseTs + 4 * min },
+		];
+
+		const listSessions = (): ChatListItem[] => [
+			{
+				id: chatAbortedId,
+				title: "Analízis — Határérték",
+				createdAt: "2026-06-01T10:00:00.000Z",
+				updatedAt: abortedUpdatedAt,
+				kind: "teach",
+				messageCount: abortedMessages.length,
+				phase: "plan",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+			{
+				id: chatEngagedId,
+				title: "Analízis — Folytonosság",
+				createdAt: "2026-06-01T10:00:00.000Z",
+				updatedAt: "2026-06-01T10:05:00.000Z",
+				kind: "teach",
+				messageCount: engagedMessages.length,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			},
+		];
+
+		const getSession = (id: string): ChatRecord | null => {
+			if (id === chatAbortedId) {
+				return {
+					id,
+					title: "Analízis — Határérték",
+					kind: "teach",
+					createdAt: "2026-06-01T10:00:00.000Z",
+					updatedAt: abortedUpdatedAt,
+					messages: abortedMessages,
+				} as unknown as ChatRecord;
+			}
+			if (id === chatEngagedId) {
+				return {
+					id,
+					title: "Analízis — Folytonosság",
+					kind: "teach",
+					createdAt: "2026-06-01T10:00:00.000Z",
+					updatedAt: "2026-06-01T10:05:00.000Z",
+					messages: engagedMessages,
+				} as unknown as ChatRecord;
+			}
+			return null;
+		};
+
+		const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const listeners = new Set<(event: Record<string, unknown>) => void>();
+		const stateChangedResolvers: Array<() => void> = [];
+		const waitForStateChanged = () => {
+			let timer: ReturnType<typeof setTimeout>;
+			let resolver: () => void;
+			const promise = new Promise<void>((resolve, reject) => {
+				timer = setTimeout(() => reject(new Error("Timed out waiting for telemetry hydration state-changed")), 2000);
+				resolver = () => {
+					clearTimeout(timer);
+					resolve();
+				};
+				stateChangedResolvers.push(resolver);
+			});
+			const cancel = () => {
+				clearTimeout(timer);
+				const idx = stateChangedResolvers.indexOf(resolver);
+				if (idx !== -1) stateChangedResolvers.splice(idx, 1);
+			};
+			return { promise, cancel };
+		};
+
+		const abortController = new AbortController();
+		const ctx = {
+			manifest: {
+				apiVersion: 1,
+				id: "exam-planner",
+				name: "Vizsgatervező",
+				version: "4.10.5",
+				minAppVersion: "0.7.0",
+				main: "main.js",
+				backend: "backend.cjs",
+			} as PluginManifest,
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abortController.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: learningDir,
+				listSessions,
+				getSession,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+				readGraphFile: () => {
+					throw new Error("unused");
+				},
+			},
+			inference: {
+				catalog: async () => ({ providers: [], defaultProvider: null, defaultModel: null }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle(name: string, fn: (input: unknown) => unknown | Promise<unknown>) {
+				handlers.set(name, fn);
+				return () => handlers.delete(name);
+			},
+			events: {
+				on(fn: (event: Record<string, unknown>) => void) {
+					listeners.add(fn);
+					return () => listeners.delete(fn);
+				},
+				emit(type: string) {
+					if (type === "state-changed") {
+						while (stateChangedResolvers.length > 0) {
+							stateChangedResolvers.shift()!();
+						}
+					}
+				},
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = activate(ctx);
+		const call = async <T = PlannerSnapshot>(name: string, input?: unknown): Promise<T> =>
+			(await handlers.get(name)!(input)) as T;
+		try {
+			const cRes = await call("save-course", {
+				name: "Analízis",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				todayIso: "2026-06-02",
+			});
+			const courseId = cRes.state.courses[0]!.id;
+			const t1Res = await call("save-topic", {
+				courseId,
+				title: "Határérték",
+				todayIso: "2026-06-02",
+			});
+			const topicAbortedId = t1Res.state.topics[0]!.id;
+			const t2Res = await call("save-topic", {
+				courseId,
+				title: "Folytonosság",
+				todayIso: "2026-06-02",
+			});
+			const topicEngagedId = t2Res.state.topics.find((t) => t.title === "Folytonosság")!.id;
+			const t3Res = await call("save-topic", {
+				courseId,
+				title: "Differenciálhatóság",
+				status: "not_started",
+				linkedSessionIds: [chatAbortedId],
+				todayIso: "2026-06-02",
+			});
+			const topicNotStartedAbortedId = t3Res.state.topics.find((t) => t.title === "Differenciálhatóság")!.id;
+
+			const getHydratedState = async (todayIso: string): Promise<PlannerSnapshot> => {
+				for (let attempt = 0; attempt < 6; attempt += 1) {
+					const waiter = waitForStateChanged();
+					const s = await call<PlannerSnapshot>("get-state", { todayIso });
+					if (!s.adaptiveRoadmap.hydratingTelemetry) {
+						waiter.cancel();
+						return s;
+					}
+					await waiter.promise;
+				}
+				return call<PlannerSnapshot>("get-state", { todayIso });
+			};
+
+			await call("link-topic-session", { topicId: topicAbortedId, chatId: chatAbortedId, todayIso: "2026-06-02" });
+			await call("link-topic-session", { topicId: topicEngagedId, chatId: chatEngagedId, todayIso: "2026-06-02" });
+
+			const snap = await getHydratedState("2026-06-02");
+			const abortedKey = `topic:${topicAbortedId}`;
+			const engagedKey = `topic:${topicEngagedId}`;
+
+			const abortedProj = snap.smartDashboard.projectionsByKey[abortedKey]!;
+			const engagedProj = snap.smartDashboard.projectionsByKey[engagedKey]!;
+
+			assert.equal(abortedProj.lifecycle, "unstarted", "Aborted launch-only Teach chat must stay unstarted even with autoStatusOnLaunch");
+			assert.equal(abortedProj.dueToday, false, "Aborted launch-only Teach chat must NOT be dueToday");
+			assert.equal(abortedProj.lastTeachDay, null, "Aborted launch-only Teach chat must NOT set lastTeachDay");
+			assert.equal(abortedProj.evidence.level, "none", "Aborted launch-only Teach chat must have evidence 'none'");
+			assert.equal(
+				snap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === abortedKey),
+				false,
+				"Aborted topic must NOT appear in Ma javasolt gyakorlások",
+			);
+			assert.equal(
+				snap.smartDashboard.newMaterialRows.some((r) => r.targetKey === abortedKey),
+				true,
+				"Aborted topic MUST remain in Új anyag tanulása",
+			);
+
+			assert.equal(engagedProj.lifecycle, "unpracticed", "Engaged Teach chat must become unpracticed");
+			assert.equal(engagedProj.dueToday, true, "Engaged Teach chat from yesterday must be dueToday");
+			assert.equal(
+				snap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === engagedKey),
+				true,
+				"Engaged topic MUST appear in Ma javasolt gyakorlások",
+			);
+			assert.equal(
+				snap.smartDashboard.newMaterialRows.some((r) => r.targetKey === engagedKey),
+				false,
+				"Engaged topic must NOT remain in Új anyag tanulása",
+			);
+
+			// Live signals: aborted topic must NOT trigger needsPracticeHint or studiedTopicsCount (only engaged topic counts)
+			assert.equal(
+				snap.enrichmentsByTopic[topicAbortedId]?.live.teachSessionCount,
+				1,
+				"Raw linked teachSessionCount stays 1 for metadata",
+			);
+			assert.equal(
+				snap.enrichmentsByTopic[topicAbortedId]?.live.needsPracticeHint,
+				false,
+				"Aborted launch-only Teach chat must NOT trigger needsPracticeHint",
+			);
+			assert.equal(
+				snap.enrichmentsByTopic[topicEngagedId]?.live.needsPracticeHint,
+				true,
+				"Engaged Teach chat without practice MUST trigger needsPracticeHint",
+			);
+			assert.equal(
+				snap.liveSummaryByCourse[courseId]?.studiedTopicsCount,
+				1,
+				"liveSummaryByCourse.studiedTopicsCount must count only genuinely engaged topics (not aborted ones)",
+			);
+
+			const mockMeta = await call<CourseMockMetadataResult>("get-course-mock-metadata", {
+				courseId,
+				todayIso: "2026-06-02",
+			});
+			assert.equal(
+				mockMeta.topics.find((t) => t.topicId === topicNotStartedAbortedId)?.hasStudyActivity,
+				false,
+				"not_started topic with only aborted Teach chat must NOT have hasStudyActivity in Course Mock metadata",
+			);
+			assert.equal(
+				mockMeta.topics.find((t) => t.topicId === topicEngagedId)?.hasStudyActivity,
+				true,
+				"Engaged Teach chat MUST mark topic as studied in Course Mock metadata",
+			);
+
+			// Now learner returns and replies in the previously aborted chat -> turn-settled invalidates cache -> flips to unpracticed!
+			abortedMessages = [
+				...abortedMessages,
+				{ id: "a9", role: "user", content: "Igen, mehetünk!", timestamp: baseTs + 120_000 },
+			];
+			abortedUpdatedAt = "2026-06-01T10:03:00.000Z";
+			for (const fn of listeners) {
+				fn({ type: "turn-settled", chatId: chatAbortedId });
+			}
+			const afterReplySnap = await getHydratedState("2026-06-02");
+			assert.equal(afterReplySnap.smartDashboard.projectionsByKey[abortedKey]?.lifecycle, "unpracticed");
+			assert.equal(afterReplySnap.smartDashboard.projectionsByKey[abortedKey]?.dueToday, true);
+			assert.equal(
+				afterReplySnap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === abortedKey),
+				true,
+			);
+			assert.equal(
+				afterReplySnap.smartDashboard.newMaterialRows.some((r) => r.targetKey === abortedKey),
+				false,
+			);
+			assert.equal(
+				afterReplySnap.enrichmentsByTopic[topicAbortedId]?.live.needsPracticeHint,
+				true,
+				"Once learner engages, needsPracticeHint flips to true",
+			);
+			assert.equal(
+				afterReplySnap.liveSummaryByCourse[courseId]?.studiedTopicsCount,
+				3,
+				"Once learner engages in chatAbortedId, all linked topics count as studied",
+			);
+		} finally {
+			dispose?.();
+			abortController.abort();
+		}
+	});
+
+	it("v4.10.5: buildSmartDashboard fail-open, mixed engaged+aborted lastTeachDay, and Learning Path (synced + inherited) Teach engagement filtering", () => {
+		assert.equal(isEngagedTeachSession("c1", undefined), true);
+		assert.equal(isEngagedTeachSession("c1", new Map()), true);
+		assert.equal(isEngagedTeachSession("c1", new Map([["c1", true]])), true);
+		assert.equal(isEngagedTeachSession("c1", new Map([["c1", false]])), false);
+
+		const learningDir = makeTempDir();
+		const dataDir = path.join(learningDir, "plugins", "exam-planner", "data");
+		const lpDir = path.join(learningDir, "plugins", "learning-path", "data", "paths");
+		fs.mkdirSync(dataDir, { recursive: true });
+		fs.mkdirSync(lpDir, { recursive: true });
+
+		// Standalone synced Learning Path + linked Learning Path (inherited matched topic + inherited fallback node)
+		fs.writeFileSync(
+			path.join(lpDir, "lp-standalone.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				revision: 1,
+				path: {
+					id: "lp-standalone",
+					title: "Különálló Útvonal",
+					goal: "Cél",
+					modules: [
+						{
+							id: "m1",
+							title: "Modul 1",
+							nodes: [
+								{
+									id: "n-aborted",
+									title: "Megszakított csomópont",
+									goal: "G",
+									progression: "unstarted",
+									childSessions: [{ chatId: "chat-lp-aborted", kind: "teaching" }],
+									errors: [],
+								},
+								{
+									id: "n-engaged",
+									title: "Valódi csomópont",
+									goal: "G",
+									progression: "unstarted",
+									childSessions: [{ chatId: "chat-lp-engaged", kind: "teaching" }],
+									errors: [],
+								},
+							],
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+		fs.writeFileSync(
+			path.join(lpDir, "lp-linked.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				revision: 1,
+				path: {
+					id: "lp-linked",
+					title: "Összekapcsolt Útvonal",
+					goal: "Cél",
+					modules: [
+						{
+							id: "ml1",
+							title: "Modul L",
+							nodes: [
+								{
+									id: "nl-matched",
+									title: "Örökölt tétel",
+									goal: "G",
+									progression: "unstarted",
+									childSessions: [{ chatId: "chat-inh-aborted", kind: "teaching" }],
+									errors: [],
+								},
+								{
+									id: "nl-fallback",
+									title: "Fallback csomópont",
+									goal: "G",
+									progression: "unstarted",
+									childSessions: [{ chatId: "chat-fb-aborted", kind: "teaching" }],
+									errors: [],
+								},
+							],
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+
+		const course: Course = {
+			id: "c-mix",
+			name: "Lineáris algebra",
+			color: "#2563eb",
+			examDate: "2026-06-25",
+			bufferDays: 3,
+			dailyTarget: 2,
+			linkedPathId: "lp-linked",
+			createdAt: "2026-05-01T00:00:00.000Z",
+			updatedAt: "2026-05-01T00:00:00.000Z",
+		};
+		const topics: Topic[] = [
+			{
+				id: "t-mixed",
+				courseId: "c-mix",
+				title: "Vektorterek",
+				status: "not_started",
+				confidence: 1,
+				notes: "",
+				order: 0,
+				linkedSessionIds: ["chat-old-engaged", "chat-today-aborted"],
+				linkedNodeIds: [],
+				lastReviewedAt: null,
+				createdAt: "2026-05-01T00:00:00.000Z",
+				updatedAt: "2026-05-01T00:00:00.000Z",
+			},
+			{
+				id: "t-inherited",
+				courseId: "c-mix",
+				title: "Örökölt tétel",
+				status: "not_started",
+				confidence: 1,
+				notes: "",
+				order: 1,
+				linkedSessionIds: [],
+				linkedNodeIds: [],
+				lastReviewedAt: null,
+				createdAt: "2026-05-01T00:00:00.000Z",
+				updatedAt: "2026-05-01T00:00:00.000Z",
+			},
+		];
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [course],
+			topics,
+			proposals: [],
+			pathConfigs: {
+				"lp-standalone": { examDate: "2026-06-25", bufferDays: 3, dailyTarget: 2, hidden: false, color: "#16a34a" },
+			},
+		};
+		const makeChat = (id: string, updatedAt: string): ChatListItem => ({
+			id,
+			title: id,
+			createdAt: updatedAt,
+			updatedAt,
+			kind: "teach",
+			messageCount: 3,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		});
+		const sessions: ChatListItem[] = [
+			makeChat("chat-old-engaged", "2026-05-30T10:00:00.000Z"),
+			makeChat("chat-today-aborted", "2026-06-02T09:00:00.000Z"),
+			makeChat("chat-lp-aborted", "2026-06-01T10:00:00.000Z"),
+			makeChat("chat-lp-engaged", "2026-06-01T10:00:00.000Z"),
+			makeChat("chat-inh-aborted", "2026-06-01T10:00:00.000Z"),
+			makeChat("chat-fb-aborted", "2026-06-01T10:00:00.000Z"),
+		];
+		const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+		const metricsByCourse = { "c-mix": calculateCourseMetrics(course, topics, "2026-06-02") };
+
+		const engagementMap = new Map<string, boolean>([
+			["chat-old-engaged", true],
+			["chat-today-aborted", false],
+			["chat-lp-aborted", false],
+			["chat-lp-engaged", true],
+			["chat-inh-aborted", false],
+			["chat-fb-aborted", false],
+		]);
+
+		const filtered = buildSmartDashboard({
+			state,
+			todayIso: "2026-06-02",
+			sessions,
+			sessionMap,
+			metricsByCourse,
+			getSession: () => null,
+			digestCache: new PracticeDigestCache(dataDir),
+			externalSync: new ExternalSyncReader(learningDir),
+			teachEngagementByChatId: engagementMap,
+		});
+
+		// Mixed topic: engaged 3 days ago + aborted today -> stays unpracticed with lastTeachDay = 2026-05-30 (NOT overwritten by aborted today!)
+		assert.equal(filtered.projectionsByKey["topic:t-mixed"]?.lifecycle, "unpracticed");
+		assert.equal(filtered.projectionsByKey["topic:t-mixed"]?.lastTeachDay, "2026-05-30");
+
+		// Inherited matched topic with only aborted LP childSession -> stays unstarted
+		assert.equal(filtered.projectionsByKey["topic:t-inherited"]?.lifecycle, "unstarted");
+		assert.equal(filtered.projectionsByKey["topic:t-inherited"]?.dueToday, false);
+
+		// Inherited fallback node with only aborted LP childSession -> stays unstarted
+		assert.equal(filtered.projectionsByKey["lp:lp-linked:nl-fallback"]?.lifecycle, "unstarted");
+		assert.equal(filtered.projectionsByKey["lp:lp-linked:nl-fallback"]?.dueToday, false);
+
+		// Standalone synced Learning Path: aborted node stays unstarted, engaged node becomes unpracticed + dueToday
+		assert.equal(filtered.projectionsByKey["lp:lp-standalone:n-aborted"]?.lifecycle, "unstarted");
+		assert.equal(filtered.projectionsByKey["lp:lp-standalone:n-aborted"]?.dueToday, false);
+		assert.equal(filtered.projectionsByKey["lp:lp-standalone:n-engaged"]?.lifecycle, "unpracticed");
+		assert.equal(filtered.projectionsByKey["lp:lp-standalone:n-engaged"]?.dueToday, true);
+
+		// Fail-open when teachEngagementByChatId is omitted -> legacy behavior preserved
+		const failOpen = buildSmartDashboard({
+			state,
+			todayIso: "2026-06-02",
+			sessions,
+			sessionMap,
+			metricsByCourse,
+			getSession: () => null,
+			digestCache: new PracticeDigestCache(dataDir),
+			externalSync: new ExternalSyncReader(learningDir),
+		});
+		assert.equal(failOpen.projectionsByKey["topic:t-inherited"]?.lifecycle, "unpracticed");
+		assert.equal(failOpen.projectionsByKey["lp:lp-standalone:n-aborted"]?.lifecycle, "unpracticed");
+		assert.equal(failOpen.projectionsByKey["topic:t-mixed"]?.lastTeachDay, "2026-06-02");
 	});
 });

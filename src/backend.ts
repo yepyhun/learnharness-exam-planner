@@ -70,8 +70,10 @@ import {
 	buildCourseMockMetadata,
 	buildInternalDashboardContext,
 	collectCourseSavedMistakes,
+	collectRelevantChatIds,
 	collectTopicSavedMistakes,
 	getTargetExamFocus,
+	isEngagedTeachSession,
 	isNewMaterialCandidateTopic,
 	prepareCourseMockPracticeLaunch,
 	prepareSmartPracticeLaunch,
@@ -552,6 +554,16 @@ function buildSnapshot(
 		metricsByCourse[course.id] = calculateCourseMetrics(course, courseTopics, todayIso);
 	}
 
+	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba aktív percek is kalibrálják a napi tanulási időt.)
+	const telemetryRelevantChatIds = collectRelevantChatIds(state, externalSync, { includeCourseMocks: true });
+	const telemetrySnap = telemetryCache.getSnapshot(
+		sessions,
+		telemetryRelevantChatIds,
+		(id) => ctx.learning.getSession(id),
+		todayIso,
+		practiceSettings.dayStartHour,
+	);
+
 	const dashInternal = buildInternalDashboardContext({
 		state,
 		todayIso,
@@ -561,21 +573,9 @@ function buildSnapshot(
 		getSession: (id) => ctx.learning.getSession(id),
 		digestCache,
 		externalSync,
+		teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 		questions: qBankState.questions,
 	});
-
-	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba aktív percek is kalibrálják a napi tanulási időt.)
-	const telemetryRelevantChatIds =
-		state.courseMockSessions && Object.keys(state.courseMockSessions).length > 0
-			? new Set([...dashInternal.relevantChatIds, ...Object.keys(state.courseMockSessions)])
-			: dashInternal.relevantChatIds;
-	const telemetrySnap = telemetryCache.getSnapshot(
-		sessions,
-		telemetryRelevantChatIds,
-		(id) => ctx.learning.getSession(id),
-		todayIso,
-		practiceSettings.dayStartHour,
-	);
 
 	const { exams: roadmapExams, calibration } = buildRoadmapInputsFromDashboard({
 		state,
@@ -755,6 +755,7 @@ function buildSnapshot(
 
 		const liveSessions = resolvedSessions.filter((s) => !s.missing);
 		let teachSessionCount = 0;
+		let engagedTeachSessionCount = 0;
 		let practiceSessionCount = 0;
 		let totalMessages = 0;
 		let activeBusy = false;
@@ -766,8 +767,14 @@ function buildSnapshot(
 		const cProps = coursePropIds.get(topic.courseId);
 
 		for (const sess of liveSessions) {
-			if (sess.kind === "practice") practiceSessionCount += 1;
-			else teachSessionCount += 1;
+			if (sess.kind === "practice") {
+				practiceSessionCount += 1;
+			} else {
+				teachSessionCount += 1;
+				if (isEngagedTeachSession(sess.id, telemetrySnap.teachEngagementByChatId)) {
+					engagedTeachSessionCount += 1;
+				}
+			}
 			totalMessages += sess.messageCount;
 			if (sess.busy) activeBusy = true;
 			if (sess.pendingQuestion || sess.pendingProblem) hasPendingWork = true;
@@ -784,7 +791,7 @@ function buildSnapshot(
 			for (const pid of uniquePropIds) cProps.add(pid);
 		}
 
-		if (teachSessionCount > 0) {
+		if (engagedTeachSessionCount > 0) {
 			courseStudiedTopics.set(topic.courseId, (courseStudiedTopics.get(topic.courseId) ?? 0) + 1);
 		}
 		if (practiceSessionCount > 0) {
@@ -809,7 +816,7 @@ function buildSnapshot(
 			derivedPropositionCount: derivedNodeIds.length,
 			totalUniquePropositionCount: uniquePropIds.size,
 			pendingProposalCount: pendingCountByTopic.get(topic.id) ?? 0,
-			needsPracticeHint: teachSessionCount > 0 && practiceSessionCount === 0 && topic.status !== "understood",
+			needsPracticeHint: engagedTeachSessionCount > 0 && practiceSessionCount === 0 && topic.status !== "understood",
 		};
 
 		enrichmentsByTopic[topic.id] = {
@@ -1600,6 +1607,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 			);
 			const title = buildSessionTitle(course.name, topic.title);
 			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const telemetrySnap = telemetryCache.getSnapshot(
+				sessions,
+				collectRelevantChatIds(state, externalSync),
+				(id) => ctx.learning.getSession(id),
+				todayIso,
+				resolvePracticeSettings(state).dayStartHour,
+			);
 			const dashboard = buildInternalDashboardContext({
 				state,
 				todayIso,
@@ -1609,6 +1623,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				getSession: (id) => ctx.learning.getSession(id),
 				digestCache,
 				externalSync,
+				teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 				questions: qBankState.questions,
 			});
 			const targetKey = targetKeyOf({ kind: "topic", topicId });
@@ -1970,6 +1985,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 					? selectRotatedReferenceSamples(matchingQuestions, questionUsageStore.load().entries, MAX_LAUNCH_SAMPLES)
 					: undefined;
 
+			const telemetrySnap = telemetryCache.getSnapshot(
+				sessions,
+				collectRelevantChatIds(state, externalSync),
+				(id) => ctx.learning.getSession(id),
+				todayIso,
+				resolvePracticeSettings(state).dayStartHour,
+			);
 			const launchResult = prepareSmartPracticeLaunch({
 				state,
 				todayIso,
@@ -1979,6 +2001,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				getSession: (id) => ctx.learning.getSession(id),
 				digestCache,
 				externalSync,
+				teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 				target,
 				sessionKind,
 				propositionMap,
@@ -2019,6 +2042,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 					todayIso,
 				);
 			}
+			const telemetrySnap = telemetryCache.getSnapshot(
+				sessions,
+				collectRelevantChatIds(state, externalSync),
+				(id) => ctx.learning.getSession(id),
+				todayIso,
+				resolvePracticeSettings(state).dayStartHour,
+			);
 			const dashboard = buildInternalDashboardContext({
 				state,
 				todayIso,
@@ -2028,6 +2058,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				getSession: (id) => ctx.learning.getSession(id),
 				digestCache,
 				externalSync,
+				teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 				questions: qBankState.questions,
 			});
 			return buildCourseMockMetadata({
@@ -2095,6 +2126,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 				);
 			}
 
+			const telemetrySnap = telemetryCache.getSnapshot(
+				sessions,
+				collectRelevantChatIds(state, externalSync),
+				(id) => ctx.learning.getSession(id),
+				todayIso,
+				resolvePracticeSettings(state).dayStartHour,
+			);
 			return prepareCourseMockPracticeLaunch({
 				state,
 				todayIso,
@@ -2104,6 +2142,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				getSession: (id) => ctx.learning.getSession(id),
 				digestCache,
 				externalSync,
+				teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 				questions: qBankState.questions,
 				courseId,
 				topicIds,
@@ -2213,6 +2252,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 					);
 				}
 
+				const telemetrySnap = telemetryCache.getSnapshot(
+					sessions,
+					collectRelevantChatIds(state, externalSync),
+					(id) => ctx.learning.getSession(id),
+					todayIso,
+					practiceSettings.dayStartHour,
+				);
 				const dashInternal = buildInternalDashboardContext({
 					state,
 					todayIso,
@@ -2222,15 +2268,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 					getSession: (id) => ctx.learning.getSession(id),
 					digestCache,
 					externalSync,
+					teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
 					questions: qBankState.questions,
 				});
-				const telemetrySnap = telemetryCache.getSnapshot(
-					sessions,
-					dashInternal.relevantChatIds,
-					(id) => ctx.learning.getSession(id),
-					todayIso,
-					practiceSettings.dayStartHour,
-				);
 				const { exams, calibration, validTargetKeys, topicMetaByKey } = buildRoadmapInputsFromDashboard({
 					state,
 					todayIso,
