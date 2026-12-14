@@ -1245,6 +1245,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 			title,
 			prompt: lines.join("\n"),
 			propositions,
+			...(focusCourse?.learningPace === "sprint" ? { skipProbing: true } : {}),
 		};
 	}
 

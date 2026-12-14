@@ -6,6 +6,7 @@ import {
 	buildTodayFocus,
 	calculateCourseMetrics,
 	diffCalendarDays,
+	formatCourseLearningProfileLine,
 	localTodayIso,
 	parseBulkTopicLines,
 	parseCalendarDate,
@@ -281,5 +282,32 @@ describe("EARS-1: Dátum-matematika és ütemterv-metrikák", () => {
 		// Üres / null reason -> 0 diagnosztikai fejléc
 		const pracWithoutReason = buildPracticePrompt(sprintCoreCourse, topic, undefined, null, null, "   ");
 		assert.equal(pracWithoutReason.includes("Korábbi gyakorlási megfigyelések"), false);
+	});
+
+	it("v4.10.4: tightened Sprint profile forbids probe/predict while preserving adaptive quiz/explain checks and Practice isolation", () => {
+		const sprintTeach = formatCourseLearningProfileLine({ learningDepth: "deep", learningPace: "sprint" }, "teach");
+		assert.ok(sprintTeach, "Sprint Teach profile line must be non-null");
+		assert.ok(sprintTeach.includes("előzetes felmérés (probe)"), "Sprint line must explicitly exclude probe");
+		assert.ok(sprintTeach.includes('predikció (type: "predict") nélkül'), "Sprint line must explicitly exclude predict");
+		assert.ok(sprintTeach.includes("`quiz`"), "Sprint line must support adaptive quiz checks");
+		assert.ok(sprintTeach.includes("`explain`"), "Sprint line must support adaptive explain checks");
+		assert.ok(sprintTeach.includes("önálló előhívással"), "Sprint line must preserve independent recall wording");
+		assert.ok(sprintTeach.includes("teljes tananyagát"), "Sprint line must preserve chosen depth content");
+		assert.ok(sprintTeach.includes("oksági megértést"), "Sprint line must preserve causal understanding");
+		assert.ok(sprintTeach.includes("Gyakorlás módra"), "Sprint line must delegate consolidation to Practice");
+		assert.equal(
+			sprintTeach.includes("A felmérést és a predikciót szükség szerint építsd"),
+			false,
+			"Contradictory probe/predict clause must be removed",
+		);
+		assert.equal(
+			/0\s+(?:külön\s+)?predict|1\s+záró|1\s+kör|1\s+kvíz|3[–-]4\s*kör/i.test(sprintTeach),
+			false,
+			"Sprint line must avoid rigid numeric turn/block counts",
+		);
+
+		const sprintPractice = formatCourseLearningProfileLine({ learningDepth: "deep", learningPace: "sprint" }, "practice");
+		assert.ok(sprintPractice?.includes("mélyítés"));
+		assert.equal(/Tempó:|sprint|probe|predict/i.test(sprintPractice ?? ""), false, "Practice must strictly isolate learningPace");
 	});
 });

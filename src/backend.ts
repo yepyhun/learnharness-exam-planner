@@ -1669,6 +1669,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				title,
 				prompt,
 				propositions,
+				...(kind === "teach" && course.learningPace === "sprint" ? { skipProbing: true } : {}),
 			};
 		}),
 	);

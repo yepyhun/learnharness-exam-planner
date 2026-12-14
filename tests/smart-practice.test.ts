@@ -10,7 +10,14 @@ import { calculateCourseMetrics } from "../src/planner.ts";
 import { PracticeDigestCache, type PracticeProblemDigest } from "../src/practice-extractor.ts";
 import { launchSmartSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
 import { buildSmartDashboard, isNewMaterialCandidateTopic, resolveFreshAppliedProposalReason } from "../src/smart-practice.ts";
-import type { Course, ExamPlannerState, PlannerSnapshot, Topic, TopicProgressProposal } from "../src/types.ts";
+import type {
+	Course,
+	ExamPlannerState,
+	PlannerSnapshot,
+	PrepareSmartPracticeLaunchResult,
+	Topic,
+	TopicProgressProposal,
+} from "../src/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -2060,5 +2067,133 @@ describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scopi
 			projDay3WithMistake.stability < projDay3Clean.stability,
 			`Same-day mistake must cap Day 3 rating at Good(3) (withMistake=${projDay3WithMistake.stability} < clean=${projDay3Clean.stability})`,
 		);
+	});
+
+	it("v4.10.4: prepare-smart-practice-launch sets skipProbing: true ONLY for Sprint Teach (never Practice or Normal Teach)", async () => {
+		const learningDir = makeTempDir();
+		const dataDir = path.join(learningDir, "plugins", "exam-planner", "data");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+		const abortController = new AbortController();
+		const ctx = {
+			manifest: {
+				apiVersion: 1,
+				id: "exam-planner",
+				name: "Vizsgatervező",
+				version: "4.10.4",
+				minAppVersion: "0.7.0",
+				main: "main.js",
+				backend: "backend.cjs",
+			} as PluginManifest,
+			directory: dataDir,
+			dataDirectory: dataDir,
+			signal: abortController.signal,
+			cleanup: () => undefined,
+			learning: {
+				directory: learningDir,
+				listSessions: () => [],
+				getSession: () => null,
+				graph: () => ({
+					nodes: [],
+					propositions: [],
+					edges: [],
+					logicalEdges: [],
+					impLinks: [],
+					chains: [],
+					sessions: {},
+					fileSources: {},
+					nodeSessions: {},
+					clusters: [],
+				}),
+				readGraphFile: () => {
+					throw new Error("unused");
+				},
+			},
+			inference: {
+				catalog: async () => ({ providers: [], defaultProvider: null, defaultModel: null }),
+				stream: async function* () {
+					throw new Error("unused");
+				},
+				complete: async () => {
+					throw new Error("unused");
+				},
+			},
+			registerInstructions: () => () => undefined,
+			registerTools: () => () => undefined,
+			handle(name: string, fn: (input: unknown) => unknown | Promise<unknown>) {
+				handlers.set(name, fn);
+				return () => handlers.delete(name);
+			},
+			events: {
+				on: () => () => undefined,
+				emit: () => undefined,
+			},
+		} as unknown as PluginBackendContext;
+
+		const dispose = activate(ctx);
+		const call = async <T = PlannerSnapshot>(name: string, input?: unknown): Promise<T> =>
+			(await handlers.get(name)!(input)) as T;
+		try {
+			const cSprint = await call("save-course", {
+				name: "Algoritmusok",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				learningPace: "sprint",
+				todayIso: "2026-06-01",
+			});
+			const sprintCourseId = cSprint.state.courses[0]!.id;
+			const tSprint = await call("save-topic", {
+				courseId: sprintCourseId,
+				title: "Dinamikus programozás",
+				todayIso: "2026-06-01",
+			});
+			const sprintTopicId = tSprint.state.topics[0]!.id;
+
+			const cNormal = await call("save-course", {
+				name: "Adatbázisok",
+				color: "#16a34a",
+				examDate: "2026-06-28",
+				learningPace: "normal",
+				todayIso: "2026-06-01",
+			});
+			const normalCourseId = cNormal.state.courses.find((c) => c.name === "Adatbázisok")!.id;
+			const tNormal = await call("save-topic", {
+				courseId: normalCourseId,
+				title: "Tranzakciókezelés",
+				todayIso: "2026-06-01",
+			});
+			const normalTopicId = tNormal.state.topics.find((t) => t.courseId === normalCourseId)!.id;
+
+			const sprintTeach = await call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: sprintTopicId },
+				sessionKind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(sprintTeach.skipProbing, true);
+
+			const sprintPractice = await call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: sprintTopicId },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(sprintPractice.skipProbing, undefined);
+
+			const normalTeach = await call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: normalTopicId },
+				sessionKind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(normalTeach.skipProbing, undefined);
+
+			const normalPractice = await call<PrepareSmartPracticeLaunchResult>("prepare-smart-practice-launch", {
+				target: { kind: "topic", topicId: normalTopicId },
+				sessionKind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(normalPractice.skipProbing, undefined);
+		} finally {
+			dispose?.();
+			abortController.abort();
+		}
 	});
 });

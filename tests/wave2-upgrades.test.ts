@@ -187,8 +187,8 @@ function createWave2Harness(opts: {
 			if (!fn) throw new Error(`Missing handler: ${name}`);
 			return (await fn(input)) as T;
 		},
-		getTools(chatId: string) {
-			return toolFactories.flatMap((f) => f.create({ chatId, pluginId: "exam-planner" } as never));
+		getTools(chatId: string, agent: "teacher" | "practice" | "prober" = "practice") {
+			return toolFactories.flatMap((f) => f.create({ chatId, agent, pluginId: "exam-planner" } as never));
 		},
 		dispose() {
 			abortController.abort();
@@ -1231,25 +1231,49 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 				mistakeWindow: "off",
 			});
 
-			const toolsForMock = h.getTools("chat-mock-1");
+			const toolsForMock = h.getTools("chat-mock-1", "practice");
 			const getCtxTool = toolsForMock.find((t) => t.name === "exam_planner_get_context")!;
 			assert.ok(getCtxTool);
 
 			const linkedMockRes = await getCtxTool.execute("tc-1", { scope: "linked" });
 			const linkedMockJson = JSON.parse((linkedMockRes.content[0] as { text: string }).text);
-			// WARNING #3 assertion!
-			assert.equal(linkedMockJson.course.learningDepth, "core", "WARNING #3: active mock course must include learningDepth");
-			assert.equal(linkedMockJson.course.learningPace, "sprint", "WARNING #3: active mock course must include learningPace");
+			// Active Course Mock & Practice MUST preserve learningDepth while isolating learningPace (Teach-only knob)
+			assert.equal(linkedMockJson.course.learningDepth, "core", "Active mock course must include learningDepth");
+			assert.equal(linkedMockJson.course.learningPace, undefined, "Active mock course must NOT leak learningPace");
 
 			const courseRes = await getCtxTool.execute("tc-2", { scope: "course", courseId: course.id });
 			const courseJson = JSON.parse((courseRes.content[0] as { text: string }).text);
 			assert.equal(courseJson.course.learningDepth, "core");
-			assert.equal(courseJson.course.learningPace, "sprint");
+			assert.equal(courseJson.course.learningPace, undefined);
 
 			const topicRes = await getCtxTool.execute("tc-3", { scope: "topic", topicId: topic.id });
 			const topicJson = JSON.parse((topicRes.content[0] as { text: string }).text);
 			assert.equal(topicJson.topics[0].learningDepth, "core");
-			assert.equal(topicJson.topics[0].learningPace, "sprint");
+			assert.equal(topicJson.topics[0].learningPace, undefined);
+
+			// Non-mock agent: "teacher" MUST preserve learningPace === "sprint"
+			const teacherTools = h.getTools("chat-linked-1", "teacher");
+			const teacherGetCtx = teacherTools.find((t) => t.name === "exam_planner_get_context")!;
+			const teacherLinkedJson = JSON.parse(
+				((await teacherGetCtx.execute("tc-4", { scope: "linked" })).content[0] as { text: string }).text,
+			);
+			assert.equal(teacherLinkedJson.linkedTopics[0].learningDepth, "core");
+			assert.equal(teacherLinkedJson.linkedTopics[0].learningPace, "sprint");
+			assert.equal(teacherLinkedJson.coursesOverview[0].learningPace, "sprint");
+
+			const teacherCourseJson = JSON.parse(
+				((await teacherGetCtx.execute("tc-5", { scope: "course", courseId: course.id })).content[0] as { text: string }).text,
+			);
+			assert.equal(teacherCourseJson.course.learningPace, "sprint");
+
+			// Prober agent MUST receive learningPace === undefined
+			const proberTools = h.getTools("chat-linked-1", "prober");
+			const proberGetCtx = proberTools.find((t) => t.name === "exam_planner_get_context")!;
+			const proberLinkedJson = JSON.parse(
+				((await proberGetCtx.execute("tc-6", { scope: "linked" })).content[0] as { text: string }).text,
+			);
+			assert.equal(proberLinkedJson.linkedTopics[0].learningPace, undefined);
+			assert.equal(proberLinkedJson.coursesOverview[0].learningPace, undefined);
 
 			// .zip export (schemaVersion === 1) + import round-trip
 			const exportedZip = await exportZipBundle(h, course.id);
@@ -1385,12 +1409,12 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.10.3) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.10.3", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.10.4) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.10.4", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.10.3");
-		assert.equal(manifest.version, "4.10.3");
+		assert.equal(pkg.version, "4.10.4");
+		assert.equal(manifest.version, "4.10.4");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {

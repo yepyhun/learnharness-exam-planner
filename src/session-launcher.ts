@@ -94,6 +94,7 @@ export async function launchTopicSession(
 	const body: Record<string, unknown> = {
 		title: prepared.title,
 		...(input.kind === "practice" ? { kind: "practice" } : {}),
+		...(input.kind === "teach" && prepared.skipProbing === true ? { skipProbing: true } : {}),
 		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
 	};
 
@@ -191,6 +192,7 @@ export async function launchSmartSession(
 	const body: Record<string, unknown> = {
 		title: prepared.title,
 		...(input.sessionKind === "practice" ? { kind: "practice" } : {}),
+		...(input.sessionKind === "teach" && prepared.skipProbing === true ? { skipProbing: true } : {}),
 		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
 	};
 

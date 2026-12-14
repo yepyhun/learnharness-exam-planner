@@ -1212,4 +1212,116 @@ describe("lh-bc4 exam focus in native tools", () => {
 		);
 		assert.equal(prunedD.some((p) => p.id === "feb-applied"), false);
 	});
+
+	it("v4.10.4: learningPace strictly isolated to non-mock agent='teacher' across all scopes (0 leaks in practice/prober/Course Mock) + cold closing structural skeleton", async () => {
+		const dir = makeTempDir();
+		const h = createAgentHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const teacherInstr = h.instructions.find((i) => i.agents.length === 1 && i.agents[0] === "teacher")!;
+			assert.ok(teacherInstr, "Teacher instructions must be registered");
+			assert.match(teacherInstr.text, /bármilyen összefoglaló vagy terminológiai recap ELŐTT/i);
+			assert.match(teacherInstr.text, /4[–-]5 pontos önálló szerkezeti vázlat \+ kulcsterminusok/i);
+
+			const c = await h.call("save-course", {
+				name: "Statisztikus fizika",
+				color: "#2563eb",
+				examDate: "2026-06-25",
+				learningDepth: "core",
+				learningPace: "sprint",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Boltzmann-eloszlás",
+				status: "in_progress",
+				confidence: 4,
+				linkedSessionIds: ["chat-teach-sprint", "chat-prac-sprint", "chat-prober-sprint"],
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			await h.call("link-course-mock-session", {
+				chatId: "chat-mock-sprint",
+				courseId,
+				topicIds: [topicId],
+				mode: "learner",
+				questionCount: 5,
+				mistakeWindow: "off",
+			});
+
+			const runGetContext = async (
+				chatId: string,
+				agent: "teacher" | "practice" | "prober",
+				params: Record<string, unknown>,
+			) => {
+				const tools = h.toolFactories[0]!.create({ chatId, agent });
+				const tool = tools.find((item) => item.name === "exam_planner_get_context")!;
+				assert.ok(tool, `exam_planner_get_context missing for ${agent}`);
+				const res = await tool.execute("tc-pace", params, new AbortController().signal);
+				const text = (res.content[0] as { text: string }).text;
+				return { text, json: JSON.parse(text) as Record<string, unknown> };
+			};
+
+			const assertNoLearningPaceAnywhere = (rawText: string, label: string) => {
+				assert.equal(
+					rawText.includes('"learningPace"'),
+					false,
+					`${label} must NEVER leak "learningPace" anywhere in payload`,
+				);
+			};
+
+			const scopes: Array<{ name: string; params: Record<string, unknown> }> = [
+				{ name: "linked", params: { scope: "linked" } },
+				{ name: "today", params: { scope: "today" } },
+				{ name: "overview", params: { scope: "overview" } },
+				{ name: "course", params: { scope: "course", courseId } },
+				{ name: "topic", params: { scope: "topic", topicId } },
+			];
+
+			// 1. Practice agent: 0 learningPace across ALL 5 scopes (kills M9)
+			for (const s of scopes) {
+				const { text, json } = await runGetContext("chat-prac-sprint", "practice", s.params);
+				assertNoLearningPaceAnywhere(text, `practice:${s.name}`);
+				if (s.name === "course") {
+					assert.equal((json.course as Record<string, unknown>).learningDepth, "core");
+				}
+			}
+
+			// 2. Prober agent: 0 learningPace across ALL 5 scopes
+			for (const s of scopes) {
+				const { text } = await runGetContext("chat-prober-sprint", "prober", s.params);
+				assertNoLearningPaceAnywhere(text, `prober:${s.name}`);
+			}
+
+			// 3. Active Course Mock (both practice and unexpected teacher agent): 0 learningPace across ALL 5 scopes (kills M10)
+			for (const agent of ["practice", "teacher"] as const) {
+				for (const s of scopes) {
+					const { text, json } = await runGetContext("chat-mock-sprint", agent, s.params);
+					assertNoLearningPaceAnywhere(text, `mock(${agent}):${s.name}`);
+					if (s.name === "linked") {
+						assert.equal((json.course as Record<string, unknown>).learningDepth, "core");
+					}
+				}
+			}
+
+			// 4. Non-mock Teacher agent: learningPace === "sprint" IS preserved on linked, overview, course, topic
+			const teachLinked = await runGetContext("chat-teach-sprint", "teacher", { scope: "linked" });
+			assert.equal((teachLinked.json.linkedTopics as Array<Record<string, unknown>>)[0]!.learningPace, "sprint");
+			assert.equal((teachLinked.json.coursesOverview as Array<Record<string, unknown>>)[0]!.learningPace, "sprint");
+
+			const teachOverview = await runGetContext("chat-teach-sprint", "teacher", { scope: "overview" });
+			assert.equal((teachOverview.json.courses as Array<Record<string, unknown>>)[0]!.learningPace, "sprint");
+
+			const teachCourse = await runGetContext("chat-teach-sprint", "teacher", { scope: "course", courseId });
+			assert.equal((teachCourse.json.course as Record<string, unknown>).learningPace, "sprint");
+			assert.equal((teachCourse.json.topics as Array<Record<string, unknown>>)[0]!.learningPace, "sprint");
+
+			const teachTopic = await runGetContext("chat-teach-sprint", "teacher", { scope: "topic", topicId });
+			assert.equal((teachTopic.json.topics as Array<Record<string, unknown>>)[0]!.learningPace, "sprint");
+		} finally {
+			dispose();
+		}
+	});
 });

@@ -5,7 +5,13 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ChatListItem, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
-import { launchTopicSession, type FetchLike, type StorageLike } from "../src/session-launcher.ts";
+import {
+	launchCourseMockSession,
+	launchSmartSession,
+	launchTopicSession,
+	type FetchLike,
+	type StorageLike,
+} from "../src/session-launcher.ts";
 import type { PlannerSnapshot, PrepareSessionLaunchResult } from "../src/types.ts";
 
 const tempDirs: string[] = [];
@@ -378,6 +384,130 @@ describe("EARS-03 & EARS-05: 1-kattintásos Teach/Practice indítás, rollback �
 			assert.equal(courseLive.uniquePropositionCount, 2);
 			assert.equal(courseLive.activeBusyCount, 1);
 			assert.equal(courseLive.lastActivityAt, "2026-05-06T15:30:00.000Z");
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("v4.10.4: Sprint Teach sends skipProbing: true to POST /api/chats; Normal Teach, Practice, and Course Mock NEVER send skipProbing", async () => {
+		const dir = makeTempDir();
+		const h = createLiveHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const cSprint = await h.call("save-course", {
+				name: "Termodinamika",
+				color: "#ef4444",
+				examDate: "2026-06-20",
+				learningPace: "sprint",
+				todayIso: "2026-06-01",
+			});
+			const sprintCourseId = cSprint.state.courses[0]!.id;
+			const tSprintSnap = await h.call("save-topic", {
+				courseId: sprintCourseId,
+				title: "Carnot-körfolyamat",
+				status: "not_started",
+				todayIso: "2026-06-01",
+			});
+			const sprintTopicId = tSprintSnap.state.topics[0]!.id;
+
+			const cNormal = await h.call("save-course", {
+				name: "Lineáris algebra",
+				color: "#3b82f6",
+				examDate: "2026-06-25",
+				learningPace: "normal",
+				todayIso: "2026-06-01",
+			});
+			const normalCourseId = cNormal.state.courses.find((c) => c.name === "Lineáris algebra")!.id;
+			const tNormalSnap = await h.call("save-topic", {
+				courseId: normalCourseId,
+				title: "Sajátérték-probléma",
+				status: "not_started",
+				todayIso: "2026-06-01",
+			});
+			const normalTopicId = tNormalSnap.state.topics.find((t) => t.courseId === normalCourseId)!.id;
+
+			// 1. Direct prepare-session-launch checks
+			const prepSprintTeach = await h.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+				topicId: sprintTopicId,
+				kind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(prepSprintTeach.skipProbing, true);
+
+			const prepSprintPractice = await h.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+				topicId: sprintTopicId,
+				kind: "practice",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(prepSprintPractice.skipProbing, undefined);
+
+			const prepNormalTeach = await h.call<PrepareSessionLaunchResult>("prepare-session-launch", {
+				topicId: normalTopicId,
+				kind: "teach",
+				todayIso: "2026-06-01",
+			});
+			assert.equal(prepNormalTeach.skipProbing, undefined);
+
+			// 2. End-to-end POST /api/chats body verification across launchTopicSession, launchSmartSession, launchCourseMockSession
+			let seq = 0;
+			const bodies: Array<{ label: string; body: Record<string, unknown> }> = [];
+			let currentLabel = "";
+			const mockFetch: FetchLike = async (_url, init) => {
+				const parsedBody = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+				bodies.push({ label: currentLabel, body: parsedBody });
+				seq += 1;
+				return {
+					ok: true,
+					status: 200,
+					json: async () => ({ id: `chat_v4104_${seq}`, title: parsedBody.title }),
+				};
+			};
+			const storage = createMemoryStorage();
+			const deps = {
+				call: <T = unknown>(op: string, input?: unknown) => h.call<T>(op, input),
+				openSession: () => undefined,
+				fetchFn: mockFetch,
+				storage,
+				todayIso: "2026-06-01",
+			};
+
+			currentLabel = "topic-sprint-teach";
+			await launchTopicSession(deps, { topicId: sprintTopicId, kind: "teach" });
+			currentLabel = "topic-sprint-practice";
+			await launchTopicSession(deps, { topicId: sprintTopicId, kind: "practice" });
+			currentLabel = "topic-normal-teach";
+			await launchTopicSession(deps, { topicId: normalTopicId, kind: "teach" });
+
+			currentLabel = "smart-sprint-teach";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId: sprintTopicId }, sessionKind: "teach" });
+			currentLabel = "smart-sprint-practice";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId: sprintTopicId }, sessionKind: "practice" });
+			currentLabel = "smart-normal-teach";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId: normalTopicId }, sessionKind: "teach" });
+
+			currentLabel = "course-mock-sprint";
+			await launchCourseMockSession(deps, {
+				courseId: sprintCourseId,
+				topicIds: [sprintTopicId],
+				mode: "learner",
+				questionCount: 5,
+				mistakeWindow: "off",
+			});
+
+			const byLabel = new Map(bodies.map((b) => [b.label, b.body]));
+			assert.equal(byLabel.get("topic-sprint-teach")!.skipProbing, true, "Sprint Teach topic launch must send skipProbing: true");
+			assert.equal(byLabel.get("topic-sprint-teach")!.kind, undefined);
+			assert.equal("skipProbing" in byLabel.get("topic-sprint-practice")!, false, "Sprint Practice must NOT send skipProbing");
+			assert.equal(byLabel.get("topic-sprint-practice")!.kind, "practice");
+			assert.equal("skipProbing" in byLabel.get("topic-normal-teach")!, false, "Normal Teach must NOT send skipProbing");
+
+			assert.equal(byLabel.get("smart-sprint-teach")!.skipProbing, true, "Sprint Smart Teach must send skipProbing: true");
+			assert.equal("skipProbing" in byLabel.get("smart-sprint-practice")!, false, "Sprint Smart Practice must NOT send skipProbing");
+			assert.equal(byLabel.get("smart-sprint-practice")!.kind, "practice");
+			assert.equal("skipProbing" in byLabel.get("smart-normal-teach")!, false, "Normal Smart Teach must NOT send skipProbing");
+
+			assert.equal("skipProbing" in byLabel.get("course-mock-sprint")!, false, "Course Mock must NEVER send skipProbing");
+			assert.equal(byLabel.get("course-mock-sprint")!.kind, "practice");
 		} finally {
 			dispose?.();
 		}

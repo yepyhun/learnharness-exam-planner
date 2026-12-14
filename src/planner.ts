@@ -459,7 +459,7 @@ export function formatCourseLearningProfileLine(
 			parts.push("Tempó: normál (~30 mp-es aktív felidézési szünetekkel)");
 		} else if (course.learningPace === "sprint") {
 			parts.push(
-				"Tempó: sprint — őrizd meg a választott mélység teljes tananyagát és az oksági megértést; az időt az interakciós többlet és a redundancia csökkentésén nyerd meg. Rövid tervegyeztetés után taníts gördülékeny, összefüggő magyarázati egységekben, megtartva a tiszta fogalmi csomópontokat. A felmérést és a predikciót szükség szerint építsd a tanításba, a tagolást igazítsd a kognitív terheléshez. Egyszerű szemléltetéshez használj azonnali vázlatot, táblázatot vagy Mermaid-ábrát. A megértést vizsgaszerű, önálló előhívással, magyarázattal vagy alkalmazással ellenőrizd, a hiányokat célzottan javítsd. Az önálló megértés igazolása után haladj tovább; a megszilárdítást bízd a Gyakorlás módra.",
+				'Tempó: sprint — őrizd meg a választott mélység teljes tananyagát és az oksági megértést; az időt az interakciós többlet és a redundancia csökkentésén nyerd meg. Külön előzetes felmérés (probe) és predikció (type: "predict") nélkül, rövid tervegyeztetés után taníts gördülékeny, összefüggő magyarázati egységekben, megtartva a tiszta fogalmi csomópontokat. Egyszerű szemléltetéshez használj azonnali vázlatot, táblázatot vagy Mermaid-ábrát. A megértést egységenként egyetlen célzott check-kérdéssel ellenőrizd: mechanizmusra/alkalmazásra `quiz`, önálló előhívással igazolandó pontos névre/sorrendre/listára rövid `explain` (ha elérhető); a hiányokat célzottan javítsd. Az önálló megértés igazolása után haladj tovább; a megszilárdítást bízd a Gyakorlás módra.',
 			);
 		}
 	}

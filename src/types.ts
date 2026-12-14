@@ -854,6 +854,7 @@ export interface PrepareSessionLaunchResult {
 	title: string;
 	prompt: string;
 	propositions: GraphContextPick[];
+	skipProbing?: boolean;
 }
 
 export interface LinkTopicSessionInput {
@@ -1172,6 +1173,7 @@ export interface PrepareSmartPracticeLaunchResult {
 	title: string;
 	prompt: string;
 	propositions: GraphContextPick[];
+	skipProbing?: boolean;
 }
 
 export interface PrepareCourseMockLaunchInput {

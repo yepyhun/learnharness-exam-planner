@@ -2,8 +2,8 @@
 
 > **Turn LearnHarness into a local-first exam command center** with two-layer FSRS-6 exam-day retrievability (`R_exam`), interleaved course-wide mock exams, a live 90px focus & pace momentum ring, 3-second study clip capture, an AI roadmap strategist, and 5 native AI tutor tools.
 
-![Version](https://img.shields.io/badge/version-v4.10.3-2563eb)
-![Tests](https://img.shields.io/badge/tests-489%20passing-16a34a)
+![Version](https://img.shields.io/badge/version-v4.10.4-2563eb)
+![Tests](https://img.shields.io/badge/tests-493%20passing-16a34a)
 ![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-0d9488)
 ![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20%7C%20v0.8.0%2B-6366f1)
 ![License](https://img.shields.io/badge/license-MPL--2.0-f59e0b)
@@ -56,13 +56,13 @@ flowchart LR
 
 ---
 
-## Key Capabilities in v4.10.3
+## Key Capabilities in v4.10.4
 
 ### 1. Today Hub, FSRS-6 Exam-Day Retrievability (`R_exam`) & 1-Click Sprint Mode
 - **Exam-day retrievability (`R_exam`)**: Schedules topic practice with a two-layer FSRS-6 memory model that projects retention directly to each course's exam date rather than relying on generic fixed intervals.
 - **Anti-starvation pacing**: Balances overdue recall sessions against untouched syllabus topics so new material is never starved during exam crunch, while automatically filtering out expired exams (`daysUntilExam < 0`).
 - **Calibrated `1-10` confidence & evidence badges**: Every topic carries a labeled `1-10` readiness score (with lossless `v1 -> v2` migration from legacy 1-5 ratings) and an evidence badge separating passive reading from independent practice.
-- **1-click Sprint Mode**: Toggle any course between `normal` and `sprint` pacing right from Today rows to launch streamlined, high-velocity study sessions when an exam is imminent.
+- **1-click Sprint Mode**: Toggle any course between `normal` and `sprint` pacing right from Today rows to launch code-enforced zero-probe (`skipProbing: true`) Teach sessions while strictly isolating `learningPace` from Practice, Prober, and Course Mock contexts.
 
 ### 2. Live Focus & Pace Momentum Ring
 - **Co-hero left-sidebar widget**: Pairs a crisp `90px` zero-SVG luminous daily pace ring with a 5-tier Focus Block ladder and 4 progressive deep-focus milestone diamonds at **4, 8, 15, and 30 minutes** of uninterrupted work.

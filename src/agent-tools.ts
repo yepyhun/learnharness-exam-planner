@@ -59,7 +59,7 @@ export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 ].join("\n");
 
 export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
-	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, tarts 1 rövid hideg záró-visszamondást / szintézist és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
+	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, bármilyen összefoglaló vagy terminológiai recap ELŐTT tarts 1 rövid hideg záró-visszamondást (4–5 pontos önálló szerkezeti vázlat + kulcsterminusok), és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
 	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
 	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
@@ -652,6 +652,18 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 			const includeNotes = params.includeNotes !== false;
 			const sessionIdsForTopic = (t: Topic) => roadmap?.getTopicSessionIds?.(t.id) ?? t.linkedSessionIds;
+			const topicsById = new Map(state.topics.map((t) => [t.id, t]));
+			const activeMockLink = state.courseMockSessions?.[context.chatId];
+			const activeMockCourse = activeMockLink ? coursesById.get(activeMockLink.courseId) : undefined;
+			const activeMockTopics: Topic[] =
+				activeMockLink && activeMockCourse
+					? activeMockLink.topicIds
+							.map((tid) => topicsById.get(tid))
+							.filter((t): t is Topic => Boolean(t && t.courseId === activeMockCourse.id))
+					: [];
+			const hasActiveMock = Boolean(activeMockLink && activeMockCourse && activeMockTopics.length > 0);
+			// Sprint/pace is strictly a Teach-mode knob: never expose learningPace to Practice, Prober, or Course Mock agents.
+			const exposeLearningPace = context.agent === "teacher" && !hasActiveMock;
 			const detailedTopic = (
 				topic: Topic,
 				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean; includeMistakes?: boolean },
@@ -681,23 +693,13 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							includeCourseNotes: viewOptions.includeCourseNotes,
 							courseNotes: course?.courseNotes,
 							learningDepth: course?.learningDepth,
-							learningPace: course?.learningPace,
+							learningPace: exposeLearningPace ? course?.learningPace : undefined,
 						},
 					),
 					...(examFocus ? { examFocus } : {}),
 					...(activeMistakes.length > 0 ? { activeMistakes } : {}),
 				};
 			};
-			const topicsById = new Map(state.topics.map((t) => [t.id, t]));
-			const activeMockLink = state.courseMockSessions?.[context.chatId];
-			const activeMockCourse = activeMockLink ? coursesById.get(activeMockLink.courseId) : undefined;
-			const activeMockTopics: Topic[] =
-				activeMockLink && activeMockCourse
-					? activeMockLink.topicIds
-							.map((tid) => topicsById.get(tid))
-							.filter((t): t is Topic => Boolean(t && t.courseId === activeMockCourse.id))
-					: [];
-			const hasActiveMock = Boolean(activeMockLink && activeMockCourse && activeMockTopics.length > 0);
 			const currentLinked = state.topics.filter((t) => sessionIdsForTopic(t).includes(context.chatId));
 			const currentLinkedPaths = findLinkedPathNodes(visiblePaths, state, context.chatId, roadmap?.attachedPathNodes);
 			const requestedScope = params.scope ?? "auto";
@@ -724,7 +726,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					progressPct: m.progressPct,
 					questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
 					...(c.learningDepth ? { learningDepth: c.learningDepth } : {}),
-					...(c.learningPace ? { learningPace: c.learningPace } : {}),
+					...(exposeLearningPace && c.learningPace ? { learningPace: c.learningPace } : {}),
 					...(compactSources ? { sources: compactSources } : {}),
 					...(gps ? { gpsStatus: gps } : {}),
 				};
@@ -811,7 +813,6 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							examDate: activeMockCourse.examDate,
 							metrics: mockMetrics,
 							...(activeMockCourse.learningDepth ? { learningDepth: activeMockCourse.learningDepth } : {}),
-							...(activeMockCourse.learningPace ? { learningPace: activeMockCourse.learningPace } : {}),
 							...(includeNotes && activeMockCourse.courseNotes ? { courseNotes: activeMockCourse.courseNotes } : {}),
 							...(compactSources ? { sources: compactSources } : {}),
 							questionBankCount: courseQuestionCount(activeMockCourse.id, activeMockCourse.linkedPathId),
@@ -961,7 +962,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						)
 						.sort((a, b) => a.order - b.order)
 						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }));
-					const { courseNotes: targetCourseNotes, ...targetCourseRest } = targetCourse;
+					const { courseNotes: targetCourseNotes, learningPace: targetLearningPace, ...targetCourseRest } = targetCourse;
 					const courseMistakes = buildCompactMistakesForContext(
 						roadmap?.getCourseMistakes?.(targetCourse.id, { mistakeWindow: "active_14d" }) ?? [],
 						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
@@ -972,6 +973,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						found: true,
 						course: {
 							...targetCourseRest,
+							...(exposeLearningPace && targetLearningPace ? { learningPace: targetLearningPace } : {}),
 							...(includeNotes && targetCourseNotes ? { courseNotes: targetCourseNotes } : {}),
 							metrics: metricsByCourse[targetCourse.id],
 							questionBankCount: courseQuestionCount(targetCourse.id, targetCourse.linkedPathId),
