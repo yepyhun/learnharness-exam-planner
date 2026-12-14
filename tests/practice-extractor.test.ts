@@ -386,7 +386,7 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 		followUpToolCalls?: Array<{ id: string; name: string; arguments?: Record<string, unknown>; isError?: boolean; omitResult?: boolean }>;
 	}): unknown[] {
 		const msgs: unknown[] = [];
-		const poseArgs: Record<string, unknown> = { statement: "Solve the item." };
+		const poseArgs: Record<string, unknown> = { statement: "Solve the item.", modelSolution: "Model solution." };
 		if (opts.mode !== undefined) poseArgs.mode = opts.mode;
 		if (opts.poseTargets !== undefined) poseArgs.target = opts.poseTargets;
 
@@ -752,10 +752,10 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 		assert.equal(getOpenRetestDigests([legacyFail, sameChatClean]).length, 0);
 	});
 
-	it("PracticeDigestCache v3 auto-discards v1 and v2 caches without touching exam-planner.json, round-trips targetIds/relatedToolCallIds, and rejects malformed arrays", () => {
+	it("PracticeDigestCache v4 auto-discards v1/v2/v3 caches without touching exam-planner.json, round-trips targetIds/relatedToolCallIds, and rejects malformed arrays", () => {
 		const dir = makeTempDir();
 		const ts = new Date(2026, 5, 1, 14, 0, 0).getTime();
-		assert.equal(PRACTICE_DIGEST_CACHE_VERSION, 3);
+		assert.equal(PRACTICE_DIGEST_CACHE_VERSION, 4);
 
 		const sentinelPath = path.join(dir, "exam-planner.json");
 		const sentinelBody = JSON.stringify({ version: 2, sentinel: true });
@@ -841,9 +841,9 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 
 		assert.equal(fs.readFileSync(sentinelPath, "utf8"), sentinelBody, "exam-planner.json must remain untouched");
 		const written = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { version: number };
-		assert.equal(written.version, 3);
+		assert.equal(written.version, 4);
 
-		// Reloading v3 cache hits without calling getSession and preserves provenance fields
+		// Reloading v4 cache hits without calling getSession and preserves provenance fields
 		calls = 0;
 		const cache2 = new PracticeDigestCache(dir);
 		const map2 = cache2.getDigestsForRelevantChats([session], new Set(["chat-v2"]), getSession, 4);
@@ -852,7 +852,7 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 		assert.deepEqual(map2.get("chat-v2")?.[0]?.relatedToolCallIds, ["tc_mt_v2"]);
 		cache2.dispose();
 
-		// Malformed targetIds / relatedToolCallIds in v3 cache are rejected and safely re-extracted
+		// Malformed targetIds / relatedToolCallIds in v4 cache are rejected and safely re-extracted
 		for (const badPatch of [
 			{ targetIds: "not-an-array" },
 			{ targetIds: ["prop_1", 123] },
@@ -862,7 +862,7 @@ describe("Target provenance extraction, target-aware retest resolution, and Prac
 			fs.writeFileSync(
 				cachePath,
 				JSON.stringify({
-					version: 3,
+					version: 4,
 					dayStartHour: 4,
 					entries: {
 						"chat-v2": {
@@ -1412,5 +1412,480 @@ describe("v4.8.1 amend_conclude overlay in extractChatPracticeDigests & FSRS agg
 				verdictSnippet: "Legacy verdict",
 			},
 		]);
+	});
+});
+
+describe("v4.10.6: non-pose tools with args.mode (math_calculate) never corrupt pose state & host-verified plugin poses", () => {
+	it("math_calculate (convert_unit and eval) between problem and conclude preserves mode, targetIds, pendingRelatedCallIds, FSRS Easy(4), and target-aware retest resolution", () => {
+		const ts = new Date(2026, 5, 2, 14, 0, 0).getTime();
+		const messages: unknown[] = [
+			// Turn 1: failed composition problem targeting prop_calc_1 (triggers retest)
+			{
+				id: "msg_p1",
+				role: "assistant",
+				timestamp: ts - 10_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "pose_1",
+						name: "problem",
+						arguments: {
+							statement: "Compute the unit conversion and equilibrium value.",
+							mode: "composition",
+							target: ["prop_calc_1", "prop_calc_2"],
+							modelSolution: "Step 1: convert units. Step 2: evaluate.",
+						},
+					},
+				],
+			},
+			{
+				id: "msg_p1_res",
+				role: "toolResult",
+				toolCallId: "pose_1",
+				toolName: "problem",
+				isError: false,
+				timestamp: ts - 9_900,
+				content: [{ type: "text", text: "ok" }],
+			},
+			// Pre-conclude mistake log + math_calculate(convert_unit) + math_calculate(eval)
+			{
+				id: "msg_pre_1",
+				role: "assistant",
+				timestamp: ts - 5_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "tc_mistake_pre",
+						name: "mistracker_log",
+						arguments: { concept: "unit factor" },
+					},
+					{
+						type: "toolCall",
+						id: "tc_math_conv",
+						name: "math_calculate",
+						arguments: { mode: "convert_unit", value: 25, from: "mL", to: "L" },
+					},
+					{
+						type: "toolCall",
+						id: "tc_math_eval",
+						name: "math_calculate",
+						arguments: { mode: "eval", expression: "25 / 1000 * 4" },
+					},
+				],
+			},
+			{
+				id: "msg_pre_1_res_m",
+				role: "toolResult",
+				toolCallId: "tc_mistake_pre",
+				toolName: "mistracker_log",
+				isError: false,
+				timestamp: ts - 4_900,
+				content: [{ type: "text", text: "logged" }],
+			},
+			{
+				id: "msg_pre_1_res_c",
+				role: "toolResult",
+				toolCallId: "tc_math_conv",
+				toolName: "math_calculate",
+				isError: false,
+				timestamp: ts - 4_800,
+				content: [{ type: "text", text: "0.025 L" }],
+			},
+			{
+				id: "msg_pre_1_res_e",
+				role: "toolResult",
+				toolCallId: "tc_math_eval",
+				toolName: "math_calculate",
+				isError: false,
+				timestamp: ts - 4_700,
+				content: [{ type: "text", text: "0.1" }],
+			},
+			{
+				id: "msg_c1",
+				role: "assistant",
+				timestamp: ts,
+				content: [
+					{
+						type: "toolCall",
+						id: "conc_1",
+						name: "conclude",
+						arguments: {
+							outcome: "solved",
+							verdict: "Clean calculation after unit check.",
+							rung: null,
+							missClass: null,
+							retest: false,
+						},
+					},
+				],
+			},
+			{
+				id: "msg_c1_res",
+				role: "toolResult",
+				toolCallId: "conc_1",
+				toolName: "conclude",
+				isError: false,
+				timestamp: ts,
+				content: [{ type: "text", text: "concluded" }],
+			},
+			// Turn 2: clean recall problem on same day -> combined with Turn 1 (composition) must earn FSRS Easy(4)
+			...makeProblemAndConcludePair({
+				poseId: "pose_2",
+				concludeId: "conc_2",
+				timestamp: ts + 60_000,
+				mode: "recall",
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+			}),
+		];
+
+		const digests = extractChatPracticeDigests("chat-math-calc", messages, 4);
+		assert.equal(digests.length, 2);
+		const d1 = digests[0]!;
+		assert.equal(d1.concludeCallId, "conc_1");
+		assert.equal(d1.mode, "composition", "math_calculate must never overwrite pose mode");
+		assert.deepEqual(d1.targetIds, ["prop_calc_1", "prop_calc_2"], "math_calculate must never wipe targetIds");
+		assert.deepEqual(
+			d1.relatedToolCallIds,
+			["tc_mistake_pre"],
+			"math_calculate must preserve pendingRelatedCallIds and stay excluded from relatedToolCallIds",
+		);
+
+		// FSRS Easy(4) requires >=2 clean solved digests + at least one discrimination/composition mode
+		const daily = aggregateDailyRatings(digests, false);
+		assert.equal(daily.length, 1);
+		assert.equal(daily[0]!.rating, 4, "Preserved composition mode must allow FSRS Rating 4 (Easy)");
+
+		// Target-aware retest resolution: an earlier failed retest on prop_calc_1 must resolve via d1's preserved targetIds
+		const earlierFail: PracticeProblemDigest = {
+			concludeCallId: "conc_0",
+			chatId: "chat-math-calc",
+			timestamp: ts - 120_000,
+			studyDay: "2026-06-02",
+			outcome: "surrendered",
+			rung: "R3",
+			missClass: "execution",
+			retest: true,
+			mode: "composition",
+			verdictSnippet: "Missed unit factor.",
+			targetIds: ["prop_calc_1"],
+		};
+		assert.equal(getOpenRetestDigests([earlierFail, d1]).length, 0);
+	});
+
+	it("rejects arbitrary non-pose helper tools with mode (including mode='recall' without pose fields) while accepting host-verified details.pluginProblem poses", () => {
+		const ts = new Date(2026, 5, 2, 16, 0, 0).getTime();
+		const messages: unknown[] = [
+			// 1. Native pose with discrimination + targets, followed by a non-pose helper with mode="recall"
+			{
+				id: "msg_h_p1",
+				role: "assistant",
+				timestamp: ts - 5000,
+				content: [
+					{
+						type: "toolCall",
+						id: "h_pose_1",
+						name: "problem",
+						arguments: {
+							statement: "Distinguish the two cases.",
+							mode: "discrimination",
+							target: ["t_alpha"],
+							modelSolution: "Case A differs from Case B.",
+						},
+					},
+				],
+			},
+			{
+				id: "msg_h_p1_res",
+				role: "toolResult",
+				toolCallId: "h_pose_1",
+				toolName: "problem",
+				isError: false,
+				timestamp: ts - 4900,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: "msg_h_helper",
+				role: "assistant",
+				timestamp: ts - 3000,
+				content: [
+					{
+						type: "toolCall",
+						id: "tc_generic_helper",
+						name: "lookup_helper",
+						arguments: { mode: "recall", query: "formula" },
+					},
+					{
+						type: "toolCall",
+						id: "tc_bad_mode_helper",
+						name: "unit_solver",
+						arguments: { mode: "convert_unit", statement: "fake", modelSolution: "fake" },
+					},
+				],
+			},
+			{
+				id: "msg_h_helper_res1",
+				role: "toolResult",
+				toolCallId: "tc_generic_helper",
+				toolName: "lookup_helper",
+				isError: false,
+				timestamp: ts - 2900,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: "msg_h_helper_res2",
+				role: "toolResult",
+				toolCallId: "tc_bad_mode_helper",
+				toolName: "unit_solver",
+				isError: false,
+				timestamp: ts - 2800,
+				content: [{ type: "text", text: "ok" }],
+			},
+			{
+				id: "msg_h_c1",
+				role: "assistant",
+				timestamp: ts,
+				content: [
+					{
+						type: "toolCall",
+						id: "h_conc_1",
+						name: "conclude",
+						arguments: { outcome: "solved", verdict: "Good", rung: null, missClass: null, retest: false },
+					},
+				],
+			},
+			{
+				id: "msg_h_c1_res",
+				role: "toolResult",
+				toolCallId: "h_conc_1",
+				toolName: "conclude",
+				isError: false,
+				timestamp: ts,
+				content: [{ type: "text", text: "concluded" }],
+			},
+			// 2. Host-verified plugin problem pose via details.pluginProblem
+			{
+				id: "msg_host_pp",
+				role: "assistant",
+				timestamp: ts + 10_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "pp_host_call",
+						name: "diagram_problem",
+						arguments: { payload: { items: [1, 2] } },
+					},
+				],
+			},
+			{
+				id: "msg_host_pp_res",
+				role: "toolResult",
+				toolCallId: "pp_host_call",
+				toolName: "diagram_problem",
+				isError: false,
+				timestamp: ts + 10_100,
+				content: [{ type: "text", text: "Problem posed." }],
+				details: {
+					pluginProblem: {
+						protocolVersion: 1,
+						problemId: "prob-uuid-1",
+						pluginId: "diagram-plugin",
+						typeId: "diagram-match",
+						label: "Diagram Match",
+						contractVersion: 1,
+						input: {
+							statement: "Match the labels.",
+							mode: "composition",
+							target: ["t_beta", "t_gamma"],
+							modelSolution: "A->1, B->2.",
+							payload: { items: [1, 2] },
+						},
+						requiresSubmissionRefinement: false,
+						requiresProcessing: false,
+					},
+				},
+			},
+			// Errored plugin pose with details.pluginProblem must NOT overwrite the active pose
+			{
+				id: "msg_host_pp_err",
+				role: "assistant",
+				timestamp: ts + 15_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "pp_host_err_call",
+						name: "diagram_problem",
+						arguments: { mode: "recall", statement: "err", modelSolution: "err" },
+					},
+				],
+			},
+			{
+				id: "msg_host_pp_err_res",
+				role: "toolResult",
+				toolCallId: "pp_host_err_call",
+				toolName: "diagram_problem",
+				isError: true,
+				timestamp: ts + 15_100,
+				content: [{ type: "text", text: "refused" }],
+				details: {
+					pluginProblem: {
+						protocolVersion: 1,
+						problemId: "prob-uuid-err",
+						input: { mode: "recall", target: ["t_wrong"] },
+					},
+				},
+			},
+			{
+				id: "msg_host_pp_c2",
+				role: "assistant",
+				timestamp: ts + 20_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "pp_host_conc",
+						name: "conclude",
+						arguments: { outcome: "solved", verdict: "Correct", rung: null, missClass: null, retest: false },
+					},
+				],
+			},
+			{
+				id: "msg_host_pp_c2_res",
+				role: "toolResult",
+				toolCallId: "pp_host_conc",
+				toolName: "conclude",
+				isError: false,
+				timestamp: ts + 20_000,
+				content: [{ type: "text", text: "concluded" }],
+			},
+		];
+
+		const digests = extractChatPracticeDigests("chat-host-pp", messages, 4);
+		assert.equal(digests.length, 2);
+		assert.equal(digests[0]!.mode, "discrimination");
+		assert.deepEqual(digests[0]!.targetIds, ["t_alpha"]);
+		assert.equal(digests[1]!.mode, "composition");
+		assert.deepEqual(digests[1]!.targetIds, ["t_beta", "t_gamma"]);
+		assert.equal("relatedToolCallIds" in digests[1]!, false, "Host-verified plugin pose must not enter relatedToolCallIds");
+	});
+
+	it("PracticeDigestCache v4 auto-discards v3 caches and rejects corrupted mode strings like convert_unit inside v4 cache", () => {
+		const dir = makeTempDir();
+		const ts = new Date(2026, 5, 2, 14, 0, 0).getTime();
+		assert.equal(PRACTICE_DIGEST_CACHE_VERSION, 4);
+
+		const cachePath = path.join(dir, "practice-digest-cache.json");
+		const session: ChatListItem = {
+			id: "chat-v3-polluted",
+			title: "Practice v3",
+			createdAt: "2026-06-02T13:00:00.000Z",
+			updatedAt: "2026-06-02T14:00:00.000Z",
+			kind: "practice",
+			messageCount: 6,
+			phase: "teach",
+			pendingQuestion: false,
+			pendingProblem: false,
+			busy: false,
+			compacting: false,
+		};
+		const record: ChatRecord = {
+			id: "chat-v3-polluted",
+			title: "Practice v3",
+			createdAt: "2026-06-02T13:00:00.000Z",
+			updatedAt: "2026-06-02T14:00:00.000Z",
+			kind: "practice",
+			messages: makeProblemAndConcludePair({
+				poseId: "p-v4",
+				concludeId: "c-v4",
+				timestamp: ts,
+				mode: "composition",
+				outcome: "solved",
+				rung: null,
+				missClass: null,
+				retest: false,
+			}) as unknown as ChatRecord["messages"],
+		};
+
+		// 1. Seed a polluted v3 cache -> must auto-discard and re-extract
+		fs.writeFileSync(
+			cachePath,
+			JSON.stringify({
+				version: 3,
+				dayStartHour: 4,
+				entries: {
+					"chat-v3-polluted": {
+						updatedAt: session.updatedAt,
+						messageCount: session.messageCount,
+						digests: [
+							{
+								concludeCallId: "c-v4",
+								chatId: "chat-v3-polluted",
+								timestamp: ts,
+								studyDay: "2026-06-02",
+								outcome: "solved",
+								rung: null,
+								missClass: null,
+								retest: false,
+								mode: "convert_unit",
+								verdictSnippet: "polluted",
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		let calls = 0;
+		const getSession = (id: string) => {
+			calls += 1;
+			return id === "chat-v3-polluted" ? record : null;
+		};
+
+		const cacheV4 = new PracticeDigestCache(dir);
+		const mapV4 = cacheV4.getDigestsForRelevantChats([session], new Set(["chat-v3-polluted"]), getSession, 4);
+		assert.equal(calls, 1, "v3 cache must be discarded and re-extracted on v4");
+		assert.equal(mapV4.get("chat-v3-polluted")?.[0]?.mode, "composition");
+		cacheV4.dispose();
+
+		// 2. Corrupted mode inside a v4 cache entry must be rejected by validateDigestRecord and re-extracted
+		for (const badMode of ["convert_unit", "eval", "", 42]) {
+			fs.writeFileSync(
+				cachePath,
+				JSON.stringify({
+					version: 4,
+					dayStartHour: 4,
+					entries: {
+						"chat-v3-polluted": {
+							updatedAt: session.updatedAt,
+							messageCount: session.messageCount,
+							digests: [
+								{
+									concludeCallId: "c-bad-mode",
+									chatId: "chat-v3-polluted",
+									timestamp: ts,
+									studyDay: "2026-06-02",
+									outcome: "solved",
+									rung: null,
+									missClass: null,
+									retest: false,
+									mode: badMode,
+									verdictSnippet: "corrupt",
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			calls = 0;
+			const cacheBad = new PracticeDigestCache(dir);
+			const mapBad = cacheBad.getDigestsForRelevantChats([session], new Set(["chat-v3-polluted"]), getSession, 4);
+			assert.equal(calls, 1, `Invalid cached mode (${JSON.stringify(badMode)}) must trigger re-extraction`);
+			assert.equal(mapBad.get("chat-v3-polluted")?.[0]?.concludeCallId, "c-v4");
+			assert.equal(mapBad.get("chat-v3-polluted")?.[0]?.mode, "composition");
+			cacheBad.dispose();
+		}
 	});
 });

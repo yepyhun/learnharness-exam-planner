@@ -30,6 +30,14 @@ export {
 	type ProblemGrade,
 };
 
+export type PracticePoseMode = "recall" | "discrimination" | "composition";
+
+export const VALID_POSE_MODES: ReadonlySet<string> = new Set([
+	"recall",
+	"discrimination",
+	"composition",
+]);
+
 export interface PracticeProblemDigest {
 	concludeCallId: string;
 	chatId: string;
@@ -39,13 +47,13 @@ export interface PracticeProblemDigest {
 	rung: PracticeRung;
 	missClass: PracticeMissClass;
 	retest: boolean;
-	mode: string | null;
+	mode: PracticePoseMode | null;
 	verdictSnippet: string;
 	targetIds?: string[];
 	relatedToolCallIds?: string[];
 }
 
-export const PRACTICE_DIGEST_CACHE_VERSION = 3;
+export const PRACTICE_DIGEST_CACHE_VERSION = 4;
 
 export function requiredProvenTargetCount(targetCount: number): number {
 	if (targetCount <= 0) return 0;
@@ -69,6 +77,7 @@ const NON_MISTAKE_TOOL_NAMES = new Set([
 	"problem",
 	"conclude",
 	"amend_conclude",
+	"math_calculate",
 	"read",
 	"ls",
 	"find",
@@ -119,16 +128,25 @@ function attachRelatedCallId(digest: PracticeProblemDigest, callId: string): voi
 	appendUniqueBounded(digest.relatedToolCallIds, callId, MAX_RELATED_CALL_IDS_PER_DIGEST);
 }
 
+interface PluginPoseMeta {
+	mode: PracticePoseMode | null;
+	targetIds: string[];
+}
+
 function collectCleanToolResults(messages: readonly unknown[]): {
 	cleanIds: Set<string>;
 	erroredIds: Set<string>;
 	timestampsById: Map<string, number>;
 	amendTargetById: Map<string, string>;
+	pluginPoseIds: Set<string>;
+	pluginPoseMetaById: Map<string, PluginPoseMeta>;
 } {
 	const cleanIds = new Set<string>();
 	const erroredIds = new Set<string>();
 	const timestampsById = new Map<string, number>();
 	const amendTargetById = new Map<string, string>();
+	const pluginPoseIds = new Set<string>();
+	const pluginPoseMetaById = new Map<string, PluginPoseMeta>();
 	for (const raw of messages) {
 		if (!raw || typeof raw !== "object") continue;
 		const m = raw as Record<string, unknown>;
@@ -138,20 +156,37 @@ function collectCleanToolResults(messages: readonly unknown[]): {
 			erroredIds.add(m.toolCallId);
 			cleanIds.delete(m.toolCallId);
 			amendTargetById.delete(m.toolCallId);
+			pluginPoseIds.delete(m.toolCallId);
+			pluginPoseMetaById.delete(m.toolCallId);
 			continue;
 		}
 		if (erroredIds.has(m.toolCallId)) continue;
 		cleanIds.add(m.toolCallId);
 		const ts = parseFiniteTimestamp(m.timestamp);
 		if (ts !== null) timestampsById.set(m.toolCallId, ts);
-		if (isPlainObject(m.details) && typeof m.details.targetConcludeCallId === "string") {
-			const targetId = m.details.targetConcludeCallId.trim();
-			if (targetId.length > 0) {
-				amendTargetById.set(m.toolCallId, targetId);
+		if (isPlainObject(m.details)) {
+			if (typeof m.details.targetConcludeCallId === "string") {
+				const targetId = m.details.targetConcludeCallId.trim();
+				if (targetId.length > 0) {
+					amendTargetById.set(m.toolCallId, targetId);
+				}
+			}
+			if (isPlainObject(m.details.pluginProblem)) {
+				const pp = m.details.pluginProblem;
+				if (pp.protocolVersion === 1 && typeof pp.problemId === "string" && pp.problemId.trim().length > 0) {
+					pluginPoseIds.add(m.toolCallId);
+					const ppInput = isPlainObject(pp.input) ? pp.input : null;
+					const ppMode: PracticePoseMode | null =
+						ppInput && typeof ppInput.mode === "string" && VALID_POSE_MODES.has(ppInput.mode)
+							? (ppInput.mode as PracticePoseMode)
+							: null;
+					const ppTargets = ppInput ? extractTargetIds(ppInput.target) : [];
+					pluginPoseMetaById.set(m.toolCallId, { mode: ppMode, targetIds: ppTargets });
+				}
 			}
 		}
 	}
-	return { cleanIds, erroredIds, timestampsById, amendTargetById };
+	return { cleanIds, erroredIds, timestampsById, amendTargetById, pluginPoseIds, pluginPoseMetaById };
 }
 
 export function extractChatPracticeDigests(
@@ -160,10 +195,11 @@ export function extractChatPracticeDigests(
 	dayStartHour = DEFAULT_DAY_START_HOUR,
 ): PracticeProblemDigest[] {
 	if (!Array.isArray(messages) || messages.length === 0) return [];
-	const { cleanIds, erroredIds, timestampsById, amendTargetById } = collectCleanToolResults(messages);
+	const { cleanIds, erroredIds, timestampsById, amendTargetById, pluginPoseIds, pluginPoseMetaById } =
+		collectCleanToolResults(messages);
 	const digests: PracticeProblemDigest[] = [];
 	const digestByConcludeId = new Map<string, PracticeProblemDigest>();
-	let lastPoseMode: string | null = null;
+	let lastPoseMode: PracticePoseMode | null = null;
 	let lastPoseTargetIds: string[] = [];
 	let pendingRelatedCallIds: string[] = [];
 	let lastDigest: PracticeProblemDigest | null = null;
@@ -199,12 +235,19 @@ export function extractChatPracticeDigests(
 					: null;
 
 			const isClean = cleanIds.has(callId);
+			const isHostVerifiedPluginPose = pluginPoseIds.has(callId);
+			const isFallbackPluginPose =
+				args !== null &&
+				typeof args.mode === "string" &&
+				VALID_POSE_MODES.has(args.mode) &&
+				typeof args.statement === "string" &&
+				typeof args.modelSolution === "string";
 			const isPluginPose =
 				name !== "problem" &&
 				name !== "conclude" &&
 				name !== "amend_conclude" &&
-				args !== null &&
-				typeof args.mode === "string";
+				!NON_MISTAKE_TOOL_NAMES.has(name) &&
+				(isHostVerifiedPluginPose || isFallbackPluginPose);
 			const isPose = isClean && (name === "problem" || isPluginPose);
 			const isConclude = isClean && name === "conclude";
 			const isAmend = isClean && name === "amend_conclude";
@@ -222,8 +265,16 @@ export function extractChatPracticeDigests(
 			const b = msgBlocks[i]!;
 
 			if (b.isPose) {
-				lastPoseMode = typeof b.args?.mode === "string" ? b.args.mode : null;
-				lastPoseTargetIds = extractTargetIds(b.args?.target);
+				const pluginMeta = b.name !== "problem" ? pluginPoseMetaById.get(b.callId) : undefined;
+				const argMode: PracticePoseMode | null =
+					typeof b.args?.mode === "string" && VALID_POSE_MODES.has(b.args.mode)
+						? (b.args.mode as PracticePoseMode)
+						: null;
+				lastPoseMode = pluginMeta?.mode ?? argMode;
+				lastPoseTargetIds =
+					pluginMeta && pluginMeta.targetIds.length > 0
+						? [...pluginMeta.targetIds]
+						: extractTargetIds(b.args?.target);
 				pendingRelatedCallIds = [];
 				lastDigest = null;
 				discardTrailingSiblings = false;
@@ -541,7 +592,10 @@ function validateDigestRecord(raw: unknown): PracticeProblemDigest | null {
 			: typeof raw.missClass === "string" && VALID_PRACTICE_MISS_CLASSES.has(raw.missClass)
 				? (raw.missClass as PracticeMissClass)
 				: null;
-	const mode = raw.mode === null ? null : typeof raw.mode === "string" ? raw.mode : null;
+	if (raw.mode !== null && (typeof raw.mode !== "string" || !VALID_POSE_MODES.has(raw.mode))) {
+		return null;
+	}
+	const mode: PracticePoseMode | null = raw.mode === null ? null : (raw.mode as PracticePoseMode);
 
 	const targetIds = validateOptionalStringArray(raw.targetIds, MAX_TARGET_IDS_PER_DIGEST);
 	if (targetIds === null) return null;
