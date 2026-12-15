@@ -3,12 +3,19 @@
 
 import { diffCalendarDays, parseCalendarDate } from "./planner.ts";
 import {
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	DEFAULT_DAY_START_HOUR,
 	DEFAULT_TARGET_RETENTION,
+	MAX_DAILY_COLD_CHECK_CAP,
+	MAX_DAILY_PRACTICE_CAP,
+	MIN_DAILY_COLD_CHECK_CAP,
+	MIN_DAILY_PRACTICE_CAP,
+	type ColdCheckOutcome,
 	type FsrsSchedule,
 	type PracticeBadge,
 	type PracticeRating,
 	type PracticeReasonTag,
+	type TopicStatus,
 } from "./types.ts";
 
 export type PracticeOutcome = "solved" | "solvedWithHints" | "movedOn" | "surrendered";
@@ -527,28 +534,100 @@ export function projectTopicReadiness(input: TopicReadinessInput): TopicReadines
 	};
 }
 
+export interface ColdCheckEligibilityInput {
+	sourceKind: "manual" | "learning-path";
+	lifecycle: "unstarted" | "unpracticed" | "practiced";
+	reasonTag: PracticeReasonTag | null;
+	dueToday: boolean;
+	hasSevereMistake: boolean;
+	openRetestCount: number;
+	status?: TopicStatus;
+	confidence?: number;
+	lastColdCheckOutcome?: ColdCheckOutcome | null;
+	fullPracticeCount?: number;
+	isWobbling?: boolean;
+}
+
+/**
+ * Classifies whether a manual topic belongs to the lightweight Cold Check pool
+ * rather than the full Practice pool.
+ */
+export function isTopicColdCheckEligible(input: ColdCheckEligibilityInput): boolean {
+	if (input.sourceKind !== "manual") return false;
+	if (input.hasSevereMistake || input.openRetestCount > 0) return false;
+	if (input.lastColdCheckOutcome === "structural_error") return false;
+	if (input.reasonTag === "recent_mistake" || input.reasonTag === "before_exam") return false;
+
+	// 1. Cooled-down first-practice topic (learned in Teach, 0 Practice/Cold Check yet)
+	if (input.lifecycle === "unpracticed" && input.reasonTag === "first_practice" && input.dueToday) {
+		return true;
+	}
+
+	// 2. Yellow-branch follow-up: solid spine with isolated fact gap stays in quick Cold Check pool
+	if (
+		input.status === "understood" &&
+		typeof input.confidence === "number" &&
+		input.confidence <= 6 &&
+		input.lastColdCheckOutcome === "isolated_fact_gap"
+	) {
+		return true;
+	}
+
+	// 3. Overdue or wobbling practiced topic at confidence 6 with zero full-practice history
+	if (
+		input.lifecycle === "practiced" &&
+		input.confidence === 6 &&
+		(input.fullPracticeCount ?? 0) === 0 &&
+		(input.dueToday || input.isWobbling === true)
+	) {
+		return true;
+	}
+
+	return false;
+}
+
 export interface RankablePracticeItem {
 	targetKey: string;
 	dueToday: boolean;
 	priorityScore: number;
 	daysUntilExam: number | null;
 	title: string;
+	isColdCheckEligible?: boolean;
+}
+
+function sortRankableDueItems<T extends RankablePracticeItem>(items: readonly T[]): T[] {
+	return [...items].sort((a, b) => {
+		if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+		const aDays = a.daysUntilExam !== null && a.daysUntilExam >= 0 ? a.daysUntilExam : Number.POSITIVE_INFINITY;
+		const bDays = b.daysUntilExam !== null && b.daysUntilExam >= 0 ? b.daysUntilExam : Number.POSITIVE_INFINITY;
+		if (aDays !== bDays) return aDays - bDays;
+		return a.title.localeCompare(b.title, "hu");
+	});
 }
 
 export function selectHeroPracticeRows<T extends RankablePracticeItem>(
 	items: readonly T[],
 	dailyPracticeCap: number,
 ): { selected: T[]; overflow: T[]; totalDueCount: number; triageActive: boolean } {
-	const cap = Math.max(1, Math.min(4, Math.floor(dailyPracticeCap)));
-	const due = items
-		.filter((item) => item.dueToday)
-		.sort((a, b) => {
-			if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
-			const aDays = a.daysUntilExam !== null && a.daysUntilExam >= 0 ? a.daysUntilExam : Number.POSITIVE_INFINITY;
-			const bDays = b.daysUntilExam !== null && b.daysUntilExam >= 0 ? b.daysUntilExam : Number.POSITIVE_INFINITY;
-			if (aDays !== bDays) return aDays - bDays;
-			return a.title.localeCompare(b.title, "hu");
-		});
+	const cap = Math.max(MIN_DAILY_PRACTICE_CAP, Math.min(MAX_DAILY_PRACTICE_CAP, Math.floor(dailyPracticeCap)));
+	const due = sortRankableDueItems(items.filter((item) => item.dueToday));
+	return {
+		selected: due.slice(0, cap),
+		overflow: due.slice(cap),
+		totalDueCount: due.length,
+		triageActive: due.length > cap,
+	};
+}
+
+export function selectHeroColdCheckRows<T extends RankablePracticeItem>(
+	items: readonly T[],
+	dailyColdCheckCap = DEFAULT_DAILY_COLD_CHECK_CAP,
+): { selected: T[]; overflow: T[]; totalDueCount: number; triageActive: boolean } {
+	const cap = Math.max(
+		MIN_DAILY_COLD_CHECK_CAP,
+		Math.min(MAX_DAILY_COLD_CHECK_CAP, Math.floor(dailyColdCheckCap)),
+	);
+	const due = sortRankableDueItems(items.filter((item) => item.dueToday && item.isColdCheckEligible !== false));
 	return {
 		selected: due.slice(0, cap),
 		overflow: due.slice(cap),

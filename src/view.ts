@@ -13,11 +13,12 @@ import {
 } from "./planner.ts";
 import { renderQuestionBankPanel } from "./question-bank-view.ts";
 import { renderRoadmapView } from "./roadmap-view.ts";
-import { launchSmartSession } from "./session-launcher.ts";
+import { launchColdCheckSession, launchSmartSession } from "./session-launcher.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
 import {
 	PRACTICE_BADGE_META,
 	PRACTICE_REASON_LABELS,
+	formatWobblingTooltip,
 	renderTodayView,
 } from "./today-view.ts";
 import {
@@ -30,6 +31,8 @@ import {
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_BACKUP_BYTES,
 	MAX_COURSE_NOTES_LEN,
+	MAX_TOPIC_DEEPENING_EXTRAS_LEN,
+	MAX_TOPIC_MANDATORY_MINIMUM_LEN,
 	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
@@ -963,6 +966,7 @@ export function mountPlannerView(
 	let applyingStrategy = false;
 	let showHiddenPaths = false;
 	let todayOverflowExpanded = false;
+	let todayColdCheckOverflowExpanded = false;
 	let topicSearch = "";
 	let topicStatusFilter: "all" | TopicStatus = "all";
 	let errorBanner: string | null = null;
@@ -1819,6 +1823,28 @@ export function mountPlannerView(
 					signal: mountSignal,
 				},
 				{ target, sessionKind },
+			);
+		} catch (error) {
+			if (!mountSignal.aborted) setError(error);
+		} finally {
+			launchingKeys.delete(targetKey);
+			if (!mountSignal.aborted) render();
+		}
+	}
+
+	async function handleLaunchColdCheck(topicId: string, targetKey: string): Promise<void> {
+		if (mountSignal.aborted || launchingKeys.has(targetKey)) return;
+		launchingKeys.add(targetKey);
+		errorBanner = null;
+		render();
+		try {
+			await launchColdCheckSession(
+				{
+					call: (op, input) => ctx.call(op, input),
+					openSession: (id) => ctx.app.openSession(id),
+					signal: mountSignal,
+				},
+				{ topicId },
 			);
 		} catch (error) {
 			if (!mountSignal.aborted) setError(error);
@@ -2964,6 +2990,96 @@ export function mountPlannerView(
 					notesField.append(notesHead, notesInput);
 					panelBasics.appendChild(notesField);
 
+					// Collapsible Mandatory Minimum & Deepening Extras <details> (collapsed unless populated)
+					const initialMandatoryMin = editing?.mandatoryMinimum ?? "";
+					const initialDeepeningExtras = editing?.deepeningExtras ?? "";
+					const depthDetails = createEl("details", {
+						className: "ep-depth-details",
+						attrs: { "data-ep-topic-depth-details": "true" },
+					});
+					depthDetails.open = Boolean(initialMandatoryMin.trim() || initialDeepeningExtras.trim());
+					depthDetails.appendChild(
+						createEl("summary", {
+							className: "ep-depth-summary ep-small ep-muted",
+							text: "Kötelező vizsgaminimum és mélyítés (opcionális)",
+						}),
+					);
+					const depthFields = createEl("div", { className: "ep-depth-fields" });
+
+					const minField = createEl("div", { className: "ep-field" });
+					const minHead = createEl("div", { className: "ep-notes-head" });
+					minHead.appendChild(
+						createEl("label", {
+							className: "ep-small",
+							text: "Kötelező vizsgaminimum",
+							attrs: { for: "ep-topic-mandatory-min-textarea" },
+						}),
+					);
+					const minCounter = createEl("span", {
+						className: "ep-notes-counter ep-small ep-tabular",
+						attrs: { "data-level": "quiet" },
+					});
+					minHead.appendChild(minCounter);
+					const mandatoryMinInput = createEl("textarea", {
+						className: "ep-textarea ep-depth-textarea",
+						attrs: {
+							id: "ep-topic-mandatory-min-textarea",
+							rows: "3",
+							maxlength: String(MAX_TOPIC_MANDATORY_MINIMUM_LEN),
+							placeholder: "Beugró tények, képletek, kritikus vizsgakövetelmények...",
+							"data-ep-mandatory-minimum": "true",
+						},
+					});
+					mandatoryMinInput.value = initialMandatoryMin;
+					const syncMinCounter = (): void => {
+						const len = mandatoryMinInput.value.length;
+						const ratio = len / MAX_TOPIC_MANDATORY_MINIMUM_LEN;
+						minCounter.setAttribute("data-level", ratio >= 0.95 ? "critical" : ratio >= 0.8 ? "high" : "quiet");
+						minCounter.textContent = `${formatCharCount(len)} / ${formatCharCount(MAX_TOPIC_MANDATORY_MINIMUM_LEN)}`;
+					};
+					syncMinCounter();
+					mandatoryMinInput.addEventListener("input", syncMinCounter, { signal: dialogSignal });
+					minField.append(minHead, mandatoryMinInput);
+
+					const extrasField = createEl("div", { className: "ep-field" });
+					const extrasHead = createEl("div", { className: "ep-notes-head" });
+					extrasHead.appendChild(
+						createEl("label", {
+							className: "ep-small",
+							text: "Mélyítés / extra anyagok",
+							attrs: { for: "ep-topic-deepening-extras-textarea" },
+						}),
+					);
+					const extrasCounter = createEl("span", {
+						className: "ep-notes-counter ep-small ep-tabular",
+						attrs: { "data-level": "quiet" },
+					});
+					extrasHead.appendChild(extrasCounter);
+					const deepeningExtrasInput = createEl("textarea", {
+						className: "ep-textarea ep-depth-textarea",
+						attrs: {
+							id: "ep-topic-deepening-extras-textarea",
+							rows: "3",
+							maxlength: String(MAX_TOPIC_DEEPENING_EXTRAS_LEN),
+							placeholder: "Opcionális részletek, ritkább kivételek, mélyítő összefüggések...",
+							"data-ep-deepening-extras": "true",
+						},
+					});
+					deepeningExtrasInput.value = initialDeepeningExtras;
+					const syncExtrasCounter = (): void => {
+						const len = deepeningExtrasInput.value.length;
+						const ratio = len / MAX_TOPIC_DEEPENING_EXTRAS_LEN;
+						extrasCounter.setAttribute("data-level", ratio >= 0.95 ? "critical" : ratio >= 0.8 ? "high" : "quiet");
+						extrasCounter.textContent = `${formatCharCount(len)} / ${formatCharCount(MAX_TOPIC_DEEPENING_EXTRAS_LEN)}`;
+					};
+					syncExtrasCounter();
+					deepeningExtrasInput.addEventListener("input", syncExtrasCounter, { signal: dialogSignal });
+					extrasField.append(extrasHead, deepeningExtrasInput);
+
+					depthFields.append(minField, extrasField);
+					depthDetails.appendChild(depthFields);
+					panelBasics.appendChild(depthDetails);
+
 					// Collapsed Utoljára átnézve <details>
 					const reviewedInput = createEl("input", {
 						className: "ep-input",
@@ -3280,6 +3396,8 @@ export function mountPlannerView(
 						statusSelect.value !== initialStatus ||
 						confWidget.getValue() !== initialConf ||
 						notesInput.value !== initialNotes ||
+						mandatoryMinInput.value !== initialMandatoryMin ||
+						deepeningExtrasInput.value !== initialDeepeningExtras ||
 						reviewedInput.value !== initialReviewed ||
 						[...selectedSessions].sort().join("\0") !== initialSessionsSorted ||
 						[...selectedNodeIds].sort().join("\0") !== initialNodesSorted;
@@ -3308,6 +3426,8 @@ export function mountPlannerView(
 								status: statusSelect.value as TopicStatus,
 								confidence: confWidget.getValue(),
 								notes: notesInput.value,
+								mandatoryMinimum: mandatoryMinInput.value,
+								deepeningExtras: deepeningExtrasInput.value,
 								lastReviewedAt: reviewedInput.value ? reviewedInput.value : null,
 								linkedSessionIds: [...selectedSessions],
 								linkedNodeIds: selectedNodeIds,
@@ -3840,6 +3960,40 @@ export function mountPlannerView(
 				}),
 			);
 		}
+		const topicFullPracticeCount = proj?.fullPracticeCount ?? proj?.evidence?.fullPracticeCount ?? 0;
+		const topicColdCheckCount = proj?.coldCheckCount ?? proj?.evidence?.coldCheckCount ?? 0;
+		if (topicFullPracticeCount === 0 && topicColdCheckCount > 0) {
+			titleLine.appendChild(
+				createEl("span", {
+					className: "ep-evidence-pill ep-evidence-ok ep-cold-check-ok-pill",
+					text: "Hideg próba OK",
+					title: `Önálló Hideg Próba teljesítve (${topicColdCheckCount}×), teljes gyakorlás még nem volt.`,
+					attrs: { "data-ep-cold-check-ok": "true" },
+				}),
+			);
+		}
+		if (topic.deepeningDeferred === true) {
+			titleLine.appendChild(
+				createEl("span", {
+					className: "ep-evidence-pill ep-evidence-info ep-deepening-deferred-pill",
+					text: "Mélyítés későbbre",
+					title: "A kötelező vizsgaminimum teljesítve; az extra mélyítés későbbre halasztva.",
+					attrs: { "data-ep-deepening-deferred": "true" },
+				}),
+			);
+		}
+		const live = enrichment?.live;
+		const cardHealth = live?.cardHealth && live.cardHealth.totalCards > 0 ? live.cardHealth : null;
+		if (cardHealth?.isWobbling === true) {
+			titleLine.appendChild(
+				createEl("span", {
+					className: "ep-wobbling-pill",
+					text: "Kártyán billeg",
+					title: formatWobblingTooltip(cardHealth),
+					attrs: { "data-ep-card-wobbling": "true" },
+				}),
+			);
+		}
 		const trimmedTopicNotesLen = topic.notes.trim().length;
 		if (trimmedTopicNotesLen > LAUNCH_TOPIC_NOTES_BUDGET) {
 			titleLine.appendChild(
@@ -3931,6 +4085,28 @@ export function mountPlannerView(
 		);
 		controls.appendChild(practiceSlot);
 
+		const isTopicStudied =
+			topic.status !== "not_started" ||
+			(proj !== undefined && proj.lifecycle !== "unstarted");
+		if (isTopicStudied) {
+			const coldCheckSlot = createEl("span", { attrs: { "data-ep-topic-cold-check-btn": "true" } });
+			ctx.ui.mountButton(
+				coldCheckSlot,
+				{
+					label: "Hideg próba",
+					variant: "outline",
+					size: "xs",
+					disabled: isLaunching,
+					title: "Gyors (~8 perc) önálló Hideg Vizsgapróba indítása ehhez a tételhez",
+					onClick: () => {
+						void handleLaunchColdCheck(topic.id, topicKey);
+					},
+				},
+				{ signal },
+			);
+			controls.appendChild(coldCheckSlot);
+		}
+
 		const menuAnchor = createEl("span");
 		ctx.ui.mountButton(
 			menuAnchor,
@@ -4015,8 +4191,6 @@ export function mountPlannerView(
 		card.appendChild(topRow);
 
 		// Kompakt meta-sor (csak ha van valós kint maradó elem -> 0 üres szaggatott sáv; cardHealth kint marad!)
-		const live = enrichment?.live;
-		const cardHealth = live?.cardHealth && live.cardHealth.totalCards > 0 ? live.cardHealth : null;
 		const hasCompactMeta = Boolean(
 			topic.lastReviewedAt ||
 				live?.activeBusy ||
@@ -5489,6 +5663,9 @@ export function mountPlannerView(
 			if ((snapshot.smartDashboard.overflowPracticeRows?.length ?? 0) === 0) {
 				todayOverflowExpanded = false;
 			}
+			if ((snapshot.smartDashboard.overflowColdCheckRows?.length ?? 0) === 0) {
+				todayColdCheckOverflowExpanded = false;
+			}
 			root.appendChild(
 				renderTodayView(ctx, snapshot, signal, {
 					launchingKeys,
@@ -5499,8 +5676,16 @@ export function mountPlannerView(
 						todayOverflowExpanded = !todayOverflowExpanded;
 						render();
 					},
+					coldCheckOverflowExpanded: todayColdCheckOverflowExpanded,
+					onToggleColdCheckOverflow: () => {
+						todayColdCheckOverflowExpanded = !todayColdCheckOverflowExpanded;
+						render();
+					},
 					onLaunchSmart: (t, k, key) => {
 						void handleLaunchSmart(t, k, key);
+					},
+					onLaunchColdCheck: (topicId, key) => {
+						void handleLaunchColdCheck(topicId, key);
 					},
 					onOpenNewCourse: () => openCourseDialog(null),
 					onOpenCoursesTab: () => {

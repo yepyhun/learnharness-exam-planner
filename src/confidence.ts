@@ -58,7 +58,7 @@ export const CONFIDENCE_RUBRIC: readonly ConfidenceRubricEntry[] = [
 		band: "practice_proven",
 		requiresPractice: true,
 		label: "Alapkérdések önállóan mennek, kis hibával",
-		criterion: "Önálló gyakorláson a standard vizsgakérdéseket vagy a szóbeli alapmenetet megoldod, legfeljebb 1–2 apró pontatlansággal.",
+		criterion: "Önálló hideg vizsgapróbán vagy gyakorláson a standard vizsgakérdéseket vagy a szóbeli alapmenetet megoldod, legfeljebb 1–2 apró pontatlansággal.",
 	},
 	{
 		level: 8,

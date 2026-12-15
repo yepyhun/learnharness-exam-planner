@@ -18,6 +18,7 @@ import {
 	type CompactMistakeContextItem,
 	type ConfidenceLevel,
 	type Course,
+	type CourseLearningDepth,
 	type CourseMetrics,
 	type CourseSourceRef,
 	type FormatSavedMistakesOptions,
@@ -397,16 +398,174 @@ export function truncateCleanAtBoundary(text: string, maxLen: number, suffix = "
 	return cut + suffix;
 }
 
+export interface FormattedTopicNotesWithDepthBudget {
+	text: string;
+	truncated: boolean;
+	totalSourceChars: number;
+	overBudget: boolean;
+}
+
+const MANDATORY_MINIMUM_SECTION_HEADER =
+	"[Kötelező vizsgaminimum — belső tutor-útmutató; a belső mezőneveket soha ne idézd a tanulónak]\n";
+const TOPIC_NOTES_SECTION_HEADER = "[Tételjegyzetek]\n";
+const DEEPENING_EXTRAS_SECTION_HEADER = "[Mélyítő kiegészítések]\n";
+const DEEPENING_DEFERRED_HINT_CORE_TEACH =
+	"[Mélyítő kiegészítések: opcionális mélyítő anyag elérhető az exam_planner_get_context hívással; az 1. napon elhalasztható, amíg a kötelező alapgerinc biztos nem lesz.]";
+const DEEPENING_DEFERRED_HINT_ALREADY_DEFERRED =
+	"[Mélyítő kiegészítések: az 1. napi alapgerinc javára elhalasztva; opcionális mélyítő anyag elérhető az exam_planner_get_context hívással, ha az alapgerinc már biztos.]";
+
+function formatLaunchNotesSuffix(topicId?: string): string {
+	const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
+	return cleanTopicId
+		? `\n[truncated; call exam_planner_get_context(scope:"topic", topicId:"${cleanTopicId}")]`
+		: "\n[truncated; call exam_planner_get_context]";
+}
+
 export function formatLaunchNotes(
 	raw: string,
 	maxLen = LAUNCH_TOPIC_NOTES_BUDGET,
 	topicId?: string,
 ): string {
-	const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
-	const suffix = cleanTopicId
-		? `\n[truncated; call exam_planner_get_context(scope:"topic", topicId:"${cleanTopicId}")]`
-		: "\n[truncated; call exam_planner_get_context]";
-	return truncateCleanAtBoundary(raw, maxLen, suffix);
+	return truncateCleanAtBoundary(raw, maxLen, formatLaunchNotesSuffix(topicId));
+}
+
+function formatTopicNotesWithDepthBudgetInternal(
+	topic: Pick<Topic, "notes" | "mandatoryMinimum" | "deepeningExtras" | "deepeningDeferred"> & { id?: string },
+	learningDepth: CourseLearningDepth,
+	mode: "teach" | "practice" | "cold_check" = "teach",
+	budget = LAUNCH_TOPIC_NOTES_BUDGET,
+): FormattedTopicNotesWithDepthBudget & { unclippedRenderedChars: number } {
+	const maxBudget = Math.max(0, Math.floor(budget));
+	const rawNotes = typeof topic.notes === "string" ? topic.notes : "";
+	const trimmedNotes = rawNotes.trim();
+	const trimmedMandatory = typeof topic.mandatoryMinimum === "string" ? topic.mandatoryMinimum.trim() : "";
+	const trimmedDeepening = typeof topic.deepeningExtras === "string" ? topic.deepeningExtras.trim() : "";
+	const topicId = typeof topic.id === "string" ? topic.id : undefined;
+
+	// Zero-regression fast path: when mandatoryMinimum and deepeningExtras are both absent,
+	// behave bit-for-bit identically to formatLaunchNotes(topic.notes, maxBudget, topicId).
+	if (!trimmedMandatory && !trimmedDeepening) {
+		const text = formatLaunchNotes(rawNotes, maxBudget, topicId);
+		const totalSourceChars = trimmedNotes.length;
+		const overBudget = totalSourceChars > maxBudget;
+		return {
+			text,
+			truncated: overBudget,
+			totalSourceChars,
+			overBudget,
+			unclippedRenderedChars: totalSourceChars,
+		};
+	}
+
+	const hasMandatory = trimmedMandatory.length > 0;
+	const hasNotes = trimmedNotes.length > 0;
+	const hasDeepening = trimmedDeepening.length > 0;
+	const deferDeepeningInPrompt = hasDeepening && learningDepth === "core" && mode === "teach";
+	const includeFullDeepening = hasDeepening && !deferDeepeningInPrompt;
+
+	const totalSourceChars =
+		trimmedMandatory.length + trimmedNotes.length + (includeFullDeepening ? trimmedDeepening.length : 0);
+
+	const deferredHintLine = topic.deepeningDeferred
+		? DEEPENING_DEFERRED_HINT_ALREADY_DEFERRED
+		: DEEPENING_DEFERRED_HINT_CORE_TEACH;
+
+	// Compute unclipped rendered length for accurate over-budget length reporting.
+	const unclippedParts: number[] = [];
+	if (hasMandatory) unclippedParts.push(MANDATORY_MINIMUM_SECTION_HEADER.length + trimmedMandatory.length);
+	if (hasNotes) unclippedParts.push(TOPIC_NOTES_SECTION_HEADER.length + trimmedNotes.length);
+	if (deferDeepeningInPrompt) unclippedParts.push(deferredHintLine.length);
+	else if (includeFullDeepening) unclippedParts.push(DEEPENING_EXTRAS_SECTION_HEADER.length + trimmedDeepening.length);
+	const unclippedRenderedChars =
+		unclippedParts.reduce((sum, len) => sum + len, 0) + Math.max(0, unclippedParts.length - 1) * 2;
+
+	const parts: string[] = [];
+	let usedLen = 0;
+	let truncated = false;
+
+	// Priority 1: mandatoryMinimum — NEVER truncated.
+	if (hasMandatory) {
+		const mandatoryBlock = MANDATORY_MINIMUM_SECTION_HEADER + trimmedMandatory;
+		parts.push(mandatoryBlock);
+		usedLen = mandatoryBlock.length;
+	}
+
+	// Reserve space for the 1-line deferred deepening hint in core+teach so it fits within budget.
+	const deferredSepLen = parts.length > 0 || hasNotes ? 2 : 0;
+	const deferredReserve = deferDeepeningInPrompt ? deferredSepLen + deferredHintLine.length : 0;
+
+	// Priority 2: topic.notes — receives remaining budget, cleanly truncated via formatLaunchNotes if needed.
+	if (hasNotes) {
+		const sepLen = parts.length > 0 ? 2 : 0;
+		const availForNotesBody = maxBudget - usedLen - deferredReserve - sepLen - TOPIC_NOTES_SECTION_HEADER.length;
+		if (trimmedNotes.length <= availForNotesBody) {
+			const notesBlock = TOPIC_NOTES_SECTION_HEADER + trimmedNotes;
+			parts.push(notesBlock);
+			usedLen += sepLen + notesBlock.length;
+		} else if (availForNotesBody > 0) {
+			const clippedNotes = formatLaunchNotes(trimmedNotes, availForNotesBody, topicId);
+			if (clippedNotes) {
+				const notesBlock = TOPIC_NOTES_SECTION_HEADER + clippedNotes;
+				parts.push(notesBlock);
+				usedLen += sepLen + notesBlock.length;
+			}
+			truncated = true;
+		} else {
+			truncated = true;
+		}
+	}
+
+	// Priority 3: deepeningExtras — deferred 1-line note in core+teach; included in remaining budget otherwise.
+	if (deferDeepeningInPrompt) {
+		const sepLen = parts.length > 0 ? 2 : 0;
+		if (parts.length === 0 || usedLen + sepLen + deferredHintLine.length <= maxBudget) {
+			parts.push(deferredHintLine);
+			usedLen += sepLen + deferredHintLine.length;
+		}
+	} else if (includeFullDeepening) {
+		const sepLen = parts.length > 0 ? 2 : 0;
+		const availForDeepeningBody = maxBudget - usedLen - sepLen - DEEPENING_EXTRAS_SECTION_HEADER.length;
+		if (trimmedDeepening.length <= availForDeepeningBody) {
+			const deepBlock = DEEPENING_EXTRAS_SECTION_HEADER + trimmedDeepening;
+			parts.push(deepBlock);
+			usedLen += sepLen + deepBlock.length;
+		} else {
+			const minUsefulClipLen = formatLaunchNotesSuffix(topicId).length + 20;
+			if (availForDeepeningBody >= minUsefulClipLen) {
+				const clippedDeep = formatLaunchNotes(trimmedDeepening, availForDeepeningBody, topicId);
+				if (clippedDeep) {
+					const deepBlock = DEEPENING_EXTRAS_SECTION_HEADER + clippedDeep;
+					parts.push(deepBlock);
+					usedLen += sepLen + deepBlock.length;
+				}
+			}
+			truncated = true;
+		}
+	}
+
+	const text = parts.join("\n\n");
+	const overBudget = totalSourceChars > maxBudget || truncated;
+	return {
+		text,
+		truncated,
+		totalSourceChars,
+		overBudget,
+		unclippedRenderedChars,
+	};
+}
+
+export function formatTopicNotesWithDepthBudget(
+	topic: Pick<Topic, "notes" | "mandatoryMinimum" | "deepeningExtras" | "deepeningDeferred"> & { id?: string },
+	learningDepth: CourseLearningDepth,
+	mode: "teach" | "practice" | "cold_check" = "teach",
+): FormattedTopicNotesWithDepthBudget {
+	const { text, truncated, totalSourceChars, overBudget } = formatTopicNotesWithDepthBudgetInternal(
+		topic,
+		learningDepth,
+		mode,
+		LAUNCH_TOPIC_NOTES_BUDGET,
+	);
+	return { text, truncated, totalSourceChars, overBudget };
 }
 
 export function formatLaunchCourseNotes(raw: string, maxLen = LAUNCH_COURSE_NOTES_BUDGET): string {
@@ -419,25 +578,59 @@ export interface OverBudgetNotesReport {
 }
 
 export function collectOverBudgetNotes(
-	courses: ReadonlyArray<{ id: string; name: string; courseNotes?: string }>,
-	topics: ReadonlyArray<{ id: string; title: string; notes: string }>,
-	opts?: { topicBudget?: number; courseBudget?: number },
+	courses: ReadonlyArray<{ id: string; name: string; courseNotes?: string; learningDepth?: CourseLearningDepth }>,
+	topics: ReadonlyArray<{
+		id: string;
+		title: string;
+		notes: string;
+		courseId?: string;
+		mandatoryMinimum?: string;
+		deepeningExtras?: string;
+		deepeningDeferred?: boolean;
+	}>,
+	opts?: {
+		topicBudget?: number;
+		courseBudget?: number;
+		learningDepth?: CourseLearningDepth;
+		mode?: "teach" | "practice" | "cold_check";
+	},
 ): OverBudgetNotesReport {
 	const topicBudget = opts?.topicBudget ?? LAUNCH_TOPIC_NOTES_BUDGET;
 	const courseBudget = opts?.courseBudget ?? LAUNCH_COURSE_NOTES_BUDGET;
+	const mode = opts?.mode ?? "teach";
 	const overBudgetCourses: OverBudgetCourseInfo[] = [];
 	const overBudgetTopics: OverBudgetTopicInfo[] = [];
+	const depthByCourseId = new Map<string, CourseLearningDepth>();
 
 	for (const c of courses) {
+		if (c.learningDepth) {
+			depthByCourseId.set(c.id, c.learningDepth);
+		}
 		const len = typeof c.courseNotes === "string" ? c.courseNotes.trim().length : 0;
 		if (len > courseBudget) {
 			overBudgetCourses.push({ id: c.id, name: c.name, length: len, budget: courseBudget });
 		}
 	}
 	for (const t of topics) {
-		const len = typeof t.notes === "string" ? t.notes.trim().length : 0;
-		if (len > topicBudget) {
-			overBudgetTopics.push({ id: t.id, title: t.title, length: len, budget: topicBudget });
+		const hasExtraFields =
+			(typeof t.mandatoryMinimum === "string" && t.mandatoryMinimum.trim().length > 0) ||
+			(typeof t.deepeningExtras === "string" && t.deepeningExtras.trim().length > 0);
+		if (!hasExtraFields) {
+			const len = typeof t.notes === "string" ? t.notes.trim().length : 0;
+			if (len > topicBudget) {
+				overBudgetTopics.push({ id: t.id, title: t.title, length: len, budget: topicBudget });
+			}
+			continue;
+		}
+		const depth: CourseLearningDepth =
+			(t.courseId ? depthByCourseId.get(t.courseId) : undefined) ?? opts?.learningDepth ?? "core";
+		const budgetCheck = formatTopicNotesWithDepthBudgetInternal(t, depth, mode, topicBudget);
+		if (budgetCheck.overBudget) {
+			const effectiveLen =
+				budgetCheck.totalSourceChars > topicBudget
+					? budgetCheck.totalSourceChars
+					: Math.max(budgetCheck.unclippedRenderedChars, topicBudget + 1);
+			overBudgetTopics.push({ id: t.id, title: t.title, length: effectiveLen, budget: topicBudget });
 		}
 	}
 	return { overBudgetTopics, overBudgetCourses };
@@ -445,7 +638,7 @@ export function collectOverBudgetNotes(
 
 export function formatCourseLearningProfileLine(
 	course: Pick<Course, "learningDepth" | "learningPace"> | undefined | null,
-	mode: "teach" | "practice" = "teach",
+	mode: "teach" | "practice" | "cold_check" = "teach",
 ): string | null {
 	if (!course || (!course.learningDepth && !course.learningPace)) return null;
 	const parts: string[] = [];
@@ -978,9 +1171,9 @@ export function buildStudyPrompt(
 	if (sourceAnchors) {
 		lines.push(`Forráshelyek: ${sourceAnchors}`);
 	}
-	const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
-	if (formattedNotes) {
-		lines.push(`Saját jegyzetek: ${formattedNotes}`);
+	const formattedNotes = formatTopicNotesWithDepthBudget(topic, course.learningDepth ?? "core", "teach");
+	if (formattedNotes.text) {
+		lines.push(`Saját jegyzetek: ${formattedNotes.text}`);
 	}
 	if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
 	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
@@ -1014,9 +1207,9 @@ export function buildPracticePrompt(
 	if (sourceAnchors) {
 		lines.push(`Forráshelyek: ${sourceAnchors}`);
 	}
-	const formattedNotes = formatLaunchNotes(topic.notes, LAUNCH_TOPIC_NOTES_BUDGET, topic.id);
-	if (formattedNotes) {
-		lines.push(`Saját jegyzetek: ${formattedNotes}`);
+	const formattedNotes = formatTopicNotesWithDepthBudget(topic, course.learningDepth ?? "core", "practice");
+	if (formattedNotes.text) {
+		lines.push(`Saját jegyzetek: ${formattedNotes.text}`);
 	}
 	const cleanProposalReason = sanitizeMistakeField(latestProposalReason, MAX_PROPOSAL_REASON_LEN);
 	if (cleanProposalReason) {
@@ -1038,6 +1231,64 @@ export function buildPracticePrompt(
 	}
 	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
 	if (overlapBlock) lines.push("", overlapBlock);
+	return lines.join("\n");
+}
+
+export function buildColdCheckLaunchPrompt(input: {
+	course: Course;
+	topic: Topic;
+	priorReason?: string | null;
+	wobblingNote?: string | null;
+}): string {
+	const { course, topic } = input;
+	const lines: string[] = [
+		`Hideg Vizsgapróba — ${course.name}`,
+		`Tétel (kizárólag ez az 1 tétel): ${topic.title}`,
+		`Vizsga dátuma: ${course.examDate}`,
+		`Jelenlegi állapot: ${STATUS_LABEL_HU[topic.status]}, magabiztosság: ${topic.confidence}/10 (${getConfidenceEntry(topic.confidence).label})`,
+	];
+	// Strictly isolate learningPace in cold_check mode (only learningDepth may appear).
+	const profileLine = formatCourseLearningProfileLine(course, "cold_check");
+	if (profileLine) {
+		lines.push(profileLine);
+	}
+	const courseNotes = course.courseNotes ? formatLaunchCourseNotes(course.courseNotes) : "";
+	if (courseNotes) {
+		lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
+	}
+	const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
+	if (sourceAnchors) {
+		lines.push(`Forráshelyek: ${sourceAnchors}`);
+	}
+	const formattedNotes = formatTopicNotesWithDepthBudget(topic, course.learningDepth ?? "core", "cold_check");
+	if (formattedNotes.text) {
+		lines.push(`Saját jegyzetek: ${formattedNotes.text}`);
+	}
+
+	const cleanPriorReason = sanitizeMistakeField(input.priorReason, MAX_PROPOSAL_REASON_LEN);
+	const cleanWobblingNote = sanitizeMistakeField(input.wobblingNote, MAX_PROPOSAL_REASON_LEN);
+	if (cleanPriorReason || cleanWobblingNote) {
+		lines.push("", "Előzmények (belső diagnosztika — ne idézd szó szerint a tanulónak):");
+		if (cleanPriorReason) {
+			lines.push(`- Korábbi értékelés: ${cleanPriorReason}`);
+		}
+		if (cleanWobblingNote) {
+			lines.push(`- Bizonytalan pont / jelzés: ${cleanWobblingNote}`);
+		}
+	}
+
+	lines.push(
+		"",
+		"Hideg Vizsgapróba protokoll:",
+		"- Keret: rövid, késleltetett Hideg Vizsgapróba (~7–10 perc, max 2–3 célzott részfeladat) szigorúan erre az 1 tételre, előzetes bemelegítés és rávezetés nélkül.",
+		"- Műfaj-illesztett meglévő eszközök: szóbeli/elméleti tételnél önálló szóbeli gerinc rávezetés nélkül (`explain` vagy szabad kifejtés); számításos/alkalmazási tételnél friss, új adatú önálló számítás; ábrás/struktúra-alapú tételnél felirat nélküli ábra vagy szerkezeti azonosítás (`show_image` / `drawing-pad` / `image-occlusion`, ha releváns).",
+		"- Diagnosztikus határ: NE indíts mély, többlépcsős R3–R5 rávezető hint-darálást; elakadásnál adj rövid, tárgyilagos tisztázást, rögzítsd a hiba típusát, és lépj tovább a lezárásra.",
+		"- 3-utas lezárás az `exam_planner_propose_progress` hívással (`coldCheckOutcome`):",
+		"  1. `green` — a kötelező vizsgaminimum és az összefüggések önállóan, biztosan megálltak.",
+		"  2. `isolated_fact_gap` — a szerkezet/mechanizmus biztos, csak elszigetelt tény/név/adat hiányzott; adj meg 1–3 produkciós irányú (előhívásra építő) kártyajavaslatot a `flashcardCandidates` (`front`, `back`) mezőben.",
+		"  3. `structural_error` — fogalmi keveredés, oksági vagy eljárási szerkezeti hiba merült fel; töltsd ki a `practiceFocus` mezőt a következő célzott Gyakorlás menet fókuszával.",
+	);
+
 	return lines.join("\n");
 }
 

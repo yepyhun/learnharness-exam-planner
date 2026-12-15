@@ -11,6 +11,8 @@ import {
 } from "./fsrs-practice.ts";
 import { parseCalendarDate } from "./planner.ts";
 import {
+	COLD_CHECK_UNIT_TEU,
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	DEFAULT_DAILY_MOMENTUM_BUDGET_MINUTES,
 	DEFAULT_DAY_START_HOUR,
 	FOCUS_REPORT_SCHEMA_VERSION,
@@ -25,6 +27,7 @@ import {
 	MOMENTUM_AWAY_MIN_MS,
 	MOMENTUM_MICRO_GLANCE_MIN_MS,
 	type AdaptiveRoadmapSnapshot,
+	type ColdCheckSessionLink,
 	type CourseMockSessionLink,
 	type ExternalCardLoadSummary,
 	type ExternalCardsTodaySummary,
@@ -156,8 +159,11 @@ export interface ComputeMomentumInput {
 	roadmap: AdaptiveRoadmapSnapshot;
 	dailyPracticeCap: number;
 	totalDueTodayCount: number;
+	dailyColdCheckCap?: number;
+	totalColdCheckDueTodayCount?: number;
 	topics?: readonly Pick<Topic, "id" | "status" | "lastReviewedAt" | "linkedSessionIds">[];
 	courseMockSessions?: Readonly<Record<string, Pick<CourseMockSessionLink, "chatId" | "topicIds">>>;
+	coldCheckSessions?: Readonly<Record<string, Pick<ColdCheckSessionLink, "chatId" | "topicId">>>;
 	persisted?: MomentumPersistedState;
 	externalCardLoad?: ExternalCardLoadSummary;
 }
@@ -1449,6 +1455,8 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 	let streakSeq = 0;
 	const streakEvents: StreakEvent[] = [];
 	const chatsWithTodayEvents = new Set<string>();
+	const coldCheckChatIdSet = new Set(Object.keys(input.coldCheckSessions ?? {}));
+	const coldCheckTeuScale = COLD_CHECK_UNIT_TEU / PRACTICE_UNIT_TEU;
 
 	for (const session of input.sessions) {
 		if (!session || !Array.isArray(session.messages)) continue;
@@ -1460,6 +1468,7 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 
 		const isPractice = session.kind === "practice";
 		if (isPractice) {
+			const teuScale = coldCheckChatIdSet.has(session.chatId) ? coldCheckTeuScale : 1;
 			const digests =
 				session.practiceDigests !== undefined
 					? session.practiceDigests
@@ -1483,14 +1492,14 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				const grade = classifyProblemDigest(d);
 				if (grade === 3) {
 					passedChecks += 1;
-					chatProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_SOLVED_TEU * teuScale;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: true, seq: streakSeq++ });
 				} else if (grade === 2) {
 					passedChecks += 0.65;
-					chatProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_HINTS_TEU * teuScale;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				} else {
-					chatProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU;
+					chatProgressTEU += MOMENTUM_PRACTICE_OTHER_TEU * teuScale;
 					streakEvents.push({ timestamp: finiteOr(d.timestamp, 0), clean: false, seq: streakSeq++ });
 				}
 			}
@@ -1640,13 +1649,27 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 				}
 			}
 		}
+		const coldCheckChatIdsByTopicId = new Map<string, string[]>();
+		if (input.coldCheckSessions) {
+			for (const link of Object.values(input.coldCheckSessions)) {
+				if (!link || typeof link.chatId !== "string" || typeof link.topicId !== "string") continue;
+				const list = coldCheckChatIdsByTopicId.get(link.topicId);
+				if (list) {
+					list.push(link.chatId);
+				} else {
+					coldCheckChatIdsByTopicId.set(link.topicId, [link.chatId]);
+				}
+			}
+		}
 		for (const topic of input.topics) {
 			if (topic.lastReviewedAt !== todayKey || topic.status !== "understood") continue;
 			const mockChats = mockChatIdsByTopicId.get(topic.id);
+			const coldCheckChats = coldCheckChatIdsByTopicId.get(topic.id);
 			const hasTodayChat =
 				(Array.isArray(topic.linkedSessionIds) &&
 					topic.linkedSessionIds.some((sid: string) => chatsWithTodayEvents.has(sid))) ||
-				(mockChats !== undefined && mockChats.some((sid) => chatsWithTodayEvents.has(sid)));
+				(mockChats !== undefined && mockChats.some((sid) => chatsWithTodayEvents.has(sid))) ||
+				(coldCheckChats !== undefined && coldCheckChats.some((sid) => chatsWithTodayEvents.has(sid)));
 			if (!hasTodayChat) {
 				chatProgressTEU += MOMENTUM_MILESTONE_FLOOR_TEU;
 			}
@@ -1701,7 +1724,11 @@ export function computeMomentumSnapshot(input: ComputeMomentumInput): MomentumSn
 		totalWorkTEU += tot;
 	}
 
-	const examReviewOverheadTEU = Math.min(safeDailyCap, safeDueToday) * PRACTICE_UNIT_TEU;
+	const safeDailyColdCheckCap = Math.max(0, finiteOr(input.dailyColdCheckCap, DEFAULT_DAILY_COLD_CHECK_CAP));
+	const safeColdCheckDueToday = Math.max(0, finiteOr(input.totalColdCheckDueTodayCount, 0));
+	const examReviewOverheadTEU =
+		Math.min(safeDailyCap, safeDueToday) * PRACTICE_UNIT_TEU +
+		Math.min(safeDailyColdCheckCap, safeColdCheckDueToday) * COLD_CHECK_UNIT_TEU;
 	const requiredDailyTEU = examNewDailyTEU + examReviewOverheadTEU;
 	const effectiveStudyHours = hasActiveExams
 		? hasExplicitBudget

@@ -5705,6 +5705,94 @@ button.ep-sp-reason {
 	}
 }
 
+/* --- P0/P1/P2.3: Cold Check Section, Outcome & Wobbling Pills, Depth Details --- */
+
+.ep-cold-check-card {
+	border-color: color-mix(in srgb, var(--lh-accent, #3b82f6) 28%, var(--border));
+}
+
+.ep-cold-check-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	flex-shrink: 0;
+}
+
+.ep-cold-check-ok-pill {
+	font-weight: 600;
+}
+
+.ep-wobbling-pill {
+	display: inline-flex;
+	align-items: center;
+	font-size: 0.72rem;
+	font-weight: 600;
+	line-height: 1.25;
+	padding: 0.08rem 0.45rem;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--lh-warning, #f59e0b) 65%, var(--border));
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 14%, var(--card));
+	color: var(--lh-warning, #d97706);
+	white-space: nowrap;
+}
+
+.ep-deepening-deferred-pill {
+	font-weight: 500;
+}
+
+.ep-proposal-meta-badges {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem;
+}
+
+.ep-cold-outcome-green,
+[data-ep-cold-check-outcome="green"] {
+	--ep-outcome-accent: var(--lh-success, #22c55e);
+}
+
+.ep-cold-outcome-isolated,
+[data-ep-cold-check-outcome="isolated_fact_gap"] {
+	--ep-outcome-accent: var(--lh-warning, #f59e0b);
+}
+
+.ep-cold-outcome-structural,
+[data-ep-cold-check-outcome="structural_error"] {
+	--ep-outcome-accent: var(--lh-error, #ef4444);
+}
+
+.ep-clamped-notice-pill,
+[data-ep-clamped-reason="true"] {
+	border-color: color-mix(in srgb, var(--lh-warning, #f59e0b) 60%, var(--border));
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 12%, var(--card));
+	color: var(--lh-warning, #d97706);
+	white-space: normal;
+}
+
+.ep-depth-details {
+	border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+	padding-top: 10px;
+}
+
+.ep-depth-summary {
+	cursor: pointer;
+	user-select: none;
+	font-weight: 500;
+}
+
+.ep-depth-fields {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin-top: 8px;
+}
+
+.ep-depth-textarea {
+	min-height: 68px;
+	resize: vertical;
+}
+
 /* --- Reduced Motion Neutralization --- */
 
 @media (prefers-reduced-motion: reduce) {

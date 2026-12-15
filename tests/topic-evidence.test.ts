@@ -597,8 +597,12 @@ describe("Valós buildSmartDashboard integráció + view DOM render smoke", () =
 		assert.equal(pSevere.evidence.level, "assisted");
 		assert.equal(pSevere.evidence.hasSevereMistake, true);
 
-		// Tooltip-ben is megjelenik a bizonyíték összefoglaló a releváns hero/tomorrow sorokon
-		const allRows = [...smartDashboard.heroPracticeRows, ...smartDashboard.tomorrowRows];
+		// Tooltip-ben is megjelenik a bizonyíték összefoglaló a releváns hero/cold-check/tomorrow sorokon
+		const allRows = [
+			...smartDashboard.heroPracticeRows,
+			...(smartDashboard.heroColdCheckRows ?? []),
+			...smartDashboard.tomorrowRows,
+		];
 		const readingRow = allRows.find((r) => r.targetKey === "topic:t-reading");
 		assert.ok(readingRow, "reading_only topic szerepeljen a SmartPractice sorok között");
 		assert.match(readingRow.tooltip, /csak olvasva/);

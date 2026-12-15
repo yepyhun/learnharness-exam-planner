@@ -9,6 +9,7 @@ import {
 	MAX_CHUNK_RAW_BYTES,
 	UPLOAD_TTL_MS,
 	createZipBuffer,
+	type BundleTopicEntry,
 	type BundleUploadBeginInput,
 	type BundleUploadBeginResult,
 	type BundleUploadChunkInput,
@@ -43,6 +44,8 @@ import {
 	validatePlannerStateForSave,
 	validateSafePathSegment,
 	validateSourceRelPath,
+	validateTopicDeepeningExtras,
+	validateTopicMandatoryMinimum,
 	validateTopicNotes,
 	validateTopicSourceAnchors,
 	validateTopicStatus,
@@ -85,6 +88,8 @@ interface ParsedBundleTopic {
 	fallbackOrder: number;
 	title: string;
 	notes?: string;
+	mandatoryMinimum?: string;
+	deepeningExtras?: string;
 	status?: TopicStatus;
 	confidence?: ConfidenceLevel;
 	sourceAnchors?: SourceAnchor[];
@@ -432,6 +437,10 @@ export class ExamBundleService {
 							return raw.order;
 						})();
 			const notes = raw.notes === undefined ? undefined : validateTopicNotes(raw.notes);
+			const mandatoryMinimum =
+				raw.mandatoryMinimum === undefined ? undefined : validateTopicMandatoryMinimum(raw.mandatoryMinimum);
+			const deepeningExtras =
+				raw.deepeningExtras === undefined ? undefined : validateTopicDeepeningExtras(raw.deepeningExtras);
 			const status = raw.status === undefined ? undefined : validateTopicStatus(raw.status);
 			const confidence =
 				raw.confidence === undefined ? undefined : resolveConfidenceForScale(raw.confidence, bundleConfidenceScale);
@@ -444,6 +453,8 @@ export class ExamBundleService {
 				title,
 				...(order !== undefined ? { order } : {}),
 				...(notes !== undefined ? { notes } : {}),
+				...(mandatoryMinimum !== undefined ? { mandatoryMinimum } : {}),
+				...(deepeningExtras !== undefined ? { deepeningExtras } : {}),
 				...(status !== undefined ? { status } : {}),
 				...(confidence !== undefined ? { confidence } : {}),
 				...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
@@ -616,12 +627,16 @@ export class ExamBundleService {
 		for (const pt of parsedTopics) {
 			const prev = existingTopicById.get(pt.id);
 			if (mode === "merge" && prev) {
-				// Idempotens merge: megőrzi status/confidence/lastReviewedAt/linkedSessionIds/linkedNodeIds/createdAt és a kihagyott order/notes mezőket!
+				// Idempotent merge: preserves learner progress (status, confidence, deepeningDeferred, lastReviewedAt,
+				// linkedSessionIds, linkedNodeIds, createdAt) and omitted optional content fields (order, notes,
+				// mandatoryMinimum, deepeningExtras, sourceAnchors).
 				const updated: Topic = {
 					...prev,
 					order: pt.order !== undefined ? pt.order : prev.order,
 					title: pt.title,
 					notes: pt.notes !== undefined ? pt.notes : prev.notes,
+					...(pt.mandatoryMinimum !== undefined ? { mandatoryMinimum: pt.mandatoryMinimum } : {}),
+					...(pt.deepeningExtras !== undefined ? { deepeningExtras: pt.deepeningExtras } : {}),
 					...(pt.sourceAnchors !== undefined ? { sourceAnchors: pt.sourceAnchors } : {}),
 					updatedAt: nowIso,
 				};
@@ -638,6 +653,8 @@ export class ExamBundleService {
 					lastReviewedAt: null,
 					linkedSessionIds: [],
 					linkedNodeIds: [],
+					...(pt.mandatoryMinimum !== undefined ? { mandatoryMinimum: pt.mandatoryMinimum } : {}),
+					...(pt.deepeningExtras !== undefined ? { deepeningExtras: pt.deepeningExtras } : {}),
 					...(pt.sourceAnchors !== undefined ? { sourceAnchors: pt.sourceAnchors } : {}),
 					createdAt: nowIso,
 					updatedAt: nowIso,
@@ -864,8 +881,23 @@ export class ExamBundleService {
 		const budgetReport = collectOverBudgetNotes(
 			hasManifestCourseNotes ? [{ id: courseId, name: courseName, courseNotes: manifestCourseNotes }] : [],
 			parsedTopics
-				.filter((pt) => pt.notes !== undefined)
-				.map((pt) => ({ id: pt.id, title: pt.title, notes: pt.notes! })),
+				.filter(
+					(pt) =>
+						pt.notes !== undefined ||
+						pt.mandatoryMinimum !== undefined ||
+						pt.deepeningExtras !== undefined,
+				)
+				.map((pt) => {
+					const merged = sameCourseTopicMap.get(pt.id);
+					return {
+						id: pt.id,
+						title: pt.title,
+						notes: pt.notes ?? merged?.notes ?? "",
+						mandatoryMinimum: pt.mandatoryMinimum ?? merged?.mandatoryMinimum,
+						deepeningExtras: pt.deepeningExtras ?? merged?.deepeningExtras,
+					};
+				}),
+			{ learningDepth: nextLearningDepth ?? "core" },
 		);
 
 		return {
@@ -1014,16 +1046,24 @@ export class ExamBundleService {
 			},
 		};
 
-		const exportedTopics = [...topics]
+		// Shareable Course Bundle topics: emit optional mandatoryMinimum/deepeningExtras only when non-empty
+		// (trimmed); never export learner progress such as deepeningDeferred.
+		const exportedTopics: BundleTopicEntry[] = [...topics]
 			.sort((a, b) => a.order - b.order)
-			.map((t) => ({
-				id: t.id,
-				courseId: t.courseId,
-				order: t.order,
-				title: t.title,
-				notes: t.notes,
-				...(t.sourceAnchors && t.sourceAnchors.length > 0 ? { sourceAnchors: t.sourceAnchors } : {}),
-			}));
+			.map((t) => {
+				const mandatoryMinimum = typeof t.mandatoryMinimum === "string" ? t.mandatoryMinimum.trim() : "";
+				const deepeningExtras = typeof t.deepeningExtras === "string" ? t.deepeningExtras.trim() : "";
+				return {
+					id: t.id,
+					courseId: t.courseId,
+					order: t.order,
+					title: t.title,
+					notes: t.notes,
+					...(mandatoryMinimum ? { mandatoryMinimum } : {}),
+					...(deepeningExtras ? { deepeningExtras } : {}),
+					...(t.sourceAnchors && t.sourceAnchors.length > 0 ? { sourceAnchors: t.sourceAnchors } : {}),
+				};
+			});
 
 		const exportedQuestions = {
 			...(styleProfile ? { styleProfile } : {}),

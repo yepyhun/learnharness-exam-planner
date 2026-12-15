@@ -2,8 +2,8 @@
 
 > **Turn LearnHarness into a local-first exam command center** with two-layer FSRS-6 exam-day retrievability (`R_exam`), interleaved course-wide mock exams, a live 90px focus & pace momentum ring, 3-second study clip capture, an AI roadmap strategist, and 5 native AI tutor tools.
 
-![Version](https://img.shields.io/badge/version-v4.10.4-2563eb)
-![Tests](https://img.shields.io/badge/tests-493%20passing-16a34a)
+![Version](https://img.shields.io/badge/version-v4.11.0-2563eb)
+![Tests](https://img.shields.io/badge/tests-510%20passing-16a34a)
 ![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-0d9488)
 ![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20%7C%20v0.8.0%2B-6366f1)
 ![License](https://img.shields.io/badge/license-MPL--2.0-f59e0b)
@@ -25,12 +25,12 @@ LearnHarness stores learned propositions inside a single core Knowledge Graph, w
 
 | Feature | Learning Science Principle | What It Does |
 | :--- | :--- | :--- |
-| **Today Hub & `R_exam` Triage** | FSRS-6 Memory Modeling + Anti-Starvation | Projects retention to each course's exact exam date and balances urgent recalls against untouched topics, with 1-click Sprint Mode. |
+| **Today Hub, `R_exam` Triage & Cold Exam Check** | FSRS-6 Memory Modeling + Retrieval Gating | Projects retention (default `0.87` target) to each course's exam date, enforces Cold Exam Check readiness gating with a separate daily Cold Check cap, and balances urgent recalls against untouched topics with 1-click Sprint Mode. |
 | **Live Focus & Pace Momentum Ring** | Attention Protection + Immediate Feedback | Combines a 90px daily pace ring with a 4/8/15/30-minute deep-focus milestone ladder and tab-switch tracking. |
 | **Course-Wide Mock Exam Studio** | Interleaved Practice + Retrieval Testing | Launches multi-topic mock exams (`learner` or `strict` mode) with blind Mistracker mistake re-testing and FSRS-safe session linking. |
 | **Study Clips & Pre-Exam Flipbook** | Elaborative Encoding + Rapid Review | Captures chat text, tables, math, Mermaid diagrams, and images in 3 seconds into course-organized keyboard-navigable review decks. |
 | **AI Strategist & Roadmap Timeline** | Metacognitive Planning + Time-Boxed Pacing | Distributes multi-exam workloads with an interactive What-If daily minutes slider, live ETA preview, and approval-gated AI strategy overlays. |
-| **Unified FSRS Daily Card Load** | Cross-Modal Spaced Repetition | Read-only FSRS-6 sync across Flashcards and Image Occlusion with automatic expired-exam filtering and per-course breakdowns. |
+| **Unified FSRS Card Load, Flashcards Freeze & Wobble Loop** | Cross-Modal Spaced Repetition + Error Routing | Read-only FSRS-6 sync across Flashcards and Image Occlusion with Tier 0 topic binding, wobbling-card tracking, and 1-click Freeze-to-Flashcards vs Targeted Practice routing. |
 | **ExamBundle (`.zip`), Question Bank & Sources** | Transfer-Appropriate Processing + Grounding | Atomic `.zip` course sharing/backup, real past-exam rotation with TF-IDF concept ranking, and chapter/page-indexed canonical notes. |
 | **5 Native LearnHarness Agent Tools** | Scaffolded Tutoring + Human-in-the-Loop | Grounds `prober`, `teacher`, and `practice` sessions in real syllabus/source data with inline approval cards and `amend_conclude` support. |
 
@@ -56,13 +56,13 @@ flowchart LR
 
 ---
 
-## Key Capabilities in v4.10.4
+## Key Capabilities in v4.11.0
 
-### 1. Today Hub, FSRS-6 Exam-Day Retrievability (`R_exam`) & 1-Click Sprint Mode
-- **Exam-day retrievability (`R_exam`)**: Schedules topic practice with a two-layer FSRS-6 memory model that projects retention directly to each course's exam date rather than relying on generic fixed intervals.
-- **Anti-starvation pacing**: Balances overdue recall sessions against untouched syllabus topics so new material is never starved during exam crunch, while automatically filtering out expired exams (`daysUntilExam < 0`).
-- **Calibrated `1-10` confidence & evidence badges**: Every topic carries a labeled `1-10` readiness score (with lossless `v1 -> v2` migration from legacy 1-5 ratings) and an evidence badge separating passive reading from independent practice.
-- **1-click Sprint Mode**: Toggle any course between `normal` and `sprint` pacing right from Today rows to launch code-enforced zero-probe (`skipProbing: true`) Teach sessions while strictly isolating `learningPace` from Practice, Prober, and Course Mock contexts.
+### 1. Today Hub, FSRS-6 Exam-Day Retrievability (`R_exam`), Cold Exam Check Gate & Depth Guards
+- **Exam-day retrievability (`R_exam`) & `0.87` default retention**: Schedules topic practice with a two-layer FSRS-6 memory model targeting `0.87` default exam-day retention (preserving existing custom retention settings) rather than generic fixed intervals.
+- **Cold Exam Check readiness gate & separate daily cap**: Launches 1-topic Cold Check practice sessions (stripping Sprint mode and never sending `skipProbing`), enforces server-side confidence clamps (Teach `<= 6`, Cold Check `< 6h` `<= 6`, `>= 6h` unlocks `7-8`, yellow stays `understood` `6/10`, red forces `needs_review <= 5`), caps cold-check-only FSRS intervals to `<= 3` days, and budgets Cold Checks separately (`dailyColdCheckCap = 4`, `COLD_CHECK_UNIT_TEU = 0.15`).
+- **Optional mandatory minimum vs deepening extras**: Supports per-topic minimum/deepening notes with prioritized `minimum -> notes -> extras` formatting inside the `8,000`-character prompt budget, defers extras during core/teach sessions, enforces a server clamp (`<= 5`) when `mandatoryMinimumVerified` is `false`, tracks the `deepeningDeferred` lifecycle (auto-clearing at `>= 8`), and preserves depth fields across JSON v2 backups and `.zip` ExamBundles.
+- **Anti-starvation pacing & 1-click Sprint Mode**: Balances overdue recall sessions against untouched syllabus topics while filtering expired exams (`daysUntilExam < 0`), pairs calibrated `1-10` readiness scores with evidence badges, and toggles any course between `normal` and `sprint` pacing right from Today rows with strict isolation of `learningPace` from Practice, Prober, and Course Mock contexts.
 
 ### 2. Live Focus & Pace Momentum Ring
 - **Co-hero left-sidebar widget**: Pairs a crisp `90px` zero-SVG luminous daily pace ring with a 5-tier Focus Block ladder and 4 progressive deep-focus milestone diamonds at **4, 8, 15, and 30 minutes** of uninterrupted work.
@@ -83,8 +83,9 @@ flowchart LR
 - **Interactive What-If daily minutes slider**: Drag the persistent daily budget slider (up to `8h / 480 min` per day) to simulate schedule changes and inspect live ETA shifts on the SVG timeline without losing slider focus.
 - **AI Strategist with 2-second verdict preview**: Generates structured effort-weight and priority strategy overlays and presents a scannable preview card (`Apply` / `Dismiss`) so you can verify the projected ETA impact before committing changes.
 
-### 6. Unified FSRS Daily Card Load
-- **Read-only cross-plugin FSRS-6 sync**: Reads due counts and card health directly from LearnHarness **Flashcards** and **Image Occlusion** stores (matching host `isDue()` scheduling semantics) with zero mutation of external plugin files.
+### 6. Unified FSRS Daily Card Load, Flashcards Freeze Bridge & Topic-Wobble Loop
+- **Read-only cross-plugin FSRS-6 sync & Tier 0 binding**: Reads due counts, card health, and wobbling-card counters directly from LearnHarness **Flashcards** and **Image Occlusion** stores (matching host `isDue()` semantics) with deterministic Tier 0 topic binding (`freezeMeta.topicId`, `deck.meta.topicId`, `courseId`) and zero mutation of external plugin stores.
+- **Flashcards Freeze bridge & 3-way tool-card routing**: Detects Flashcards plugin availability and surfaces 1-click **Freeze to Flashcards** directly on progress proposal cards for recall gaps, hides Freeze cleanly when Flashcards is unavailable, and routes `structural_error` gaps to **Targeted Practice** instead.
 - **Expired-exam filtering & per-course breakdown**: Automatically excludes decks tied to expired exams from daily due totals and displays per-course card-load breakdowns alongside topic-level card health and batch asset handoff metadata.
 
 ### 7. Portable ExamBundle (`.zip`) Import/Export, Real Exam Question Bank & Indexed Course Sources
@@ -139,7 +140,7 @@ npm test
 - **Local-first & zero telemetry**: All state, clips, question banks, sources, and focus telemetry stay on your machine inside the plugin data directory. No analytics, no cloud sync, no external API calls.
 - **Zero external runtime dependencies**: `"dependencies": {}` in `package.json`, enforced at build time by `scripts/build.mjs` and verified by static security checks (`dist/main.js` contains `0` `node:*` imports; `dist/backend.cjs` contains `0` `fetch(` calls).
 - **Atomic, crash-resilient persistence**: Serialized store transactions, atomic temp-file writes with Windows `EPERM`/`EBUSY` retry handling, `.bak` recovery, and stale temp-file sweeps.
-- **489 automated tests**: `489` passing tests across `40` test files (`137` suites, `0` failures) covering FSRS-6 scheduling, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
+- **510 automated tests**: `510` passing tests across `41` test files (`0` failures) covering FSRS-6 scheduling, Cold Exam Check gating, Flashcards Freeze & wobble feedback, minimum/deepening depth guards, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
 - **FSRS-6 attribution**: Portions of `src/fsrs-practice.ts` are adapted from [`ts-fsrs@5.2.3`](https://github.com/open-spaced-repetition/ts-fsrs) (MIT License, see `FSRS-LICENSE.txt`).
 
 ---

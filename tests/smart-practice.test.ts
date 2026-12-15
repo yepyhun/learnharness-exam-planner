@@ -387,6 +387,7 @@ describe("EARS-04 & EARS-05: 1-témás Practice indítás, kétirányú sessions
 			assert.deepEqual(reimported.state.externalSessionLinks?.["lp:lp-1:n-1"], ["chat_abc_1"]);
 			assert.deepEqual(reimported.practiceSettings, {
 				dailyPracticeCap: 2,
+				dailyColdCheckCap: 4,
 				targetRetention: 0.92,
 				dayStartHour: 5,
 			});
@@ -2433,9 +2434,10 @@ describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scopi
 			assert.equal(abortedProj.lastTeachDay, null, "Aborted launch-only Teach chat must NOT set lastTeachDay");
 			assert.equal(abortedProj.evidence.level, "none", "Aborted launch-only Teach chat must have evidence 'none'");
 			assert.equal(
-				snap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === abortedKey),
+				snap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === abortedKey) ||
+					(snap.smartDashboard.heroColdCheckRows ?? []).some((r) => r.targetKey === abortedKey),
 				false,
-				"Aborted topic must NOT appear in Ma javasolt gyakorlások",
+				"Aborted topic must NOT appear in Ma javasolt gyakorlások or Hideg Próba",
 			);
 			assert.equal(
 				snap.smartDashboard.newMaterialRows.some((r) => r.targetKey === abortedKey),
@@ -2446,9 +2448,9 @@ describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scopi
 			assert.equal(engagedProj.lifecycle, "unpracticed", "Engaged Teach chat must become unpracticed");
 			assert.equal(engagedProj.dueToday, true, "Engaged Teach chat from yesterday must be dueToday");
 			assert.equal(
-				snap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === engagedKey),
+				(snap.smartDashboard.heroColdCheckRows ?? []).some((r) => r.targetKey === engagedKey),
 				true,
-				"Engaged topic MUST appear in Ma javasolt gyakorlások",
+				"Engaged first-practice manual topic MUST appear in heroColdCheckRows",
 			);
 			assert.equal(
 				snap.smartDashboard.newMaterialRows.some((r) => r.targetKey === engagedKey),
@@ -2506,7 +2508,7 @@ describe("v4.7.1 D4 & D6: Manual understood filter (H2) & temporal mistake scopi
 			assert.equal(afterReplySnap.smartDashboard.projectionsByKey[abortedKey]?.lifecycle, "unpracticed");
 			assert.equal(afterReplySnap.smartDashboard.projectionsByKey[abortedKey]?.dueToday, true);
 			assert.equal(
-				afterReplySnap.smartDashboard.heroPracticeRows.some((r) => r.targetKey === abortedKey),
+				(afterReplySnap.smartDashboard.heroColdCheckRows ?? []).some((r) => r.targetKey === abortedKey),
 				true,
 			);
 			assert.equal(

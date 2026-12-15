@@ -1409,12 +1409,12 @@ describe("Wave 2 — B.3 (D2, E5, WARNING #3): Tantárgyi tanulási profil (lear
 	});
 });
 
-describe("Wave 2 — E6 & E7: Verzió (4.10.6) és atomi helyi telepítő (data/ sértetlen)", () => {
-	it("E6: package.json és manifest.json verzió 4.10.6", () => {
+describe("Wave 2 — E6 & E7: Verzió (4.11.0) és atomi helyi telepítő (data/ sértetlen)", () => {
+	it("E6: package.json és manifest.json verzió 4.11.0", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
-		assert.equal(pkg.version, "4.10.6");
-		assert.equal(manifest.version, "4.10.6");
+		assert.equal(pkg.version, "4.11.0");
+		assert.equal(manifest.version, "4.11.0");
 	});
 
 	it("E7: installPluginLocal atomikusan frissíti dist/-et egy izolált plugins mappában, data/ érintetlen marad", () => {
@@ -1580,23 +1580,24 @@ describe("Wave 2 — Smart Practice: Lejárt vizsga (daysUntilExam < 0) kiszűr�
 
 			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso: "2026-06-10" });
 			const heroKeys = snap.smartDashboard.heroPracticeRows.map((r) => r.targetKey);
+			const coldCheckKeys = (snap.smartDashboard.heroColdCheckRows ?? []).map((r) => r.targetKey);
 
 			assert.ok(
-				!heroKeys.includes(`topic:${expiredTopicId}`),
-				`Lejárt vizsga tétele nem szerepelhet heroPracticeRows-ban, kapott: ${JSON.stringify(heroKeys)}`,
+				!heroKeys.includes(`topic:${expiredTopicId}`) && !coldCheckKeys.includes(`topic:${expiredTopicId}`),
+				`Lejárt vizsga tétele nem szerepelhet heroPracticeRows-ban vagy heroColdCheckRows-ban, kapott: ${JSON.stringify({ heroKeys, coldCheckKeys })}`,
 			);
 			assert.ok(
-				heroKeys.includes(`topic:${activeTopicId}`),
-				"Aktív (daysUntilExam === 0) vizsga tétele maradjon heroPracticeRows-ban",
+				coldCheckKeys.includes(`topic:${activeTopicId}`),
+				"Aktív (daysUntilExam === 0) manuális első-próbás vizsga tétele maradjon heroColdCheckRows-ban",
 			);
 			assert.ok(
 				heroKeys.includes("lp:lp-nodate:n-nodate"),
 				"Vizsgadátum nélküli (daysUntilExam === null) Learning Path maradjon heroPracticeRows-ban",
 			);
 			assert.equal(
-				snap.smartDashboard.totalDuePracticeCount,
+				snap.smartDashboard.totalDuePracticeCount + coldCheckKeys.length,
 				2,
-				"totalDuePracticeCount csak a 2 aktív (nem lejárt) esedékes témát számolja",
+				"Csak a 2 aktív (nem lejárt) esedékes téma szerepeljen az aktív két-pool napi sorokban",
 			);
 
 			// Must-Not-Break: projectionsByKey megőrzi a lejárt vizsga tételét is (Tantárgyak fülön látható & gyakorolható)

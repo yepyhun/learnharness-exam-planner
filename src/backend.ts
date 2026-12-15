@@ -28,6 +28,7 @@ import {
 } from "./momentum-engine.ts";
 import { computeMomentumSnapshot, getStudyDayKey } from "./momentum.ts";
 import {
+	buildColdCheckLaunchPrompt,
 	buildPracticePrompt,
 	buildSessionTitle,
 	buildStudyPrompt,
@@ -38,7 +39,13 @@ import {
 	findCrossTopicOverlap,
 	resolveTodayIso,
 } from "./planner.ts";
-import { PracticeDigestCache, classifyProblemDigest } from "./practice-extractor.ts";
+import {
+	PracticeDigestCache,
+	classifyProblemDigest,
+	extractChatPracticeDigests,
+	hasUnresolvedFailDigest,
+	type PracticeProblemDigest,
+} from "./practice-extractor.ts";
 import {
 	MAX_LAUNCH_SAMPLES,
 	QuestionBankStore,
@@ -63,6 +70,7 @@ import {
 	computeRemainingWorkTEU,
 	computeTopicStuckness,
 	computeUserPaceCalibration,
+	hasRealTeachEngagement,
 	unionChatActiveMinutes,
 	type ChatTelemetryEntry,
 } from "./session-telemetry.ts";
@@ -120,11 +128,14 @@ import {
 } from "./syllabus-extractor.ts";
 import {
 	BACKUP_FORMAT,
+	COLD_CHECK_MIN_SEPARATION_MS,
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	EXAM_PLANNER_STATE_VERSION,
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
 	MAX_GRAPH_CONTEXT_PICKS,
+	MAX_PROPOSAL_CLAMPED_REASON_LEN,
 	MAX_QUESTIONS_PER_CONTAINER,
 	MAX_RAW_SOURCE_READ_BYTES,
 	MAX_SOURCE_RAW_BYTES,
@@ -144,6 +155,8 @@ import {
 	type BundleExportBeginResult,
 	type BundleExportChunkResult,
 	type BundleImportCommitResult,
+	type ColdCheckSessionLink,
+	type ConfidenceLevel,
 	type Course,
 	type CourseLiveSummary,
 	type CourseMetrics,
@@ -193,6 +206,7 @@ import {
 	type TopicEnrichment,
 	type TopicLiveSignals,
 	type TopicProgressProposal,
+	type TopicStatus,
 } from "./types.ts";
 
 function asInputObject(input: unknown): Record<string, unknown> {
@@ -296,10 +310,15 @@ function buildRoadmapInputsFromDashboard(opts: {
 	const { state, todayIso, dashInternal, telemetryEntries } = opts;
 	const weights = opts.effortWeightsOverride ?? state.roadmapOverlay?.effortWeights ?? {};
 
-	// 1. Összes napi aktív perc összegyűjtése a telemetria cache-ből (átfedő párhuzamos chatek uniózásával)
+	// 1. Collect all daily active minutes from telemetry cache (includes Cold Check & Course Mock active time)
 	const dailyActiveMinutes = aggregateDailyActiveMinutes(telemetryEntries.values());
 
-	// 2. Tétel-szintű aktív percek és konténer-szintű lezárt témák perc-listája (lejárt kizárva a globális kalibrációból)
+	// 2. Topic-level active minutes and completed topic minutes per container
+	// (exclude Course Mock & Cold Check chats and cold-check-only topics so 7-10m Cold Checks never pollute minutesPerTEU)
+	const excludedTeuChatIds = new Set<string>([
+		...Object.keys(state.courseMockSessions ?? {}),
+		...Object.keys(state.coldCheckSessions ?? {}),
+	]);
 	const activeMinutesByKey = new Map<string, number>();
 	const completedMinutesByContainer = new Map<string, number[]>();
 	const nonExpiredCompletedTopicMinutes: number[] = [];
@@ -311,6 +330,7 @@ function buildRoadmapInputsFromDashboard(opts: {
 			Pick<ChatTelemetryEntry, "activeMinutes" | "minutesByDay" | "spansByDay">
 		> = [];
 		for (const sid of ctx.projection.linkedSessionIds) {
+			if (excludedTeuChatIds.has(sid)) continue;
 			const entry = telemetryEntries.get(sid);
 			if (entry) linkedEntries.push(entry);
 		}
@@ -319,7 +339,8 @@ function buildRoadmapInputsFromDashboard(opts: {
 		const isCompleted =
 			ctx.projection.lifecycle === "practiced" ||
 			(ctx.projection.target.kind === "topic" && understoodTopicIds.has(ctx.projection.target.topicId));
-		if (isCompleted && sum >= 5) {
+		const hasTeuEligibleBasis = (ctx.projection.fullPracticeCount ?? 0) > 0 || ctx.hasTeachActivity;
+		if (isCompleted && hasTeuEligibleBasis && sum >= 5) {
 			const cid = ctx.projection.containerId;
 			let list = completedMinutesByContainer.get(cid);
 			if (!list) {
@@ -554,7 +575,43 @@ function buildSnapshot(
 		metricsByCourse[course.id] = calculateCourseMetrics(course, courseTopics, todayIso);
 	}
 
-	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba aktív percek is kalibrálják a napi tanulási időt.)
+	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
+	// Read-only FSRS-6 card load & per-topic wobble health (computed before smartDashboard so wobble nudge is live)
+	const derivedNodeIdsByTopicId = new Map<string, string[]>();
+	for (const topic of state.topics) {
+		const derivedSet = new Set<string>();
+		for (const sessionId of topic.linkedSessionIds) {
+			const derivedForChat = propIdsByChatId.get(sessionId);
+			if (!derivedForChat) continue;
+			for (const propId of derivedForChat) {
+				derivedSet.add(propId);
+			}
+		}
+		derivedNodeIdsByTopicId.set(topic.id, [...derivedSet]);
+	}
+	const cardLoadNow =
+		momentumOptions?.explicitTodayIso === true &&
+		todayIso !== getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour)
+			? new Date(`${todayIso}T12:00:00`)
+			: new Date(momentumNowMs);
+	const cardProjection = externalCardSync.readSnapshotProjection({
+		now: cardLoadNow,
+		courses: state.courses.map((course) => ({
+			id: course.id,
+			name: course.name,
+			subjectAliases: course.subjectAliases,
+			expired: (metricsByCourse[course.id]?.daysUntilExam ?? 0) < 0,
+		})),
+		topics: state.topics.map((topic) => ({
+			id: topic.id,
+			courseId: topic.courseId,
+			linkedNodeIds: topic.linkedNodeIds,
+			linkedSessionIds: topic.linkedSessionIds,
+			derivedNodeIds: derivedNodeIdsByTopicId.get(topic.id) ?? [],
+		})),
+	});
+
+	// Non-blocking O(1) telemetria-olvasás (0 szinkron getSession hívás! Főpróba + hideg próba aktív percek is kalibrálják a napi tanulási időt.)
 	const telemetryRelevantChatIds = collectRelevantChatIds(state, externalSync, { includeCourseMocks: true });
 	const telemetrySnap = telemetryCache.getSnapshot(
 		sessions,
@@ -574,6 +631,7 @@ function buildSnapshot(
 		digestCache,
 		externalSync,
 		teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
+		cardHealthByTopicId: cardProjection.topicHealthByTopicId,
 		questions: qBankState.questions,
 	});
 
@@ -584,12 +642,19 @@ function buildSnapshot(
 		telemetryEntries: telemetrySnap.entries,
 	});
 
+	const dailyColdCheckCap = practiceSettings.dailyColdCheckCap ?? DEFAULT_DAILY_COLD_CHECK_CAP;
+	const totalColdCheckDueTodayCount =
+		(dashInternal.snapshot.heroColdCheckRows?.length ?? 0) +
+		(dashInternal.snapshot.overflowColdCheckRows?.length ?? 0);
+
 	const adaptiveRoadmap = simulateMultiExamRoadmap({
 		todayIso,
 		exams: roadmapExams,
 		calibration,
 		dailyPracticeCap: practiceSettings.dailyPracticeCap,
 		totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+		dailyColdCheckCap,
+		totalColdCheckDueTodayCount,
 		appliedOverlay: state.roadmapOverlay ?? null,
 		hydratingTelemetry: telemetrySnap.hydrating,
 	});
@@ -734,15 +799,7 @@ function buildSnapshot(
 			};
 		});
 
-		const derivedSet = new Set<string>();
-		for (const sessionId of topic.linkedSessionIds) {
-			const derivedForChat = propIdsByChatId.get(sessionId);
-			if (!derivedForChat) continue;
-			for (const propId of derivedForChat) {
-				derivedSet.add(propId);
-			}
-		}
-		const derivedNodeIds = [...derivedSet];
+		const derivedNodeIds = derivedNodeIdsByTopicId.get(topic.id) ?? [];
 		const resolvedDerivedNodes: ResolvedNodeRef[] = derivedNodeIds.map((id) => {
 			const found = propositionMap.get(id)!;
 			return {
@@ -860,29 +917,6 @@ function buildSnapshot(
 		}))
 		.sort((a, b) => a.name.localeCompare(b.name, "hu"));
 
-	const momentumNowMs = momentumOptions?.nowMs ?? Date.now();
-	// Read-only FSRS-6 kártyaterhelés + tétel/tantárgy kártyaegészség (image-occlusion + core flashcards, 0 írás!)
-	const cardLoadNow =
-		momentumOptions?.explicitTodayIso === true &&
-		todayIso !== getStudyDayKey(momentumNowMs, practiceSettings.dayStartHour)
-			? new Date(`${todayIso}T12:00:00`)
-			: new Date(momentumNowMs);
-	const cardProjection = externalCardSync.readSnapshotProjection({
-		now: cardLoadNow,
-		courses: state.courses.map((course) => ({
-			id: course.id,
-			name: course.name,
-			subjectAliases: course.subjectAliases,
-			expired: (metricsByCourse[course.id]?.daysUntilExam ?? 0) < 0,
-		})),
-		topics: state.topics.map((topic) => ({
-			id: topic.id,
-			courseId: topic.courseId,
-			linkedNodeIds: topic.linkedNodeIds,
-			linkedSessionIds: topic.linkedSessionIds,
-			derivedNodeIds: enrichmentsByTopic[topic.id]?.derivedNodeIds ?? [],
-		})),
-	});
 	smartDashboard.externalCardLoad = cardProjection.summary;
 	for (const [topicId, health] of cardProjection.topicHealthByTopicId) {
 		const enrichment = enrichmentsByTopic[topicId];
@@ -920,8 +954,11 @@ function buildSnapshot(
 			roadmap: adaptiveRoadmap,
 			dailyPracticeCap: practiceSettings.dailyPracticeCap,
 			totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+			dailyColdCheckCap,
+			totalColdCheckDueTodayCount,
 			topics: state.topics,
 			courseMockSessions: state.courseMockSessions,
+			coldCheckSessions: state.coldCheckSessions,
 			persisted: momentumOptions?.persistedOverride !== undefined ? momentumOptions.persistedOverride : state.momentum,
 			externalCardLoad: cardProjection.summary,
 		});
@@ -1164,8 +1201,162 @@ export function activate(ctx: PluginBackendContext): () => void {
 		ctx.events.emit("state-changed", { revision: store.getState().revision });
 	}
 
+	const parseFiniteTimestampMs = (raw: unknown): number | null => {
+		if (typeof raw !== "string" || !raw.trim()) return null;
+		const parsed = Date.parse(raw);
+		return Number.isFinite(parsed) ? parsed : null;
+	};
+
+	const getLiveChatDigests = (
+		chatId: string,
+		sessions: readonly ChatListItem[],
+		dayStartHour: number,
+	): PracticeProblemDigest[] => {
+		const record = ctx.learning.getSession(chatId);
+		if (record && Array.isArray(record.messages)) {
+			return extractChatPracticeDigests(chatId, record.messages, dayStartHour);
+		}
+		const cached = digestCache.getDigestsForRelevantChats(
+			sessions,
+			new Set([chatId]),
+			(id) => ctx.learning.getSession(id),
+			dayStartHour,
+		);
+		return cached.get(chatId) ?? [];
+	};
+
 	const createProposal = (req: CreateProposalRequest): Promise<TopicProgressProposal> =>
-		store.transact((tx) => tx.createProposal(req));
+		store.transact((tx) => {
+			const state = tx.state;
+			const topic = state.topics.find((t) => t.id === req.topicId);
+			if (!topic) {
+				return tx.createProposal(req);
+			}
+
+			const practiceSettings = resolvePracticeSettings(state);
+			const sessions = ctx.learning.listSessions();
+			const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+			const sessionItem = sessionMap.get(req.chatId) ?? null;
+			const sessionRecord = ctx.learning.getSession?.(req.chatId) ?? null;
+			const sessionKind = sessionItem?.kind ?? sessionRecord?.kind ?? null;
+			const activeColdCheck = state.coldCheckSessions?.[req.chatId];
+
+			let proposedStatus: TopicStatus = req.proposedStatus;
+			let proposedConfidence: ConfidenceLevel = req.proposedConfidence;
+			const clampReasons: string[] = [];
+
+			// 1. Teach chat anti-gaming cap: Teach-only confidence max 6/10
+			if (!activeColdCheck && (sessionItem !== null || sessionRecord !== null) && sessionKind !== "practice") {
+				if (proposedConfidence > 6) {
+					proposedConfidence = 6;
+					clampReasons.push("Teach-only: max 6/10");
+				}
+			}
+
+			// 2. Cold Check chat enforcement (matching topicId, conclude evidence, >=6h temporal separation, 8/10 ceiling, yellow branch)
+			if (activeColdCheck) {
+				const isMatchingColdCheckTopic = activeColdCheck.topicId === req.topicId;
+				const coldDigests = isMatchingColdCheckTopic
+					? getLiveChatDigests(req.chatId, sessions, practiceSettings.dayStartHour)
+					: [];
+				let cleanCount = 0;
+				let latestDigestMs: number | null = null;
+				for (const d of coldDigests) {
+					if (classifyProblemDigest(d) === 3) cleanCount += 1;
+					if (Number.isFinite(d.timestamp) && (latestDigestMs === null || d.timestamp > latestDigestMs)) {
+						latestDigestMs = d.timestamp;
+					}
+				}
+				const hasUnresolvedFail = hasUnresolvedFailDigest(coldDigests);
+				const hasCleanGreenEvidence = isMatchingColdCheckTopic && cleanCount >= 1 && !hasUnresolvedFail;
+
+				let latestTeachEndMs: number | null = null;
+				for (const sid of topic.linkedSessionIds) {
+					const s = sessionMap.get(sid);
+					if (!s || s.kind === "practice") continue;
+					const teachRec = ctx.learning.getSession(sid);
+					const engaged = teachRec ? hasRealTeachEngagement(teachRec) : true;
+					if (!engaged) continue;
+					const endMs = parseFiniteTimestampMs(s.updatedAt) ?? parseFiniteTimestampMs(s.createdAt);
+					if (endMs !== null && (latestTeachEndMs === null || endMs > latestTeachEndMs)) {
+						latestTeachEndMs = endMs;
+					}
+				}
+				const startedAtMs = parseFiniteTimestampMs(activeColdCheck.startedAt);
+				const coldCheckRefMs = latestDigestMs ?? startedAtMs ?? Date.now();
+
+				if (req.coldCheckOutcome === "isolated_fact_gap") {
+					// Yellow branch: keep status="understood" (do not downgrade to needs_review) and cap confidence at 6
+					proposedStatus = "understood";
+					if (proposedConfidence > 6) {
+						proposedConfidence = 6;
+						clampReasons.push("Hideg próba (elszigetelt tényhiány): max 6/10");
+					}
+				} else if (req.coldCheckOutcome === "structural_error") {
+					if (proposedStatus === "understood") {
+						proposedStatus = "needs_review";
+					}
+					if (proposedConfidence > 5) {
+						proposedConfidence = 5;
+						clampReasons.push("Hideg próba (szerkezeti hiba): max 5/10");
+					}
+				} else {
+					if (!isMatchingColdCheckTopic && proposedConfidence > 6) {
+						proposedConfidence = 6;
+						clampReasons.push(
+							"Hideg próba más tételre indult: 7+ szint csak az aktuális Hideg Próba tételére adható (max 6/10)",
+						);
+					} else if (!hasCleanGreenEvidence && proposedConfidence > 6) {
+						proposedConfidence = 6;
+						clampReasons.push(
+							"Hideg próba: 7+ szinthez legalább 1 tiszta, feloldatlan hiba nélküli conclude bizonyíték szükséges (max 6/10)",
+						);
+					}
+					if (
+						isMatchingColdCheckTopic &&
+						latestTeachEndMs !== null &&
+						coldCheckRefMs - latestTeachEndMs < COLD_CHECK_MIN_SEPARATION_MS &&
+						proposedConfidence > 6
+					) {
+						proposedConfidence = 6;
+						clampReasons.push(
+							"Hideg próba < 6 órával Teach után: max 6/10 (7+ legalább 6 óra kihagyás után adható)",
+						);
+					}
+					if (proposedConfidence > 8) {
+						proposedConfidence = 8;
+						clampReasons.push(
+							"Hideg próba: max 8/10 (9–10/10 teljes Gyakorlás / késleltetett felidézés után adható)",
+						);
+					}
+				}
+			}
+
+			// 3. P2.3 Mandatory Minimum server guard (blocks understood & clamps <= 5 when explicitly unverified)
+			if (
+				typeof topic.mandatoryMinimum === "string" &&
+				topic.mandatoryMinimum.trim().length > 0 &&
+				req.mandatoryMinimumVerified === false
+			) {
+				proposedStatus = topic.status === "not_started" ? "in_progress" : "needs_review";
+				if (proposedConfidence > 5) {
+					proposedConfidence = 5;
+				}
+				clampReasons.push("Kötelező alapminimum nincs igazolva: státusz korlátozva, max 5/10");
+			}
+
+			const clampedReason =
+				clampReasons.length > 0
+					? clampReasons.join(" · ").slice(0, MAX_PROPOSAL_CLAMPED_REASON_LEN)
+					: undefined;
+
+			return tx.createProposal({
+				...req,
+				proposedStatus,
+				proposedConfidence,
+				...(clampedReason ? { clampedReason } : {}),
+			});
+		});
 
 	const unregisters: Array<() => void> = [];
 
@@ -1228,6 +1419,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 							return store.getState();
 						},
 						getTodayIso: () => resolveRequestToday(undefined).todayIso,
+						getColdCheckProgress: (chatId) => {
+							store.syncFromDisk({ strictOnInvalid: false });
+							const state = store.getState();
+							if (!state.coldCheckSessions?.[chatId]) return null;
+							const dayStartHour = resolvePracticeSettings(state).dayStartHour;
+							const digests = getLiveChatDigests(chatId, ctx.learning.listSessions(), dayStartHour);
+							return { concludedItems: digests.length };
+						},
 						learning: ctx.learning,
 						createProposal,
 						sampleQuestions: (req) => {
@@ -1301,6 +1500,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 								);
 								const mockLink = state.courseMockSessions?.[req.chatId];
 								if (mockLink) linkedCourseIds.add(mockLink.courseId);
+								const coldCheckLink = state.coldCheckSessions?.[req.chatId];
+								if (coldCheckLink) linkedCourseIds.add(coldCheckLink.courseId);
 								const targetCourses =
 									linkedCourseIds.size > 0
 										? state.courses.filter((c) => linkedCourseIds.has(c.id))
@@ -1423,6 +1624,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 								todayPracticeRows: [
 									...snapshot.smartDashboard.heroPracticeRows,
 									...(snapshot.smartDashboard.overflowPracticeRows ?? []),
+									...(snapshot.smartDashboard.heroColdCheckRows ?? []),
+									...(snapshot.smartDashboard.overflowColdCheckRows ?? []),
 								],
 								attachedPathNodes: dashboard.inheritedFallbackNodes.map(({ course, rawPath, moduleTitle, node }) => ({
 									pathId: rawPath.id,
@@ -2175,6 +2378,153 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	unregisters.push(
+		ctx.handle("prepare-cold-check-launch", (rawInput) => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			const { todayIso, explicitTodayIso } = resolveRequestToday(input.todayIso, state);
+			if (typeof input.topicId !== "string" || !input.topicId.trim()) {
+				throw new Error("Hiányzó topicId.");
+			}
+			const topicId = input.topicId.trim();
+			const topic = state.topics.find((t) => t.id === topicId);
+			if (!topic) {
+				throw new Error(`Nem található tétel: "${topicId}".`);
+			}
+			const course = state.courses.find((c) => c.id === topic.courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${topic.courseId}".`);
+			}
+
+			const practiceSettings = resolvePracticeSettings(state);
+			const metrics = calculateCourseMetrics(
+				course,
+				state.topics.filter((t) => t.courseId === course.id),
+				todayIso,
+			);
+			const { sessions, sessionMap, propositionMap, propIdsByChatId } = buildGraphIndexes(ctx);
+			const telemetrySnap = telemetryCache.getSnapshot(
+				sessions,
+				collectRelevantChatIds(state, externalSync),
+				(id) => ctx.learning.getSession(id),
+				todayIso,
+				practiceSettings.dayStartHour,
+			);
+
+			const derivedSet = new Set<string>();
+			for (const sessionId of topic.linkedSessionIds) {
+				const derivedForChat = propIdsByChatId.get(sessionId);
+				if (!derivedForChat) continue;
+				for (const propId of derivedForChat) {
+					derivedSet.add(propId);
+				}
+			}
+			const nowMs = Date.now();
+			const cardLoadNow =
+				explicitTodayIso && todayIso !== getStudyDayKey(nowMs, practiceSettings.dayStartHour)
+					? new Date(`${todayIso}T12:00:00`)
+					: new Date(nowMs);
+			const cardProjection = externalCardSync.readSnapshotProjection({
+				now: cardLoadNow,
+				courses: [
+					{
+						id: course.id,
+						name: course.name,
+						subjectAliases: course.subjectAliases,
+						expired: metrics.daysUntilExam < 0,
+					},
+				],
+				topics: [
+					{
+						id: topic.id,
+						courseId: topic.courseId,
+						linkedNodeIds: topic.linkedNodeIds,
+						linkedSessionIds: topic.linkedSessionIds,
+						derivedNodeIds: [...derivedSet],
+					},
+				],
+			});
+
+			const dashboard = buildInternalDashboardContext({
+				state,
+				todayIso,
+				sessions,
+				sessionMap,
+				metricsByCourse: { [course.id]: metrics },
+				getSession: (id) => ctx.learning.getSession(id),
+				digestCache,
+				externalSync,
+				teachEngagementByChatId: telemetrySnap.teachEngagementByChatId,
+				cardHealthByTopicId: cardProjection.topicHealthByTopicId,
+				questions: qBankState.questions,
+			});
+			const targetKey = targetKeyOf({ kind: "topic", topicId: topic.id });
+			const topicCtx = dashboard.contextsByKey.get(targetKey);
+			const effectiveSessionIds = topicCtx?.projection.linkedSessionIds ?? topic.linkedSessionIds;
+
+			const propIds = new Set<string>();
+			for (const id of topic.linkedNodeIds) {
+				if (propositionMap.has(id)) propIds.add(id);
+			}
+			for (const chatId of effectiveSessionIds) {
+				const derived = propIdsByChatId.get(chatId);
+				if (derived) {
+					for (const id of derived) propIds.add(id);
+				}
+			}
+			const propositions: GraphContextPick[] = [...propIds]
+				.slice(0, MAX_GRAPH_CONTEXT_PICKS)
+				.map((id) => {
+					const node = propositionMap.get(id)!;
+					return { id: node.id, name: node.name, statement: node.statement };
+				});
+
+			const priorReason = resolveFreshAppliedProposalReason(
+				topic.id,
+				state.proposals,
+				topicCtx?.digests,
+			);
+			const cardHealth = cardProjection.topicHealthByTopicId.get(topic.id);
+			const wobblingNote = cardHealth?.isWobbling
+				? `Kártya-jelzés: több friss elakadás a tételhez kötött kártyáknál (${cardHealth.recentAgainCount ?? 0}× Újra, ${cardHealth.relearningCount} újratanulás alatt).`
+				: null;
+
+			const prompt = buildColdCheckLaunchPrompt({
+				course,
+				topic,
+				priorReason,
+				wobblingNote,
+			});
+
+			return {
+				courseId: course.id,
+				topicId: topic.id,
+				title: buildSessionTitle(`Hideg próba — ${course.name}`, topic.title),
+				prompt,
+				propositions,
+				...(propositions.length > 0 ? { graphContext: { propositions } } : {}),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("link-cold-check-session", (rawInput): Promise<{ ok: true; link: ColdCheckSessionLink }> =>
+			store.transact((tx) => {
+				const input = asInputObject(rawInput);
+				const link = tx.linkColdCheckSession({
+					chatId: input.chatId as string,
+					topicId: input.topicId as string,
+					courseId: input.courseId as string,
+					...(input.startedAt !== undefined ? { startedAt: input.startedAt as string } : {}),
+					...(input.maxItems !== undefined ? { maxItems: input.maxItems as number } : {}),
+					...(input.targetMinutes !== undefined ? { targetMinutes: input.targetMinutes as number } : {}),
+				});
+				return { ok: true as const, link };
+			}),
+		),
+	);
+
+	unregisters.push(
 		ctx.handle("export-backup", (): ExportBackupResult => {
 			store.syncFromDisk({ strictOnInvalid: false });
 			const state = store.getState();
@@ -2277,12 +2627,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 					dashInternal,
 					telemetryEntries: telemetrySnap.entries,
 				});
+				const strategyDailyColdCheckCap = practiceSettings.dailyColdCheckCap ?? DEFAULT_DAILY_COLD_CHECK_CAP;
+				const strategyColdCheckDueCount =
+					(dashInternal.snapshot.heroColdCheckRows?.length ?? 0) +
+					(dashInternal.snapshot.overflowColdCheckRows?.length ?? 0);
 				const baseRoadmap = simulateMultiExamRoadmap({
 					todayIso,
 					exams,
 					calibration,
 					dailyPracticeCap: practiceSettings.dailyPracticeCap,
 					totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+					dailyColdCheckCap: strategyDailyColdCheckCap,
+					totalColdCheckDueTodayCount: strategyColdCheckDueCount,
 					appliedOverlay: state.roadmapOverlay ?? null,
 					hydratingTelemetry: telemetrySnap.hydrating,
 				});
@@ -2312,6 +2668,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 								calibration: withWeights.calibration,
 								dailyPracticeCap: practiceSettings.dailyPracticeCap,
 								totalDueTodayCount: dashInternal.snapshot.totalDuePracticeCount,
+								dailyColdCheckCap: strategyDailyColdCheckCap,
+								totalColdCheckDueTodayCount: strategyColdCheckDueCount,
 								appliedOverlay: state.roadmapOverlay ?? null,
 							});
 						},
@@ -3092,6 +3450,23 @@ export function activate(ctx: PluginBackendContext): () => void {
 			const state = store.getState();
 			const input = asInputObject(rawInput);
 			const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+
+			const coldCheckLink = chatId ? state.coldCheckSessions?.[chatId] : undefined;
+			if (coldCheckLink) {
+				const coldTopic = state.topics.find(
+					(t) => t.id === coldCheckLink.topicId && t.courseId === coldCheckLink.courseId,
+				);
+				const coldCourse = state.courses.find((c) => c.id === coldCheckLink.courseId);
+				if (coldTopic && coldCourse) {
+					return {
+						status: "auto",
+						courseId: coldCourse.id,
+						courseName: coldCourse.name,
+						topicId: coldTopic.id,
+						topicTitle: coldTopic.title,
+					};
+				}
+			}
 
 			const matched = chatId ? state.topics.filter((t) => t.linkedSessionIds.includes(chatId)) : [];
 			if (matched.length === 1) {

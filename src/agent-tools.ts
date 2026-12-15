@@ -16,12 +16,18 @@ import {
 } from "./planner.ts";
 import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
 import {
+	COLD_CHECK_OUTCOMES,
 	CONTEXT_MULTI_TOPIC_NOTE_SNIPPET,
 	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+	MAX_FLASHCARD_CANDIDATE_BACK_LEN,
+	MAX_FLASHCARD_CANDIDATE_FRONT_LEN,
+	MAX_PROPOSAL_FLASHCARD_CANDIDATES,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
+	MAX_PROPOSAL_PRACTICE_FOCUS_LEN,
 	MAX_PROPOSAL_REASON_LEN,
 	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	TOPIC_STATUSES,
+	type ColdCheckOutcome,
 	type ConfidenceLevel,
 	type CourseLearningDepth,
 	type CourseLearningPace,
@@ -29,6 +35,7 @@ import {
 	type CourseMockMistakeWindow,
 	type CourseSourceRef,
 	type ExamPlannerState,
+	type FlashcardCandidate,
 	type SavedMistakeInput,
 	type SmartPracticeRow,
 	type SyncedLearningPath,
@@ -59,14 +66,24 @@ export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 ].join("\n");
 
 export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
-	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, bármilyen összefoglaló vagy terminológiai recap ELŐTT tarts 1 rövid hideg záró-visszamondást (4–5 pontos önálló szerkezeti vázlat + kulcsterminusok), és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
+	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, bármilyen összefoglaló vagy terminológiai recap ELŐTT tarts 1 rövid hideg záró-visszamondást (tömör, < 350 karakteres, `?`-re végződő kérdés: 4–5 pontos önálló szerkezeti vázlat + kulcsterminusok), és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. Leave exam-item drills to Practice.",
 	"11. If the learner wants to move on or stalls (30% or below, or 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
 	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
+	"13. Core depth fail-safety: when the course uses core depth and the topic specifies a mandatory core checklist, verify every essential core item before closing. If any essential item is missing or broken, remediate and re-verify before closing; passing `mandatoryMinimumVerified: false` blocks marking the topic `understood`. If the core minimum is solid and only optional extras remain uncovered, close Day-1 cleanly with `mandatoryMinimumVerified: true` and `deepeningDeferred: true`. Never echo internal field names or jargon (`mandatoryMinimum`, `deepeningExtras`, `deepeningDeferred`, `learningDepth: \"core\"`, `bukásvédelmi minimum`) to the learner; speak naturally in Hungarian.",
 ].join("\n");
 
-export const EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS =
-	"Practice módban az exam_planner_propose_progress eszközt CSAK a gyakorlóív lezárásakor (legalább 2–3 lezárt feladat / retest alapján) vagy kifejezett tanulói kérésre hívd meg — SOHA aktív feladat közben, és SOHA egyetlen nyitó bemelegítő feladat után; ha van conclude, csak a munkamenet végső összegzésekor vagy a feladatok között hívd (1-témás Practice módban fordulónként max. 1×; többtémás Vizsga-főpróba / Course Mock záró összegzésénél érdemben vizsgáztatott tételenként legfeljebb 1×, valódi topicId-val).";
+export const EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS = [
+	"Practice módban az exam_planner_propose_progress eszközt CSAK a gyakorlóív lezárásakor (legalább 2–3 lezárt feladat / retest alapján) vagy kifejezett tanulói kérésre hívd meg — SOHA aktív feladat közben, és SOHA egyetlen nyitó bemelegítő feladat után; ha van conclude, csak a munkamenet végső összegzésekor vagy a feladatok között hívd (1-témás Practice módban fordulónként max. 1×; többtémás Vizsga-főpróba / Course Mock záró összegzésénél érdemben vizsgáztatott tételenként legfeljebb 1×, valódi topicId-val).",
+	"Hideg próba (Cold Check) protokoll — CSAK ha az aktív chathez `coldCheckSession` tartozik (vagy a nyitó üzenet Hideg próba munkamenetet jelez):",
+	"- Szigorúan 1 tétel, legfeljebb 2–3 fókuszált al-próba (~7–10 perc, a `maxItems` keretén belül). Igazítsd a próbát a tétel vizsgaműfajához: szóbeli szerkezeti vázlat / friss számítás / felirat nélküli ábra-azonosítás (vizuális tételnél használhatod a meglévő `show_image`, `drawing-pad` vagy `image-occlusion` eszközöket).",
+	"- Nincs mély R3–R5 rávezető hint-körözés: rövid diagnózis után lépj tovább; ha elérted a `maxItems` korlátot (`mustWrapUp: true`), NE tegyél fel új feladatot, hanem zárd le a próbát az `exam_planner_propose_progress` meghívásával.",
+	"- Minősítsd a kimenetet a `coldCheckOutcome` mezőben:",
+	"  • `green`: stabil önálló felidézés (`proposedStatus: \"understood\"`, `proposedConfidence: 7` vagy `8`; ha < 6 óra telt el a Teach óta, a szerver automatikusan 6/10-re korlátozza).",
+	"  • `isolated_fact_gap`: a szerkezeti/oksági gerinc rendben van, csak 1–2 elszigetelt név/adat/tény hiányzik (`proposedStatus: \"understood\"`, `proposedConfidence: 6`; töltsd ki a `flashcardCandidates` mezőt produkciós irányban: `front` = funkció/folyamat/jelzőkérdés, `back` = pontos név/érték).",
+	"  • `structural_error`: oksági/szerkezeti hiba vagy téves mechanizmus (`proposedStatus: \"needs_review\"`, `proposedConfidence: 1..5`; töltsd ki a `practiceFocus` mezőt a következő teljes Gyakorláshoz).",
+	"- Core mélység esetén ellenőrizd a tétel elengedhetetlen alapminimumát (`mandatoryMinimumVerified` / `deepeningDeferred`). SOHA ne írd ki a tanulónak a belső mezőneveket vagy szakkifejezéseket (`mandatoryMinimum`, `deepeningExtras`, `deepeningDeferred`, `learningDepth: \"core\"`, `bukásvédelmi minimum`); fogalmazz természetes magyar nyelven.",
+].join("\n");
 
 export const EXAM_PLANNER_INSTRUCTIONS = [
 	EXAM_PLANNER_SHARED_INSTRUCTIONS,
@@ -91,6 +108,11 @@ export interface CreateProposalRequest {
 	reason: string;
 	noteAppend: string;
 	linkCurrentSession: boolean;
+	coldCheckOutcome?: ColdCheckOutcome;
+	flashcardCandidates?: FlashcardCandidate[];
+	practiceFocus?: string;
+	mandatoryMinimumVerified?: boolean;
+	deepeningDeferred?: boolean;
 }
 
 export interface SampleQuestionsRequest {
@@ -172,6 +194,7 @@ export interface AgentToolDeps {
 	searchSource?: (req: SearchSourceRequest) => SearchSourceResult;
 	readSection?: (req: ReadSectionRequest) => ReadSectionResult;
 	getTodayIso?: () => string;
+	getColdCheckProgress?: (chatId: string) => { concludedItems: number } | null;
 	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
 	getGpsStatusByContainer?: (todayIso?: string) => ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
 	getRoadmapContext?: (todayIso?: string) => {
@@ -364,6 +387,49 @@ const PROPOSE_PROGRESS_SCHEMA = {
 			type: "boolean",
 			description: "Ha true (alapértelmezett), jóváhagyáskor a jelenlegi chat is összekötésre kerül a tétellel.",
 		},
+		coldCheckOutcome: {
+			type: "string",
+			enum: [...COLD_CHECK_OUTCOMES],
+			description:
+				"Opcionális Hideg próba kimenet: green (stabil önálló felidézés), isolated_fact_gap (gerinc jó, 1–2 elszigetelt tény hiányzik), vagy structural_error (szerkezeti/oksági hiba).",
+		},
+		flashcardCandidates: {
+			type: "array",
+			maxItems: MAX_PROPOSAL_FLASHCARD_CANDIDATES,
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["front", "back"],
+				properties: {
+					front: {
+						type: "string",
+						minLength: 1,
+						maxLength: MAX_FLASHCARD_CANDIDATE_FRONT_LEN,
+						description: "Kérdés/funkció/folyamat (produkciós irány).",
+					},
+					back: {
+						type: "string",
+						minLength: 1,
+						maxLength: MAX_FLASHCARD_CANDIDATE_BACK_LEN,
+						description: "Pontos kifejezés/érték/tény.",
+					},
+				},
+			},
+			description: `Opcionális kártyajelöltek isolated_fact_gap esetén (max. ${MAX_PROPOSAL_FLASHCARD_CANDIDATES} db, produkciós irányban).`,
+		},
+		practiceFocus: {
+			type: "string",
+			maxLength: MAX_PROPOSAL_PRACTICE_FOCUS_LEN,
+			description: `Opcionális gyakorlási fókusz structural_error esetén a következő teljes Gyakorláshoz (max. ${MAX_PROPOSAL_PRACTICE_FOCUS_LEN} kar.).`,
+		},
+		mandatoryMinimumVerified: {
+			type: "boolean",
+			description: "Igazolta-e a tanuló önállóan a tétel kötelező alapminimumát (core mélységben).",
+		},
+		deepeningDeferred: {
+			type: "boolean",
+			description: "True, ha az alapminimum rendben van, és csak kiegészítő mélyítési részletek maradtak későbbre.",
+		},
 	},
 } as const;
 
@@ -497,8 +563,17 @@ function buildDetailedTopicView(
 		confidenceLabel: getConfidenceEntry(topic.confidence).label,
 		lastReviewedAt: topic.lastReviewedAt,
 		...notesFields,
+		...(topic.mandatoryMinimum ? { mandatoryMinimum: topic.mandatoryMinimum } : {}),
+		...(topic.deepeningExtras ? { deepeningExtras: topic.deepeningExtras } : {}),
+		...(topic.deepeningDeferred ? { deepeningDeferred: true } : {}),
 		...(courseNotes !== undefined ? { courseNotes } : {}),
 		...(options?.learningDepth ? { learningDepth: options.learningDepth } : {}),
+		...(options?.learningDepth === "core"
+			? {
+					depthPolicy:
+						"core: verify core minimum before marking understood; optional extras may be deferred (deepeningDeferred: true); never echo internal field names to the learner.",
+				}
+			: {}),
 		...(options?.learningPace ? { learningPace: options.learningPace } : {}),
 		...(topic.sourceAnchors && topic.sourceAnchors.length > 0 ? { sourceAnchors: topic.sourceAnchors } : {}),
 		...(compactSources ? { courseSources: compactSources } : {}),
@@ -576,6 +651,15 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				)
 			: [];
 	const hasSnapshotMock = Boolean(snapshotMockLink && snapshotMockCourse && snapshotMockTopicIds.length > 0);
+	const snapshotColdCheckLink = snapshotState.coldCheckSessions?.[context.chatId];
+	const snapshotColdCheckCourse = snapshotColdCheckLink ? courseMap.get(snapshotColdCheckLink.courseId) : undefined;
+	const snapshotColdCheckTopic =
+		snapshotColdCheckLink && snapshotColdCheckCourse
+			? snapshotState.topics.find(
+					(t) => t.id === snapshotColdCheckLink.topicId && t.courseId === snapshotColdCheckCourse.id,
+				)
+			: undefined;
+	const hasSnapshotColdCheck = Boolean(snapshotColdCheckLink && snapshotColdCheckCourse && snapshotColdCheckTopic);
 
 	let getContextDescription =
 		"Beolvassa a tanuló Vizsgatervező (Exam Planner) adatait (vizsgaidőpontok, mai fókusz, Learning Path ütemterv, tétel jegyzetek, kapcsolt tudásgráf-állítások és élő munkamenet-aktivitás).";
@@ -584,6 +668,11 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		const modeLabel = snapshotMockLink.mode === "strict" ? "Szigorú vizsgamód" : "Tanuló mód";
 		activeBindings.push(
 			`Vizsga-főpróba — "${snapshotMockCourse.name}" (${snapshotMockTopicIds.length} tétel, ${modeLabel}, courseId: "${snapshotMockCourse.id}")`,
+		);
+	}
+	if (hasSnapshotColdCheck && snapshotColdCheckLink && snapshotColdCheckCourse && snapshotColdCheckTopic) {
+		activeBindings.push(
+			`Hideg próba — "${snapshotColdCheckTopic.title}" (${snapshotColdCheckCourse.name}, max ${snapshotColdCheckLink.maxItems} al-próba / ~${snapshotColdCheckLink.targetMinutes} perc, topicId: "${snapshotColdCheckTopic.id}")`,
 		);
 	}
 	for (const t of linkedTopics.slice(0, Math.max(0, 3 - activeBindings.length))) {
@@ -600,7 +689,11 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			`"${m.node.title}" (Learning Path: ${m.pathTitle}, ${examPart}, haladás: ${m.node.progression}, nodeId: "${m.node.id}")`,
 		);
 	}
-	const totalBindings = (hasSnapshotMock ? 1 : 0) + linkedTopics.length + linkedPathNodesSnapshot.length;
+	const totalBindings =
+		(hasSnapshotMock ? 1 : 0) +
+		(hasSnapshotColdCheck ? 1 : 0) +
+		linkedTopics.length +
+		linkedPathNodesSnapshot.length;
 	if (totalBindings > 0) {
 		const suffix = totalBindings > 3 ? ` (+${totalBindings - 3} további)` : "";
 		getContextDescription += ` Aktív kötés: ${activeBindings.join("; ")}${suffix} (Ha a nyitó üzenet már tartalmazza a teljes, csonkolatlan indító kontextust, az 1. fordulóban kihagyható.)`;
@@ -662,8 +755,20 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							.filter((t): t is Topic => Boolean(t && t.courseId === activeMockCourse.id))
 					: [];
 			const hasActiveMock = Boolean(activeMockLink && activeMockCourse && activeMockTopics.length > 0);
-			// Sprint/pace is strictly a Teach-mode knob: never expose learningPace to Practice, Prober, or Course Mock agents.
-			const exposeLearningPace = context.agent === "teacher" && !hasActiveMock;
+			const activeColdCheckLink = state.coldCheckSessions?.[context.chatId];
+			const activeColdCheckCourse = activeColdCheckLink ? coursesById.get(activeColdCheckLink.courseId) : undefined;
+			const activeColdCheckTopic =
+				activeColdCheckLink && activeColdCheckCourse
+					? topicsById.get(activeColdCheckLink.topicId)
+					: undefined;
+			const hasActiveColdCheck = Boolean(
+				activeColdCheckLink &&
+					activeColdCheckCourse &&
+					activeColdCheckTopic &&
+					activeColdCheckTopic.courseId === activeColdCheckCourse.id,
+			);
+			// Sprint/pace is strictly a Teach-mode knob: never expose learningPace to Practice, Prober, Cold Check, or Course Mock agents.
+			const exposeLearningPace = context.agent === "teacher" && !hasActiveMock && !hasActiveColdCheck;
 			const detailedTopic = (
 				topic: Topic,
 				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean; includeMistakes?: boolean },
@@ -705,7 +810,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const requestedScope = params.scope ?? "auto";
 			const resolvedScope =
 				requestedScope === "auto"
-					? currentLinked.length > 0 || currentLinkedPaths.length > 0 || hasActiveMock
+					? currentLinked.length > 0 || currentLinkedPaths.length > 0 || hasActiveMock || hasActiveColdCheck
 						? "linked"
 						: "today"
 					: requestedScope;
@@ -824,6 +929,35 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						learningPathsOverview,
 					};
 					summaryText = `Vizsga-főpróba: ${activeMockCourse.name} (${activeMockTopics.length} tétel)`;
+				} else if (hasActiveColdCheck && activeColdCheckLink && activeColdCheckCourse && activeColdCheckTopic) {
+					const progress = deps.getColdCheckProgress?.(context.chatId);
+					const concludedItems = progress ? Math.max(0, Math.floor(progress.concludedItems)) : 0;
+					const remainingItems = Math.max(0, activeColdCheckLink.maxItems - concludedItems);
+					const mustWrapUp = concludedItems >= activeColdCheckLink.maxItems;
+					const detailedColdTopic = detailedTopic(activeColdCheckTopic, {
+						noteMode: "full",
+						includeCourseNotes: true,
+						includeMistakes: true,
+					});
+					payload = {
+						scope: "linked",
+						todayIso,
+						chatId: context.chatId,
+						coldCheckSession: {
+							topicId: activeColdCheckTopic.id,
+							courseId: activeColdCheckCourse.id,
+							maxItems: activeColdCheckLink.maxItems,
+							targetMinutes: activeColdCheckLink.targetMinutes,
+							concludedItems,
+							remainingItems,
+							mustWrapUp,
+						},
+						linkedTopics: [detailedColdTopic],
+						linkedPathNodes: detailedPathNodes,
+						coursesOverview: courseOverview,
+						learningPathsOverview,
+					};
+					summaryText = `Hideg próba: ${activeColdCheckTopic.title} (${concludedItems}/${activeColdCheckLink.maxItems})`;
 				} else {
 					const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
 					const detailed = currentLinked.map((topic) =>
@@ -1013,7 +1147,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				details: {
 					scope: resolvedScope,
 					summary: summaryText,
-					linkedCount: (hasActiveMock ? activeMockTopics.length : currentLinked.length) + currentLinkedPaths.length,
+					linkedCount:
+						(hasActiveMock
+							? activeMockTopics.length
+							: hasActiveColdCheck
+								? 1
+								: currentLinked.length) + currentLinkedPaths.length,
 					courseCount: state.courses.length,
 					learningPathCount: visiblePaths.length,
 					topicCount: state.topics.length,
@@ -1233,11 +1372,20 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		return tools;
 	}
 
+	let proposeProgressDescription =
+		"Jóváhagyásra váró haladás-frissítési javaslatot készít egy vizsgatételhez (inline kártya a tanulónak). A tervezőt csak jóváhagyás után módosítja; azonos chat+tétel ismételt hívása automatikusan leváltja a korábbi függő kártyát. Kövesd az aktív mód (Teach vagy Practice) időzítési szabályait.";
+	if (hasSnapshotColdCheck && snapshotColdCheckLink) {
+		const liveColdProgress = deps.getColdCheckProgress?.(context.chatId);
+		const concludedItems = liveColdProgress ? Math.max(0, Math.floor(liveColdProgress.concludedItems)) : 0;
+		if (concludedItems >= snapshotColdCheckLink.maxItems) {
+			proposeProgressDescription += ` FIGYELEM — HIDEG PRÓBA ZÁRÁSA KÖTELEZŐ: elérted a kitűzött ${snapshotColdCheckLink.maxItems} al-próbás keretet (${concludedItems}/${snapshotColdCheckLink.maxItems} lezárva). NE tegyél fel új feladatot; most zárd le a hideg próbát tömör értékeléssel és az exam_planner_propose_progress meghívásával (coldCheckOutcome megadásával).`;
+		}
+	}
+
 	const proposeProgressTool: NativeTool = {
 		name: "exam_planner_propose_progress",
 		label: "Haladás frissítési javaslat",
-		description:
-			"Jóváhagyásra váró haladás-frissítési javaslatot készít egy vizsgatételhez (inline kártya a tanulónak). A tervezőt csak jóváhagyás után módosítja; azonos chat+tétel ismételt hívása automatikusan leváltja a korábbi függő kártyát. Kövesd az aktív mód (Teach vagy Practice) időzítési szabályait.",
+		description: proposeProgressDescription,
 		parameters: PROPOSE_PROGRESS_SCHEMA as unknown as NativeTool["parameters"],
 		async execute(toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
 			if (signal?.aborted) throw new Error("Művelet megszakítva.");
@@ -1248,6 +1396,11 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				reason?: unknown;
 				noteAppend?: unknown;
 				linkCurrentSession?: unknown;
+				coldCheckOutcome?: unknown;
+				flashcardCandidates?: unknown;
+				practiceFocus?: unknown;
+				mandatoryMinimumVerified?: unknown;
+				deepeningDeferred?: unknown;
 			};
 
 			if (typeof params.topicId !== "string" || !params.topicId.trim()) {
@@ -1268,6 +1421,66 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const noteAppend = params.noteAppend === undefined ? "" : String(params.noteAppend);
 			const linkCurrentSession = params.linkCurrentSession === undefined ? true : Boolean(params.linkCurrentSession);
 
+			let coldCheckOutcome: ColdCheckOutcome | undefined;
+			if (params.coldCheckOutcome !== undefined) {
+				if (
+					typeof params.coldCheckOutcome !== "string" ||
+					!(COLD_CHECK_OUTCOMES as readonly string[]).includes(params.coldCheckOutcome)
+				) {
+					throw new Error('Érvénytelen coldCheckOutcome (elvárt: "green", "isolated_fact_gap" vagy "structural_error").');
+				}
+				coldCheckOutcome = params.coldCheckOutcome as ColdCheckOutcome;
+			}
+
+			let flashcardCandidates: FlashcardCandidate[] | undefined;
+			if (params.flashcardCandidates !== undefined) {
+				if (!Array.isArray(params.flashcardCandidates)) {
+					throw new Error("A flashcardCandidates tömb kell legyen.");
+				}
+				const cleaned: FlashcardCandidate[] = [];
+				for (const item of params.flashcardCandidates) {
+					if (cleaned.length >= MAX_PROPOSAL_FLASHCARD_CANDIDATES) break;
+					if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+					const rec = item as Record<string, unknown>;
+					if (typeof rec.front !== "string" || typeof rec.back !== "string") continue;
+					const front = rec.front.trim().slice(0, MAX_FLASHCARD_CANDIDATE_FRONT_LEN).trim();
+					const back = rec.back.trim().slice(0, MAX_FLASHCARD_CANDIDATE_BACK_LEN).trim();
+					if (front && back) {
+						cleaned.push({ front, back });
+					}
+				}
+				if (cleaned.length > 0) {
+					flashcardCandidates = cleaned;
+				}
+			}
+
+			let practiceFocus: string | undefined;
+			if (params.practiceFocus !== undefined) {
+				if (typeof params.practiceFocus !== "string") {
+					throw new Error("A practiceFocus szöveg kell legyen.");
+				}
+				const trimmedFocus = params.practiceFocus.trim().slice(0, MAX_PROPOSAL_PRACTICE_FOCUS_LEN).trim();
+				if (trimmedFocus) {
+					practiceFocus = trimmedFocus;
+				}
+			}
+
+			let mandatoryMinimumVerified: boolean | undefined;
+			if (params.mandatoryMinimumVerified !== undefined) {
+				if (typeof params.mandatoryMinimumVerified !== "boolean") {
+					throw new Error("A mandatoryMinimumVerified logikai érték kell legyen.");
+				}
+				mandatoryMinimumVerified = params.mandatoryMinimumVerified;
+			}
+
+			let deepeningDeferred: boolean | undefined;
+			if (params.deepeningDeferred !== undefined) {
+				if (typeof params.deepeningDeferred !== "boolean") {
+					throw new Error("A deepeningDeferred logikai érték kell legyen.");
+				}
+				deepeningDeferred = params.deepeningDeferred;
+			}
+
 			const proposal = await deps.createProposal({
 				chatId: context.chatId,
 				toolCallId,
@@ -1277,18 +1490,43 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				reason: params.reason.trim(),
 				noteAppend,
 				linkCurrentSession,
+				...(coldCheckOutcome !== undefined ? { coldCheckOutcome } : {}),
+				...(flashcardCandidates !== undefined ? { flashcardCandidates } : {}),
+				...(practiceFocus !== undefined ? { practiceFocus } : {}),
+				...(mandatoryMinimumVerified !== undefined ? { mandatoryMinimumVerified } : {}),
+				...(deepeningDeferred !== undefined ? { deepeningDeferred } : {}),
 			});
+
+			const summaryParts: string[] = [
+				`Javaslat rögzítve jóváhagyásra (${proposal.id}). A tétel („${proposal.topicTitleSnapshot}”) még NEM módosult; a tanuló az inline kártyán tudja jóváhagyni, szerkeszteni vagy elvetni.`,
+			];
+			if (proposal.coldCheckOutcome) {
+				summaryParts.push(`Hideg próba kimenet: ${proposal.coldCheckOutcome}.`);
+			}
+			if (proposal.flashcardCandidates && proposal.flashcardCandidates.length > 0) {
+				summaryParts.push(`Kártyajelöltek: ${proposal.flashcardCandidates.length} db.`);
+			}
+			if (proposal.practiceFocus) {
+				summaryParts.push(`Gyakorlási fókusz: ${proposal.practiceFocus}`);
+			}
+			if (proposal.clampedReason) {
+				summaryParts.push(
+					`Szerver-korlátozás alkalmazva: ${proposal.clampedReason} (végső javasolt állapot: ${STATUS_HU[proposal.proposedStatus]}, ${proposal.proposedConfidence}/10).`,
+				);
+			}
 
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Javaslat rögzítve jóváhagyásra (${proposal.id}). A tétel („${proposal.topicTitleSnapshot}”) még NEM módosult; a tanuló az inline kártyán tudja jóváhagyni, szerkeszteni vagy elvetni.`,
+						text: summaryParts.join(" "),
 					},
 				],
 				details: {
 					confidenceScale: 10,
 					proposalId: proposal.id,
+					chatId: proposal.chatId,
+					courseId: proposal.courseId,
 					topicId: proposal.topicId,
 					topicTitle: proposal.topicTitleSnapshot,
 					courseName: proposal.courseNameSnapshot,
@@ -1297,6 +1535,16 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					proposedStatus: proposal.proposedStatus,
 					proposedConfidence: proposal.proposedConfidence,
 					reason: proposal.reason,
+					...(proposal.coldCheckOutcome !== undefined ? { coldCheckOutcome: proposal.coldCheckOutcome } : {}),
+					...(proposal.flashcardCandidates && proposal.flashcardCandidates.length > 0
+						? { flashcardCandidates: proposal.flashcardCandidates }
+						: {}),
+					...(proposal.practiceFocus !== undefined ? { practiceFocus: proposal.practiceFocus } : {}),
+					...(proposal.mandatoryMinimumVerified !== undefined
+						? { mandatoryMinimumVerified: proposal.mandatoryMinimumVerified }
+						: {}),
+					...(proposal.deepeningDeferred !== undefined ? { deepeningDeferred: proposal.deepeningDeferred } : {}),
+					...(proposal.clampedReason !== undefined ? { clampedReason: proposal.clampedReason } : {}),
 				},
 			};
 		},

@@ -438,6 +438,13 @@ export function getOpenRetestDigests(digests: readonly PracticeProblemDigest[]):
 		.sort((a, b) => b.timestamp - a.timestamp);
 }
 
+/** Returns true if any grade-1 (fail) digest in the list lacks a later clean resolution in the same chat. */
+export function hasUnresolvedFailDigest(digests: readonly PracticeProblemDigest[]): boolean {
+	if (digests.length === 0) return false;
+	const resolved = collectResolvedCallIds(digests);
+	return digests.some((d) => classifyProblemDigest(d) === 1 && !resolved.has(d.concludeCallId));
+}
+
 export interface AggregatedDailyPractice extends DailyPracticeRating {
 	count: number;
 	chatIds: string[];
@@ -446,12 +453,18 @@ export interface AggregatedDailyPractice extends DailyPracticeRating {
 
 export type ActiveMistakesForDay = boolean | ((studyDay: string) => boolean);
 
+export interface AggregateDailyRatingsOptions {
+	coldCheckChatIds?: ReadonlySet<string>;
+}
+
 /** Idempotens (topicKey, studyDay) -> napi FSRS rating (1..4) aggregáció. */
 export function aggregateDailyRatings(
 	digests: readonly PracticeProblemDigest[],
 	hasActiveMistakes: ActiveMistakesForDay,
+	options?: AggregateDailyRatingsOptions,
 ): AggregatedDailyPractice[] {
 	if (digests.length === 0) return [];
+	const coldCheckChatIds = options?.coldCheckChatIds;
 	const resolvedIds = collectResolvedCallIds(digests);
 	const byDay = new Map<string, PracticeProblemDigest[]>();
 	for (const d of digests) {
@@ -524,6 +537,16 @@ export function aggregateDailyRatings(
 		} else if (n >= 2 && allPureSolved && hasHighOrderMode && !dayHasActiveMistakes) {
 			rating = 4;
 		} else {
+			rating = 3;
+		}
+
+		// Cold Check-only study days cap FSRS rating at Good (3); Easy (4) requires at least one full Practice digest.
+		if (
+			rating > 3 &&
+			coldCheckChatIds !== undefined &&
+			coldCheckChatIds.size > 0 &&
+			dayDigests.every((d) => coldCheckChatIds.has(d.chatId))
+		) {
 			rating = 3;
 		}
 

@@ -1,7 +1,10 @@
 import type { PluginFrontendContext, PluginSettingsSchema } from "learnharness-plugin-api";
 import {
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	DEFAULT_PRACTICE_SETTINGS,
+	MAX_DAILY_COLD_CHECK_CAP,
 	MAX_DAILY_PRACTICE_CAP,
+	MIN_DAILY_COLD_CHECK_CAP,
 	MIN_DAILY_PRACTICE_CAP,
 	type ExamPlannerAiSettings,
 	type ExamPlannerModelRef,
@@ -64,16 +67,22 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 			}
 
 			const retentionOptions = [
-				{ value: "0.85", label: "85% (lazább ütemezés)" },
-				{ value: "0.9", label: "90% (ajánlott)" },
+				{ value: "0.85", label: "85% (lazább)" },
+				{ value: "0.87", label: "87% (ajánlott)" },
+				{ value: "0.9", label: "90% (magas)" },
 				{ value: "0.93", label: "93% (szigorúbb)" },
 				{ value: "0.95", label: "95% (vizsga-fókusz)" },
 			];
-			const currentRetentionVal = String(Number(practiceSettings.targetRetention.toFixed(2)));
+			const rounded2 = Number(practiceSettings.targetRetention.toFixed(2));
+			const currentRetentionVal =
+				Math.abs(practiceSettings.targetRetention - rounded2) > 1e-6
+					? String(practiceSettings.targetRetention)
+					: String(rounded2);
 			if (!retentionOptions.some((opt) => opt.value === currentRetentionVal)) {
+				const pctText = Number((practiceSettings.targetRetention * 100).toFixed(1));
 				retentionOptions.push({
 					value: currentRetentionVal,
-					label: `${Math.round(practiceSettings.targetRetention * 100)}%`,
+					label: `${pctText}% (egyéni)`,
 				});
 			}
 
@@ -90,6 +99,20 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 						step: 1,
 						onChange: async (nextCap) => {
 							await savePracticePatch({ dailyPracticeCap: Math.round(nextCap) });
+						},
+					},
+					{
+						key: "dailyColdCheckCap",
+						type: "number",
+						label: "Napi Hideg Próba keret",
+						description:
+							"Legfeljebb hány gyors (~8 perces) Hideg Vizsgapróba jelenjen meg naponta (1–8). Külön keret a teljes gyakorlásoktól.",
+						value: practiceSettings.dailyColdCheckCap ?? DEFAULT_DAILY_COLD_CHECK_CAP,
+						min: MIN_DAILY_COLD_CHECK_CAP,
+						max: MAX_DAILY_COLD_CHECK_CAP,
+						step: 1,
+						onChange: async (nextCap) => {
+							await savePracticePatch({ dailyColdCheckCap: Math.round(nextCap) });
 						},
 					},
 					{

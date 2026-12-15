@@ -517,12 +517,12 @@ describe("Today Practice UI — E2 & E4 (D4, D5, W3): renderTodayView kompakt k�
 			}
 
 			const snap = await h.call<PlannerSnapshot>("get-state", { todayIso: "2026-06-10" });
-			assert.equal(snap.smartDashboard.heroPracticeRows.length, 3);
-			assert.equal(snap.smartDashboard.overflowPracticeRows?.length, 17);
-			assert.equal(snap.smartDashboard.totalDuePracticeCount, 20);
+			assert.equal(snap.smartDashboard.heroPracticeRows.length, 0);
+			assert.equal(snap.smartDashboard.heroColdCheckRows?.length, 4);
+			assert.equal(snap.smartDashboard.overflowColdCheckRows?.length, 16);
 			assert.ok(
-				!(snap.smartDashboard.overflowPracticeRows ?? []).some((r) => r.daysUntilExam !== null && r.daysUntilExam < 0),
-				"0 expired exams in overflowPracticeRows",
+				!(snap.smartDashboard.overflowColdCheckRows ?? []).some((r) => r.daysUntilExam !== null && r.daysUntilExam < 0),
+				"0 expired exams in overflowColdCheckRows",
 			);
 
 			await withFakeDocument(() => {
@@ -537,12 +537,12 @@ describe("Today Practice UI — E2 & E4 (D4, D5, W3): renderTodayView kompakt k�
 				};
 				const root = renderTodayView(makeMockFrontendCtx(() => { mountBtnCount += 1; }), snap, ac.signal, callbacks) as unknown as FakeDomNode;
 
-				const toggle = root.findAll((n) => n.getAttribute("data-ep-overflow-toggle") === "true")[0];
-				assert.ok(toggle, "Overflow toggle button must exist");
+				const toggle = root.findAll((n) => n.getAttribute("data-ep-cold-check-overflow-toggle") === "true")[0];
+				assert.ok(toggle, "Cold Check overflow toggle button must exist");
 				assert.equal(toggle.getAttribute("aria-expanded"), "false");
-				assert.equal(toggle.textContent, "További 17 esedékes tétel mutatása");
+				assert.equal(toggle.textContent, "További 16 hideg próba mutatása");
 
-				const overflowList = root.findAll((n) => n.getAttribute("data-ep-overflow-list") === "true")[0];
+				const overflowList = root.findAll((n) => n.getAttribute("data-ep-cold-check-overflow-list") === "true")[0];
 				assert.ok(overflowList, "Pre-rendered overflow list must exist");
 				assert.equal(overflowList.hidden, true);
 
@@ -550,7 +550,7 @@ describe("Today Practice UI — E2 & E4 (D4, D5, W3): renderTodayView kompakt k�
 				// Click toggle -> expands instantaneously with 0 new mountButton calls (W3!)
 				toggle.click();
 				assert.equal(toggle.getAttribute("aria-expanded"), "true");
-				assert.equal(toggle.textContent, "További 17 esedékes tétel elrejtése");
+				assert.equal(toggle.textContent, "További 16 hideg próba elrejtése");
 				assert.equal(overflowList.hidden, false);
 				assert.equal(mountBtnCount, mountsBeforeToggle, "W3: local toggle must NOT re-mount buttons");
 

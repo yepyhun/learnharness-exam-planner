@@ -47,6 +47,22 @@ export interface ZipWriteEntry {
 	compress?: boolean;
 }
 
+/**
+ * ExamBundle v1 topic payload inside `topics.json`.
+ * `mandatoryMinimum` and `deepeningExtras` are additive optional fields (<= 2,000 chars each);
+ * learner progress fields such as `deepeningDeferred` are never exported in shareable bundles.
+ */
+export interface BundleTopicEntry {
+	id: string;
+	courseId?: string;
+	order?: number;
+	title: string;
+	notes?: string;
+	mandatoryMinimum?: string;
+	deepeningExtras?: string;
+	sourceAnchors?: unknown[];
+}
+
 export interface ExtractedBundleFile {
 	path: string;
 	data: Buffer;

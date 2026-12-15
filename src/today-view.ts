@@ -10,6 +10,7 @@ import type {
 	PracticeTarget,
 	RoadmapExamProjection,
 	SmartPracticeRow,
+	TopicCardHealth,
 } from "./types.ts";
 import {
 	STATIC_PLAY_SVG,
@@ -39,6 +40,7 @@ export const PRACTICE_REASON_LABELS: Record<PracticeReasonTag, string> = {
 export interface TodayViewCallbacks {
 	launchingKeys: ReadonlySet<string>;
 	onLaunchSmart: (target: PracticeTarget, sessionKind: "practice" | "teach", targetKey: string) => void;
+	onLaunchColdCheck?: (topicId: string, targetKey: string) => void;
 	onOpenNewCourse: () => void;
 	onOpenCoursesTab: () => void;
 	onOpenCourseMock?: (courseId: string) => void;
@@ -51,6 +53,15 @@ export interface TodayViewCallbacks {
 	applyingStrategy?: boolean;
 	overflowExpanded?: boolean;
 	onToggleOverflow?: () => void;
+	coldCheckOverflowExpanded?: boolean;
+	onToggleColdCheckOverflow?: () => void;
+}
+
+export function formatWobblingTooltip(cardHealth: TopicCardHealth): string {
+	const lapses = cardHealth.totalLapses ?? cardHealth.lapsedCount;
+	const again = cardHealth.recentAgainCount ?? 0;
+	const hard = cardHealth.recentHardCount ?? 0;
+	return `Kártyán billeg — ${lapses} elakadás (lapse), utóbbi 14 nap: ${again} Újra · ${hard} Nehéz`;
 }
 
 export interface CleanedPracticeTitle {
@@ -246,6 +257,38 @@ function createTopicClipCountButton(
 	return btn;
 }
 
+function appendTopicRowSignalPills(
+	topLine: HTMLElement,
+	row: SmartPracticeRow,
+	cardHealthByTopic: ReadonlyMap<string, TopicCardHealth>,
+): void {
+	const fullPracticeCount = row.projection.fullPracticeCount ?? row.projection.evidence?.fullPracticeCount ?? 0;
+	const coldCheckCount = row.projection.coldCheckCount ?? row.projection.evidence?.coldCheckCount ?? 0;
+	if (fullPracticeCount === 0 && coldCheckCount > 0) {
+		topLine.appendChild(
+			createEl("span", {
+				className: "ep-evidence-pill ep-evidence-ok ep-cold-check-ok-pill",
+				text: "Hideg próba OK",
+				title: `Önálló Hideg Próba teljesítve (${coldCheckCount}×), teljes gyakorlás még nem volt.`,
+				attrs: { "data-ep-cold-check-ok": "true" },
+			}),
+		);
+	}
+	if (row.target.kind === "topic") {
+		const cardHealth = cardHealthByTopic.get(row.target.topicId);
+		if (cardHealth?.isWobbling === true) {
+			topLine.appendChild(
+				createEl("span", {
+					className: "ep-wobbling-pill",
+					text: "Kártyán billeg",
+					title: formatWobblingTooltip(cardHealth),
+					attrs: { "data-ep-card-wobbling": "true" },
+				}),
+			);
+		}
+	}
+}
+
 function renderPracticeRow(
 	ctx: PluginFrontendContext,
 	row: SmartPracticeRow,
@@ -255,6 +298,7 @@ function renderPracticeRow(
 	variant: "primary" | "secondary",
 	clipCountByTopic: Readonly<Record<string, number>> = {},
 	topicCourseById: ReadonlyMap<string, string> = new Map(),
+	cardHealthByTopic: ReadonlyMap<string, TopicCardHealth> = new Map(),
 ): HTMLElement {
 	const { displayTitle } = formatCleanPracticeTitle(row.title);
 	const urgency = describePracticeRowUrgency(row, todayIso);
@@ -280,6 +324,7 @@ function renderPracticeRow(
 			title: row.tooltip,
 		}),
 	);
+	appendTopicRowSignalPills(topLine, row, cardHealthByTopic);
 
 	const actionSlot = createEl("span", { className: "ep-hero-row-action" });
 	const clipBtn = createTopicClipCountButton(row.target, topicCourseById, clipCountByTopic, signal, callbacks);
@@ -300,6 +345,108 @@ function renderPracticeRow(
 		},
 		{ signal },
 	);
+	topLine.appendChild(actionSlot);
+	el.appendChild(topLine);
+
+	const subLine = createEl("div", { className: "ep-hero-row-sub" });
+	const dot = createEl("span", { className: "ep-color-dot ep-hero-sub-dot" });
+	dot.style.backgroundColor = row.containerColor;
+	subLine.append(
+		dot,
+		createEl("span", {
+			className: "ep-hero-sub-text",
+			text: urgency.metaParts.join(" · "),
+		}),
+	);
+	el.appendChild(subLine);
+
+	return el;
+}
+
+function renderColdCheckRow(
+	ctx: PluginFrontendContext,
+	row: SmartPracticeRow,
+	todayIso: string,
+	signal: AbortSignal,
+	callbacks: TodayViewCallbacks,
+	variant: "primary" | "secondary",
+	clipCountByTopic: Readonly<Record<string, number>> = {},
+	topicCourseById: ReadonlyMap<string, string> = new Map(),
+	cardHealthByTopic: ReadonlyMap<string, TopicCardHealth> = new Map(),
+): HTMLElement {
+	const { displayTitle } = formatCleanPracticeTitle(row.title);
+	const urgency = describePracticeRowUrgency(row, todayIso);
+
+	const el = createEl("div", {
+		className: `ep-hero-row ep-cold-check-row${variant === "secondary" ? " ep-hero-row-subtle" : ""}`,
+		attrs: {
+			"data-ep-target-key": row.targetKey,
+			"data-ep-cold-check-row": "true",
+		},
+	});
+	el.style.borderLeftColor = row.containerColor;
+
+	const topLine = createEl("div", { className: "ep-hero-row-top" });
+	topLine.appendChild(
+		createEl("span", {
+			className: "ep-hero-row-title",
+			text: displayTitle,
+			title: row.title,
+		}),
+	);
+	topLine.appendChild(
+		createEl("span", {
+			className: `ep-urgency-pill ep-urgency-${urgency.pillTone}`,
+			text: urgency.pillLabel,
+			title: row.tooltip,
+		}),
+	);
+	appendTopicRowSignalPills(topLine, row, cardHealthByTopic);
+
+	const actionSlot = createEl("span", { className: "ep-hero-row-action ep-cold-check-actions" });
+	const clipBtn = createTopicClipCountButton(row.target, topicCourseById, clipCountByTopic, signal, callbacks);
+	if (clipBtn) {
+		actionSlot.appendChild(clipBtn);
+	}
+	const isLaunching = callbacks.launchingKeys.has(row.targetKey);
+	if (row.target.kind === "topic") {
+		const targetTopicId = row.target.topicId;
+		const coldSlot = createEl("span", { attrs: { "data-ep-cold-check-btn": "true" } });
+		ctx.ui.mountButton(
+			coldSlot,
+			{
+				label: isLaunching ? "Indítás..." : "Hideg próba",
+				variant: variant === "primary" ? "default" : "secondary",
+				size: "xs",
+				disabled: isLaunching,
+				title: "Gyors (~8 perc) önálló Hideg Vizsgapróba indítása",
+				onClick: () => {
+					if (callbacks.onLaunchColdCheck) {
+						callbacks.onLaunchColdCheck(targetTopicId, row.targetKey);
+					} else {
+						callbacks.onLaunchSmart(row.target, "practice", row.targetKey);
+					}
+				},
+			},
+			{ signal },
+		);
+		actionSlot.appendChild(coldSlot);
+	}
+	const pracSlot = createEl("span");
+	ctx.ui.mountButton(
+		pracSlot,
+		{
+			label: "Gyakorlás",
+			icon: STATIC_TARGET_SVG,
+			variant: "outline",
+			size: "xs",
+			disabled: isLaunching,
+			title: "Teljes 1-témás célzott gyakorlás indítása",
+			onClick: () => callbacks.onLaunchSmart(row.target, "practice", row.targetKey),
+		},
+		{ signal },
+	);
+	actionSlot.appendChild(pracSlot);
 	topLine.appendChild(actionSlot);
 	el.appendChild(topLine);
 
@@ -509,6 +656,13 @@ export function renderTodayView(
 	const clipCountByTopic = snap.studyClipsSummary?.countByTopic ?? {};
 	const topicCourseById = new Map(snap.state.topics.map((t) => [t.id, t.courseId]));
 	const courseById = new Map(snap.state.courses.map((c) => [c.id, c]));
+	const cardHealthByTopic = new Map<string, TopicCardHealth>();
+	for (const [tid, enr] of Object.entries(snap.enrichmentsByTopic ?? {})) {
+		const ch = enr?.live?.cardHealth;
+		if (ch && ch.totalCards > 0) {
+			cardHealthByTopic.set(tid, ch);
+		}
+	}
 	const visiblePaths = dash.syncedPaths.filter((p) => !p.config.hidden);
 
 	if (snap.state.courses.length === 0 && visiblePaths.length === 0) {
@@ -955,6 +1109,9 @@ export function renderTodayView(
 
 	const nearestUpcoming = callbacks.onOpenCourseMock ? findNearestUpcomingCourse(snap) : null;
 	const hasPractice = dash.heroPracticeRows.length > 0;
+	const coldCheckRows = dash.heroColdCheckRows ?? [];
+	const overflowColdCheckRows = dash.overflowColdCheckRows ?? [];
+	const hasColdCheck = coldCheckRows.length > 0;
 	const hasNewMaterial = dash.newMaterialRows.length > 0;
 
 	// Resolve manual courses present in Új anyag tanulása for Teach-only 1-Click Sprint toggle
@@ -979,13 +1136,195 @@ export function renderTodayView(
 		);
 		const tList = createEl("div", { className: "ep-hero-list ep-subtle-list" });
 		for (const row of dash.tomorrowRows.slice(0, 6)) {
-			tList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary", clipCountByTopic, topicCourseById));
+			tList.appendChild(
+				renderPracticeRow(
+					ctx,
+					row,
+					snap.todayIso,
+					signal,
+					callbacks,
+					"secondary",
+					clipCountByTopic,
+					topicCourseById,
+					cardHealthByTopic,
+				),
+			);
 		}
 		tomorrowBox.appendChild(tList);
 		return tomorrowBox;
 	};
 
-	if (!hasPractice && hasNewMaterial) {
+	const renderColdCheckSection = (includeHeaderExtras: boolean): HTMLElement => {
+		const coldCard = createEl("div", {
+			className: "ep-hero-card ep-cold-check-card",
+			attrs: {
+				"data-ep-cold-check-section": "true",
+				...(includeHeaderExtras ? { "data-ep-focus-mode": "cold-check" } : {}),
+			},
+		});
+		const totalColdChecks = coldCheckRows.length + overflowColdCheckRows.length;
+		const head = createEl("div", { className: "ep-hero-head" });
+		const headLeft = createEl("div", { className: "ep-hero-head-left" });
+		headLeft.append(
+			createEl("h2", { className: "ep-hero-title", text: "Gyors Hideg Vizsgapróba (~8 perc)" }),
+			createEl("span", {
+				className: "ep-muted ep-small ep-tabular",
+				text: `${coldCheckRows.length} / ${totalColdChecks} tétel · önálló visszahívás`,
+				title: "Rövid, 1-témás hideg visszahívás új vagy bizonytalan tételek gyors ellenőrzésére — külön napi keret a teljes gyakorlásoktól.",
+			}),
+		);
+		head.appendChild(headLeft);
+
+		if (includeHeaderExtras) {
+			const headRight = createEl("div", { className: "ep-action-group" });
+			if (detailsTriggerWrap) {
+				headRight.appendChild(detailsTriggerWrap);
+			}
+			if (nearestUpcoming && callbacks.onOpenCourseMock) {
+				const mockSlot = createEl("span", {
+					className: "ep-hero-mock-trigger",
+					title: `Többtémás Vizsga-főpróba indítása (${nearestUpcoming.course.name})`,
+				});
+				headRight.appendChild(mockSlot);
+				ctx.ui.mountButton(
+					mockSlot,
+					{
+						label: `Vizsga-főpróba: ${nearestUpcoming.course.name}`,
+						icon: STATIC_TARGET_SVG,
+						variant: "secondary",
+						size: "sm",
+						onClick: () => callbacks.onOpenCourseMock?.(nearestUpcoming.course.id),
+					},
+					{ signal },
+				);
+			}
+			head.appendChild(headRight);
+		}
+		coldCard.appendChild(head);
+
+		const coldList = createEl("div", { className: "ep-hero-list" });
+		for (const row of coldCheckRows) {
+			coldList.appendChild(
+				renderColdCheckRow(
+					ctx,
+					row,
+					snap.todayIso,
+					signal,
+					callbacks,
+					"primary",
+					clipCountByTopic,
+					topicCourseById,
+					cardHealthByTopic,
+				),
+			);
+		}
+		coldCard.appendChild(coldList);
+
+		if (overflowColdCheckRows.length > 0) {
+			let expanded = Boolean(callbacks.coldCheckOverflowExpanded);
+			const labelFor = (isOpen: boolean): string =>
+				isOpen
+					? `További ${overflowColdCheckRows.length} hideg próba elrejtése`
+					: `További ${overflowColdCheckRows.length} hideg próba mutatása`;
+
+			const toggleBtn = createEl("button", {
+				className: "ep-overflow-toggle",
+				text: labelFor(expanded),
+				attrs: {
+					type: "button",
+					"aria-expanded": String(expanded),
+					"data-ep-cold-check-overflow-toggle": "true",
+				},
+			});
+
+			const overflowList = createEl("div", {
+				className: "ep-hero-list ep-overflow-list",
+				attrs: { "data-ep-cold-check-overflow-list": "true" },
+			});
+			for (const row of overflowColdCheckRows) {
+				overflowList.appendChild(
+					renderColdCheckRow(
+						ctx,
+						row,
+						snap.todayIso,
+						signal,
+						callbacks,
+						"secondary",
+						clipCountByTopic,
+						topicCourseById,
+						cardHealthByTopic,
+					),
+				);
+			}
+			overflowList.hidden = !expanded;
+
+			toggleBtn.addEventListener(
+				"click",
+				() => {
+					if (callbacks.onToggleColdCheckOverflow) {
+						callbacks.onToggleColdCheckOverflow();
+					} else {
+						expanded = !expanded;
+						overflowList.hidden = !expanded;
+						toggleBtn.setAttribute("aria-expanded", String(expanded));
+						toggleBtn.textContent = labelFor(expanded);
+					}
+				},
+				{ signal },
+			);
+
+			coldCard.append(toggleBtn, overflowList);
+		}
+
+		return coldCard;
+	};
+
+	const renderCompactNewMaterialPanel = (): HTMLElement => {
+		const newPanel = createEl("div", { className: "ep-new-material-panel" });
+		const head = createEl("div", { className: "ep-hero-head" });
+		head.appendChild(createEl("h3", { className: "ep-sub-title", text: "Új anyag tanulása" }));
+		const newHeadRight = createEl("div", { className: "ep-action-group" });
+		if (singleManualNewCourse && callbacks.onToggleCourseSprint) {
+			newHeadRight.appendChild(
+				createSprintToggleButton({
+					courseId: singleManualNewCourse.id,
+					courseName: singleManualNewCourse.name,
+					isSprint: singleManualNewCourse.learningPace === "sprint",
+					signal,
+					onToggle: callbacks.onToggleCourseSprint,
+				}),
+			);
+		}
+		const moreBtnSlot = createEl("span");
+		ctx.ui.mountButton(
+			moreBtnSlot,
+			{
+				label: "Összes tantárgy",
+				variant: "ghost",
+				size: "xs",
+				onClick: callbacks.onOpenCoursesTab,
+			},
+			{ signal },
+		);
+		newHeadRight.appendChild(moreBtnSlot);
+		head.appendChild(newHeadRight);
+		newPanel.appendChild(head);
+
+		const list = createEl("div", { className: "ep-compact-list" });
+		for (const row of dash.newMaterialRows) {
+			const rowCourse =
+				multiManualNewCourses && row.target.kind === "topic"
+					? courseById.get(topicCourseById.get(row.target.topicId) ?? "") ?? null
+					: null;
+			list.appendChild(
+				renderNewMaterialRow(ctx, row, signal, callbacks, false, clipCountByTopic, topicCourseById, rowCourse),
+			);
+		}
+		newPanel.appendChild(list);
+		return newPanel;
+	};
+
+	if (!hasPractice && !hasColdCheck && hasNewMaterial) {
 		// Mód "new-material": 1. fő akciókártya = Új anyag tanulása (1. sor primary Tanulás), alatta kompakt státusz-sáv
 		const newHero = createEl("div", {
 			className: "ep-hero-card ep-new-material-hero",
@@ -1087,8 +1426,17 @@ export function renderTodayView(
 			statusStrip.appendChild(renderTomorrowDetails("ep-subtle-inline"));
 		}
 		section.appendChild(statusStrip);
+	} else if (!hasPractice && hasColdCheck) {
+		// Mód "cold-check": 1. Gyors Hideg Vizsgapróba (~8 perc), 2. Új anyag tanulása, 3. Holnap esedékes
+		section.appendChild(renderColdCheckSection(true));
+		if (hasNewMaterial) {
+			section.appendChild(renderCompactNewMaterialPanel());
+		}
+		if (dash.tomorrowRows.length > 0) {
+			section.appendChild(renderTomorrowDetails("ep-subtle-panel"));
+		}
 	} else {
-		// Mód "practice" vagy "empty": 1. Ma javasolt gyakorlások, 2. Új anyag tanulása, 3. Holnap esedékes
+		// Mód "practice" vagy "empty": 1. Ma javasolt gyakorlások, 2. Gyors Hideg Vizsgapróba, 3. Új anyag tanulása, 4. Holnap esedékes
 		const heroCard = createEl("div", {
 			className: "ep-hero-card",
 			attrs: { "data-ep-focus-mode": hasPractice ? "practice" : "empty" },
@@ -1155,7 +1503,19 @@ export function renderTodayView(
 		} else {
 			const heroList = createEl("div", { className: "ep-hero-list" });
 			for (const row of dash.heroPracticeRows) {
-				heroList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "primary", clipCountByTopic, topicCourseById));
+				heroList.appendChild(
+					renderPracticeRow(
+						ctx,
+						row,
+						snap.todayIso,
+						signal,
+						callbacks,
+						"primary",
+						clipCountByTopic,
+						topicCourseById,
+						cardHealthByTopic,
+					),
+				);
 			}
 			heroCard.appendChild(heroList);
 
@@ -1182,7 +1542,19 @@ export function renderTodayView(
 					attrs: { "data-ep-overflow-list": "true" },
 				});
 				for (const row of overflowRows) {
-					overflowList.appendChild(renderPracticeRow(ctx, row, snap.todayIso, signal, callbacks, "secondary", clipCountByTopic, topicCourseById));
+					overflowList.appendChild(
+						renderPracticeRow(
+							ctx,
+							row,
+							snap.todayIso,
+							signal,
+							callbacks,
+							"secondary",
+							clipCountByTopic,
+							topicCourseById,
+							cardHealthByTopic,
+						),
+					);
 				}
 				overflowList.hidden = !expanded;
 
@@ -1206,50 +1578,14 @@ export function renderTodayView(
 		}
 		section.appendChild(heroCard);
 
+		// Cleanly separated Cold Check section when both full Practice and Cold Check rows exist
+		if (hasColdCheck) {
+			section.appendChild(renderColdCheckSection(false));
+		}
+
 		// 2. Kompakt „Új anyag tanulása” (kizárólag unstarted elemek a vizsgakvóta alapján)
 		if (hasNewMaterial) {
-			const newPanel = createEl("div", { className: "ep-new-material-panel" });
-			const head = createEl("div", { className: "ep-hero-head" });
-			head.appendChild(createEl("h3", { className: "ep-sub-title", text: "Új anyag tanulása" }));
-			const newHeadRight = createEl("div", { className: "ep-action-group" });
-			if (singleManualNewCourse && callbacks.onToggleCourseSprint) {
-				newHeadRight.appendChild(
-					createSprintToggleButton({
-						courseId: singleManualNewCourse.id,
-						courseName: singleManualNewCourse.name,
-						isSprint: singleManualNewCourse.learningPace === "sprint",
-						signal,
-						onToggle: callbacks.onToggleCourseSprint,
-					}),
-				);
-			}
-			const moreBtnSlot = createEl("span");
-			ctx.ui.mountButton(
-				moreBtnSlot,
-				{
-					label: "Összes tantárgy",
-					variant: "ghost",
-					size: "xs",
-					onClick: callbacks.onOpenCoursesTab,
-				},
-				{ signal },
-			);
-			newHeadRight.appendChild(moreBtnSlot);
-			head.appendChild(newHeadRight);
-			newPanel.appendChild(head);
-
-			const list = createEl("div", { className: "ep-compact-list" });
-			for (const row of dash.newMaterialRows) {
-				const rowCourse =
-					multiManualNewCourses && row.target.kind === "topic"
-						? courseById.get(topicCourseById.get(row.target.topicId) ?? "") ?? null
-						: null;
-				list.appendChild(
-					renderNewMaterialRow(ctx, row, signal, callbacks, false, clipCountByTopic, topicCourseById, rowCourse),
-				);
-			}
-			newPanel.appendChild(list);
-			section.appendChild(newPanel);
+			section.appendChild(renderCompactNewMaterialPanel());
 		}
 
 		// 3. Holnap (friss Teach utáni 1 napos hűlés vagy holnap esedékes — diszkrét másodlagos Gyakorlás gombbal!)

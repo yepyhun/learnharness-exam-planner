@@ -24,6 +24,8 @@ export const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 export const MAX_COURSE_NAME_LEN = 120;
 export const MAX_TOPIC_TITLE_LEN = 300;
 export const MAX_TOPIC_NOTES_LEN = 32_000;
+export const MAX_TOPIC_MANDATORY_MINIMUM_LEN = 2_000;
+export const MAX_TOPIC_DEEPENING_EXTRAS_LEN = 2_000;
 export const MAX_COURSE_NOTES_LEN = 12_000;
 export const LAUNCH_TOPIC_NOTES_BUDGET = 8_000;
 export const LAUNCH_COURSE_NOTES_BUDGET = 4_000;
@@ -39,6 +41,10 @@ export const COURSE_MOCK_MISTAKES_MAX_ENTRIES = 8;
 export const COURSE_MOCK_MISTAKES_MAX_CHARS = 1_600;
 export const PRE_EXAM_MISTAKE_WINDOW_DAYS = 14;
 export const MAX_COURSE_MOCK_SESSIONS = 200;
+export const MAX_COLD_CHECK_SESSIONS = 400;
+export const COLD_CHECK_MIN_SEPARATION_MS = 6 * 3_600_000;
+export const COLD_CHECK_DEFAULT_MAX_ITEMS = 3;
+export const COLD_CHECK_DEFAULT_TARGET_MINUTES = 8;
 export const COURSE_MOCK_COURSE_NOTES_BUDGET = 2_000;
 export const COURSE_MOCK_TOPICS_BUDGET = 2_400;
 export const MAX_BUFFER_DAYS = 365;
@@ -74,6 +80,11 @@ export const MAX_SUBJECT_ALIAS_LEN = 80;
 
 export const MAX_PROPOSAL_REASON_LEN = 500;
 export const MAX_PROPOSAL_NOTE_APPEND_LEN = 4_000;
+export const MAX_PROPOSAL_FLASHCARD_CANDIDATES = 5;
+export const MAX_FLASHCARD_CANDIDATE_FRONT_LEN = 200;
+export const MAX_FLASHCARD_CANDIDATE_BACK_LEN = 400;
+export const MAX_PROPOSAL_PRACTICE_FOCUS_LEN = 300;
+export const MAX_PROPOSAL_CLAMPED_REASON_LEN = 300;
 export const MAX_PENDING_PROPOSALS = 50;
 export const MAX_CLOSED_PROPOSALS = 100;
 export const MAX_SYLLABUS_RAW_CHARS = 300_000;
@@ -87,7 +98,11 @@ export const MAX_EXTERNAL_SESSION_LINKS_PER_KEY = 200;
 export const DEFAULT_DAILY_PRACTICE_CAP = 3;
 export const MIN_DAILY_PRACTICE_CAP = 1;
 export const MAX_DAILY_PRACTICE_CAP = 4;
-export const DEFAULT_TARGET_RETENTION = 0.9;
+export const DEFAULT_DAILY_COLD_CHECK_CAP = 4;
+export const MIN_DAILY_COLD_CHECK_CAP = 1;
+export const MAX_DAILY_COLD_CHECK_CAP = 8;
+export const COLD_CHECK_UNIT_TEU = 0.15;
+export const DEFAULT_TARGET_RETENTION = 0.87;
 export const MIN_TARGET_RETENTION = 0.8;
 export const MAX_TARGET_RETENTION = 0.97;
 export const DEFAULT_DAY_START_HOUR = 4;
@@ -332,15 +347,39 @@ export interface PathOverlayConfig {
 
 export interface PracticeFsrsSettings {
 	dailyPracticeCap: number;
+	dailyColdCheckCap?: number;
 	targetRetention: number;
 	dayStartHour: number;
 }
 
 export const DEFAULT_PRACTICE_SETTINGS: PracticeFsrsSettings = {
 	dailyPracticeCap: DEFAULT_DAILY_PRACTICE_CAP,
+	dailyColdCheckCap: DEFAULT_DAILY_COLD_CHECK_CAP,
 	targetRetention: DEFAULT_TARGET_RETENTION,
 	dayStartHour: DEFAULT_DAY_START_HOUR,
 };
+
+export type ColdCheckOutcome = "green" | "isolated_fact_gap" | "structural_error";
+export const COLD_CHECK_OUTCOMES: readonly ColdCheckOutcome[] = [
+	"green",
+	"isolated_fact_gap",
+	"structural_error",
+] as const;
+
+export interface FlashcardCandidate {
+	front: string;
+	back: string;
+}
+
+export interface ColdCheckSessionLink {
+	chatId: string;
+	topicId: string;
+	courseId: string;
+	startedAt: string;
+	maxItems: number;
+	targetMinutes: number;
+	createdAt: string;
+}
 
 export type PracticeRating = 1 | 2 | 3 | 4;
 export type PracticeBadge = "due_today" | "tomorrow" | "ok";
@@ -353,6 +392,9 @@ export interface TopicEvidenceSummary {
 	totalPracticeCount: number;
 	hasOpenRetest: boolean;
 	hasSevereMistake: boolean;
+	fullPracticeCount?: number;
+	coldCheckCount?: number;
+	lastCheckKind?: "cold_check" | "practice" | null;
 }
 export type PracticeTarget =
 	| { kind: "topic"; topicId: string }
@@ -409,6 +451,12 @@ export interface TopicProgressProposal {
 	linkCurrentSession: boolean;
 	appliedStatus?: TopicStatus;
 	appliedConfidence?: ConfidenceLevel;
+	coldCheckOutcome?: ColdCheckOutcome;
+	flashcardCandidates?: FlashcardCandidate[];
+	practiceFocus?: string;
+	mandatoryMinimumVerified?: boolean;
+	deepeningDeferred?: boolean;
+	clampedReason?: string;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -485,6 +533,9 @@ export interface Topic {
 	linkedSessionIds: string[];
 	linkedNodeIds: string[];
 	sourceAnchors?: SourceAnchor[];
+	mandatoryMinimum?: string;
+	deepeningExtras?: string;
+	deepeningDeferred?: boolean;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -595,6 +646,7 @@ export interface ExamPlannerState {
 	roadmapOverlay?: RoadmapOverlayState;
 	momentum?: MomentumPersistedState;
 	courseMockSessions?: Record<string, CourseMockSessionLink>;
+	coldCheckSessions?: Record<string, ColdCheckSessionLink>;
 }
 
 export interface CourseMetrics {
@@ -651,6 +703,10 @@ export interface TopicCardHealth {
 	relearningCount: number;
 	lapsedCount: number;
 	reviewedTodayCount: number;
+	totalLapses?: number;
+	recentAgainCount?: number;
+	recentHardCount?: number;
+	isWobbling?: boolean;
 }
 
 export interface CourseCardHealth {
@@ -787,6 +843,9 @@ export interface SaveTopicInput {
 	linkedSessionIds?: string[];
 	linkedNodeIds?: string[];
 	sourceAnchors?: SourceAnchor[];
+	mandatoryMinimum?: string | null;
+	deepeningExtras?: string | null;
+	deepeningDeferred?: boolean;
 	todayIso?: string;
 }
 
@@ -983,6 +1042,11 @@ export interface PracticeTopicProjection {
 	lastMissClass: string | null;
 	lastVerdictSnippet: string | null;
 	linkedSessionIds: string[];
+	fullPracticeCount?: number;
+	coldCheckCount?: number;
+	lastCheckKind?: "cold_check" | "practice" | null;
+	isColdCheckEligible?: boolean;
+	lastColdCheckOutcome?: ColdCheckOutcome | null;
 	goal?: string;
 	notes?: string;
 }
@@ -1131,6 +1195,8 @@ export interface SmartDashboardSnapshot {
 	practiceSettings: PracticeFsrsSettings;
 	heroPracticeRows: SmartPracticeRow[];
 	overflowPracticeRows?: SmartPracticeRow[];
+	heroColdCheckRows?: SmartPracticeRow[];
+	overflowColdCheckRows?: SmartPracticeRow[];
 	totalDuePracticeCount: number;
 	triageActive: boolean;
 	tomorrowRows: SmartPracticeRow[];
@@ -1156,6 +1222,7 @@ export interface SetPathConfigInput {
 
 export interface SavePracticeSettingsInput {
 	dailyPracticeCap?: number;
+	dailyColdCheckCap?: number;
 	targetRetention?: number;
 	dayStartHour?: number;
 	todayIso?: string;

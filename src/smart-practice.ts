@@ -15,8 +15,10 @@ import {
 	type RawSyncedLearningPath,
 } from "./external-sync.ts";
 import {
+	isTopicColdCheckEligible,
 	projectTopicReadiness,
 	replayFsrs,
+	selectHeroColdCheckRows,
 	selectHeroPracticeRows,
 	studyDay,
 } from "./fsrs-practice.ts";
@@ -64,6 +66,7 @@ import {
 	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
 	COURSE_MOCK_TOPICS_BUDGET,
 	DEFAULT_BUFFER_DAYS,
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	DEFAULT_DAILY_TARGET,
 	LAUNCH_TOPIC_NOTES_BUDGET,
 	MAX_GRAPH_CONTEXT_PICKS,
@@ -73,6 +76,7 @@ import {
 	SINGLE_TOPIC_MISTAKES_MAX_CHARS,
 	SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 	type AvailableLearningPathOption,
+	type ColdCheckOutcome,
 	type ConfidenceLevel,
 	type Course,
 	type CourseMetrics,
@@ -102,6 +106,7 @@ import {
 	type SyncedLearningPathNode,
 	type TodaySummaryLine,
 	type Topic,
+	type TopicCardHealth,
 	type TopicEvidenceLevel,
 	type TopicEvidenceSummary,
 	type TopicProgressProposal,
@@ -140,6 +145,9 @@ export interface ComputeTopicEvidenceInput {
 	hasTeachActivity: boolean;
 	openRetestCount: number;
 	hasSevereMistake: boolean;
+	fullPracticeCount?: number;
+	coldCheckCount?: number;
+	lastCheckKind?: "cold_check" | "practice" | null;
 }
 
 export function computeTopicEvidence(input: ComputeTopicEvidenceInput): TopicEvidenceSummary {
@@ -164,6 +172,9 @@ export function computeTopicEvidence(input: ComputeTopicEvidenceInput): TopicEvi
 		totalPracticeCount,
 		hasOpenRetest,
 		hasSevereMistake,
+		...(input.fullPracticeCount !== undefined ? { fullPracticeCount: input.fullPracticeCount } : {}),
+		...(input.coldCheckCount !== undefined ? { coldCheckCount: input.coldCheckCount } : {}),
+		...(input.lastCheckKind !== undefined ? { lastCheckKind: input.lastCheckKind } : {}),
 	};
 }
 
@@ -211,11 +222,20 @@ function buildSummaryLine(
 	nearestExamDays: number | null,
 	nearestExamName: string | null,
 	duePracticeCount: number,
+	dueColdCheckCount: number,
 	secureCount: number,
 	totalTrackableCount: number,
 ): TodaySummaryLine {
-	const practicePart =
-		duePracticeCount > 0 ? `${duePracticeCount} gyakorlás mára` : "Mára nincs esedékes gyakorlás";
+	let practicePart: string;
+	if (duePracticeCount > 0 && dueColdCheckCount > 0) {
+		practicePart = `${duePracticeCount} gyakorlás + ${dueColdCheckCount} hideg próba mára`;
+	} else if (duePracticeCount > 0) {
+		practicePart = `${duePracticeCount} gyakorlás mára`;
+	} else if (dueColdCheckCount > 0) {
+		practicePart = `${dueColdCheckCount} hideg próba mára`;
+	} else {
+		practicePart = "Mára nincs esedékes gyakorlás";
+	}
 	const securePart = `${secureCount}/${totalTrackableCount} biztos`;
 
 	let text: string;
@@ -234,7 +254,7 @@ function buildSummaryLine(
 	return {
 		nearestExamDays,
 		nearestExamName,
-		duePracticeCount,
+		duePracticeCount: duePracticeCount + dueColdCheckCount,
 		secureCount,
 		totalTrackableCount,
 		text,
@@ -251,6 +271,7 @@ export interface BuildSmartDashboardInput {
 	digestCache: PracticeDigestCache;
 	externalSync: ExternalSyncReader;
 	teachEngagementByChatId?: ReadonlyMap<string, boolean>;
+	cardHealthByTopicId?: ReadonlyMap<string, TopicCardHealth>;
 	questionCountByTargetKey?: Readonly<Record<string, number>>;
 	questions?: readonly ExamQuestionItem[];
 	slotAllocation?: Readonly<Record<string, number>>;
@@ -310,6 +331,12 @@ export function collectRelevantChatIds(
 		}
 	}
 
+	if (state.coldCheckSessions) {
+		for (const chatId of Object.keys(state.coldCheckSessions)) {
+			relevantChatIds.add(chatId);
+		}
+	}
+
 	return relevantChatIds;
 }
 
@@ -320,6 +347,7 @@ export interface InternalTopicContext {
 	digests: PracticeProblemDigest[];
 	openRetests: PracticeProblemDigest[];
 	severeMistakeCount: number;
+	hasTeachActivity: boolean;
 }
 
 function collectDigestsForSessionIds(
@@ -357,6 +385,8 @@ function parseMistakeStudyDay(createdAt: unknown, dayStartHour: number): string 
 	return studyDay(parsedMs, dayStartHour);
 }
 
+const WOBBLE_PRIORITY_NUDGE = 0.18;
+
 function computeTopicDetails(opts: {
 	target: PracticeTarget;
 	title: string;
@@ -371,6 +401,13 @@ function computeTopicDetails(opts: {
 	hasTeachActivity: boolean;
 	lastTeachDay: string | null;
 	digests: PracticeProblemDigest[];
+	fullPracticeDigests?: readonly PracticeProblemDigest[];
+	coldCheckDigests?: readonly PracticeProblemDigest[];
+	coldCheckChatIds?: ReadonlySet<string>;
+	topicStatus?: TopicStatus;
+	topicConfidence?: ConfidenceLevel;
+	lastColdCheckOutcome?: ColdCheckOutcome | null;
+	isWobbling?: boolean;
 	matchedMistracker: readonly ParsedMistrackerEntry[];
 	activeNodeErrors: readonly SyncedLearningPathError[];
 	todayIso: string;
@@ -381,9 +418,10 @@ function computeTopicDetails(opts: {
 }): InternalTopicContext {
 	const targetKey = targetKeyOf(opts.target);
 	const openRetests = getOpenRetestDigests(opts.digests);
+	const aggregateOpts = opts.coldCheckChatIds ? { coldCheckChatIds: opts.coldCheckChatIds } : undefined;
 
 	// 1. Preliminary daily ratings for provenance-aware mistake activity (rating >= 3 is independent of Easy vs Good)
-	const prelimDaily = aggregateDailyRatings(opts.digests, false);
+	const prelimDaily = aggregateDailyRatings(opts.digests, false, aggregateOpts);
 
 	// 2. Active Mistracker entries and learning-path node errors
 	const activeMistracker = opts.matchedMistracker.filter((e) =>
@@ -413,7 +451,8 @@ function computeTopicDetails(opts: {
 	}
 	const activeMistakeCount = activeMistracker.length + opts.activeNodeErrors.length;
 
-	// 3. Végleges FSRS-6 replay (időbeli szűréssel: a jövőbeli hibák nem írják át a korábbi tiszta Easy(4) napokat!)
+	// 3. Final FSRS-6 replay (temporal filter prevents future mistakes from altering past clean Easy(4) days;
+	// Cold Check-only days are capped at Good(3) via aggregateOpts).
 	const activeMistrackerDays = activeMistracker.map((entry) =>
 		parseMistakeStudyDay(entry.createdAt, opts.practiceSettings.dayStartHour),
 	);
@@ -421,14 +460,14 @@ function computeTopicDetails(opts: {
 		if (opts.activeNodeErrors.length > 0 && day >= opts.todayIso) return true;
 		return activeMistrackerDays.some((mDay) => mDay === null || mDay <= day);
 	};
-	const finalDaily = aggregateDailyRatings(opts.digests, hasActiveMistakeOnDay);
+	const finalDaily = aggregateDailyRatings(opts.digests, hasActiveMistakeOnDay, aggregateOpts);
 	const schedule = replayFsrs(finalDaily, {
 		retention: opts.practiceSettings.targetRetention,
 		dayStart: opts.practiceSettings.dayStartHour,
 	});
 	const lastPracticeDay = finalDaily.length > 0 ? finalDaily[finalDaily.length - 1]!.studyDay : null;
 
-	// 4. Read-only vizsgatudatos 2. réteg vetület
+	// 4. Read-only exam-aware layer-2 projection (zero FSRS S/D mutation)
 	const readiness = projectTopicReadiness({
 		schedule,
 		lastPracticeDay,
@@ -444,18 +483,57 @@ function computeTopicDetails(opts: {
 		activeMistakeCount,
 	});
 
+	// P1 Flashcards -> Exam Planner read-only wobble nudge (never mutates FSRS stability/difficulty)
+	const canSurfaceWobble =
+		opts.isWobbling === true &&
+		readiness.lifecycle !== "unstarted" &&
+		lastPracticeDay !== opts.todayIso &&
+		!(readiness.lifecycle === "unpracticed" && opts.lastTeachDay === opts.todayIso);
+	const effectiveDueToday = readiness.dueToday || canSurfaceWobble;
+	const effectiveBadge = effectiveDueToday ? "due_today" : readiness.badge;
+	const effectiveReasonTag = effectiveDueToday ? (readiness.reasonTag ?? "due") : readiness.reasonTag;
+	const effectiveIsSecure = effectiveDueToday ? false : readiness.isSecure;
+	const basePriority = canSurfaceWobble
+		? (readiness.dueToday ? readiness.priorityScore : Math.max(readiness.priorityScore, 0.35)) + WOBBLE_PRIORITY_NUDGE
+		: readiness.priorityScore;
+
 	const yieldBonus =
-		readiness.priorityScore > 0 && typeof opts.yieldPriorityBonus === "number" && Number.isFinite(opts.yieldPriorityBonus)
+		basePriority > 0 && typeof opts.yieldPriorityBonus === "number" && Number.isFinite(opts.yieldPriorityBonus)
 			? opts.yieldPriorityBonus
 			: 0;
-	const adjustedPriorityScore = Number((readiness.priorityScore + yieldBonus).toFixed(8));
+	const adjustedPriorityScore = Number((basePriority + yieldBonus).toFixed(8));
 
+	const fullPracticeCount = opts.fullPracticeDigests ? opts.fullPracticeDigests.length : opts.digests.length;
+	const coldCheckCount = opts.coldCheckDigests ? opts.coldCheckDigests.length : 0;
 	const latestDigest = opts.digests.length > 0 ? opts.digests[opts.digests.length - 1]! : null;
+	const lastCheckKind: "cold_check" | "practice" | null = latestDigest
+		? opts.coldCheckChatIds?.has(latestDigest.chatId)
+			? "cold_check"
+			: "practice"
+		: null;
+	const lastColdCheckOutcome = opts.lastColdCheckOutcome ?? null;
+	const isColdCheckEligible = isTopicColdCheckEligible({
+		sourceKind: opts.sourceKind,
+		lifecycle: readiness.lifecycle,
+		reasonTag: effectiveReasonTag,
+		dueToday: effectiveDueToday,
+		hasSevereMistake,
+		openRetestCount: openRetests.length,
+		status: opts.topicStatus,
+		confidence: opts.topicConfidence,
+		lastColdCheckOutcome,
+		fullPracticeCount,
+		isWobbling: opts.isWobbling === true,
+	});
+
 	const evidence = computeTopicEvidence({
 		digests: opts.digests,
 		hasTeachActivity: opts.hasTeachActivity,
 		openRetestCount: openRetests.length,
 		hasSevereMistake,
+		fullPracticeCount,
+		coldCheckCount,
+		lastCheckKind,
 	});
 	const projection: PracticeTopicProjection = {
 		targetKey,
@@ -471,10 +549,10 @@ function computeTopicDetails(opts: {
 		bufferDays: opts.bufferDays,
 		inBufferWindow: readiness.inBufferWindow,
 		lifecycle: readiness.lifecycle,
-		badge: readiness.badge,
-		reasonTag: readiness.reasonTag,
-		dueToday: readiness.dueToday,
-		isSecure: readiness.isSecure,
+		badge: effectiveBadge,
+		reasonTag: effectiveReasonTag,
+		dueToday: effectiveDueToday,
+		isSecure: effectiveIsSecure,
 		priorityScore: adjustedPriorityScore,
 		reps: schedule.reps,
 		lapses: schedule.lapses,
@@ -494,6 +572,11 @@ function computeTopicDetails(opts: {
 		lastMissClass: latestDigest?.missClass ?? null,
 		lastVerdictSnippet: latestDigest?.verdictSnippet || null,
 		linkedSessionIds: opts.linkedSessionIds,
+		fullPracticeCount,
+		coldCheckCount,
+		lastCheckKind,
+		isColdCheckEligible,
+		lastColdCheckOutcome,
 		...(opts.goal ? { goal: opts.goal } : {}),
 		...(opts.notes ? { notes: opts.notes } : {}),
 	};
@@ -505,6 +588,7 @@ function computeTopicDetails(opts: {
 		digests: opts.digests,
 		openRetests,
 		severeMistakeCount,
+		hasTeachActivity: opts.hasTeachActivity,
 	};
 }
 
@@ -531,6 +615,15 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 } {
 	const practiceSettings = resolvePracticeSettings(input.state);
 	const mockChatIdSet = new Set(Object.keys(input.state.courseMockSessions ?? {}));
+	const coldCheckChatIdSet = new Set(Object.keys(input.state.coldCheckSessions ?? {}));
+	const excludedFromFullPracticeSet = new Set<string>([...mockChatIdSet, ...coldCheckChatIdSet]);
+	const coldCheckChatIdsByTopicId = new Map<string, string[]>();
+	for (const link of Object.values(input.state.coldCheckSessions ?? {})) {
+		if (!link || !link.chatId || !link.topicId) continue;
+		const list = coldCheckChatIdsByTopicId.get(link.topicId);
+		if (list) list.push(link.chatId);
+		else coldCheckChatIdsByTopicId.set(link.topicId, [link.chatId]);
+	}
 	const lpResult = input.externalSync.readLearningPaths();
 	const mtResult = input.externalSync.readMistracker();
 	const courseMap = new Map<string, Course>(input.state.courses.map((c) => [c.id, c]));
@@ -678,6 +771,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		manualLinkedByKey.set(key, effectiveSessions);
 		addContainerKey(course.id, key);
 		for (const sid of effectiveSessions) relevantChatIds.add(sid);
+		const topicColdCheckIds = coldCheckChatIdsByTopicId.get(topic.id) ?? [];
+		for (const cid of topicColdCheckIds) relevantChatIds.add(cid);
 
 		const aliases = [...(course.subjectAliases ?? [])];
 		const linkedRawPath = course.linkedPathId ? rawPathById.get(course.linkedPathId) : undefined;
@@ -689,7 +784,10 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			containerName: course.name,
 			...(aliases.length > 0 ? { containerAliases: aliases } : {}),
 			title: topic.title,
-			sessionIds: effectiveSessions.filter((sid) => !mockChatIdSet.has(sid)),
+			sessionIds: [
+				...effectiveSessions.filter((sid) => !mockChatIdSet.has(sid)),
+				...topicColdCheckIds.filter((cid) => !mockChatIdSet.has(cid)),
+			],
 		});
 	}
 
@@ -781,7 +879,12 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			if (day && (!lastTeachDay || day > lastTeachDay)) lastTeachDay = day;
 		}
 
-		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
+		const fullPracticeDigests = collectDigestsForSessionIds(linkedIds, digestsByChatId, excludedFromFullPracticeSet);
+		const topicColdCheckIds = coldCheckChatIdsByTopicId.get(topic.id) ?? [];
+		const coldCheckDigests = collectDigestsForSessionIds(topicColdCheckIds, digestsByChatId, mockChatIdSet);
+		const digests = [...fullPracticeDigests, ...coldCheckDigests].sort((a, b) => a.timestamp - b.timestamp);
+		const lastColdCheckOutcome = resolveLatestAppliedColdCheckOutcome(topic.id, input.state.proposals);
+		const isWobbling = Boolean(input.cardHealthByTopicId?.get(topic.id)?.isWobbling);
 		const ctx = computeTopicDetails({
 			target,
 			title: topic.title,
@@ -796,6 +899,13 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			hasTeachActivity: teachCount > 0 || inheritedTeachByTopicKey.get(key) === true,
 			lastTeachDay,
 			digests,
+			fullPracticeDigests,
+			coldCheckDigests,
+			coldCheckChatIds: coldCheckChatIdSet,
+			topicStatus: topic.status,
+			topicConfidence: topic.confidence,
+			lastColdCheckOutcome,
+			isWobbling,
 			matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
 			activeNodeErrors: inheritedErrorsByTopicKey.get(key) ?? [],
 			todayIso: input.todayIso,
@@ -833,7 +943,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			teachSessionCount > 0 ||
 			item.node.progression === "in_progress" ||
 			item.node.progression === "consolidated";
-		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
+		const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, excludedFromFullPracticeSet);
 		const ctx = computeTopicDetails({
 			target,
 			title: item.node.title,
@@ -848,6 +958,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			hasTeachActivity,
 			lastTeachDay,
 			digests,
+			fullPracticeDigests: digests,
+			coldCheckDigests: [],
+			coldCheckChatIds: coldCheckChatIdSet,
 			matchedMistracker: matchedMt.byTargetKey.get(item.key) ?? [],
 			activeNodeErrors: item.node.activeErrors,
 			todayIso: input.todayIso,
@@ -945,7 +1058,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 				const hasTeachActivity =
 					teachSessionCount > 0 || node.progression === "in_progress" || node.progression === "consolidated";
 
-				const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, mockChatIdSet);
+				const digests = collectDigestsForSessionIds(linkedIds, digestsByChatId, excludedFromFullPracticeSet);
 				const ctx = computeTopicDetails({
 					target,
 					title: node.title,
@@ -960,6 +1073,9 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 					hasTeachActivity,
 					lastTeachDay,
 					digests,
+					fullPracticeDigests: digests,
+					coldCheckDigests: [],
+					coldCheckChatIds: coldCheckChatIdSet,
 					matchedMistracker: matchedMt.byTargetKey.get(key) ?? [],
 					activeNodeErrors: node.activeErrors,
 					todayIso: input.todayIso,
@@ -1022,11 +1138,22 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		});
 	});
 
-	// Hero Practice sorok (1 sor = 1 konkrét téma, max dailyPracticeCap; lejárt vizsgák kizárva, projectionsByKey/contextsByKey sértetlen!)
+	// Two-pool Hero triage: full Practice (capped at dailyPracticeCap) vs Cold Check (capped at dailyColdCheckCap);
+	// expired exams are excluded while projectionsByKey/contextsByKey stay intact.
 	const activePracticeProjections = allProjections.filter(
 		(p) => p.daysUntilExam === null || p.daysUntilExam >= 0,
 	);
-	const triage = selectHeroPracticeRows(activePracticeProjections, practiceSettings.dailyPracticeCap);
+	const coldCheckCandidates = activePracticeProjections.filter(
+		(p) => p.dueToday && p.isColdCheckEligible === true,
+	);
+	const fullPracticeCandidates = activePracticeProjections.filter(
+		(p) => p.dueToday && p.isColdCheckEligible !== true,
+	);
+	const triage = selectHeroPracticeRows(fullPracticeCandidates, practiceSettings.dailyPracticeCap);
+	const coldCheckTriage = selectHeroColdCheckRows(
+		coldCheckCandidates,
+		practiceSettings.dailyColdCheckCap ?? DEFAULT_DAILY_COLD_CHECK_CAP,
+	);
 	const toRow = (p: PracticeTopicProjection): SmartPracticeRow => ({
 		targetKey: p.targetKey,
 		target: p.target,
@@ -1047,6 +1174,8 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 
 	const heroPracticeRows = triage.selected.map(toRow);
 	const overflowPracticeRows = triage.overflow.map(toRow);
+	const heroColdCheckRows = coldCheckTriage.selected.map(toRow);
+	const overflowColdCheckRows = coldCheckTriage.overflow.map(toRow);
 	const tomorrowRows = activePracticeProjections
 		.filter((p) => p.badge === "tomorrow")
 		.sort((a, b) => b.priorityScore - a.priorityScore || a.title.localeCompare(b.title, "hu"))
@@ -1084,6 +1213,7 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 		nearestExamDays,
 		nearestExamName,
 		triage.totalDueCount,
+		coldCheckTriage.totalDueCount,
 		secureCount,
 		summaryProjections.length,
 	);
@@ -1105,8 +1235,10 @@ export function buildInternalDashboardContext(input: BuildSmartDashboardInput): 
 			practiceSettings,
 			heroPracticeRows,
 			overflowPracticeRows,
+			heroColdCheckRows,
+			overflowColdCheckRows,
 			totalDuePracticeCount: triage.totalDueCount,
-			triageActive: triage.triageActive,
+			triageActive: triage.triageActive || coldCheckTriage.triageActive,
 			tomorrowRows,
 			newMaterialRows,
 			unboundMistakes,
@@ -1433,19 +1565,15 @@ function parseFiniteIsoMs(raw: unknown): number | null {
 	return Number.isFinite(ms) ? ms : null;
 }
 
-export function resolveFreshAppliedProposalReason(
+function findLatestAppliedProposal(
 	topicId: string,
 	proposals: readonly TopicProgressProposal[] | undefined,
-	digests: readonly PracticeProblemDigest[] | undefined,
-): string | null {
+): { proposal: TopicProgressProposal; proposalMs: number; createdAtMs: number; idx: number } | null {
 	if (!proposals || proposals.length === 0) return null;
-
-	let best: { reason: string; proposalMs: number; createdAtMs: number; idx: number } | null = null;
+	let best: { proposal: TopicProgressProposal; proposalMs: number; createdAtMs: number; idx: number } | null = null;
 	for (let idx = 0; idx < proposals.length; idx += 1) {
 		const p = proposals[idx]!;
 		if (p.topicId !== topicId || p.status !== "applied") continue;
-		const cleanReason = sanitizeMistakeField(p.reason, MAX_PROPOSAL_REASON_LEN);
-		if (!cleanReason) continue;
 		const updatedMs = parseFiniteIsoMs(p.updatedAt);
 		const createdMs = parseFiniteIsoMs(p.createdAt);
 		const proposalMs = updatedMs ?? createdMs;
@@ -1458,10 +1586,37 @@ export function resolveFreshAppliedProposalReason(
 			(proposalMs === best.proposalMs &&
 				(createdAtMs > best.createdAtMs || (createdAtMs === best.createdAtMs && idx > best.idx)))
 		) {
-			best = { reason: cleanReason, proposalMs, createdAtMs, idx };
+			best = { proposal: p, proposalMs, createdAtMs, idx };
 		}
 	}
+	return best;
+}
+
+export function resolveLatestAppliedColdCheckOutcome(
+	topicId: string,
+	proposals: readonly TopicProgressProposal[] | undefined,
+): ColdCheckOutcome | null {
+	const best = findLatestAppliedProposal(topicId, proposals);
+	return best?.proposal.coldCheckOutcome ?? null;
+}
+
+export function resolveFreshAppliedProposalReason(
+	topicId: string,
+	proposals: readonly TopicProgressProposal[] | undefined,
+	digests: readonly PracticeProblemDigest[] | undefined,
+): string | null {
+	const best = findLatestAppliedProposal(topicId, proposals);
 	if (!best) return null;
+
+	// Green-close rule: once a topic closes green (or applied >= 7 & understood), suppress stale Teach/miss reasons.
+	const appliedConf = best.proposal.appliedConfidence ?? best.proposal.proposedConfidence;
+	const appliedStat = best.proposal.appliedStatus ?? best.proposal.proposedStatus;
+	if (best.proposal.coldCheckOutcome === "green" || (appliedConf >= 7 && appliedStat === "understood")) {
+		return null;
+	}
+
+	const cleanReason = sanitizeMistakeField(best.proposal.reason, MAX_PROPOSAL_REASON_LEN);
+	if (!cleanReason) return null;
 
 	let latestSuccessfulPracticeMs: number | null = null;
 	for (const d of digests ?? []) {
@@ -1475,7 +1630,7 @@ export function resolveFreshAppliedProposalReason(
 	if (latestSuccessfulPracticeMs !== null && latestSuccessfulPracticeMs > best.proposalMs) {
 		return null;
 	}
-	return best.reason;
+	return cleanReason;
 }
 
 export function collectTopicSavedMistakes(detailCtx: InternalTopicContext | undefined): SavedMistakeInput[] {

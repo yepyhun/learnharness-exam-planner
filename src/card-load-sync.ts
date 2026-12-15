@@ -23,6 +23,7 @@ export type {
 const MAX_CARD_LOAD_FILE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_NEW_LIMIT = 20;
 const STRONG_STABILITY_THRESHOLD_DAYS = 3;
+const RECENT_REVIEW_WINDOW_MS = 14 * 86_400_000;
 const DUE_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const IO_EP_EXTERNAL_KEY_RE = /^ep:([^:]+):/;
 const RETRYABLE_READ_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
@@ -84,6 +85,7 @@ interface NormalizedFsrsSchedule {
 	due: number | null;
 	dueDay: string | null;
 	stability: number | null;
+	lapses: number;
 	lapsed: boolean;
 }
 
@@ -115,10 +117,24 @@ interface NormalizedImageOcclusionStore {
 	logs: NormalizedIoLog[];
 }
 
+interface NormalizedFcFreezeMeta {
+	courseId?: string;
+	topicId?: string;
+	chatId?: string;
+	sourceKind?: string;
+	mistakeId?: string;
+}
+
+interface NormalizedFcDeckMeta {
+	courseId?: string;
+	topicId?: string;
+}
+
 interface NormalizedFcProp {
 	id: string;
 	origin: string;
 	schedule: NormalizedFsrsSchedule;
+	freezeMeta?: NormalizedFcFreezeMeta;
 }
 
 interface NormalizedFcDeck {
@@ -127,6 +143,7 @@ interface NormalizedFcDeck {
 	nameNorm: string;
 	sourceId: string | null;
 	propositionIds: string[];
+	meta?: NormalizedFcDeckMeta;
 }
 
 interface NormalizedFcReview {
@@ -272,12 +289,53 @@ function isValidScheduleState(state: unknown): state is 0 | 1 | 2 | 3 {
 }
 
 function normalizeSchedule(raw: Record<string, unknown>, state: 0 | 1 | 2 | 3): NormalizedFsrsSchedule {
+	const rawLapses =
+		typeof raw.lapses === "number" && Number.isFinite(raw.lapses) && raw.lapses > 0 ? raw.lapses : 0;
 	return {
 		state,
 		due: typeof raw.due === "number" && Number.isFinite(raw.due) ? raw.due : null,
 		dueDay: typeof raw.dueDay === "string" && DUE_DAY_RE.test(raw.dueDay) ? raw.dueDay : null,
 		stability: typeof raw.stability === "number" && Number.isFinite(raw.stability) ? raw.stability : null,
-		lapsed: typeof raw.lapses === "number" && Number.isFinite(raw.lapses) && raw.lapses > 0,
+		lapses: Math.floor(rawLapses),
+		lapsed: rawLapses > 0,
+	};
+}
+
+function readOptionalTrimmedString(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeFreezeMeta(raw: unknown): NormalizedFcFreezeMeta | undefined {
+	if (!isPlainObject(raw)) return undefined;
+	const courseId = readOptionalTrimmedString(raw.courseId);
+	const topicId = readOptionalTrimmedString(raw.topicId);
+	const chatId = readOptionalTrimmedString(raw.chatId);
+	const sourceKind = readOptionalTrimmedString(raw.sourceKind);
+	const mistakeId = readOptionalTrimmedString(raw.mistakeId);
+	if (!courseId && !topicId && !chatId && !sourceKind && !mistakeId) {
+		return undefined;
+	}
+	return {
+		...(courseId ? { courseId } : {}),
+		...(topicId ? { topicId } : {}),
+		...(chatId ? { chatId } : {}),
+		...(sourceKind ? { sourceKind } : {}),
+		...(mistakeId ? { mistakeId } : {}),
+	};
+}
+
+function normalizeDeckMeta(raw: unknown): NormalizedFcDeckMeta | undefined {
+	if (!isPlainObject(raw)) return undefined;
+	const courseId = readOptionalTrimmedString(raw.courseId);
+	const topicId = readOptionalTrimmedString(raw.topicId);
+	if (!courseId && !topicId) {
+		return undefined;
+	}
+	return {
+		...(courseId ? { courseId } : {}),
+		...(topicId ? { topicId } : {}),
 	};
 }
 
@@ -438,22 +496,38 @@ function normalizeFlashcardsStore(
 	const dayStart = resolveDayStart(settings.dayStart ?? settings.dayStartHour);
 
 	const activePropsById = new Map<string, NormalizedFcProp>();
+	const cueToPropId = new Map<string, string>();
 	for (const [propKey, propRaw] of Object.entries(parsed.propositions)) {
 		if (!isPlainObject(propRaw)) continue;
 		if (propRaw.archived === true || propRaw.suspended === true || propRaw.deleted === true) continue;
+		const activeCueIds: string[] = [];
 		if (Array.isArray(propRaw.cues)) {
-			const hasActiveCue = propRaw.cues.some((cue) => isPlainObject(cue) && cue.deleted !== true);
+			let hasActiveCue = false;
+			for (const cue of propRaw.cues) {
+				if (isPlainObject(cue) && cue.deleted !== true) {
+					hasActiveCue = true;
+					const cueId = readOptionalTrimmedString(cue.id);
+					if (cueId) activeCueIds.push(cueId);
+				}
+			}
 			if (!hasActiveCue) continue;
 		}
 		if (!isPlainObject(propRaw.schedule) || !isValidScheduleState(propRaw.schedule.state)) continue;
 
 		const propId = typeof propRaw.id === "string" && propRaw.id.trim() ? propRaw.id : propKey;
 		if (!activePropsById.has(propId)) {
+			const freezeMeta = normalizeFreezeMeta(propRaw.freezeMeta);
 			activePropsById.set(propId, {
 				id: propId,
 				origin: typeof propRaw.origin === "string" ? propRaw.origin : "",
 				schedule: normalizeSchedule(propRaw.schedule, propRaw.schedule.state),
+				...(freezeMeta ? { freezeMeta } : {}),
 			});
+			for (const cueId of activeCueIds) {
+				if (!cueToPropId.has(cueId)) {
+					cueToPropId.set(cueId, propId);
+				}
+			}
 		}
 	}
 
@@ -470,12 +544,14 @@ function normalizeFlashcardsStore(
 		const propositionIds = Array.isArray(deckRaw.propositionIds)
 			? deckRaw.propositionIds.filter((id): id is string => typeof id === "string" && id.length > 0)
 			: [];
+		const meta = normalizeDeckMeta(deckRaw.meta);
 		const deck: NormalizedFcDeck = {
 			id: deckRaw.id,
 			newLimit,
 			nameNorm,
 			sourceId,
 			propositionIds,
+			...(meta ? { meta } : {}),
 		};
 		validDecks.push(deck);
 		if (sourceId) {
@@ -506,9 +582,12 @@ function normalizeFlashcardsStore(
 		const deckIds = Array.isArray(reviewRaw.deckIds)
 			? reviewRaw.deckIds.filter((id): id is string => typeof id === "string")
 			: [];
+		const rawPropId = readOptionalTrimmedString(reviewRaw.propositionId) ?? "";
+		const rawCueId = readOptionalTrimmedString(reviewRaw.cueId) ?? "";
+		const propositionId = rawPropId || (rawCueId ? (cueToPropId.get(rawCueId) ?? "") : "");
 		reviews.push({
 			at: reviewRaw.at,
-			propositionId: typeof reviewRaw.propositionId === "string" ? reviewRaw.propositionId : "",
+			propositionId,
 			rating: typeof reviewRaw.rating === "number" && Number.isFinite(reviewRaw.rating) ? reviewRaw.rating : null,
 			introduced: reviewRaw.introduced === true,
 			deckIds,
@@ -630,6 +709,8 @@ interface FlashcardsProjectionResult {
 	count: PluginCardLoadCount;
 	today: string;
 	todayReviewCountByPropId: Map<string, number>;
+	recentAgainCountByPropId: Map<string, number>;
+	recentHardCountByPropId: Map<string, number>;
 	dueNewPropIds: Set<string>;
 }
 
@@ -673,8 +754,24 @@ function projectFlashcards(
 	let reviewedTodayCount = 0;
 	let againTodayCount = 0;
 	const todayReviewCountByPropId = new Map<string, number>();
+	const recentAgainCountByPropId = new Map<string, number>();
+	const recentHardCountByPropId = new Map<string, number>();
+	const recentWindowStartMs = nowMs - RECENT_REVIEW_WINDOW_MS;
 
 	for (const review of model.reviews) {
+		if (review.propositionId && review.at >= recentWindowStartMs && review.at <= nowMs) {
+			if (review.rating === 1) {
+				recentAgainCountByPropId.set(
+					review.propositionId,
+					(recentAgainCountByPropId.get(review.propositionId) ?? 0) + 1,
+				);
+			} else if (review.rating === 2) {
+				recentHardCountByPropId.set(
+					review.propositionId,
+					(recentHardCountByPropId.get(review.propositionId) ?? 0) + 1,
+				);
+			}
+		}
 		if (review.at < dayStartMs || review.at >= dayEndMs) continue;
 		reviewedTodayCount += 1;
 		if (review.rating === 1) {
@@ -746,6 +843,8 @@ function projectFlashcards(
 		},
 		today,
 		todayReviewCountByPropId,
+		recentAgainCountByPropId,
+		recentHardCountByPropId,
 		dueNewPropIds,
 	};
 }
@@ -867,15 +966,84 @@ function resolveCardOwnership(input: {
 	const excludedFcPropIds = new Set<string>();
 	const excludedIoCards = new Set<NormalizedIoCard>();
 
-	// 1. Flashcards: Topic (Tier 1 + Tier 2) és Course (topic union + deck name/alias)
+	// 1. Flashcards: Topic (Tier 0 explicit -> Tier 1 graph -> Tier 2 session) and Course (Tier 0 + topic union + deck name/alias)
 	if (fcModel) {
+		const topicById = new Map<string, TopicCardHealthInput>(topics.map((t) => [t.id, t]));
+		const courseSpecById = new Map<string, CourseMatchSpec>(courseSpecs.map((s) => [s.course.id, s]));
+		const deckById = new Map<string, NormalizedFcDeck>(fcModel.validDecks.map((d) => [d.id, d]));
+
+		const tier0ClaimedPropIds = new Set<string>();
 		const tier1ClaimedPropIds = new Set<string>();
 		const courseTopicFcPropIds = new Map<string, Set<string>>();
+		const courseTier0FcPropIds = new Map<string, Set<string>>();
 
-		// Tier 1: aktív graph-origin prop, prop.id ∈ (linkedNodeIds ∪ derivedNodeIds)
+		const addToCourseMap = (map: Map<string, Set<string>>, courseId: string, propId: string): void => {
+			let set = map.get(courseId);
+			if (!set) {
+				set = new Set<string>();
+				map.set(courseId, set);
+			}
+			set.add(propId);
+		};
+
 		for (const topic of topics) {
-			const propIds = new Set<string>();
+			topicFcPropIdsByTopicId.set(topic.id, new Set<string>());
+		}
+
+		// Tier 0: explicit ownership via proposition.freezeMeta or deck.meta (before Tier 1 graph and Tier 2 deck.sourceId)
+		// Precedence: prop.freezeMeta.topicId -> prop.freezeMeta.courseId -> deck.meta.topicId -> deck.meta.courseId
+		for (const prop of fcModel.activePropsById.values()) {
+			const propTopicId = prop.freezeMeta?.topicId;
+			if (propTopicId && topicById.has(propTopicId)) {
+				const ownerTopic = topicById.get(propTopicId)!;
+				topicFcPropIdsByTopicId.get(ownerTopic.id)!.add(prop.id);
+				addToCourseMap(courseTopicFcPropIds, ownerTopic.courseId, prop.id);
+				tier0ClaimedPropIds.add(prop.id);
+				continue;
+			}
+
+			const propCourseId = prop.freezeMeta?.courseId;
+			if (propCourseId && courseSpecById.has(propCourseId)) {
+				addToCourseMap(courseTier0FcPropIds, propCourseId, prop.id);
+				tier0ClaimedPropIds.add(prop.id);
+				continue;
+			}
+
+			const memberDeckIds = fcModel.propToDeckIds.get(prop.id) ?? [];
+
+			let matchedDeckTopic = false;
+			for (const deckId of memberDeckIds) {
+				const deckTopicId = deckById.get(deckId)?.meta?.topicId;
+				if (deckTopicId && topicById.has(deckTopicId)) {
+					const ownerTopic = topicById.get(deckTopicId)!;
+					topicFcPropIdsByTopicId.get(ownerTopic.id)!.add(prop.id);
+					addToCourseMap(courseTopicFcPropIds, ownerTopic.courseId, prop.id);
+					matchedDeckTopic = true;
+				}
+			}
+			if (matchedDeckTopic) {
+				tier0ClaimedPropIds.add(prop.id);
+				continue;
+			}
+
+			let matchedDeckCourse = false;
+			for (const deckId of memberDeckIds) {
+				const deckCourseId = deckById.get(deckId)?.meta?.courseId;
+				if (deckCourseId && courseSpecById.has(deckCourseId)) {
+					addToCourseMap(courseTier0FcPropIds, deckCourseId, prop.id);
+					matchedDeckCourse = true;
+				}
+			}
+			if (matchedDeckCourse) {
+				tier0ClaimedPropIds.add(prop.id);
+			}
+		}
+
+		// Tier 1: active graph-origin prop, prop.id in (linkedNodeIds union derivedNodeIds), skipping Tier 0 claimed props
+		for (const topic of topics) {
+			const propIds = topicFcPropIdsByTopicId.get(topic.id)!;
 			for (const nodeId of topic.linkedNodeIds) {
+				if (tier0ClaimedPropIds.has(nodeId)) continue;
 				const prop = fcModel.activePropsById.get(nodeId);
 				if (prop && prop.origin === "graph") {
 					propIds.add(prop.id);
@@ -883,16 +1051,16 @@ function resolveCardOwnership(input: {
 				}
 			}
 			for (const nodeId of topic.derivedNodeIds) {
+				if (tier0ClaimedPropIds.has(nodeId)) continue;
 				const prop = fcModel.activePropsById.get(nodeId);
 				if (prop && prop.origin === "graph") {
 					propIds.add(prop.id);
 					tier1ClaimedPropIds.add(prop.id);
 				}
 			}
-			topicFcPropIdsByTopicId.set(topic.id, propIds);
 		}
 
-		// Tier 2: aktív prop bármely deckből, ahol deck.sourceId ∈ linkedSessionIds, kihagyva a globális Tier-1 propokat
+		// Tier 2: active prop from any deck where deck.sourceId in linkedSessionIds, skipping Tier 0 and global Tier 1 props
 		for (const topic of topics) {
 			const propIds = topicFcPropIdsByTopicId.get(topic.id)!;
 			for (const sessionId of topic.linkedSessionIds) {
@@ -900,20 +1068,15 @@ function resolveCardOwnership(input: {
 				if (!decks) continue;
 				for (const deck of decks) {
 					for (const propId of deck.propositionIds) {
-						if (tier1ClaimedPropIds.has(propId)) continue;
+						if (tier0ClaimedPropIds.has(propId) || tier1ClaimedPropIds.has(propId)) continue;
 						if (!fcModel.activePropsById.has(propId)) continue;
 						propIds.add(propId);
 					}
 				}
 			}
 			if (propIds.size === 0) continue;
-			let courseSet = courseTopicFcPropIds.get(topic.courseId);
-			if (!courseSet) {
-				courseSet = new Set<string>();
-				courseTopicFcPropIds.set(topic.courseId, courseSet);
-			}
 			for (const propId of propIds) {
-				courseSet.add(propId);
+				addToCourseMap(courseTopicFcPropIds, topic.courseId, propId);
 			}
 		}
 
@@ -922,10 +1085,17 @@ function resolveCardOwnership(input: {
 
 		for (const spec of courseSpecs) {
 			const courseFcPropIds = new Set<string>(courseTopicFcPropIds.get(spec.course.id));
+			const tier0CourseProps = courseTier0FcPropIds.get(spec.course.id);
+			if (tier0CourseProps) {
+				for (const propId of tier0CourseProps) {
+					courseFcPropIds.add(propId);
+				}
+			}
 			if (spec.normNames.size > 0) {
 				for (const deck of fcModel.validDecks) {
 					if (deck.nameNorm.length === 0 || !spec.normNames.has(deck.nameNorm)) continue;
 					for (const propId of deck.propositionIds) {
+						if (tier0ClaimedPropIds.has(propId)) continue;
 						if (fcModel.activePropsById.has(propId)) {
 							courseFcPropIds.add(propId);
 						}
@@ -939,7 +1109,7 @@ function resolveCardOwnership(input: {
 			}
 		}
 
-		// Kizárólag lejárt kurzus(ok)hoz tartozó propok kizárása az aktív napi összesítőből
+		// Exclude propositions owned exclusively by expired course(s) from active daily totals
 		for (const propId of expiredFcPropIds) {
 			if (!activeFcPropIds.has(propId)) {
 				excludedFcPropIds.add(propId);
@@ -1016,6 +1186,9 @@ function computeTopicAndCourseCardHealth(input: {
 			let relearningCount = 0;
 			let lapsedCount = 0;
 			let reviewedTodayCount = 0;
+			let totalLapses = 0;
+			let recentAgainCount = 0;
+			let recentHardCount = 0;
 
 			for (const propId of propIds) {
 				const prop = fcModel.activePropsById.get(propId)!;
@@ -1025,8 +1198,14 @@ function computeTopicAndCourseCardHealth(input: {
 				if (isCardStrong(schedule, isDue)) strongCount += 1;
 				if (schedule.state === 3) relearningCount += 1;
 				if (schedule.lapsed) lapsedCount += 1;
+				totalLapses += schedule.lapses;
 				reviewedTodayCount += fcProjection.todayReviewCountByPropId.get(propId) ?? 0;
+				recentAgainCount += fcProjection.recentAgainCountByPropId.get(propId) ?? 0;
+				recentHardCount += fcProjection.recentHardCountByPropId.get(propId) ?? 0;
 			}
+
+			const isWobbling =
+				relearningCount > 0 || recentAgainCount > 0 || lapsedCount >= 2 || recentHardCount >= 2;
 
 			topicHealthByTopicId.set(topic.id, {
 				totalCards: propIds.size,
@@ -1035,6 +1214,10 @@ function computeTopicAndCourseCardHealth(input: {
 				relearningCount,
 				lapsedCount,
 				reviewedTodayCount,
+				totalLapses,
+				recentAgainCount,
+				recentHardCount,
+				isWobbling,
 			});
 		}
 	}

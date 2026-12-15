@@ -11,25 +11,34 @@ import {
 } from "./planner.ts";
 import {
 	BACKUP_FORMAT,
+	COLD_CHECK_DEFAULT_MAX_ITEMS,
+	COLD_CHECK_DEFAULT_TARGET_MINUTES,
+	COLD_CHECK_OUTCOMES,
 	CONFIDENCE_LEVELS,
 	DEFAULT_AI_SETTINGS,
+	DEFAULT_DAILY_COLD_CHECK_CAP,
 	DEFAULT_DAILY_TARGET,
 	DEFAULT_PRACTICE_SETTINGS,
+	DEFAULT_TARGET_RETENTION,
 	EXAM_PLANNER_STATE_VERSION,
 	LEGACY_CONFIDENCE_LEVELS,
 	MAX_BACKUP_BYTES,
 	MAX_BUFFER_DAYS,
 	MAX_CLOSED_PROPOSALS,
+	MAX_COLD_CHECK_SESSIONS,
 	MAX_COURSE_MOCK_SESSIONS,
 	MAX_COURSE_NAME_LEN,
 	MAX_COURSE_NOTES_LEN,
 	MAX_COURSES,
+	MAX_DAILY_COLD_CHECK_CAP,
 	MAX_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MAX_DAILY_PRACTICE_CAP,
 	MAX_DAILY_TARGET,
 	MAX_EFFORT_WEIGHT,
 	MAX_EXTERNAL_LINK_KEYS,
 	MAX_EXTERNAL_SESSION_LINKS_PER_KEY,
+	MAX_FLASHCARD_CANDIDATE_BACK_LEN,
+	MAX_FLASHCARD_CANDIDATE_FRONT_LEN,
 	MAX_MOMENTUM_AWAY_INTERVALS,
 	MAX_MOMENTUM_DAILY_HISTORY,
 	MAX_MOMENTUM_MICRO_GLANCES,
@@ -38,7 +47,10 @@ import {
 	MAX_MOMENTUM_SEEN_BOOT_IDS,
 	MAX_PATH_CONFIGS,
 	MAX_PENDING_PROPOSALS,
+	MAX_PROPOSAL_CLAMPED_REASON_LEN,
+	MAX_PROPOSAL_FLASHCARD_CANDIDATES,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
+	MAX_PROPOSAL_PRACTICE_FOCUS_LEN,
 	MAX_PROPOSAL_REASON_LEN,
 	MAX_ROADMAP_OVERLAY_TEXT_LEN,
 	MAX_ROADMAP_OVERLAY_WEIGHTS,
@@ -52,16 +64,21 @@ import {
 	MAX_SUBJECT_ALIASES,
 	MAX_SYLLABUS_IMPORT_TOPICS,
 	MAX_TARGET_RETENTION,
+	MAX_TOPIC_DEEPENING_EXTRAS_LEN,
+	MAX_TOPIC_MANDATORY_MINIMUM_LEN,
 	MAX_TOPIC_NOTES_LEN,
 	MAX_TOPIC_TITLE_LEN,
 	MAX_TOPICS,
 	MAX_TRIGGER_KEY_LEN,
+	MIN_DAILY_COLD_CHECK_CAP,
 	MIN_DAILY_MOMENTUM_BUDGET_MINUTES,
 	MIN_DAILY_PRACTICE_CAP,
 	MIN_EFFORT_WEIGHT,
 	MIN_TARGET_RETENTION,
 	PROPOSAL_STATUSES,
 	TOPIC_STATUSES,
+	type ColdCheckOutcome,
+	type ColdCheckSessionLink,
 	type ConfidenceLevel,
 	type Course,
 	type CourseLearningDepth,
@@ -76,6 +93,7 @@ import {
 	type ExamPlannerBackupPayload,
 	type ExamPlannerModelRef,
 	type ExamPlannerState,
+	type FlashcardCandidate,
 	type LegacyConfidenceLevel,
 	type MomentumAwayInterval,
 	type MomentumDailyRollup,
@@ -242,6 +260,32 @@ export function validateTopicNotes(notes: unknown, options?: { allowOversized?: 
 		throw new Error(`A jegyzet legfeljebb ${MAX_TOPIC_NOTES_LEN} karakter lehet.`);
 	}
 	return notes;
+}
+
+export function validateTopicMandatoryMinimum(value: unknown): string | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "string") {
+		throw new Error("Topic mandatoryMinimum must be a string.");
+	}
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.length > MAX_TOPIC_MANDATORY_MINIMUM_LEN) {
+		throw new Error(`Topic mandatoryMinimum must be at most ${MAX_TOPIC_MANDATORY_MINIMUM_LEN} characters.`);
+	}
+	return trimmed;
+}
+
+export function validateTopicDeepeningExtras(value: unknown): string | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "string") {
+		throw new Error("Topic deepeningExtras must be a string.");
+	}
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.length > MAX_TOPIC_DEEPENING_EXTRAS_LEN) {
+		throw new Error(`Topic deepeningExtras must be at most ${MAX_TOPIC_DEEPENING_EXTRAS_LEN} characters.`);
+	}
+	return trimmed;
 }
 
 export function validateCourseNotes(notes: unknown, options?: { allowOversized?: boolean }): string | undefined {
@@ -623,6 +667,26 @@ export function validateTopicRecord(
 	if (raw.sourceAnchors !== undefined) {
 		topic.sourceAnchors = validateTopicSourceAnchors(raw.sourceAnchors);
 	}
+	if (raw.mandatoryMinimum !== undefined) {
+		const mandatoryMinimum = validateTopicMandatoryMinimum(raw.mandatoryMinimum);
+		if (mandatoryMinimum !== undefined) {
+			topic.mandatoryMinimum = mandatoryMinimum;
+		}
+	}
+	if (raw.deepeningExtras !== undefined) {
+		const deepeningExtras = validateTopicDeepeningExtras(raw.deepeningExtras);
+		if (deepeningExtras !== undefined) {
+			topic.deepeningExtras = deepeningExtras;
+		}
+	}
+	if (raw.deepeningDeferred !== undefined) {
+		if (typeof raw.deepeningDeferred !== "boolean") {
+			throw new Error("Topic deepeningDeferred must be a boolean.");
+		}
+		if (raw.deepeningDeferred) {
+			topic.deepeningDeferred = true;
+		}
+	}
 	return topic;
 }
 
@@ -740,6 +804,62 @@ export function validateProposalStatus(status: unknown): ProposalStatus {
 	return status as ProposalStatus;
 }
 
+export function validateColdCheckOutcome(value: unknown): ColdCheckOutcome {
+	if (typeof value !== "string" || !(COLD_CHECK_OUTCOMES as readonly string[]).includes(value)) {
+		throw new Error('Invalid coldCheckOutcome (expected "green", "isolated_fact_gap", or "structural_error").');
+	}
+	return value as ColdCheckOutcome;
+}
+
+export function validateFlashcardCandidates(raw: unknown): FlashcardCandidate[] | undefined {
+	if (!Array.isArray(raw)) {
+		throw new Error("Proposal flashcardCandidates must be an array.");
+	}
+	if (raw.length > MAX_PROPOSAL_FLASHCARD_CANDIDATES) {
+		throw new Error(`Proposal flashcardCandidates accepts at most ${MAX_PROPOSAL_FLASHCARD_CANDIDATES} items.`);
+	}
+	const out: FlashcardCandidate[] = [];
+	for (const item of raw) {
+		if (!isPlainObject(item)) {
+			throw new Error("Each flashcard candidate must be an object ({ front, back }).");
+		}
+		if (typeof item.front !== "string" || typeof item.back !== "string") {
+			throw new Error("Each flashcard candidate must have string front and back fields.");
+		}
+		const front = item.front.trim();
+		const back = item.back.trim();
+		if (front.length < 1 || front.length > MAX_FLASHCARD_CANDIDATE_FRONT_LEN) {
+			throw new Error(`Flashcard candidate front must be 1..${MAX_FLASHCARD_CANDIDATE_FRONT_LEN} characters.`);
+		}
+		if (back.length < 1 || back.length > MAX_FLASHCARD_CANDIDATE_BACK_LEN) {
+			throw new Error(`Flashcard candidate back must be 1..${MAX_FLASHCARD_CANDIDATE_BACK_LEN} characters.`);
+		}
+		out.push({ front, back });
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeFlashcardCandidates(raw: unknown): FlashcardCandidate[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: FlashcardCandidate[] = [];
+	for (const item of raw) {
+		if (out.length >= MAX_PROPOSAL_FLASHCARD_CANDIDATES) break;
+		if (!isPlainObject(item)) continue;
+		if (typeof item.front !== "string" || typeof item.back !== "string") continue;
+		const front = item.front.trim().slice(0, MAX_FLASHCARD_CANDIDATE_FRONT_LEN).trim();
+		const back = item.back.trim().slice(0, MAX_FLASHCARD_CANDIDATE_BACK_LEN).trim();
+		if (!front || !back) continue;
+		out.push({ front, back });
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function sanitizeOptionalBoundedText(raw: unknown, maxLen: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim().slice(0, maxLen).trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function validateProposalRecord(
 	raw: unknown,
 	options?: { confidenceScale?: 5 | 10 },
@@ -790,6 +910,45 @@ export function validateProposalRecord(
 	}
 	if (raw.appliedConfidence !== undefined) {
 		record.appliedConfidence = resolveConfidenceForScale(raw.appliedConfidence, scale);
+	}
+	if (raw.coldCheckOutcome !== undefined) {
+		record.coldCheckOutcome = validateColdCheckOutcome(raw.coldCheckOutcome);
+	}
+	if (raw.flashcardCandidates !== undefined) {
+		const candidates = validateFlashcardCandidates(raw.flashcardCandidates);
+		if (candidates !== undefined) {
+			record.flashcardCandidates = candidates;
+		}
+	}
+	if (raw.practiceFocus !== undefined) {
+		if (typeof raw.practiceFocus !== "string" || raw.practiceFocus.trim().length > MAX_PROPOSAL_PRACTICE_FOCUS_LEN) {
+			throw new Error(`Proposal practiceFocus must be a string of at most ${MAX_PROPOSAL_PRACTICE_FOCUS_LEN} characters.`);
+		}
+		const trimmedFocus = raw.practiceFocus.trim();
+		if (trimmedFocus) {
+			record.practiceFocus = trimmedFocus;
+		}
+	}
+	if (raw.mandatoryMinimumVerified !== undefined) {
+		if (typeof raw.mandatoryMinimumVerified !== "boolean") {
+			throw new Error("Proposal mandatoryMinimumVerified must be a boolean.");
+		}
+		record.mandatoryMinimumVerified = raw.mandatoryMinimumVerified;
+	}
+	if (raw.deepeningDeferred !== undefined) {
+		if (typeof raw.deepeningDeferred !== "boolean") {
+			throw new Error("Proposal deepeningDeferred must be a boolean.");
+		}
+		record.deepeningDeferred = raw.deepeningDeferred;
+	}
+	if (raw.clampedReason !== undefined) {
+		if (typeof raw.clampedReason !== "string" || raw.clampedReason.trim().length > MAX_PROPOSAL_CLAMPED_REASON_LEN) {
+			throw new Error(`Proposal clampedReason must be a string of at most ${MAX_PROPOSAL_CLAMPED_REASON_LEN} characters.`);
+		}
+		const trimmedClamped = raw.clampedReason.trim();
+		if (trimmedClamped) {
+			record.clampedReason = trimmedClamped;
+		}
 	}
 	return record;
 }
@@ -867,7 +1026,8 @@ export function resolvePracticeSettings(state: ExamPlannerState): PracticeFsrsSe
 	}
 	return {
 		dailyPracticeCap: raw.dailyPracticeCap,
-		targetRetention: raw.targetRetention,
+		dailyColdCheckCap: raw.dailyColdCheckCap ?? DEFAULT_DAILY_COLD_CHECK_CAP,
+		targetRetention: raw.targetRetention ?? DEFAULT_TARGET_RETENTION,
 		dayStartHour: raw.dayStartHour,
 	};
 }
@@ -885,6 +1045,20 @@ export function validatePracticeSettings(raw: unknown): PracticeFsrsSettings {
 		throw new Error(
 			`A dailyPracticeCap ${MIN_DAILY_PRACTICE_CAP} és ${MAX_DAILY_PRACTICE_CAP} közötti egész szám legyen.`,
 		);
+	}
+	let dailyColdCheckCap: number | undefined;
+	if (raw.dailyColdCheckCap !== undefined) {
+		if (
+			typeof raw.dailyColdCheckCap !== "number" ||
+			!Number.isInteger(raw.dailyColdCheckCap) ||
+			raw.dailyColdCheckCap < MIN_DAILY_COLD_CHECK_CAP ||
+			raw.dailyColdCheckCap > MAX_DAILY_COLD_CHECK_CAP
+		) {
+			throw new Error(
+				`dailyColdCheckCap must be an integer between ${MIN_DAILY_COLD_CHECK_CAP} and ${MAX_DAILY_COLD_CHECK_CAP}.`,
+			);
+		}
+		dailyColdCheckCap = raw.dailyColdCheckCap;
 	}
 	if (
 		typeof raw.targetRetention !== "number" ||
@@ -904,11 +1078,15 @@ export function validatePracticeSettings(raw: unknown): PracticeFsrsSettings {
 	) {
 		throw new Error("A dayStartHour 0 és 23 közötti egész szám legyen.");
 	}
-	return {
+	const validated: PracticeFsrsSettings = {
 		dailyPracticeCap: raw.dailyPracticeCap,
 		targetRetention: Number(raw.targetRetention.toFixed(4)),
 		dayStartHour: raw.dayStartHour,
 	};
+	if (dailyColdCheckCap !== undefined) {
+		validated.dailyColdCheckCap = dailyColdCheckCap;
+	}
+	return validated;
 }
 
 export function validatePathOverlayConfig(raw: unknown): PathOverlayConfig {
@@ -1090,6 +1268,104 @@ export function validateCourseMockSessions(raw: unknown): Record<string, CourseM
 		collected[trimmedKey] = validated;
 	}
 	return pruneCourseMockSessions(collected, MAX_COURSE_MOCK_SESSIONS);
+}
+
+export function validateColdCheckSessionLink(raw: unknown, keyHint?: string): ColdCheckSessionLink {
+	if (!isPlainObject(raw)) {
+		throw new Error("coldCheckSessions entry must be an object.");
+	}
+	const chatId = validateNonEmptyId(raw.chatId, "coldCheckSessions.chatId", 200);
+	if (keyHint !== undefined && keyHint !== chatId) {
+		throw new Error(`coldCheckSessions key ("${keyHint}") does not match chatId ("${chatId}").`);
+	}
+	const topicId = validateNonEmptyId(raw.topicId, "coldCheckSessions.topicId", 128);
+	const courseId = validateNonEmptyId(raw.courseId, "coldCheckSessions.courseId", 128);
+	const startedAt = validateIsoTimestamp(raw.startedAt, "coldCheckSessions.startedAt");
+	if (typeof raw.maxItems !== "number" || !Number.isInteger(raw.maxItems) || raw.maxItems < 1 || raw.maxItems > 20) {
+		throw new Error("coldCheckSessions.maxItems must be an integer between 1 and 20.");
+	}
+	if (
+		typeof raw.targetMinutes !== "number" ||
+		!Number.isInteger(raw.targetMinutes) ||
+		raw.targetMinutes < 1 ||
+		raw.targetMinutes > 120
+	) {
+		throw new Error("coldCheckSessions.targetMinutes must be an integer between 1 and 120.");
+	}
+	const createdAt = validateIsoTimestamp(raw.createdAt, "coldCheckSessions.createdAt");
+	return {
+		chatId,
+		topicId,
+		courseId,
+		startedAt,
+		maxItems: raw.maxItems,
+		targetMinutes: raw.targetMinutes,
+		createdAt,
+	};
+}
+
+export function pruneColdCheckSessions(
+	sessions: Readonly<Record<string, ColdCheckSessionLink>> | undefined,
+	maxEntries = MAX_COLD_CHECK_SESSIONS,
+): Record<string, ColdCheckSessionLink> | undefined {
+	if (!sessions) return undefined;
+	const items = Object.values(sessions);
+	if (items.length === 0) return undefined;
+	const cap = Math.max(1, Math.floor(maxEntries));
+	const sorted =
+		items.length > cap
+			? [...items]
+					.sort((a, b) => {
+						const ta = Date.parse(a.createdAt);
+						const tb = Date.parse(b.createdAt);
+						const va = Number.isFinite(ta) ? ta : 0;
+						const vb = Number.isFinite(tb) ? tb : 0;
+						if (va !== vb) return vb - va;
+						return b.chatId.localeCompare(a.chatId, "en");
+					})
+					.slice(0, cap)
+			: items;
+	const out: Record<string, ColdCheckSessionLink> = {};
+	for (const item of sorted) {
+		if (!isForbiddenKey(item.chatId)) {
+			out[item.chatId] = item;
+		}
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function pruneColdCheckSessionsForValidRefs(
+	sessions: Readonly<Record<string, ColdCheckSessionLink>> | undefined,
+	validCourseIds: ReadonlySet<string>,
+	validTopicIds: ReadonlySet<string>,
+	topicCourseById?: ReadonlyMap<string, string>,
+): Record<string, ColdCheckSessionLink> | undefined {
+	if (!sessions) return undefined;
+	const out: Record<string, ColdCheckSessionLink> = {};
+	for (const [key, link] of Object.entries(sessions)) {
+		if (isForbiddenKey(key) || isForbiddenKey(link.chatId)) continue;
+		if (!validCourseIds.has(link.courseId) || !validTopicIds.has(link.topicId)) continue;
+		if (topicCourseById && topicCourseById.get(link.topicId) !== link.courseId) continue;
+		out[link.chatId] = link;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function validateColdCheckSessions(raw: unknown): Record<string, ColdCheckSessionLink> | undefined {
+	if (!isPlainObject(raw)) {
+		throw new Error("coldCheckSessions must be an object.");
+	}
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_COLD_CHECK_SESSIONS * 2) {
+		throw new Error(`Too many coldCheckSessions entries (${entries.length} > ${MAX_COLD_CHECK_SESSIONS * 2}).`);
+	}
+	const collected: Record<string, ColdCheckSessionLink> = {};
+	for (const [key, value] of entries) {
+		const trimmedKey = validateNonEmptyId(key, "coldCheckSessions key", 200);
+		const validated = validateColdCheckSessionLink(value, trimmedKey);
+		collected[trimmedKey] = validated;
+	}
+	return pruneColdCheckSessions(collected, MAX_COLD_CHECK_SESSIONS);
 }
 
 export function validateRoadmapOverlay(raw: unknown): RoadmapOverlayState {
@@ -1446,6 +1722,7 @@ export function withStatePreserved(
 		roadmapOverlay?: RoadmapOverlayState | null;
 		momentum?: MomentumPersistedState | null;
 		courseMockSessions?: Record<string, CourseMockSessionLink> | null;
+		coldCheckSessions?: Record<string, ColdCheckSessionLink> | null;
 	},
 ): ExamPlannerState {
 	const next: ExamPlannerState = {
@@ -1542,6 +1819,15 @@ export function withStatePreserved(
 	if (rawCourseMockSessions !== undefined && Object.keys(rawCourseMockSessions).length > 0) {
 		next.courseMockSessions = rawCourseMockSessions;
 	}
+	const rawColdCheckSessions =
+		patch.coldCheckSessions === null
+			? undefined
+			: patch.coldCheckSessions !== undefined
+				? patch.coldCheckSessions
+				: prev.coldCheckSessions;
+	if (rawColdCheckSessions !== undefined && Object.keys(rawColdCheckSessions).length > 0) {
+		next.coldCheckSessions = rawColdCheckSessions;
+	}
 	return next;
 }
 
@@ -1559,6 +1845,7 @@ export function buildPrunedStateAfterRefChange(
 	const nextTopics = patch.topics ?? prev.topics;
 	const validCourseIds = new Set(nextCourses.map((c) => c.id));
 	const validTopicIds = new Set(nextTopics.map((t) => t.id));
+	const topicCourseById = new Map(nextTopics.map((t) => [t.id, t.courseId]));
 
 	const baseProposals = patch.proposals !== undefined ? patch.proposals : prev.proposals;
 	const filteredProposals =
@@ -1579,12 +1866,27 @@ export function buildPrunedStateAfterRefChange(
 				? null
 				: undefined;
 
+	const rawColdChecks =
+		patch.coldCheckSessions === null
+			? undefined
+			: patch.coldCheckSessions !== undefined
+				? patch.coldCheckSessions
+				: prev.coldCheckSessions;
+	const prunedColdChecks =
+		rawColdChecks !== undefined
+			? (pruneColdCheckSessionsForValidRefs(rawColdChecks, validCourseIds, validTopicIds, topicCourseById) ??
+				null)
+			: patch.coldCheckSessions === null
+				? null
+				: undefined;
+
 	const baseNext = withStatePreserved(prev, {
 		...patch,
 		courses: nextCourses,
 		topics: nextTopics,
 		...(filteredProposals !== undefined ? { proposals: filteredProposals } : {}),
 		...(prunedMocks !== undefined ? { courseMockSessions: prunedMocks } : {}),
+		...(prunedColdChecks !== undefined ? { coldCheckSessions: prunedColdChecks } : {}),
 	});
 
 	const shouldPruneOverlay = opts?.pruneOverlay ?? opts?.collectValidTargetKeys !== undefined;
@@ -1678,6 +1980,23 @@ export function validateStateRecordsDetailed(
 		const validatedMocks = validateCourseMockSessions(raw.courseMockSessions);
 		if (validatedMocks !== undefined) {
 			result.courseMockSessions = validatedMocks;
+		}
+	}
+	if (raw.coldCheckSessions !== undefined) {
+		const validatedColdChecks = validateColdCheckSessions(raw.coldCheckSessions);
+		if (validatedColdChecks !== undefined) {
+			const validCourseIds = new Set(courses.map((c) => c.id));
+			const validTopicIds = new Set(topics.map((t) => t.id));
+			const topicCourseById = new Map(topics.map((t) => [t.id, t.courseId]));
+			const prunedColdChecks = pruneColdCheckSessionsForValidRefs(
+				validatedColdChecks,
+				validCourseIds,
+				validTopicIds,
+				topicCourseById,
+			);
+			if (prunedColdChecks !== undefined) {
+				result.coldCheckSessions = prunedColdChecks;
+			}
 		}
 	}
 	let oversizedNoteCount = 0;
@@ -1929,6 +2248,22 @@ export interface CreateProposalInput {
 	reason: string;
 	noteAppend: string;
 	linkCurrentSession: boolean;
+	coldCheckOutcome?: ColdCheckOutcome;
+	flashcardCandidates?: FlashcardCandidate[];
+	practiceFocus?: string;
+	mandatoryMinimumVerified?: boolean;
+	deepeningDeferred?: boolean;
+	clampedReason?: string;
+}
+
+export interface LinkColdCheckSessionInput {
+	chatId: string;
+	topicId: string;
+	courseId: string;
+	startedAt?: string;
+	maxItems?: number;
+	targetMinutes?: number;
+	createdAt?: string;
 }
 
 export interface StoreTransaction {
@@ -1962,6 +2297,7 @@ export interface StoreTransaction {
 	updatePracticeSettings(input: Record<string, unknown>): PracticeFsrsSettings;
 	updatePathConfig(input: Record<string, unknown>, todayIso: string): PathOverlayConfig;
 	linkCourseMockSession(input: Record<string, unknown>): CourseMockSessionLink;
+	linkColdCheckSession(link: ColdCheckSessionLink | LinkColdCheckSessionInput): ColdCheckSessionLink;
 	importBackup(
 		input: { mode: unknown; rawJson: unknown },
 		opts?: {
@@ -2318,6 +2654,25 @@ export class ExamPlannerStore {
 						input.sourceAnchors === undefined
 							? prev.sourceAnchors
 							: validateTopicSourceAnchors(input.sourceAnchors);
+					const hasMandatoryMinimumInput = "mandatoryMinimum" in input;
+					const nextMandatoryMinimum = hasMandatoryMinimumInput
+						? validateTopicMandatoryMinimum(input.mandatoryMinimum)
+						: prev.mandatoryMinimum;
+					const hasDeepeningExtrasInput = "deepeningExtras" in input;
+					const nextDeepeningExtras = hasDeepeningExtrasInput
+						? validateTopicDeepeningExtras(input.deepeningExtras)
+						: prev.deepeningExtras;
+					const hasDeepeningDeferredInput = "deepeningDeferred" in input;
+					let nextDeepeningDeferred = prev.deepeningDeferred;
+					if (hasDeepeningDeferredInput) {
+						if (input.deepeningDeferred === undefined || input.deepeningDeferred === null) {
+							nextDeepeningDeferred = undefined;
+						} else if (typeof input.deepeningDeferred === "boolean") {
+							nextDeepeningDeferred = input.deepeningDeferred ? true : undefined;
+						} else {
+							throw new Error("Topic deepeningDeferred must be a boolean.");
+						}
+					}
 
 					const updated: Topic = {
 						...prev,
@@ -2333,6 +2688,21 @@ export class ExamPlannerStore {
 						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
 						updatedAt: nowIso,
 					};
+					if (nextMandatoryMinimum !== undefined) {
+						updated.mandatoryMinimum = nextMandatoryMinimum;
+					} else {
+						delete updated.mandatoryMinimum;
+					}
+					if (nextDeepeningExtras !== undefined) {
+						updated.deepeningExtras = nextDeepeningExtras;
+					} else {
+						delete updated.deepeningExtras;
+					}
+					if (nextDeepeningDeferred === true) {
+						updated.deepeningDeferred = true;
+					} else {
+						delete updated.deepeningDeferred;
+					}
 					seededMomentum = opts?.beforeUpdateCommit?.(state);
 					nextTopics = [...state.topics];
 					nextTopics[idx] = updated;
@@ -2372,6 +2742,17 @@ export class ExamPlannerStore {
 						input.linkedNodeIds === undefined ? [] : validateIdArray(input.linkedNodeIds, "linkedNodeIds");
 					const sourceAnchors =
 						input.sourceAnchors === undefined ? undefined : validateTopicSourceAnchors(input.sourceAnchors);
+					const mandatoryMinimum = validateTopicMandatoryMinimum(input.mandatoryMinimum);
+					const deepeningExtras = validateTopicDeepeningExtras(input.deepeningExtras);
+					let deepeningDeferred: true | undefined;
+					if (input.deepeningDeferred !== undefined && input.deepeningDeferred !== null) {
+						if (typeof input.deepeningDeferred !== "boolean") {
+							throw new Error("Topic deepeningDeferred must be a boolean.");
+						}
+						if (input.deepeningDeferred) {
+							deepeningDeferred = true;
+						}
+					}
 
 					const created: Topic = {
 						id: `topic_${randomUUID()}`,
@@ -2385,6 +2766,9 @@ export class ExamPlannerStore {
 						linkedSessionIds,
 						linkedNodeIds,
 						...(sourceAnchors !== undefined ? { sourceAnchors } : {}),
+						...(mandatoryMinimum !== undefined ? { mandatoryMinimum } : {}),
+						...(deepeningExtras !== undefined ? { deepeningExtras } : {}),
+						...(deepeningDeferred === true ? { deepeningDeferred: true } : {}),
 						createdAt: nowIso,
 						updatedAt: nowIso,
 					};
@@ -2570,6 +2954,18 @@ export class ExamPlannerStore {
 				const proposedConfidence = validateConfidence(req.proposedConfidence);
 				const reason = validateProposalReason(req.reason);
 				const noteAppend = validateProposalNoteAppend(req.noteAppend);
+				const coldCheckOutcome =
+					req.coldCheckOutcome !== undefined ? validateColdCheckOutcome(req.coldCheckOutcome) : undefined;
+				const flashcardCandidates =
+					req.flashcardCandidates !== undefined
+						? sanitizeFlashcardCandidates(req.flashcardCandidates)
+						: undefined;
+				const practiceFocus = sanitizeOptionalBoundedText(req.practiceFocus, MAX_PROPOSAL_PRACTICE_FOCUS_LEN);
+				const clampedReason = sanitizeOptionalBoundedText(req.clampedReason, MAX_PROPOSAL_CLAMPED_REASON_LEN);
+				const mandatoryMinimumVerified =
+					typeof req.mandatoryMinimumVerified === "boolean" ? req.mandatoryMinimumVerified : undefined;
+				const deepeningDeferred =
+					typeof req.deepeningDeferred === "boolean" ? req.deepeningDeferred : undefined;
 				const nowIso = new Date().toISOString();
 
 				const proposal: TopicProgressProposal = {
@@ -2588,6 +2984,12 @@ export class ExamPlannerStore {
 					noteAppend,
 					reason,
 					linkCurrentSession: Boolean(req.linkCurrentSession),
+					...(coldCheckOutcome !== undefined ? { coldCheckOutcome } : {}),
+					...(flashcardCandidates !== undefined ? { flashcardCandidates } : {}),
+					...(practiceFocus !== undefined ? { practiceFocus } : {}),
+					...(mandatoryMinimumVerified !== undefined ? { mandatoryMinimumVerified } : {}),
+					...(deepeningDeferred !== undefined ? { deepeningDeferred } : {}),
+					...(clampedReason !== undefined ? { clampedReason } : {}),
 					createdAt: nowIso,
 					updatedAt: nowIso,
 				};
@@ -2650,8 +3052,12 @@ export class ExamPlannerStore {
 				validateTopicNotes(mergedNotes);
 
 				const isCourseMockChat = Boolean(state.courseMockSessions?.[proposal.chatId]);
+				const isColdCheckChat = Boolean(state.coldCheckSessions?.[proposal.chatId]);
 				const linkedSessionIds =
-					linkCurrentSession && !isCourseMockChat && !prevTopic.linkedSessionIds.includes(proposal.chatId)
+					linkCurrentSession &&
+					!isCourseMockChat &&
+					!isColdCheckChat &&
+					!prevTopic.linkedSessionIds.includes(proposal.chatId)
 						? [...prevTopic.linkedSessionIds, proposal.chatId]
 						: prevTopic.linkedSessionIds;
 
@@ -2665,6 +3071,11 @@ export class ExamPlannerStore {
 					linkedSessionIds,
 					updatedAt: nowIso,
 				};
+				if (proposal.deepeningDeferred === false || targetConfidence >= 8) {
+					delete updatedTopic.deepeningDeferred;
+				} else if (proposal.deepeningDeferred === true) {
+					updatedTopic.deepeningDeferred = true;
+				}
 
 				const updatedProposal: TopicProgressProposal = {
 					...proposal,
@@ -2728,10 +3139,15 @@ export class ExamPlannerStore {
 			updatePracticeSettings(input: Record<string, unknown>): PracticeFsrsSettings {
 				const state = store.currentState;
 				const current = resolvePracticeSettings(state);
+				const nextDailyColdCheckCap =
+					input.dailyColdCheckCap !== undefined
+						? input.dailyColdCheckCap
+						: state.practiceSettings?.dailyColdCheckCap;
 				const validated = validatePracticeSettings({
 					dailyPracticeCap: input.dailyPracticeCap ?? current.dailyPracticeCap,
 					targetRetention: input.targetRetention ?? current.targetRetention,
 					dayStartHour: input.dayStartHour ?? current.dayStartHour,
+					...(nextDailyColdCheckCap !== undefined ? { dailyColdCheckCap: nextDailyColdCheckCap } : {}),
 				});
 				store.commit(withStatePreserved(state, { practiceSettings: validated }));
 				return validated;
@@ -2848,6 +3264,34 @@ export class ExamPlannerStore {
 				const pruned = pruneCourseMockSessions(merged, MAX_COURSE_MOCK_SESSIONS);
 				store.commit(withStatePreserved(state, { courseMockSessions: pruned ?? null }));
 				return link;
+			},
+
+			linkColdCheckSession(input: ColdCheckSessionLink | LinkColdCheckSessionInput): ColdCheckSessionLink {
+				const state = store.currentState;
+				const nowIso = new Date().toISOString();
+				const validated = validateColdCheckSessionLink({
+					chatId: input.chatId,
+					topicId: input.topicId,
+					courseId: input.courseId,
+					startedAt: input.startedAt ?? nowIso,
+					maxItems: input.maxItems ?? COLD_CHECK_DEFAULT_MAX_ITEMS,
+					targetMinutes: input.targetMinutes ?? COLD_CHECK_DEFAULT_TARGET_MINUTES,
+					createdAt: input.createdAt ?? nowIso,
+				});
+				if (!state.courses.some((c) => c.id === validated.courseId)) {
+					throw new Error(`Course not found: "${validated.courseId}".`);
+				}
+				const topic = state.topics.find((t) => t.id === validated.topicId);
+				if (!topic || topic.courseId !== validated.courseId) {
+					throw new Error(`Topic not found in course "${validated.courseId}": "${validated.topicId}".`);
+				}
+				const merged: Record<string, ColdCheckSessionLink> = {
+					...(state.coldCheckSessions ?? {}),
+					[validated.chatId]: validated,
+				};
+				const pruned = pruneColdCheckSessions(merged, MAX_COLD_CHECK_SESSIONS);
+				store.commit(withStatePreserved(state, { coldCheckSessions: pruned ?? null }));
+				return validated;
 			},
 
 			importBackup(

@@ -2,6 +2,7 @@ import type {
 	CourseMockMistakeWindow,
 	CourseMockMode,
 	CourseMockQuestionCount,
+	GraphContextPick,
 	PracticeTarget,
 	PrepareCourseMockLaunchResult,
 	PrepareSessionLaunchResult,
@@ -398,5 +399,110 @@ export async function launchCourseMockSession(
 		chatId,
 		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
 		selectedTopicIds: prepared.selectedTopicIds,
+	};
+}
+
+export interface LaunchColdCheckInput {
+	topicId: string;
+}
+
+export interface PrepareColdCheckLaunchPayload {
+	topicId: string;
+	courseId: string;
+	title: string;
+	prompt: string;
+	propositions?: GraphContextPick[];
+	maxItems?: number;
+	targetMinutes?: number;
+}
+
+/** Launches a short Cold Check session (native practice chat, never sends skipProbing). */
+export async function launchColdCheckSession(
+	deps: LaunchTopicSessionDeps,
+	input: LaunchColdCheckInput,
+): Promise<{ chatId: string; title: string; topicId: string; courseId: string }> {
+	const todayParam = deps.todayIso !== undefined ? { todayIso: deps.todayIso } : {};
+	const prepared = await deps.call<PrepareColdCheckLaunchPayload>("prepare-cold-check-launch", {
+		topicId: input.topicId,
+		...todayParam,
+	});
+
+	if (deps.signal?.aborted) {
+		throw new Error("A hideg próba indítása megszakadt.");
+	}
+
+	const propositions = Array.isArray(prepared.propositions) ? prepared.propositions : [];
+	const body: Record<string, unknown> = {
+		title: prepared.title,
+		kind: "practice",
+		...(propositions.length > 0 ? { graphContext: { propositions } } : {}),
+	};
+
+	const res = deps.fetchFn
+		? await deps.fetchFn("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			})
+		: await fetch("/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				...(deps.signal ? { signal: deps.signal } : {}),
+			});
+
+	if (!res.ok) {
+		throw new Error(`Nem sikerült létrehozni az új hideg próba munkamenetet (HTTP ${res.status}).`);
+	}
+
+	const created = (await res.json()) as { id?: unknown; title?: unknown };
+	const chatId = typeof created?.id === "string" ? created.id : "";
+	if (!VALID_CHAT_ID_RE.test(chatId)) {
+		throw new Error("A szerver érvénytelen munkamenet-azonosítót adott vissza.");
+	}
+
+	const storage: StorageLike | null =
+		deps.storage ?? (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+	if (!storage) {
+		throw new Error("A böngésző sessionStorage nem érhető el — a nyitó prompt nem tárolható.");
+	}
+
+	const stashedOk = stashOpeningPromptWithReadback(chatId, prepared.prompt, storage);
+	if (!stashedOk) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("Nem sikerült eltárolni a nyitó promptot a sessionStorage-ban (read-back hiba).");
+	}
+
+	const resolvedTopicId =
+		typeof prepared.topicId === "string" && prepared.topicId.trim() ? prepared.topicId.trim() : input.topicId;
+	const resolvedCourseId = typeof prepared.courseId === "string" ? prepared.courseId.trim() : "";
+
+	try {
+		await deps.call("link-cold-check-session", {
+			chatId,
+			topicId: resolvedTopicId,
+			courseId: resolvedCourseId,
+			startedAt: new Date().toISOString(),
+			...(prepared.maxItems !== undefined ? { maxItems: prepared.maxItems } : {}),
+			...(prepared.targetMinutes !== undefined ? { targetMinutes: prepared.targetMinutes } : {}),
+			...todayParam,
+		});
+	} catch (error) {
+		clearOpeningPromptKey(chatId, storage);
+		throw error;
+	}
+
+	if (deps.signal?.aborted) {
+		clearOpeningPromptKey(chatId, storage);
+		throw new Error("A hideg próba indítása megszakadt.");
+	}
+
+	deps.openSession(chatId);
+	return {
+		chatId,
+		title: typeof created.title === "string" && created.title.trim() ? created.title : prepared.title,
+		topicId: resolvedTopicId,
+		courseId: resolvedCourseId,
 	};
 }

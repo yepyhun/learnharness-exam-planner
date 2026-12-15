@@ -2,6 +2,7 @@ import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { launchCourseMockSession } from "./session-launcher.ts";
 import {
 	COURSE_MOCK_MISTAKES_MAX_ENTRIES,
+	DEFAULT_TARGET_RETENTION,
 	type CourseMockMetadataResult,
 	type CourseMockMistakeWindow,
 	type CourseMockMode,
@@ -89,7 +90,7 @@ export function buildBaselineCourseMockMetadata(
 	const daysUntilExam = metrics?.daysUntilExam ?? 0;
 	const projections = snap.smartDashboard?.projectionsByKey ?? {};
 	const qByTarget = snap.questionBankSummary?.questionCountByTargetKey ?? {};
-	const targetRetention = snap.practiceSettings?.targetRetention ?? 0.9;
+	const targetRetention = snap.practiceSettings?.targetRetention ?? DEFAULT_TARGET_RETENTION;
 
 	const courseTopics = snap.state.topics
 		.filter((t) => t.courseId === courseId)

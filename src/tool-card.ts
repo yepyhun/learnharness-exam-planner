@@ -1,13 +1,18 @@
 import type { PluginFrontendContext, PluginToolRenderProps } from "learnharness-plugin-api";
 import { formatConfidenceOption, isConfidenceLevel } from "./confidence.ts";
 import { createConfidenceSelectWidget } from "./confidence-ui.ts";
+import { checkFlashcardsAvailable, commitFreezeCards } from "./flashcards-bridge.ts";
+import { launchSmartSession } from "./session-launcher.ts";
 import {
+	COLD_CHECK_OUTCOMES,
 	MAX_PROPOSAL_NOTE_APPEND_LEN,
 	MAX_TOPIC_NOTES_LEN,
 	TOPIC_STATUSES,
 	type ApplyProgressProposalResult,
+	type ColdCheckOutcome,
 	type ConfidenceLevel,
 	type DismissProgressProposalResult,
+	type FlashcardCandidate,
 	type GetProgressProposalResult,
 	type TopicProgressProposal,
 	type TopicStatus,
@@ -18,6 +23,8 @@ interface ProposalToolDetails {
 	confidenceScale?: number;
 	proposalId?: string;
 	topicId?: string;
+	courseId?: string;
+	chatId?: string;
 	topicTitle?: string;
 	courseName?: string;
 	beforeStatus?: TopicStatus;
@@ -25,6 +32,41 @@ interface ProposalToolDetails {
 	proposedStatus?: TopicStatus;
 	proposedConfidence?: ConfidenceLevel;
 	reason?: string;
+	coldCheckOutcome?: ColdCheckOutcome;
+	flashcardCandidates?: FlashcardCandidate[];
+	practiceFocus?: string;
+	clampedReason?: string;
+}
+
+const COLD_CHECK_OUTCOME_META: Record<ColdCheckOutcome, { label: string; color: string }> = {
+	green: { label: "Hideg próba: Tiszta zöld", color: "var(--lh-success)" },
+	isolated_fact_gap: { label: "Hideg próba: Elszigetelt név-/adathiány", color: "var(--lh-warning)" },
+	structural_error: { label: "Hideg próba: Strukturális / kritikus hiba", color: "var(--lh-error)" },
+};
+
+function isColdCheckOutcome(value: unknown): value is ColdCheckOutcome {
+	return typeof value === "string" && (COLD_CHECK_OUTCOMES as readonly string[]).includes(value);
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeFlashcardCandidates(raw: unknown): FlashcardCandidate[] {
+	if (!Array.isArray(raw)) return [];
+	const out: FlashcardCandidate[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const rec = item as Record<string, unknown>;
+		const front = readNonEmptyString(rec.front);
+		const back = readNonEmptyString(rec.back);
+		if (front && back) {
+			out.push({ front, back });
+		}
+	}
+	return out;
 }
 
 interface ContextToolDetails {
@@ -107,9 +149,17 @@ function mountProposeProgressCard(
 	let loaded: GetProgressProposalResult | null = null;
 	let loading = proposalId !== null && tool.state === "output-available";
 	let busy = false;
+	let practiceBusy = false;
 	let cardError: string | null = null;
 
-	// Szerkeszthető draft mezők (csak első betöltéskor vagy státusz-váltáskor szinkronizálódnak)
+	// Non-blocking Flashcards availability & freeze state
+	let flashcardsAvailability: "idle" | "checking" | "available" | "unavailable" = "idle";
+	let freezeBusy = false;
+	let freezeDone = false;
+	let freezeStatusText: string | null = null;
+	let freezeError: string | null = null;
+
+	// Editable draft fields (synced only on initial load or status change)
 	let draftInitialized = false;
 	let draftStatus: TopicStatus = details?.proposedStatus ?? "in_progress";
 	let draftConfidence: ConfidenceLevel = isConfidenceLevel(details?.proposedConfidence) ? details.proposedConfidence : 5;
@@ -123,6 +173,66 @@ function mountProposeProgressCard(
 		draftConfidence = proposal.proposedConfidence;
 		draftNoteAppend = proposal.noteAppend;
 		draftLinkSession = proposal.linkCurrentSession;
+	};
+
+	const ensureFlashcardsAvailabilityChecked = (candidateCount: number): void => {
+		if (candidateCount < 1 || flashcardsAvailability !== "idle" || signal.aborted) return;
+		flashcardsAvailability = "checking";
+		void checkFlashcardsAvailable(signal)
+			.then((available) => {
+				if (signal.aborted) return;
+				flashcardsAvailability = available ? "available" : "unavailable";
+				if (available) {
+					render();
+				}
+			})
+			.catch(() => {
+				if (signal.aborted) return;
+				flashcardsAvailability = "unavailable";
+			});
+	};
+
+	const appendMetaBadges = (
+		parent: HTMLElement,
+		coldCheckOutcome: ColdCheckOutcome | undefined,
+		clampedReason: string | undefined,
+		rSignal: AbortSignal,
+	): void => {
+		if (!coldCheckOutcome && !clampedReason) return;
+		const metaRow = createEl("div", {
+			className: "ep-proposal-meta-badges",
+			attrs: { "data-ep-proposal-meta": "true" },
+		});
+		metaRow.style.display = "flex";
+		metaRow.style.flexWrap = "wrap";
+		metaRow.style.alignItems = "center";
+		metaRow.style.gap = "0.35rem";
+
+		if (coldCheckOutcome) {
+			const outcomeMeta = COLD_CHECK_OUTCOME_META[coldCheckOutcome];
+			const outcomeSlot = createEl("span", {
+				attrs: { "data-ep-cold-check-outcome": coldCheckOutcome },
+			});
+			ctx.ui.mountBadge(
+				outcomeSlot,
+				{ text: outcomeMeta.label, color: outcomeMeta.color },
+				{ signal: rSignal },
+			);
+			metaRow.appendChild(outcomeSlot);
+		}
+
+		if (clampedReason) {
+			const clampPill = createEl("span", {
+				className: "ep-evidence-pill ep-evidence-warn",
+				text: clampedReason,
+				title: clampedReason,
+				attrs: { "data-ep-clamped-reason": "true" },
+			});
+			clampPill.style.whiteSpace = "normal";
+			metaRow.appendChild(clampPill);
+		}
+
+		parent.appendChild(metaRow);
 	};
 
 	const render = (): void => {
@@ -154,13 +264,30 @@ function mountProposeProgressCard(
 			return;
 		}
 
+		const proposal = loaded?.proposal ?? null;
+		const coldCheckOutcome =
+			proposal?.coldCheckOutcome ??
+			(isColdCheckOutcome(details?.coldCheckOutcome) ? details.coldCheckOutcome : undefined);
+		const clampedReason = readNonEmptyString(proposal?.clampedReason) ?? readNonEmptyString(details?.clampedReason);
+		const flashcardCandidates = normalizeFlashcardCandidates(
+			proposal?.flashcardCandidates ?? details?.flashcardCandidates,
+		);
+		const practiceFocus = readNonEmptyString(proposal?.practiceFocus) ?? readNonEmptyString(details?.practiceFocus);
+
+		if (flashcardCandidates.length >= 1 && proposal?.status !== "dismissed") {
+			ensureFlashcardsAvailabilityChecked(flashcardCandidates.length);
+		}
+
 		if (loading) {
+			appendMetaBadges(card, coldCheckOutcome, clampedReason, rSignal);
 			card.appendChild(createEl("div", { className: "ep-muted ep-small", text: "Javaslat betöltése..." }));
 			container.replaceChildren(card);
 			return;
 		}
 
-		const proposal = loaded?.proposal ?? null;
+		const topicId = readNonEmptyString(proposal?.topicId) ?? readNonEmptyString(details?.topicId);
+		const courseId = readNonEmptyString(proposal?.courseId) ?? readNonEmptyString(details?.courseId);
+		const chatId = readNonEmptyString(proposal?.chatId) ?? readNonEmptyString(details?.chatId);
 		const topicTitle = proposal?.topicTitleSnapshot ?? details?.topicTitle ?? "Vizsgatétel";
 		const courseName = proposal?.courseNameSnapshot ?? details?.courseName ?? "Vizsgatervező";
 		const reasonText = proposal?.reason ?? details?.reason ?? "";
@@ -183,6 +310,8 @@ function mountProposeProgressCard(
 		}
 		header.appendChild(badgeSlot);
 		card.appendChild(header);
+
+		appendMetaBadges(card, coldCheckOutcome, clampedReason, rSignal);
 
 		if (reasonText) {
 			card.appendChild(createEl("div", { className: "ep-proposal-reason", text: reasonText }));
@@ -419,6 +548,230 @@ function mountProposeProgressCard(
 				{ signal: rSignal },
 			);
 			card.appendChild(footerActions);
+		}
+
+		// 1-Click Flashcards Freeze (rendered strictly when Flashcards is active and candidates exist)
+		if (
+			flashcardCandidates.length >= 1 &&
+			flashcardsAvailability === "available" &&
+			proposal?.status !== "dismissed"
+		) {
+			const freezeSection = createEl("div", {
+				className: "ep-proposal-freeze-section",
+				attrs: { "data-ep-freeze-section": "true" },
+			});
+			freezeSection.style.display = "flex";
+			freezeSection.style.flexDirection = "column";
+			freezeSection.style.gap = "0.4rem";
+			freezeSection.style.paddingTop = "0.5rem";
+			freezeSection.style.borderTop = "1px solid var(--border)";
+
+			const listEl = createEl("div", {
+				className: "ep-small",
+				attrs: { "data-ep-freeze-candidates": "true" },
+			});
+			listEl.style.display = "flex";
+			listEl.style.flexDirection = "column";
+			listEl.style.gap = "0.2rem";
+			for (const candidate of flashcardCandidates) {
+				const itemEl = createEl("div", {
+					className: "ep-muted",
+					text: `${candidate.front} → ${candidate.back}`,
+				});
+				listEl.appendChild(itemEl);
+			}
+			freezeSection.appendChild(listEl);
+
+			const freezeActionRow = createEl("div", { className: "ep-proposal-actions" });
+			const freezeBtnSlot = createEl("span", { attrs: { "data-ep-freeze-btn": "true" } });
+			freezeActionRow.appendChild(freezeBtnSlot);
+
+			const effectiveProposalId = proposal?.id ?? proposalId ?? topicId ?? "unknown";
+			ctx.ui.mountButton(
+				freezeBtnSlot,
+				{
+					label: freezeBusy
+						? "Fagyasztás..."
+						: freezeDone
+							? "Fagyasztva"
+							: `Fagyasztás Flashcards-ba (${flashcardCandidates.length})`,
+					variant: "secondary",
+					size: "sm",
+					disabled: freezeBusy || freezeDone,
+					onClick: async () => {
+						if (freezeBusy || freezeDone || signal.aborted) return;
+						freezeBusy = true;
+						freezeError = null;
+						freezeStatusText = null;
+						render();
+						try {
+							const deckName = courseName || "Exam Planner";
+							const res = await commitFreezeCards(
+								{
+									requestId: `ep-prop:${effectiveProposalId}`,
+									deckName,
+									deckSpec: {
+										name: deckName,
+										...(courseId ? { meta: { courseId } } : {}),
+									},
+									sourceKind: coldCheckOutcome ? "cold_check" : "exam_planner_proposal",
+									meta: {
+										...(courseId ? { courseId } : {}),
+										...(topicId ? { topicId } : {}),
+										...(chatId ? { chatId } : {}),
+										proposalId: effectiveProposalId,
+									},
+									cards: flashcardCandidates.map((c) => ({
+										question: c.front,
+										answer: c.back,
+										name: topicTitle,
+									})),
+								},
+								signal,
+							);
+							if (signal.aborted) return;
+							if (res.ok) {
+								freezeDone = true;
+								if (res.addedCount > 0 && res.skippedDuplicateCount > 0) {
+									freezeStatusText = `${res.addedCount} kártya fagyasztva (${res.skippedDuplicateCount} már létező átugorva)`;
+								} else if (res.addedCount > 0) {
+									freezeStatusText = `${res.addedCount} kártya fagyasztva`;
+								} else {
+									freezeStatusText = "Már létező kártyák átugorva";
+								}
+							} else {
+								freezeError = res.error || "Nem sikerült fagyasztani a kártyákat.";
+							}
+						} catch (error) {
+							if (!signal.aborted) {
+								freezeError = formatErrorMessage(error);
+							}
+						} finally {
+							if (!signal.aborted) {
+								freezeBusy = false;
+								render();
+							}
+						}
+					},
+				},
+				{ signal: rSignal },
+			);
+			freezeSection.appendChild(freezeActionRow);
+
+			if (freezeStatusText) {
+				const okMsg = createEl("div", {
+					className: "ep-small",
+					text: freezeStatusText,
+					attrs: { "data-ep-freeze-feedback": "ok" },
+				});
+				okMsg.style.color = "var(--lh-success)";
+				freezeSection.appendChild(okMsg);
+			}
+			if (freezeError) {
+				freezeSection.appendChild(
+					createEl("div", {
+						className: "ep-inline-error",
+						text: freezeError,
+						attrs: { "data-ep-freeze-feedback": "error" },
+					}),
+				);
+			}
+
+			card.appendChild(freezeSection);
+		}
+
+		// 1-Click Targeted Practice routing when Cold Check detected a structural/critical error
+		const canLaunchTargetedPractice =
+			coldCheckOutcome === "structural_error" &&
+			Boolean(topicId) &&
+			proposal?.status !== "dismissed" &&
+			(!loaded || !proposal || loaded.topicExists);
+		if (canLaunchTargetedPractice && topicId) {
+			const practiceSection = createEl("div", {
+				className: "ep-proposal-practice-section",
+				attrs: { "data-ep-targeted-practice-section": "true" },
+			});
+			practiceSection.style.display = "flex";
+			practiceSection.style.flexDirection = "column";
+			practiceSection.style.gap = "0.35rem";
+			practiceSection.style.paddingTop = "0.5rem";
+			practiceSection.style.borderTop = "1px solid var(--border)";
+
+			if (practiceFocus) {
+				practiceSection.appendChild(
+					createEl("div", {
+						className: "ep-small ep-muted",
+						text: `Gyakorlási fókusz: ${practiceFocus}`,
+						attrs: { "data-ep-practice-focus": "true" },
+					}),
+				);
+			}
+
+			const practiceRow = createEl("div", { className: "ep-proposal-actions" });
+			const practiceBtnSlot = createEl("span", { attrs: { "data-ep-targeted-practice-btn": "true" } });
+			practiceRow.appendChild(practiceBtnSlot);
+
+			ctx.ui.mountButton(
+				practiceBtnSlot,
+				{
+					label: practiceBusy ? "Indítás..." : "Célzott Gyakorlás indítása",
+					variant: "default",
+					size: "sm",
+					disabled: busy || practiceBusy,
+					onClick: async () => {
+						if (busy || practiceBusy || signal.aborted) return;
+						practiceBusy = true;
+						cardError = null;
+						render();
+						try {
+							if (proposal && proposal.status === "pending" && proposalId) {
+								const appliedRes = await ctx.call<ApplyProgressProposalResult>(
+									"apply-progress-proposal",
+									{
+										proposalId,
+										status: draftStatus,
+										confidence: draftConfidence,
+										noteAppend: draftNoteAppend,
+										linkCurrentSession: draftLinkSession,
+									},
+								);
+								if (signal.aborted) return;
+								loaded = {
+									proposal: appliedRes.proposal,
+									topicExists: true,
+									currentTopic:
+										appliedRes.snapshot.state.topics.find((t) => t.id === appliedRes.proposal.topicId) ??
+										null,
+									courseColor: loaded?.courseColor ?? null,
+								};
+							}
+							await launchSmartSession(
+								{
+									call: (op, input) => ctx.call(op, input),
+									openSession: (id) => ctx.app.openSession(id),
+									signal,
+								},
+								{
+									target: { kind: "topic", topicId },
+									sessionKind: "practice",
+								},
+							);
+						} catch (error) {
+							if (!signal.aborted) {
+								cardError = formatErrorMessage(error);
+							}
+						} finally {
+							if (!signal.aborted) {
+								practiceBusy = false;
+								render();
+							}
+						}
+					},
+				},
+				{ signal: rSignal },
+			);
+			practiceSection.appendChild(practiceRow);
+			card.appendChild(practiceSection);
 		}
 
 		container.replaceChildren(card);

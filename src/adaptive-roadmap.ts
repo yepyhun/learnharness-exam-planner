@@ -1,16 +1,19 @@
 import { addCalendarDays } from "./fsrs-practice.ts";
 import { diffCalendarDays } from "./planner.ts";
-import type {
-	AdaptiveRoadmapSnapshot,
-	PracticeTarget,
-	RoadmapExamProjection,
-	RoadmapExamStatus,
-	RoadmapOverlayState,
-	RoadmapTopicItem,
-	StrategyTriggerInfo,
-	UserPaceCalibration,
+import {
+	COLD_CHECK_UNIT_TEU,
+	DEFAULT_DAILY_COLD_CHECK_CAP,
+	type AdaptiveRoadmapSnapshot,
+	type PracticeTarget,
+	type RoadmapExamProjection,
+	type RoadmapExamStatus,
+	type RoadmapOverlayState,
+	type RoadmapTopicItem,
+	type StrategyTriggerInfo,
+	type UserPaceCalibration,
 } from "./types.ts";
 
+export { COLD_CHECK_UNIT_TEU };
 export type { RoadmapTopicItem, RoadmapExamProjection, AdaptiveRoadmapSnapshot, StrategyTriggerInfo };
 
 export const PRACTICE_UNIT_TEU = 0.30;
@@ -58,6 +61,8 @@ export interface SimulateMultiExamRoadmapInput {
 	calibration: UserPaceCalibration;
 	dailyPracticeCap: number;
 	totalDueTodayCount: number;
+	dailyColdCheckCap?: number;
+	totalColdCheckDueTodayCount?: number;
 	overrideActiveDayMinutes?: number;
 	appliedOverlay?: RoadmapOverlayState | null;
 	hydratingTelemetry?: boolean;
@@ -241,12 +246,22 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 		};
 	});
 
+	const safeDailyColdCheckCap =
+		typeof input.dailyColdCheckCap === "number" && Number.isFinite(input.dailyColdCheckCap)
+			? Math.max(0, input.dailyColdCheckCap)
+			: DEFAULT_DAILY_COLD_CHECK_CAP;
+	const coldCheckDueToday =
+		typeof input.totalColdCheckDueTodayCount === "number" && Number.isFinite(input.totalColdCheckDueTodayCount)
+			? Math.max(0, input.totalColdCheckDueTodayCount)
+			: 0;
+
 	const activeFutureStates = states.filter((s) => s.daysUntilExam >= 0 && s.initialRemainingTEU > 1e-6);
 
 	if (activeFutureStates.length === 0) {
 		const reviewOverhead0 = Math.min(
 			totalCapacityFallback * 0.45,
-			Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU,
+			Math.min(input.dailyPracticeCap, Math.max(0, input.totalDueTodayCount)) * PRACTICE_UNIT_TEU +
+				Math.min(safeDailyColdCheckCap, coldCheckDueToday) * COLD_CHECK_UNIT_TEU,
 		);
 		const newCap0 = Math.max(totalCapacityFallback * 0.25, totalCapacityFallback - reviewOverhead0);
 		const cNewMin0 = newCap0 * safeCalMinPerTeu;
@@ -271,12 +286,17 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 	const maxExamDays = activeFutureStates.reduce((acc, s) => Math.max(acc, s.daysUntilExam), 0);
 	const horizonDays = Math.min(365, Math.max(180, maxExamDays + 1));
 
-	// Előre kiszámolt dueDay számlálók d >= 1 napokra
-	const dueCountByDay = new Map<string, number>();
+	// Precomputed dueDay counters for d >= 1 (separated into full Practice vs lightweight Cold Check pools)
+	const duePracticeByDay = new Map<string, number>();
+	const dueColdCheckByDay = new Map<string, number>();
 	for (const s of activeFutureStates) {
 		for (const item of s.input.items) {
 			if (item.dueDay && !item.isSecure) {
-				dueCountByDay.set(item.dueDay, (dueCountByDay.get(item.dueDay) ?? 0) + 1);
+				if (item.lifecycle === "unpracticed") {
+					dueColdCheckByDay.set(item.dueDay, (dueColdCheckByDay.get(item.dueDay) ?? 0) + 1);
+				} else {
+					duePracticeByDay.set(item.dueDay, (duePracticeByDay.get(item.dueDay) ?? 0) + 1);
+				}
 			}
 		}
 	}
@@ -304,12 +324,14 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 
 		const dayIso = d === 0 ? input.todayIso : addCalendarDays(input.todayIso, d);
 
-		let dueCountD: number;
+		let fullDueD: number;
+		let coldCheckDueD: number;
 		if (d === 0) {
-			dueCountD = Math.max(0, input.totalDueTodayCount);
+			fullDueD = Math.max(0, input.totalDueTodayCount);
+			coldCheckDueD = coldCheckDueToday;
 		} else {
-			let count = dueCountByDay.get(dayIso) ?? 0;
-			// Puffer-ablakban lévő gyakorolt témák napi arányos terhelése
+			let practiceCount = duePracticeByDay.get(dayIso) ?? 0;
+			// Proportional daily review load for practiced topics inside exam buffer window
 			for (const s of activeFutureStates) {
 				const remToExam = s.daysUntilExam - d;
 				if (remToExam >= 0 && remToExam <= s.input.bufferDays && s.input.bufferDays > 0) {
@@ -317,17 +339,18 @@ export function simulateMultiExamRoadmap(input: SimulateMultiExamRoadmapInput): 
 						(item) => item.lifecycle === "practiced" && !item.isSecure,
 					).length;
 					if (practicedCount > 0) {
-						count += practicedCount / Math.max(1, s.input.bufferDays);
+						practiceCount += practicedCount / Math.max(1, s.input.bufferDays);
 					}
 				}
 			}
-			dueCountD = count;
+			fullDueD = practiceCount;
+			coldCheckDueD = dueColdCheckByDay.get(dayIso) ?? 0;
 		}
 
-		const reviewMinD = Math.min(
-			dayMinD * 0.45,
-			Math.min(input.dailyPracticeCap, dueCountD) * PRACTICE_UNIT_TEU * refMinD,
-		);
+		const reviewTeuD =
+			Math.min(input.dailyPracticeCap, fullDueD) * PRACTICE_UNIT_TEU +
+			Math.min(safeDailyColdCheckCap, coldCheckDueD) * COLD_CHECK_UNIT_TEU;
+		const reviewMinD = Math.min(dayMinD * 0.45, reviewTeuD * refMinD);
 		const cNewMinD = Math.max(dayMinD * 0.25, dayMinD - reviewMinD);
 
 		if (d === 0) {

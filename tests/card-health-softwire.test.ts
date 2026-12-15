@@ -953,6 +953,10 @@ describe("S3: Conservative Topic & Course mapping, deduplication & zero cross-co
 			relearningCount: 1,
 			lapsedCount: 1,
 			reviewedTodayCount: 2, // r1 (p-t2-shared) + r2 (p-t1-direct)
+			totalLapses: 1,
+			recentAgainCount: 1,
+			recentHardCount: 0,
+			isWobbling: true,
 		});
 
 		// Topic B: shares sess-shared, MUST skip globally Tier-1 claimed p-t1-direct & p-t1-derived; gets ONLY p-t2-shared deduped across 2 decks!
@@ -964,6 +968,10 @@ describe("S3: Conservative Topic & Course mapping, deduplication & zero cross-co
 			relearningCount: 1,
 			lapsedCount: 1,
 			reviewedTodayCount: 1,
+			totalLapses: 1,
+			recentAgainCount: 1,
+			recentHardCount: 0,
+			isWobbling: true,
 		});
 
 		// Topic Zero: omitted!
@@ -1865,6 +1873,10 @@ describe("S7: C-03 Real disk E2E on built dist/backend.cjs (plugin-message -> mo
 				relearningCount: 1,
 				lapsedCount: 1,
 				reviewedTodayCount: 1,
+				totalLapses: 1,
+				recentAgainCount: 0,
+				recentHardCount: 0,
+				isWobbling: true,
 			});
 			assert.deepEqual(stateSnap.liveSummaryByCourse[courseId]?.cardHealth, {
 				totalCards: 3,
