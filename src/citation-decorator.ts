@@ -1,6 +1,7 @@
 import type { PluginFrontendContext, PluginUiContent, PluginWidgetHandle } from "learnharness-plugin-api";
 import {
 	CITATION_KEY_PREFIX,
+	MAX_VERIFY_CITATIONS_BATCH,
 	buildCitationDecoratorKey,
 	parseCitationDecoratorKey,
 	parseSourceCitations,
@@ -249,55 +250,60 @@ export function registerCitationDecorator(
 		let anyStatusChanged = false;
 
 		for (const [chatId, items] of byChat.entries()) {
-			if (disposed || ctx.signal.aborted) break;
 			try {
-				const resp = await ctx.call<VerifySourceCitationsResponse>("verify-source-citations", {
-					chatId,
-					citations: items.map((it) => ({
-						raw: it.citation.raw,
-						title: it.citation.title,
-						...(it.citation.sourceIdHint ? { sourceIdHint: it.citation.sourceIdHint } : {}),
-						page: it.citation.page,
-						...(it.citation.quote ? { quote: it.citation.quote } : {}),
-						hash: it.citation.hash,
-					})),
-				});
-				if (disposed || ctx.signal.aborted) return;
+				for (let offset = 0; offset < items.length; offset += MAX_VERIFY_CITATIONS_BATCH) {
+					if (disposed || ctx.signal.aborted || unboundChats.has(chatId)) break;
+					const chunk = items.slice(offset, offset + MAX_VERIFY_CITATIONS_BATCH);
+					try {
+						const resp = await ctx.call<VerifySourceCitationsResponse>("verify-source-citations", {
+							chatId,
+							citations: chunk.map((it) => ({
+								raw: it.citation.raw,
+								title: it.citation.title,
+								...(it.citation.sourceIdHint ? { sourceIdHint: it.citation.sourceIdHint } : {}),
+								page: it.citation.page,
+								...(it.citation.quote ? { quote: it.citation.quote } : {}),
+								hash: it.citation.hash,
+							})),
+						});
+						if (disposed || ctx.signal.aborted) break;
 
-				if (!resp || resp.boundCourseId === null) {
-					unboundChats.add(chatId);
-					for (const it of items) {
-						if (statusCache.has(it.fullKey)) {
-							statusCache.delete(it.fullKey);
-							anyStatusChanged = true;
+						if (!resp || resp.boundCourseId === null) {
+							unboundChats.add(chatId);
+							for (const it of items) {
+								if (statusCache.has(it.fullKey)) {
+									statusCache.delete(it.fullKey);
+									anyStatusChanged = true;
+								}
+							}
+							break;
 						}
-					}
-					continue;
-				}
 
-				for (const it of items) {
-					const verified = resp.results?.[it.citation.hash];
-					const prevStatus = statusCache.get(it.fullKey)?.status;
-					const nextStatus: CitationUiStatus = verified ? verified.status : "error";
-					statusCache.set(it.fullKey, {
-						status: nextStatus,
-						citation: it.citation,
-						...(verified ? { result: verified } : {}),
-					});
-					if (prevStatus !== nextStatus) {
-						anyStatusChanged = true;
-					}
-				}
-			} catch {
-				// Negative/error cache per session -> prevents infinite RPC retry loops!
-				for (const it of items) {
-					const prevStatus = statusCache.get(it.fullKey)?.status;
-					statusCache.set(it.fullKey, {
-						status: "error",
-						citation: it.citation,
-					});
-					if (prevStatus !== "error") {
-						anyStatusChanged = true;
+						for (const it of chunk) {
+							const verified = resp.results?.[it.citation.hash];
+							const prevStatus = statusCache.get(it.fullKey)?.status;
+							const nextStatus: CitationUiStatus = verified ? verified.status : "error";
+							statusCache.set(it.fullKey, {
+								status: nextStatus,
+								citation: it.citation,
+								...(verified ? { result: verified } : {}),
+							});
+							if (prevStatus !== nextStatus) {
+								anyStatusChanged = true;
+							}
+						}
+					} catch {
+						// Negative/error cache per session -> prevents infinite RPC retry loops!
+						for (const it of chunk) {
+							const prevStatus = statusCache.get(it.fullKey)?.status;
+							statusCache.set(it.fullKey, {
+								status: "error",
+								citation: it.citation,
+							});
+							if (prevStatus !== "error") {
+								anyStatusChanged = true;
+							}
+						}
 					}
 				}
 			} finally {
@@ -413,18 +419,38 @@ export function registerCitationDecorator(
 		return chained;
 	};
 
+	const isPdfPreviewEligible = (res: CitationVerificationResult | undefined): boolean =>
+		Boolean(res?.courseId && res?.sourceId && res?.sourceSha256) &&
+		res?.sourceKind === "pdf" &&
+		res.status !== "page_out_of_range" &&
+		res.status !== "source_not_found" &&
+		res.status !== "ambiguous_source" &&
+		typeof ctx.documents?.renderPdfPage === "function";
+
 	const renderPopoverBody = (
 		container: HTMLElement,
 		signal: AbortSignal,
 		chatId: string,
 		initialState: CachedCitationState,
-	): void => {
+	): (() => void) => {
 		let state = initialState;
 		let renderedPng: RenderedPageCacheEntry | null = null;
+		let previewState: "idle" | "loading" | "ready" | "error" = isPdfPreviewEligible(initialState.result)
+			? "loading"
+			: "idle";
+		let previewError: string | null = null;
 		let visionBusy = false;
 		let visionMessage: string | null = null;
+		let visionBtnHandle: PluginWidgetHandle<unknown> | null = null;
+
+		const disposeVisionBtn = (): void => {
+			visionBtnHandle?.dispose();
+			visionBtnHandle = null;
+		};
+		signal.addEventListener("abort", disposeVisionBtn, { once: true });
 
 		const paint = (): void => {
+			disposeVisionBtn();
 			if (signal.aborted) return;
 			const meta = STATUS_META[state.status] ?? STATUS_META.error;
 			const res = state.result;
@@ -441,7 +467,12 @@ export function registerCitationDecorator(
 				header.appendChild(
 					createEl("span", {
 						className: "ep-cite-layer-tag",
-						text: res.sourceLayer === "vision_cache" ? "Vision cache" : "PDF szöveg",
+						text:
+							res.sourceLayer === "vision_cache"
+								? "Vision cache"
+								: res.sourceKind === "md"
+									? "Markdown forrás"
+									: "PDF szöveg",
 					}),
 				);
 			}
@@ -482,17 +513,11 @@ export function registerCitationDecorator(
 				root.appendChild(createEl("blockquote", { className: "ep-cite-popover-excerpt", text: res.excerpt }));
 			}
 
-			// Preview container
-			const canRenderPdf =
-				Boolean(res?.courseId && res?.sourceId && res?.sourceSha256) &&
-				res?.status !== "page_out_of_range" &&
-				res?.status !== "source_not_found" &&
-				res?.status !== "ambiguous_source" &&
-				typeof ctx.documents?.renderPdfPage === "function";
-
-			if (canRenderPdf) {
+			// Preview container — PDF sources ONLY, with explicit loading / ready / error states
+			const canRenderPdf = isPdfPreviewEligible(res);
+			if (canRenderPdf && previewState !== "idle") {
 				const previewSlot = createEl("div", { className: "ep-cite-preview-slot" });
-				if (renderedPng) {
+				if (previewState === "ready" && renderedPng) {
 					const img = createEl("img", {
 						className: "ep-cite-preview-img",
 						attrs: {
@@ -501,23 +526,31 @@ export function registerCitationDecorator(
 						},
 					});
 					previewSlot.appendChild(img);
-				} else {
+				} else if (previewState === "loading") {
 					previewSlot.appendChild(
 						createEl("div", { className: "ep-cite-preview-loading", text: "PDF oldal előnézet betöltése…" }),
+					);
+				} else if (previewState === "error") {
+					previewSlot.appendChild(
+						createEl("div", {
+							className: "ep-cite-preview-error",
+							text: previewError ?? "Előnézet nem tölthető be.",
+						}),
 					);
 				}
 				root.appendChild(previewSlot);
 			}
 
-			// 1-click "Vision-javítás" button on suspect / mismatched pages
+			// 1-click "Vision-javítás" button on suspect / mismatched PDF pages ONLY
 			const showVisionBtn =
 				Boolean(res?.courseId && res?.sourceId) &&
+				res?.sourceKind === "pdf" &&
 				(state.status === "needs_vision_check" ||
 					state.status === "quote_mismatch" ||
 					Boolean(res?.suspectReasons?.length));
 			if (showVisionBtn) {
 				const actionsRow = createEl("div", { className: "ep-cite-popover-actions" });
-				ctx.ui.mountButton(
+				visionBtnHandle = ctx.ui.mountButton(
 					actionsRow,
 					{
 						label: visionBusy ? "Vision feldolgozás…" : "Vision-javítás",
@@ -541,6 +574,8 @@ export function registerCitationDecorator(
 										signal,
 									);
 									renderedPng = png;
+									previewState = "ready";
+									previewError = null;
 								}
 								if (!png) {
 									throw new Error("A PDF oldal képe nem tölthető be a Vision-javításhoz.");
@@ -592,7 +627,7 @@ export function registerCitationDecorator(
 						},
 					},
 					{ signal },
-				);
+				) as PluginWidgetHandle<unknown>;
 				root.appendChild(actionsRow);
 			}
 			if (visionMessage) {
@@ -604,29 +639,26 @@ export function registerCitationDecorator(
 
 		paint();
 
-		// Trigger lazy PDF render once per popover mount
+		// Trigger lazy PDF render once per popover mount (PDF sources only)
 		const res = state.result;
-		if (
-			res?.courseId &&
-			res?.sourceId &&
-			res?.sourceSha256 &&
-			res.status !== "page_out_of_range" &&
-			res.status !== "source_not_found" &&
-			res.status !== "ambiguous_source" &&
-			typeof ctx.documents?.renderPdfPage === "function"
-		) {
+		if (isPdfPreviewEligible(res) && res?.courseId && res?.sourceId && res?.sourceSha256) {
 			void enqueueRenderPdfPage(res.courseId, res.sourceId, res.sourceSha256, state.citation.page, signal)
 				.then((png) => {
 					if (signal.aborted) return;
 					renderedPng = png;
+					previewState = "ready";
+					previewError = null;
 					paint();
 				})
 				.catch((err) => {
 					if (signal.aborted) return;
-					visionMessage = err instanceof Error ? err.message : "Előnézet nem tölthető be.";
+					previewState = "error";
+					previewError = err instanceof Error ? err.message : "Előnézet nem tölthető be.";
 					paint();
 				});
 		}
+
+		return disposeVisionBtn;
 	};
 
 	const decorator: HostInlineDecorator = {
@@ -696,14 +728,15 @@ export function registerCitationDecorator(
 							},
 						});
 
+			const token = ++popoverSeq;
 			activePopoverHandle?.dispose();
 			activePopoverHandle = null;
+			popoverOpen = false;
 
-			const token = ++popoverSeq;
-			popoverOpen = true;
-
+			let closed = false;
 			const handleClose = () => {
-				if (token !== popoverSeq) return;
+				if (closed || token !== popoverSeq) return;
+				closed = true;
 				activePopoverHandle = null;
 				popoverOpen = false;
 				if (pendingRefresh) {
@@ -721,7 +754,11 @@ export function registerCitationDecorator(
 					preferredSide: "down",
 					align: "left",
 					content: (container, signal) => {
-						renderPopoverBody(container, signal, chatId, state);
+						if (token === popoverSeq && !closed && !signal.aborted) {
+							popoverOpen = true;
+							signal.addEventListener("abort", handleClose, { once: true });
+						}
+						return renderPopoverBody(container, signal, chatId, state);
 					},
 					onClose: handleClose,
 				},

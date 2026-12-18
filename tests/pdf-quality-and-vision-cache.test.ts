@@ -281,13 +281,14 @@ describe("vision-page-cache: PNG gate, strict JSON validator, prompt-injection d
 		const zeroDim = makeMinimalPng(0, 100);
 		assert.throws(() => validateVisionPngBase64(zeroDim.toString("base64")), /dimenzió|width|height/i);
 
-		// JPEG header disguised as PNG
-		const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
-		assert.throws(() => validateVisionPngBase64(fakeJpeg.toString("base64")), /PNG/i);
+		// M1: 24+ byte PNG with valid IHDR (100x100) but corrupted byte 0 -> must fail PNG magic check
+		const corruptMagic = makeMinimalPng(100, 100);
+		corruptMagic[0] = 0x00;
+		assert.throws(() => validateVisionPngBase64(corruptMagic.toString("base64")), /magic/i);
 
-		// Over 8 MiB raw bytes
-		const oversized = Buffer.alloc(MAX_VISION_PNG_BYTES + 16, 0x41);
-		assert.throws(() => validateVisionPngBase64(oversized.toString("base64")), /korlát|méret|8/i);
+		// M8: Valid PNG header + > 8 MiB padding -> must fail 8 MiB size cap specifically
+		const oversizedValidPng = Buffer.concat([makeMinimalPng(100, 100), Buffer.alloc(MAX_VISION_PNG_BYTES + 16)]);
+		assert.throws(() => validateVisionPngBase64(oversizedValidPng.toString("base64")), /korlát|8388608/i);
 	});
 
 	it("validates strict JSON output, bboxNorm bounds, caps, and UNLABELED_FIGURE invariant", () => {
@@ -540,7 +541,8 @@ describe("process-pdf-page-vision RPC + provider dispatch + cache invalidation +
 			providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
 		};
 
-		const harness = createVisionBackendHarness({ dataDirectory: dir, catalog, includeManagedComplete: false });
+		// M2: Even when host exposes managedComplete, non-Antigravity model MUST dispatch via complete() only
+		const harness = createVisionBackendHarness({ dataDirectory: dir, catalog, includeManagedComplete: true });
 		try {
 			const snap1 = await harness.call<PlannerSnapshot>("save-course", {
 				name: "Kémia",
@@ -565,6 +567,7 @@ describe("process-pdf-page-vision RPC + provider dispatch + cache invalidation +
 				pngBase64: makeMinimalPng(200, 200).toString("base64"),
 			});
 			assert.equal(harness.completeCalls.length, 1);
+			assert.equal(harness.managedCompleteCalls.length, 0, "non-antigravity must NEVER route to managedComplete");
 			assert.equal(harness.completeCalls[0]!.model.thinkingLevel, undefined);
 			assert.equal(harness.completeCalls[0]!.options?.reasoning, undefined);
 		} finally {

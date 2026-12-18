@@ -40,6 +40,7 @@ export interface CitationVerificationResult {
 	status: CitationVerifyStatus;
 	courseId?: string;
 	sourceId?: string;
+	sourceKind?: "md" | "pdf";
 	sourceTitle?: string;
 	sourceSha256?: string;
 	page: number;
@@ -405,6 +406,7 @@ export function verifyCitationsAgainstCourse(opts: {
 				status: "page_out_of_range",
 				courseId: opts.courseId,
 				sourceId: source.id,
+				sourceKind: source.kind,
 				sourceTitle: source.title,
 				sourceSha256: source.sha256,
 				page: cit.page,
@@ -432,6 +434,7 @@ export function verifyCitationsAgainstCourse(opts: {
 						status: "verified",
 						courseId: opts.courseId,
 						sourceId: source.id,
+						sourceKind: source.kind,
 						sourceTitle: source.title,
 						sourceSha256: source.sha256,
 						page: cit.page,
@@ -450,6 +453,7 @@ export function verifyCitationsAgainstCourse(opts: {
 						status: "verified",
 						courseId: opts.courseId,
 						sourceId: source.id,
+						sourceKind: source.kind,
 						sourceTitle: source.title,
 						sourceSha256: source.sha256,
 						page: cit.page,
@@ -465,6 +469,7 @@ export function verifyCitationsAgainstCourse(opts: {
 				status: "quote_mismatch",
 				courseId: opts.courseId,
 				sourceId: source.id,
+				sourceKind: source.kind,
 				sourceTitle: source.title,
 				sourceSha256: source.sha256,
 				page: cit.page,
@@ -484,6 +489,7 @@ export function verifyCitationsAgainstCourse(opts: {
 				status: "page_verified",
 				courseId: opts.courseId,
 				sourceId: source.id,
+				sourceKind: source.kind,
 				sourceTitle: source.title,
 				sourceSha256: source.sha256,
 				page: cit.page,
@@ -499,6 +505,7 @@ export function verifyCitationsAgainstCourse(opts: {
 				status: "needs_vision_check",
 				courseId: opts.courseId,
 				sourceId: source.id,
+				sourceKind: source.kind,
 				sourceTitle: source.title,
 				sourceSha256: source.sha256,
 				page: cit.page,
@@ -516,6 +523,7 @@ export function verifyCitationsAgainstCourse(opts: {
 			status: "page_verified",
 			courseId: opts.courseId,
 			sourceId: source.id,
+			sourceKind: source.kind,
 			sourceTitle: source.title,
 			sourceSha256: source.sha256,
 			page: cit.page,

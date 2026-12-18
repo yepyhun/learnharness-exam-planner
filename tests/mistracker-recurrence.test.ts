@@ -11,7 +11,7 @@ import {
 } from "../src/external-sync.ts";
 import { buildCompactMistakesForContext, buildPracticePrompt, buildStudyPrompt, calculateCourseMetrics } from "../src/planner.ts";
 import { PracticeDigestCache } from "../src/practice-extractor.ts";
-import { buildInternalDashboardContext, collectTopicSavedMistakes } from "../src/smart-practice.ts";
+import { buildInternalDashboardContext, collectCourseSavedMistakes, collectTopicSavedMistakes } from "../src/smart-practice.ts";
 import { renderTodayView, type TodayViewCallbacks } from "../src/today-view.ts";
 import type { Course, ExamPlannerState, PlannerSnapshot, Topic } from "../src/types.ts";
 
@@ -425,5 +425,195 @@ describe("mistracker recurrence integration: planner, smart-practice weighting, 
 		// Verify 0 writes to mistracker.json!
 		assert.equal(fs.readFileSync(mistrackerFile, "utf8"), rawMistracker);
 		assert.equal(fs.statSync(mistrackerFile).mtimeMs, mtimeBefore);
+	});
+
+	it("W-2: collectCourseSavedMistakes preserves reemergedAfterClean when the dampened mistake is older than 14 days", () => {
+		const dir = makeTempDir();
+		const learningDir = path.join(dir, "learning");
+		const mistrackerFile = path.join(learningDir, "plugins", "mistracker", "data", "mistracker.json");
+		fs.mkdirSync(path.dirname(mistrackerFile), { recursive: true });
+		fs.writeFileSync(
+			mistrackerFile,
+			JSON.stringify({
+				version: 1,
+				revision: 1,
+				entries: {
+					old_dampened: {
+						id: "old_dampened",
+						status: "saved",
+						subject: "Algoritmusok",
+						concept: "Dijkstra negatív él feltétel",
+						cause: "misconception",
+						whyHappened: "Negatív élre használta",
+						howToAvoid: "Bellman-Ford",
+						chatId: "chat-old",
+						createdAt: "2026-04-01T10:00:00.000Z", // > 14 days before 2026-05-10!
+					},
+					fresh_relapse: {
+						id: "fresh_relapse",
+						status: "saved",
+						subject: "Algoritmusok",
+						concept: "Dijkstra negativ el feltetel",
+						cause: "misconception",
+						whyHappened: "Ismét elvétette",
+						howToAvoid: "Bellman-Ford",
+						chatId: "chat-new",
+						createdAt: "2026-05-09T10:00:00.000Z",
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const course: Course = {
+			id: "c_alg",
+			name: "Algoritmusok",
+			examDate: "2026-05-20",
+			bufferDays: 1,
+			dailyTarget: 2,
+			color: "#22c55e",
+			createdAt: "2026-03-20T00:00:00.000Z",
+			updatedAt: "2026-05-09T00:00:00.000Z",
+		};
+		const topic: Topic = {
+			id: "t_dijk",
+			courseId: "c_alg",
+			title: "Legrövidebb utak",
+			order: 0,
+			status: "in_progress",
+			confidence: 6,
+			notes: "",
+			lastReviewedAt: null,
+			linkedSessionIds: ["chat-old", "chat-clean1", "chat-clean2", "chat-new"],
+			linkedNodeIds: [],
+			createdAt: "2026-03-20T00:00:00.000Z",
+			updatedAt: "2026-05-09T00:00:00.000Z",
+		};
+		const state: ExamPlannerState = {
+			version: 2,
+			revision: 1,
+			courses: [course],
+			topics: [topic],
+			proposals: [],
+			practiceSettings: { dailyPracticeCap: 6, targetRetention: 0.87, dayStartHour: 4 },
+		};
+
+		const makePracticeSession = (id: string, tsIso: string, concludedClean: boolean): { item: ChatListItem; rec: ChatRecord } => {
+			const ts = Date.parse(tsIso);
+			const item: ChatListItem = {
+				id,
+				title: id,
+				createdAt: tsIso,
+				updatedAt: tsIso,
+				kind: "practice",
+				messageCount: concludedClean ? 4 : 2,
+				phase: "teach",
+				pendingQuestion: false,
+				pendingProblem: false,
+				busy: false,
+				compacting: false,
+			};
+			const rec = {
+				id,
+				title: id,
+				createdAt: tsIso,
+				updatedAt: tsIso,
+				kind: "practice",
+				messages: concludedClean
+					? [
+							{
+								id: `msg_pose_${id}`,
+								role: "assistant",
+								timestamp: ts - 1000,
+								content: [
+									{
+										type: "toolCall",
+										id: `pose_${id}`,
+										name: "problem",
+										arguments: { statement: "Feladat", mode: "recall" },
+									},
+								],
+							},
+							{
+								id: `msg_pose_res_${id}`,
+								role: "toolResult",
+								toolCallId: `pose_${id}`,
+								toolName: "problem",
+								isError: false,
+								timestamp: ts - 900,
+								content: [{ type: "text", text: "ok" }],
+							},
+							{
+								id: `msg_conc_${id}`,
+								role: "assistant",
+								timestamp: ts,
+								content: [
+									{
+										type: "toolCall",
+										id: `conclude_${id}`,
+										name: "conclude",
+										arguments: {
+											outcome: "solved",
+											verdict: "Tiszta megoldás",
+											rung: "R0",
+											missClass: null,
+											retest: false,
+										},
+									},
+								],
+							},
+							{
+								id: `msg_conc_res_${id}`,
+								role: "toolResult",
+								toolCallId: `conclude_${id}`,
+								toolName: "conclude",
+								isError: false,
+								timestamp: ts + 1000,
+								content: [{ type: "text", text: "concluded" }],
+							},
+						]
+					: [],
+			} as unknown as ChatRecord;
+			return { item, rec };
+		};
+
+		const sOld = makePracticeSession("chat-old", "2026-04-01T10:00:00.000Z", false);
+		const sClean1 = makePracticeSession("chat-clean1", "2026-04-05T10:00:00.000Z", true);
+		const sClean2 = makePracticeSession("chat-clean2", "2026-04-10T10:00:00.000Z", true);
+		const sNew = makePracticeSession("chat-new", "2026-05-09T10:00:00.000Z", false);
+		const all = [sOld, sClean1, sClean2, sNew];
+		const sessions = all.map((x) => x.item);
+		const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+		const recMap = new Map(all.map((x) => [x.item.id, x.rec]));
+
+		const externalSync = new ExternalSyncReader(learningDir);
+		const digestCache = new PracticeDigestCache(dir);
+		const dashboard = buildInternalDashboardContext({
+			state,
+			todayIso: "2026-05-10",
+			sessions,
+			sessionMap,
+			metricsByCourse: { c_alg: calculateCourseMetrics(course, [topic], "2026-05-10") },
+			getSession: (id) => recMap.get(id) ?? null,
+			digestCache,
+			externalSync,
+		});
+		digestCache.dispose();
+
+		const courseMistakes = collectCourseSavedMistakes({
+			state,
+			course,
+			dashboard,
+			todayIso: "2026-05-10",
+			mistakeWindow: "active_14d",
+		});
+		const relapse = courseMistakes.find((m) => m.id === "fresh_relapse");
+		assert.ok(relapse, "fresh_relapse must appear in course mistakes");
+		assert.equal(relapse!.recurrenceCount, 2);
+		assert.equal(
+			relapse!.reemergedAfterClean,
+			true,
+			"W-2: >14d dampened mistake must still preserve reemergedAfterClean: true at course level",
+		);
 	});
 });

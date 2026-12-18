@@ -1804,16 +1804,41 @@ export function collectCourseSavedMistakes(opts: {
 		windowDays: PRE_EXAM_MISTAKE_WINDOW_DAYS,
 	});
 
-	// Enrich course-level mistakes with cross-session recurrence metadata (read-only)
+	// Enrich course-level mistakes with cross-session recurrence metadata (read-only).
+	// Preserve exact active/dampened truth for ALL course-bound entries (even >14d dampened entries excluded from matched)
+	// so `reemergedAfterClean: true` survives at course-mock level too.
 	const activeById = new Map<string, boolean>();
 	for (const item of matched) {
 		if (item.id) activeById.set(item.id, item.active !== false);
+	}
+	const allCourseBoundEntryIds = new Set<string>();
+	const activeCourseBoundEntryIds = new Set<string>();
+	for (const tKey of allCourseTargetKeys) {
+		const list = opts.dashboard.matchedMtByTargetKey.get(tKey);
+		if (list) {
+			for (const entry of list) {
+				allCourseBoundEntryIds.add(entry.id);
+			}
+		}
+		const activeSet = activeEntryIdsByTargetKey.get(tKey);
+		if (activeSet) {
+			for (const id of activeSet) {
+				activeCourseBoundEntryIds.add(id);
+			}
+		}
 	}
 	const courseClusterRes = clusterRecurringMistakes(
 		opts.dashboard.mtEntries,
 		practiceSettings.dayStartHour,
 		{
-			isEntryActive: (e) => activeById.get(e.id) ?? true,
+			isEntryActive: (e) => {
+				const explicit = activeById.get(e.id);
+				if (explicit !== undefined) return explicit;
+				if (allCourseBoundEntryIds.has(e.id)) {
+					return activeCourseBoundEntryIds.has(e.id);
+				}
+				return true;
+			},
 		},
 	);
 	return matched.map((item) => {

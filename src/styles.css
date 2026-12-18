@@ -5835,6 +5835,16 @@ button.ep-sp-reason {
 	outline-offset: 1px;
 }
 
+@media (hover: hover) and (pointer: fine) {
+	.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:"]:hover {
+		filter: brightness(0.95);
+	}
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:"]:active {
+	opacity: 0.82;
+}
+
 .lh-plugin-inline-decorator[data-decorator-key^="ep-cite:verified:"],
 .lh-plugin-inline-decorator[data-decorator-key^="ep-cite:page_verified:"] {
 	color: var(--lh-success, #16a34a);
@@ -5966,11 +5976,16 @@ button.ep-sp-reason {
 	height: auto;
 }
 
-.ep-cite-preview-loading {
+.ep-cite-preview-loading,
+.ep-cite-preview-error {
 	padding: 0.9rem;
 	text-align: center;
 	font-size: 0.75rem;
 	color: var(--muted-foreground);
+}
+
+.ep-cite-preview-error {
+	color: var(--lh-error, #dc2626);
 }
 
 .ep-cite-popover-actions {

@@ -344,7 +344,7 @@ describe("pdf-verifier: pipe-free parser + deterministic verify-source-citations
 
 			const res = await backend.call<{
 				boundCourseId: string | null;
-				results: Record<string, { status: string; sourceLayer?: string }>;
+				results: Record<string, { status: string; sourceLayer?: string; sourceKind?: "md" | "pdf" }>;
 			}>("verify-source-citations", {
 				chatId: "chat-alg",
 				citations,
@@ -352,6 +352,7 @@ describe("pdf-verifier: pipe-free parser + deterministic verify-source-citations
 			assert.equal(res.boundCourseId, courseId);
 			assert.equal(res.results[citations[0]!.hash]?.status, "ambiguous_source");
 			assert.equal(res.results[citations[1]!.hash]?.status, "verified");
+			assert.equal(res.results[citations[1]!.hash]?.sourceKind, "pdf");
 			assert.equal(res.results[citations[1]!.hash]?.sourceLayer, "pdf_text");
 			assert.equal(res.results[citations[2]!.hash]?.status, "quote_mismatch");
 			assert.equal(res.results[citations[3]!.hash]?.status, "needs_vision_check");
@@ -499,7 +500,8 @@ describe("citation-decorator: sync match, 120ms debounce + dedup, negative cache
 								status: visionCalls > 0 ? "page_verified" : "needs_vision_check",
 								courseId: "c1",
 								sourceId: "src_1",
-								sourceTitle: "Bio PDF",
+								sourceKind: "pdf",
+								sourceTitle: "Algoritmus PDF",
 								sourceSha256: "a".repeat(64),
 								page: c.page,
 								totalPages: 20,
@@ -667,6 +669,210 @@ describe("citation-decorator: sync match, 120ms debounce + dedup, negative cache
 			await new Promise((r) => setTimeout(r, 25));
 			assert.equal(renderAttempts, rendersAfter13 + 1, "LRU cap=12 must evict oldest page on 13th entry");
 			await popoverRef.onClose?.();
+
+			controller.dispose();
+		} finally {
+			(globalThis as { document?: unknown }).document = prevDocument;
+		}
+	});
+
+	it("B-2 regressions: .md source skips PDF render & Vision button, preview error clears loading spinner, 70 citations chunk into 2 batches without truncation, and mountButton disposes on re-paint/abort", async () => {
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		(globalThis as { document?: unknown }).document = {
+			createElement: (tag: string) => new FakeEl(tag),
+			createTextNode: (text: string) => {
+				const n = new FakeEl("#text");
+				n.textContent = text;
+				return n;
+			},
+		};
+
+		try {
+			const registeredRef: { current: HostInlineDecorator | null } = { current: null };
+			const batchSizes: number[] = [];
+			let renderPdfCalls = 0;
+			let shouldFailRender = false;
+			let mountedButtons = 0;
+			let disposedButtons = 0;
+			let currentPopoverAbort: AbortController | null = null;
+			let currentPopoverRoot: FakeEl | null = null;
+
+			const ac = new AbortController();
+			const fakePdf = Buffer.from("%PDF-1.7\n% b2\n", "ascii");
+
+			const ctx = {
+				signal: ac.signal,
+				app: { pathname: () => "/chat/chat-b2" },
+				onNotification: () => () => {},
+				registerInlineDecorator: (dec: HostInlineDecorator) => {
+					registeredRef.current = dec;
+					return () => {
+						registeredRef.current = null;
+					};
+				},
+				refreshInlineDecorators: () => {},
+				documents: {
+					toMarkdown: async () => ({ name: "x.pdf", markdown: "", notices: [] }),
+					renderPdfPage: async () => {
+						renderPdfCalls += 1;
+						if (shouldFailRender) {
+							throw new Error("PDF render hiba teszt");
+						}
+						return {
+							page: 1,
+							pageCount: 100,
+							width: 300,
+							height: 200,
+							mimeType: "image/png" as const,
+							dataBase64: makeMinimalPng().toString("base64"),
+						};
+					},
+				},
+				ui: {
+					openPopover: (
+						_anchor: HTMLElement,
+						props: {
+							title: string;
+							content: HTMLElement | ((container: HTMLElement, signal: AbortSignal) => void | (() => void));
+							onClose?: () => void | Promise<void>;
+						},
+					) => {
+						currentPopoverAbort = new AbortController();
+						currentPopoverRoot = new FakeEl("div");
+						const cleanup =
+							typeof props.content === "function"
+								? props.content(currentPopoverRoot as unknown as HTMLElement, currentPopoverAbort.signal)
+								: undefined;
+						return {
+							update() {},
+							dispose() {
+								currentPopoverAbort?.abort();
+								if (typeof cleanup === "function") cleanup();
+							},
+						};
+					},
+					mountButton: (container: HTMLElement, props: { label: string; onClick: () => void | Promise<void> }) => {
+						mountedButtons += 1;
+						const btn = new FakeEl("button");
+						btn.textContent = props.label;
+						btn.addEventListener("click", () => void props.onClick());
+						(container as unknown as FakeEl).appendChild(btn);
+						let disposed = false;
+						return {
+							update() {},
+							dispose() {
+								if (disposed) return;
+								disposed = true;
+								disposedButtons += 1;
+							},
+						};
+					},
+				},
+				call: async (op: string, input: Record<string, unknown>) => {
+					if (op === "verify-source-citations") {
+						const cits = input.citations as Array<{ hash: string; title: string; page: number }>;
+						batchSizes.push(cits.length);
+						const results: Record<string, unknown> = {};
+						for (const c of cits) {
+							const isMd = c.title.includes("Markdown");
+							results[c.hash] = {
+								hash: c.hash,
+								status: isMd ? "quote_mismatch" : "needs_vision_check",
+								courseId: "c1",
+								sourceId: isMd ? "src_md" : "src_pdf",
+								sourceKind: isMd ? "md" : "pdf",
+								sourceTitle: c.title,
+								sourceSha256: "b".repeat(64),
+								page: c.page,
+								totalPages: 100,
+								sourceLayer: "pdf_text",
+								suspectReasons: isMd ? undefined : ["image_only"],
+								excerpt: "Részlet",
+							};
+						}
+						return { boundCourseId: "c1", results };
+					}
+					if (op === "read-course-source-chunk") {
+						return {
+							sourceId: "src_pdf",
+							filename: "src_pdf.pdf",
+							mimeType: "application/pdf",
+							offset: 0,
+							totalBytes: fakePdf.length,
+							dataBase64: fakePdf.toString("base64"),
+							done: true,
+						};
+					}
+					throw new Error(`unexpected op ${op}`);
+				},
+			} as unknown as PluginFrontendContext;
+
+			const controller = registerCitationDecorator(ctx, {
+				debounceMs: 15,
+				sleep: async () => {},
+			});
+			const registered = registeredRef.current!;
+
+			// 1. 70 distinct citations -> chunked into [64, 6], 0 silently truncated to "error"!
+			const seventy = Array.from({ length: 70 }, (_, i) => `[Forrás: Nagy PDF, p. ${i + 1}]`).join(" ");
+			registered.match(seventy, { scope: "teaching:settled" });
+			await new Promise((r) => setTimeout(r, 60));
+			assert.deepEqual(batchSizes, [64, 6], "70 citations must split into 64 + 6 RPC batches");
+			const afterRanges = registered.match(seventy, { scope: "teaching:settled" });
+			assert.equal(afterRanges.length, 70);
+			assert.equal(
+				afterRanges.filter((r) => r.key.startsWith("ep-cite:error:")).length,
+				0,
+				"0 citations out of 70 may be truncated to error",
+			);
+
+			// 2. .md source citation -> 0 renderPdfPage calls and 0 Vision-javítás button!
+			const mdText = '[Forrás: Markdown Jegyzet, p. 1 — "nem egyező"]';
+			registered.match(mdText, { scope: "teaching:settled" });
+			await new Promise((r) => setTimeout(r, 40));
+			const mdRange = registered.match(mdText, { scope: "teaching:settled" })[0]!;
+			registered.onActivate!({
+				element: new FakeEl("span") as unknown as HTMLElement,
+				key: mdRange.key,
+				matchedText: mdText,
+				scope: "teaching:settled",
+				inputType: "mouse",
+			});
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(renderPdfCalls, 0, ".md source must NEVER invoke renderPdfPage");
+			assert.equal(
+				currentPopoverRoot!.findAll((el) => el.tagName === "button").length,
+				0,
+				".md source must NEVER show Vision-javítás button",
+			);
+			currentPopoverAbort!.abort();
+
+			// 3. PDF render failure clears loading spinner & disposes previous mountButton handle on re-paint + abort!
+			shouldFailRender = true;
+			const pdfText = "[Forrás: Nagy PDF, p. 1]";
+			const pdfRange = registered.match(pdfText, { scope: "teaching:settled" })[0]!;
+			registered.onActivate!({
+				element: new FakeEl("span") as unknown as HTMLElement,
+				key: pdfRange.key,
+				matchedText: pdfText,
+				scope: "teaching:settled",
+				inputType: "mouse",
+			});
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(renderPdfCalls, 1);
+			assert.equal(
+				currentPopoverRoot!.textAll().includes("PDF oldal előnézet betöltése"),
+				false,
+				"loading spinner must disappear on render error",
+			);
+			assert.ok(
+				currentPopoverRoot!.textAll().includes("PDF render hiba teszt"),
+				"error message must replace loading spinner",
+			);
+			assert.ok(mountedButtons >= 2, "initial paint + error re-paint mounted button twice");
+			assert.equal(disposedButtons, mountedButtons - 1, "re-paint must dispose prior mountButton handle");
+			currentPopoverAbort!.abort();
+			assert.equal(disposedButtons, mountedButtons, "popover abort must dispose final mountButton handle");
 
 			controller.dispose();
 		} finally {
