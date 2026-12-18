@@ -5793,9 +5793,197 @@ button.ep-sp-reason {
 	resize: vertical;
 }
 
+/* --- B2: Mistracker Cross-Session Recurring Mistake Badge --- */
+
+.ep-recurring-mistake-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.22rem;
+	flex-shrink: 0;
+	white-space: nowrap;
+	font-size: 0.72rem;
+	font-weight: 600;
+	line-height: 1.25;
+	padding: 0.1rem 0.48rem;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--lh-warning, #f59e0b) 55%, var(--border));
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 13%, var(--card));
+	color: var(--lh-warning, #d97706);
+	font-variant-numeric: tabular-nums;
+	max-width: 100%;
+}
+
+.ep-recurring-mistake-pill.ep-recurring-chronic {
+	color: var(--lh-error, #dc2626);
+	border-color: color-mix(in srgb, var(--lh-error, #ef4444) 58%, var(--border));
+	background: color-mix(in srgb, var(--lh-error, #ef4444) 13%, var(--card));
+}
+
+/* --- B2: Verified PDF Inline Citation Chips & Preview Popover --- */
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:"] {
+	border-radius: 0.28rem;
+	padding: 0.02rem 0.28rem;
+	cursor: pointer;
+	text-decoration: underline dotted 1px;
+	text-underline-offset: 2px;
+	transition: background-color 140ms ease, color 140ms ease;
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:"]:focus-visible {
+	outline: 2px solid var(--ring, #6366f1);
+	outline-offset: 1px;
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:verified:"],
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:page_verified:"] {
+	color: var(--lh-success, #16a34a);
+	background: color-mix(in srgb, var(--lh-success, #22c55e) 12%, transparent);
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:needs_vision_check:"],
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:ambiguous_source:"] {
+	color: var(--lh-warning, #d97706);
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 14%, transparent);
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:quote_mismatch:"],
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:page_out_of_range:"],
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:source_not_found:"] {
+	color: var(--lh-error, #dc2626);
+	background: color-mix(in srgb, var(--lh-error, #ef4444) 13%, transparent);
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:pending:"],
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:error:"] {
+	color: var(--muted-foreground);
+	background: color-mix(in srgb, var(--muted-foreground) 10%, transparent);
+}
+
+.ep-cite-popover {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	min-width: 240px;
+	max-width: min(420px, 88vw);
+	padding: 0.65rem 0.75rem;
+	font-size: 0.82rem;
+	line-height: 1.4;
+	color: var(--foreground);
+}
+
+.ep-cite-popover-head {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+}
+
+.ep-cite-status-pill {
+	display: inline-flex;
+	align-items: center;
+	font-size: 0.72rem;
+	font-weight: 600;
+	padding: 0.1rem 0.5rem;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+}
+
+.ep-cite-tone-ok {
+	color: var(--lh-success, #16a34a);
+	border-color: color-mix(in srgb, var(--lh-success, #22c55e) 50%, var(--border));
+	background: color-mix(in srgb, var(--lh-success, #22c55e) 12%, var(--card));
+}
+
+.ep-cite-tone-warn {
+	color: var(--lh-warning, #d97706);
+	border-color: color-mix(in srgb, var(--lh-warning, #f59e0b) 55%, var(--border));
+	background: color-mix(in srgb, var(--lh-warning, #f59e0b) 13%, var(--card));
+}
+
+.ep-cite-tone-danger {
+	color: var(--lh-error, #dc2626);
+	border-color: color-mix(in srgb, var(--lh-error, #ef4444) 55%, var(--border));
+	background: color-mix(in srgb, var(--lh-error, #ef4444) 13%, var(--card));
+}
+
+.ep-cite-tone-muted {
+	color: var(--muted-foreground);
+	background: var(--muted, transparent);
+}
+
+.ep-cite-layer-tag {
+	font-size: 0.7rem;
+	color: var(--muted-foreground);
+	padding: 0.08rem 0.4rem;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+}
+
+.ep-cite-popover-source {
+	font-weight: 600;
+	word-break: break-word;
+	font-variant-numeric: tabular-nums;
+}
+
+.ep-cite-popover-note,
+.ep-cite-popover-suspect,
+.ep-cite-popover-feedback {
+	font-size: 0.76rem;
+	color: var(--muted-foreground);
+	word-break: break-word;
+}
+
+.ep-cite-popover-suspect {
+	color: var(--lh-warning, #d97706);
+}
+
+.ep-cite-popover-excerpt {
+	margin: 0;
+	padding: 0.35rem 0.55rem;
+	border-left: 2px solid var(--border);
+	background: color-mix(in srgb, var(--muted-foreground) 7%, transparent);
+	border-radius: 0 0.25rem 0.25rem 0;
+	font-size: 0.76rem;
+	color: var(--foreground);
+	max-height: 96px;
+	overflow-y: auto;
+	word-break: break-word;
+}
+
+.ep-cite-preview-slot {
+	border: 1px solid var(--border);
+	border-radius: 0.35rem;
+	overflow: hidden;
+	background: var(--card);
+	max-height: 280px;
+	overflow-y: auto;
+}
+
+.ep-cite-preview-img {
+	display: block;
+	width: 100%;
+	height: auto;
+}
+
+.ep-cite-preview-loading {
+	padding: 0.9rem;
+	text-align: center;
+	font-size: 0.75rem;
+	color: var(--muted-foreground);
+}
+
+.ep-cite-popover-actions {
+	display: flex;
+	align-items: center;
+	gap: 0.45rem;
+	flex-wrap: wrap;
+}
+
 /* --- Reduced Motion Neutralization --- */
 
 @media (prefers-reduced-motion: reduce) {
+	.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:"],
 	.ep-header .ep-tab,
 	.ep-today-readiness-btn,
 	.ep-today-details-trigger,

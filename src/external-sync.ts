@@ -15,6 +15,7 @@ import {
 	PRE_EXAM_MISTAKE_WINDOW_DAYS,
 	type Course,
 	type CourseMockMistakeWindow,
+	type MistakeRecurrenceLevel,
 	type SavedMistakeInput,
 	type SyncedLearningPathError,
 	type SyncedLearningPathModule,
@@ -926,4 +927,335 @@ export function matchCourseMistrackerEntries(input: MatchCourseMistrackerInput):
 	}
 
 	return out;
+}
+
+const RECURRENCE_STOPWORDS = new Set([
+	// Hungarian stopwords & generic mistake fillers
+	"a",
+	"az",
+	"es",
+	"vagy",
+	"de",
+	"hogy",
+	"mint",
+	"nem",
+	"is",
+	"egy",
+	"ez",
+	"azt",
+	"ezt",
+	"van",
+	"volt",
+	"lesz",
+	"meg",
+	"fel",
+	"le",
+	"be",
+	"ki",
+	"el",
+	"at",
+	"alatt",
+	"felett",
+	"kozott",
+	"szerint",
+	"miatt",
+	"nelkul",
+	"soran",
+	"esetben",
+	"kapcsan",
+	"alapjan",
+	"resze",
+	"tipusa",
+	"hiba",
+	"keveres",
+	// English stopwords & generic mistake fillers
+	"the",
+	"and",
+	"for",
+	"with",
+	"from",
+	"that",
+	"this",
+	"into",
+	"onto",
+	"over",
+	"under",
+	"about",
+	"between",
+	"of",
+	"in",
+	"on",
+	"to",
+	"by",
+	"as",
+	"are",
+	"was",
+	"were",
+	"an",
+	"or",
+	"not",
+	"no",
+	"vs",
+	"error",
+	"mistake",
+]);
+
+export type ClusterableMistakeEntry = Pick<
+	ParsedMistrackerEntry,
+	"id" | "chatId" | "subject" | "concept" | "createdAt"
+> & {
+	status?: string;
+};
+
+export interface MistakeRecurrenceCluster {
+	clusterKey: string;
+	canonicalConcept: string;
+	subjectNorm: string;
+	entryIds: string[];
+	distinctSessionKeys: string[];
+	distinctSessionCount: number;
+	recurrenceLevel: MistakeRecurrenceLevel;
+	reemergedAfterClean: boolean;
+	earliestCreatedAt?: string;
+	latestCreatedAt?: string;
+}
+
+export interface ClusterRecurringMistakesOptions {
+	isEntryActive?: (entry: ClusterableMistakeEntry) => boolean;
+	sameTopicScope?: boolean;
+}
+
+export interface ClusterRecurringMistakesResult {
+	clusters: MistakeRecurrenceCluster[];
+	byEntryId: Map<string, MistakeRecurrenceCluster>;
+}
+
+function tokenizeConceptForRecurrence(concept: string): Set<string> {
+	const norm = normalizeMatchText(concept);
+	if (!norm) return new Set();
+	const rawTokens = norm.split(" ").filter((t) => t.length > 0);
+	const filtered = rawTokens.filter((t) => t.length >= 2 && !RECURRENCE_STOPWORDS.has(t));
+	if (filtered.length > 0) return new Set(filtered);
+	// Fallback when concept consists solely of short/scientific symbols (e.g. "pH", "K+")
+	return new Set(rawTokens);
+}
+
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+	if (a.size === 0 || b.size === 0) return 0;
+	let inter = 0;
+	for (const tok of a) {
+		if (b.has(tok)) inter += 1;
+	}
+	const union = a.size + b.size - inter;
+	return union > 0 ? inter / union : 0;
+}
+
+function parseValidCreatedAtMs(createdAt: unknown): number | null {
+	if (typeof createdAt !== "string" || !createdAt.trim()) return null;
+	const ms = Date.parse(createdAt);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+export function deriveMistakeSessionKey(
+	entry: Pick<ClusterableMistakeEntry, "id" | "chatId" | "createdAt">,
+	dayStartHour = DEFAULT_DAY_START_HOUR,
+): string {
+	const chatId = typeof entry.chatId === "string" ? entry.chatId.trim() : "";
+	if (chatId) return chatId;
+	const validMs = parseValidCreatedAtMs(entry.createdAt);
+	if (validMs !== null) {
+		return `day:${studyDay(validMs, dayStartHour)}`;
+	}
+	return `entry:${entry.id}`;
+}
+
+/**
+ * Pure read-only cross-session Mistracker recurrence clustering (0 writes to mistracker.json!).
+ * - Deterministic `sessionKey`: `chatId` -> `"day:" + studyDay(createdAtMs, dayStartHour)` -> `"entry:" + id`.
+ * - Accent-folded + HU/EN stopword-filtered token Jaccard `>= 0.6` within the same subject/topic scope.
+ * - `distinctSessionCount >= 2` -> `"recurring"`, `>= 3` -> `"chronic"`.
+ * - Dampened (`isEntryActive === false`) concept followed by a strictly later saved entry -> `reemergedAfterClean: true`.
+ */
+export function clusterRecurringMistakes(
+	entries: readonly ClusterableMistakeEntry[],
+	dayStartHour = DEFAULT_DAY_START_HOUR,
+	options?: ClusterRecurringMistakesOptions,
+): ClusterRecurringMistakesResult {
+	const clusters: MistakeRecurrenceCluster[] = [];
+	const byEntryId = new Map<string, MistakeRecurrenceCluster>();
+	if (entries.length === 0) {
+		return { clusters, byEntryId };
+	}
+
+	const sameTopicScope = options?.sameTopicScope === true;
+	const isEntryActive = options?.isEntryActive;
+
+	interface PreparedItem {
+		entry: ClusterableMistakeEntry;
+		createdAtMs: number | null;
+		sessionKey: string;
+		subjectNorm: string;
+		conceptNorm: string;
+		tokens: Set<string>;
+		active: boolean;
+	}
+
+	const prepared: PreparedItem[] = entries.map((entry) => {
+		const createdAtMs = parseValidCreatedAtMs(entry.createdAt);
+		return {
+			entry,
+			createdAtMs,
+			sessionKey: deriveMistakeSessionKey(entry, dayStartHour),
+			subjectNorm: normalizeMatchText(entry.subject ?? ""),
+			conceptNorm: normalizeMatchText(entry.concept ?? ""),
+			tokens: tokenizeConceptForRecurrence(entry.concept ?? ""),
+			active: isEntryActive ? isEntryActive(entry) : true,
+		};
+	});
+
+	// Deterministic chronological order (earliest first, tie-break by id) for order-independence
+	prepared.sort((a, b) => {
+		const ta = a.createdAtMs ?? Number.POSITIVE_INFINITY;
+		const tb = b.createdAtMs ?? Number.POSITIVE_INFINITY;
+		if (ta !== tb) return ta - tb;
+		return a.entry.id.localeCompare(b.entry.id, "en");
+	});
+
+	interface WorkingCluster {
+		key: string;
+		subjectNorm: string;
+		items: PreparedItem[];
+		repTokens: Set<string>;
+		repConceptNorm: string;
+	}
+
+	const working: WorkingCluster[] = [];
+
+	for (const item of prepared) {
+		let bestCluster: WorkingCluster | null = null;
+		let bestScore = -1;
+
+		for (const cluster of working) {
+			if (!sameTopicScope) {
+				const sameSubj =
+					cluster.subjectNorm === item.subjectNorm ||
+					(cluster.subjectNorm.length > 0 &&
+						item.subjectNorm.length > 0 &&
+						textMatchesNormalized(cluster.subjectNorm, item.subjectNorm));
+				if (!sameSubj) continue;
+			}
+
+			let score = 0;
+			if (item.conceptNorm && cluster.repConceptNorm && item.conceptNorm === cluster.repConceptNorm) {
+				score = 1;
+			} else {
+				score = jaccardSimilarity(item.tokens, cluster.repTokens);
+				if (score < 0.6) {
+					for (const member of cluster.items) {
+						const memberScore =
+							item.conceptNorm && member.conceptNorm && item.conceptNorm === member.conceptNorm
+								? 1
+								: jaccardSimilarity(item.tokens, member.tokens);
+						if (memberScore > score) score = memberScore;
+					}
+				}
+			}
+
+			if (score >= 0.6 && score > bestScore) {
+				bestScore = score;
+				bestCluster = cluster;
+			}
+		}
+
+		if (bestCluster) {
+			bestCluster.items.push(item);
+		} else {
+			const tokenSig = [...item.tokens].sort().join("_") || item.entry.id;
+			working.push({
+				key: `${sameTopicScope ? "topic" : item.subjectNorm || "nosubj"}:${tokenSig}`,
+				subjectNorm: item.subjectNorm,
+				items: [item],
+				repTokens: item.tokens,
+				repConceptNorm: item.conceptNorm,
+			});
+		}
+	}
+
+	for (const wc of working) {
+		const sessionKeySet = new Set<string>();
+		const entryIds: string[] = [];
+		let earliestMs = Number.POSITIVE_INFINITY;
+		let latestMs = Number.NEGATIVE_INFINITY;
+		let earliestIso: string | undefined;
+		let latestIso: string | undefined;
+		let earliestDampenedMs = Number.POSITIVE_INFINITY;
+		let dampenedSessionKeys = new Set<string>();
+
+		for (const it of wc.items) {
+			sessionKeySet.add(it.sessionKey);
+			entryIds.push(it.entry.id);
+			if (it.createdAtMs !== null) {
+				if (it.createdAtMs < earliestMs) {
+					earliestMs = it.createdAtMs;
+					earliestIso = it.entry.createdAt;
+				}
+				if (it.createdAtMs > latestMs) {
+					latestMs = it.createdAtMs;
+					latestIso = it.entry.createdAt;
+				}
+			}
+			if (!it.active) {
+				dampenedSessionKeys.add(it.sessionKey);
+				if (it.createdAtMs !== null && it.createdAtMs < earliestDampenedMs) {
+					earliestDampenedMs = it.createdAtMs;
+				}
+			}
+		}
+
+		// Re-emerged after clean: an earlier entry in the same cluster was dampened (isMistakeActive === false)
+		// and a strictly later saved entry appeared in a later session.
+		let reemergedAfterClean = false;
+		if (dampenedSessionKeys.size > 0) {
+			for (const it of wc.items) {
+				if (!it.active) continue;
+				const isSaved = it.entry.status === undefined || it.entry.status === "saved";
+				if (!isSaved) continue;
+				if (
+					it.createdAtMs !== null &&
+					Number.isFinite(earliestDampenedMs) &&
+					it.createdAtMs > earliestDampenedMs &&
+					!dampenedSessionKeys.has(it.sessionKey)
+				) {
+					reemergedAfterClean = true;
+					break;
+				}
+			}
+		}
+
+		const distinctSessionKeys = [...sessionKeySet].sort();
+		const distinctSessionCount = distinctSessionKeys.length;
+		const recurrenceLevel: MistakeRecurrenceLevel =
+			distinctSessionCount >= 3 ? "chronic" : distinctSessionCount >= 2 ? "recurring" : "single";
+
+		// Pick latest entry's raw concept as canonical readable concept
+		const latestItem = wc.items[wc.items.length - 1]!;
+		const cluster: MistakeRecurrenceCluster = {
+			clusterKey: wc.key,
+			canonicalConcept: latestItem.entry.concept.trim() || wc.items[0]!.entry.concept.trim(),
+			subjectNorm: wc.subjectNorm,
+			entryIds,
+			distinctSessionKeys,
+			distinctSessionCount,
+			recurrenceLevel,
+			reemergedAfterClean,
+			...(earliestIso ? { earliestCreatedAt: earliestIso } : {}),
+			...(latestIso ? { latestCreatedAt: latestIso } : {}),
+		};
+		clusters.push(cluster);
+		for (const id of entryIds) {
+			byEntryId.set(id, cluster);
+		}
+	}
+
+	return { clusters, byEntryId };
 }

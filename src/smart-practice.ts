@@ -3,6 +3,7 @@ import { selectAntiStarvationNewMaterialRows, type NewMaterialCandidateInput } f
 import {
 	ExternalSyncReader,
 	buildCourseMatchNorms,
+	clusterRecurringMistakes,
 	isMistakeActive,
 	isWithinPreExamWindow,
 	matchCourseMistrackerEntries,
@@ -11,6 +12,7 @@ import {
 	normalizeMatchText,
 	textMatchesNormalized,
 	type MatchableTarget,
+	type MistakeRecurrenceCluster,
 	type ParsedMistrackerEntry,
 	type RawSyncedLearningPath,
 } from "./external-sync.ts";
@@ -214,6 +216,13 @@ function formatTooltip(proj: PracticeTopicProjection): string {
 	if (proj.rExamSkip !== null) parts.push(`R(vizsga)=${Math.round(proj.rExamSkip * 100)}%`);
 	if (proj.deltaRExam > 0) parts.push(`ΔR=+${Math.round(proj.deltaRExam * 100)}%`);
 	if (proj.dueDay) parts.push(`esedékes=${proj.dueDay}`);
+	if (proj.maxRecurrenceCount !== undefined && proj.maxRecurrenceCount >= 2) {
+		parts.push(
+			proj.hasReemergedMistake
+				? `↻ ${proj.maxRecurrenceCount}× visszatérő (tiszta kör után visszatért)`
+				: `↻ ${proj.maxRecurrenceCount}× visszatérő hiba`,
+		);
+	}
 	if (evidencePart) parts.push(evidencePart);
 	return parts.join(" · ");
 }
@@ -343,6 +352,7 @@ export function collectRelevantChatIds(
 export interface InternalTopicContext {
 	projection: PracticeTopicProjection;
 	activeMistracker: ParsedMistrackerEntry[];
+	recurrenceByEntryId: ReadonlyMap<string, MistakeRecurrenceCluster>;
 	activeNodeErrors: SyncedLearningPathError[];
 	digests: PracticeProblemDigest[];
 	openRetests: PracticeProblemDigest[];
@@ -423,13 +433,23 @@ function computeTopicDetails(opts: {
 	// 1. Preliminary daily ratings for provenance-aware mistake activity (rating >= 3 is independent of Easy vs Good)
 	const prelimDaily = aggregateDailyRatings(opts.digests, false, aggregateOpts);
 
-	// 2. Active Mistracker entries and learning-path node errors
+	// 2. Active Mistracker entries, cross-session recurrence clustering, and learning-path node errors
 	const activeMistracker = opts.matchedMistracker.filter((e) =>
 		isMistakeActive(e, null, opts.practiceSettings.dayStartHour, {
 			digests: opts.digests,
 			dailyRatings: prelimDaily,
 		}),
 	);
+	const activeMistrackerIdSet = new Set(activeMistracker.map((e) => e.id));
+	const recurrenceResult = clusterRecurringMistakes(
+		opts.matchedMistracker,
+		opts.practiceSettings.dayStartHour,
+		{
+			sameTopicScope: true,
+			isEntryActive: (e) => activeMistrackerIdSet.has(e.id),
+		},
+	);
+
 	let mistakeBoost = 0;
 	let hasSevereMistake = false;
 	let severeMistakeCount = 0;
@@ -440,6 +460,38 @@ function computeTopicDetails(opts: {
 			hasSevereMistake = true;
 			severeMistakeCount += 1;
 		}
+	}
+	let maxRecurrenceCount = 0;
+	let recurringMistakeCount = 0;
+	let hasChronicMistake = false;
+	let hasReemergedMistake = false;
+	const seenActiveClusterKeys = new Set<string>();
+	for (const entry of activeMistracker) {
+		const cluster = recurrenceResult.byEntryId.get(entry.id);
+		if (!cluster || seenActiveClusterKeys.has(cluster.clusterKey)) continue;
+		seenActiveClusterKeys.add(cluster.clusterKey);
+		if (cluster.distinctSessionCount >= 2) {
+			recurringMistakeCount += 1;
+			if (cluster.distinctSessionCount > maxRecurrenceCount) {
+				maxRecurrenceCount = cluster.distinctSessionCount;
+			}
+			if (cluster.recurrenceLevel === "chronic") {
+				hasChronicMistake = true;
+			}
+		}
+		if (cluster.reemergedAfterClean) {
+			hasReemergedMistake = true;
+		}
+	}
+	if (hasChronicMistake) {
+		mistakeBoost = Number(Math.min(0.55, mistakeBoost + 0.18).toFixed(4));
+		hasSevereMistake = true;
+	} else if (maxRecurrenceCount >= 2) {
+		mistakeBoost = Number(Math.min(0.55, mistakeBoost + 0.1).toFixed(4));
+	}
+	if (hasReemergedMistake) {
+		mistakeBoost = Number(Math.min(0.55, mistakeBoost + 0.12).toFixed(4));
+		hasSevereMistake = true;
 	}
 	for (const err of opts.activeNodeErrors) {
 		const w = mistakeCauseWeight(err.cause);
@@ -567,6 +619,9 @@ function computeTopicDetails(opts: {
 		activeMistakeCount,
 		hasSevereMistake,
 		mistakeBoost,
+		...(maxRecurrenceCount >= 2 ? { maxRecurrenceCount, recurringMistakeCount } : {}),
+		...(hasChronicMistake ? { hasChronicMistake: true } : {}),
+		...(hasReemergedMistake ? { hasReemergedMistake: true } : {}),
 		openRetestCount: openRetests.length,
 		evidence,
 		lastMissClass: latestDigest?.missClass ?? null,
@@ -584,6 +639,7 @@ function computeTopicDetails(opts: {
 	return {
 		projection,
 		activeMistracker,
+		recurrenceByEntryId: recurrenceResult.byEntryId,
 		activeNodeErrors: [...opts.activeNodeErrors],
 		digests: opts.digests,
 		openRetests,
@@ -1640,6 +1696,7 @@ export function collectTopicSavedMistakes(detailCtx: InternalTopicContext | unde
 	for (const mt of detailCtx.activeMistracker) {
 		if (seenIds.has(mt.id)) continue;
 		seenIds.add(mt.id);
+		const cluster = detailCtx.recurrenceByEntryId.get(mt.id);
 		out.push({
 			id: mt.id,
 			concept: mt.concept,
@@ -1649,6 +1706,13 @@ export function collectTopicSavedMistakes(detailCtx: InternalTopicContext | unde
 			subject: mt.subject,
 			createdAt: mt.createdAt,
 			active: true,
+			...(cluster && cluster.distinctSessionCount >= 2
+				? {
+						recurrenceCount: cluster.distinctSessionCount,
+						recurrenceLevel: cluster.recurrenceLevel,
+					}
+				: {}),
+			...(cluster?.reemergedAfterClean ? { reemergedAfterClean: true } : {}),
 		});
 	}
 	for (const err of detailCtx.activeNodeErrors) {
@@ -1724,7 +1788,7 @@ export function collectCourseSavedMistakes(opts: {
 		? (opts.dashboard.rawPaths.find((p) => p.id === opts.course.linkedPathId)?.title ?? null)
 		: null;
 
-	return matchCourseMistrackerEntries({
+	const matched = matchCourseMistrackerEntries({
 		course: opts.course,
 		linkedPathTitle,
 		allCourseTargetKeys,
@@ -1738,6 +1802,36 @@ export function collectCourseSavedMistakes(opts: {
 		todayIso: opts.todayIso,
 		dayStartHour: practiceSettings.dayStartHour,
 		windowDays: PRE_EXAM_MISTAKE_WINDOW_DAYS,
+	});
+
+	// Enrich course-level mistakes with cross-session recurrence metadata (read-only)
+	const activeById = new Map<string, boolean>();
+	for (const item of matched) {
+		if (item.id) activeById.set(item.id, item.active !== false);
+	}
+	const courseClusterRes = clusterRecurringMistakes(
+		opts.dashboard.mtEntries,
+		practiceSettings.dayStartHour,
+		{
+			isEntryActive: (e) => activeById.get(e.id) ?? true,
+		},
+	);
+	return matched.map((item) => {
+		if (!item.id) return item;
+		const cluster = courseClusterRes.byEntryId.get(item.id);
+		if (!cluster || (cluster.distinctSessionCount < 2 && !cluster.reemergedAfterClean)) {
+			return item;
+		}
+		return {
+			...item,
+			...(cluster.distinctSessionCount >= 2
+				? {
+						recurrenceCount: cluster.distinctSessionCount,
+						recurrenceLevel: cluster.recurrenceLevel,
+					}
+				: {}),
+			...(cluster.reemergedAfterClean ? { reemergedAfterClean: true } : {}),
+		};
 	});
 }
 

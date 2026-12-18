@@ -274,6 +274,24 @@ function appendTopicRowSignalPills(
 			}),
 		);
 	}
+	if (row.projection.maxRecurrenceCount !== undefined && row.projection.maxRecurrenceCount >= 2) {
+		const isChronic = row.projection.hasChronicMistake === true || row.projection.maxRecurrenceCount >= 3;
+		const isReemerged = row.projection.hasReemergedMistake === true;
+		const recTooltip = isReemerged
+			? `Visszatérő hiba (${row.projection.maxRecurrenceCount} különböző munkamenetben, tiszta gyakorlás után újra felbukkant)`
+			: `Visszatérő hiba (${row.projection.maxRecurrenceCount} különböző munkamenetben)`;
+		topLine.appendChild(
+			createEl("span", {
+				className: `ep-recurring-mistake-pill${isChronic || isReemerged ? " ep-recurring-chronic" : ""}`,
+				text: `↻ ${row.projection.maxRecurrenceCount}× visszatérő`,
+				title: recTooltip,
+				attrs: {
+					"data-ep-recurring-mistake": String(row.projection.maxRecurrenceCount),
+					...(isReemerged ? { "data-ep-reemerged": "true" } : {}),
+				},
+			}),
+		);
+	}
 	if (row.target.kind === "topic") {
 		const cardHealth = cardHealthByTopic.get(row.target.topicId);
 		if (cardHealth?.isWobbling === true) {

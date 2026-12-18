@@ -7,6 +7,7 @@ import type {
 	PluginTools,
 } from "learnharness-plugin-api";
 import { formatConfidenceRubricPromptLines, getConfidenceEntry, isConfidenceLevel } from "./confidence.ts";
+import type { PageQualityIssue } from "./pdf-quality.ts";
 import {
 	buildCompactMistakesForContext,
 	buildTodayFocus,
@@ -14,7 +15,12 @@ import {
 	localTodayIso,
 	truncateCleanAtBoundary,
 } from "./planner.ts";
-import { DEFAULT_SECTION_MAX_CHARS, HARD_SECTION_MAX_CHARS } from "./source-index.ts";
+import {
+	ADAPTIVE_SECTION_FIT_MAX_CHARS,
+	DEFAULT_SECTION_MAX_CHARS,
+	HARD_SECTION_MAX_CHARS,
+} from "./source-index.ts";
+import type { VisionFigureEntry } from "./vision-page-cache.ts";
 import {
 	COLD_CHECK_OUTCOMES,
 	CONTEXT_MULTI_TOPIC_NOTE_SNIPPET,
@@ -57,7 +63,7 @@ export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
-	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra.",
+	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra. PDF oldalra hivatkozáskor pipe (`|`) nélküli formátumot használj: `[Forrás: <cím>, p. N]` vagy idézettel `[Forrás: <cím>, p. N — \"idézet\"]` (azonos című forrásnál `[Forrás: <cím> (#src_<id>), p. N]`).",
 	"9. A magabiztosság 1–10-es kalibrált skálán működik. Ha exam_planner_propose_progress-t hívsz:\n" +
 		"  - 7–10/10 kizárólag önálló, segítség nélküli Practice bizonyítékkal adható.\n" +
 		"  - Azonos napi első sikeres Practice után: legfeljebb 9/10.\n" +
@@ -170,7 +176,12 @@ export interface ReadSectionRequest {
 	heading?: string;
 	pageStart?: number;
 	pageEnd?: number;
-	maxChars: number;
+	maxChars?: number;
+	offsetChars?: number;
+}
+
+export interface ReadSectionFigureItem extends VisionFigureEntry {
+	page: number;
 }
 
 export interface ReadSectionResult {
@@ -183,6 +194,12 @@ export interface ReadSectionResult {
 	content: string;
 	truncated: boolean;
 	totalMatchedChars: number;
+	offsetChars?: number;
+	nextOffsetChars?: number;
+	remainingChars?: number;
+	sourceLayer?: "pdf_text" | "vision_cache" | "mixed";
+	figures?: ReadSectionFigureItem[];
+	pageQualityWarnings?: PageQualityIssue[];
 }
 
 export interface AgentToolDeps {
@@ -344,7 +361,12 @@ const READ_SECTION_SCHEMA = {
 			type: "integer",
 			minimum: 1,
 			maximum: HARD_SECTION_MAX_CHARS,
-			description: `Maximális visszaadott karakterszám (alapértelmezett: ${DEFAULT_SECTION_MAX_CHARS}, kemény plafon: ${HARD_SECTION_MAX_CHARS}).`,
+			description: `Maximális visszaadott karakterszám (elhagyva <= ${ADAPTIVE_SECTION_FIT_MAX_CHARS} egyben, különben ${DEFAULT_SECTION_MAX_CHARS}; kemény plafon: ${HARD_SECTION_MAX_CHARS}).`,
+		},
+		offsetChars: {
+			type: "integer",
+			minimum: 0,
+			description: "Kezdő UTF-16 karaktereltolás lapozáshoz (előző válasz nextOffsetChars értékével).",
 		},
 	},
 } as const;
@@ -1294,8 +1316,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 		const readSectionTool: NativeTool = {
 			name: "exam_planner_read_section",
 			label: "Forrásszakasz olvasása",
-			description:
-				"Egy konkrét kanonikus forrás megadott fejezetét (heading) vagy oldaltartományát (pageStart..pageEnd) olvassa be egyetlen célzott hívással (alapértelmezett 8000, kemény plafon 12000 karakter).",
+			description: `Egy konkrét kanonikus forrás megadott fejezetét (heading) vagy oldaltartományát (pageStart..pageEnd) olvassa be célzottan (elhagyott maxChars esetén <= ${ADAPTIVE_SECTION_FIT_MAX_CHARS} kar. csonkolatlanul, különben ${DEFAULT_SECTION_MAX_CHARS}, kemény plafon ${HARD_SECTION_MAX_CHARS} kar.; offsetChars lapozással).`,
 			parameters: READ_SECTION_SCHEMA as unknown as NativeTool["parameters"],
 			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
 				if (signal?.aborted) throw new Error("Művelet megszakítva.");
@@ -1305,6 +1326,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					pageStart?: unknown;
 					pageEnd?: unknown;
 					maxChars?: unknown;
+					offsetChars?: unknown;
 				};
 				if (typeof params.sourceId !== "string" || !params.sourceId.trim() || params.sourceId.trim().length > 128) {
 					throw new Error("Hiányzó vagy érvénytelen sourceId.");
@@ -1333,12 +1355,19 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				if (pageStart !== undefined && pageEnd !== undefined && pageEnd < pageStart) {
 					throw new Error("A pageEnd nem lehet kisebb, mint a pageStart.");
 				}
-				let maxChars = DEFAULT_SECTION_MAX_CHARS;
+				let maxChars: number | undefined;
 				if (params.maxChars !== undefined) {
 					if (typeof params.maxChars !== "number" || !Number.isInteger(params.maxChars) || params.maxChars < 1) {
 						throw new Error("A maxChars pozitív egész szám legyen.");
 					}
 					maxChars = Math.min(HARD_SECTION_MAX_CHARS, params.maxChars);
+				}
+				let offsetChars: number | undefined;
+				if (params.offsetChars !== undefined) {
+					if (typeof params.offsetChars !== "number" || !Number.isInteger(params.offsetChars) || params.offsetChars < 0) {
+						throw new Error("Az offsetChars nemnegatív egész szám legyen.");
+					}
+					offsetChars = params.offsetChars;
 				}
 
 				const result = readFn({
@@ -1346,7 +1375,8 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					...(heading ? { heading } : {}),
 					...(pageStart !== undefined ? { pageStart } : {}),
 					...(pageEnd !== undefined ? { pageEnd } : {}),
-					maxChars,
+					...(maxChars !== undefined ? { maxChars } : {}),
+					...(offsetChars !== undefined ? { offsetChars } : {}),
 				});
 
 				return {
@@ -1360,6 +1390,13 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						truncated: result.truncated,
 						returnedChars: result.content.length,
 						totalMatchedChars: result.totalMatchedChars,
+						...(result.nextOffsetChars !== undefined ? { nextOffsetChars: result.nextOffsetChars } : {}),
+						...(result.remainingChars !== undefined ? { remainingChars: result.remainingChars } : {}),
+						...(result.sourceLayer ? { sourceLayer: result.sourceLayer } : {}),
+						...(result.figures && result.figures.length > 0 ? { figureCount: result.figures.length } : {}),
+						...(result.pageQualityWarnings && result.pageQualityWarnings.length > 0
+							? { warningPageCount: result.pageQualityWarnings.length }
+							: {}),
 					},
 				};
 			},

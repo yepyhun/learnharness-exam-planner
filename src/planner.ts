@@ -1028,9 +1028,22 @@ function safeTimestampMs(raw: unknown): number {
 	return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
+function mistakeRecurrenceRank(entry: SavedMistakeInput): number {
+	if (entry.reemergedAfterClean) return 0;
+	if (entry.recurrenceLevel === "chronic" || (entry.recurrenceCount !== undefined && entry.recurrenceCount >= 3)) {
+		return 1;
+	}
+	if (entry.recurrenceLevel === "recurring" || (entry.recurrenceCount !== undefined && entry.recurrenceCount >= 2)) {
+		return 2;
+	}
+	return 3;
+}
+
 function compareSavedMistakes(a: SavedMistakeInput, b: SavedMistakeInput): number {
 	const activeDiff = (a.active !== false ? 0 : 1) - (b.active !== false ? 0 : 1);
 	if (activeDiff !== 0) return activeDiff;
+	const recDiff = mistakeRecurrenceRank(a) - mistakeRecurrenceRank(b);
+	if (recDiff !== 0) return recDiff;
 	const sevDiff = mistakeSeverityRank(a.cause) - mistakeSeverityRank(b.cause);
 	if (sevDiff !== 0) return sevDiff;
 	const timeA = safeTimestampMs(a.createdAt);
@@ -1086,7 +1099,18 @@ export function formatSavedMistakesBlock(
 		const why = sanitizeMistakeField(entry.whyHappened, MAX_MISTAKE_WHY_CHARS);
 		const avoid = sanitizeMistakeField(entry.howToAvoid, MAX_MISTAKE_AVOID_CHARS);
 		const isWindow = entry.windowTag === "recent_window" || entry.active === false;
-		const tag = isWindow ? `${cause}, recent_window` : cause;
+		const tagParts: string[] = [cause];
+		if (entry.recurrenceCount !== undefined && entry.recurrenceCount >= 2) {
+			const recLabel = entry.recurrenceLevel === "chronic" || entry.recurrenceCount >= 3 ? "krónikus" : "visszatérő";
+			tagParts.push(`${recLabel} ${entry.recurrenceCount}×`);
+		}
+		if (entry.reemergedAfterClean) {
+			tagParts.push("tiszta gyakorlás után visszatért");
+		}
+		if (isWindow) {
+			tagParts.push("recent_window");
+		}
+		const tag = tagParts.join(", ");
 
 		const parts: string[] = [`${concept} (${tag})`];
 		if (why) parts.push(`ok: ${why}`);
@@ -1140,6 +1164,13 @@ export function buildCompactMistakesForContext(
 			...(createdAt ? { createdAt } : {}),
 			active,
 			...(!active || entry.windowTag === "recent_window" ? { windowTag: "recent_window" as const } : {}),
+			...(entry.recurrenceCount !== undefined && entry.recurrenceCount >= 2
+				? { recurrenceCount: entry.recurrenceCount }
+				: {}),
+			...(entry.recurrenceLevel && entry.recurrenceLevel !== "single"
+				? { recurrenceLevel: entry.recurrenceLevel }
+				: {}),
+			...(entry.reemergedAfterClean ? { reemergedAfterClean: true } : {}),
 		};
 		out.push(item);
 	}
@@ -1152,6 +1183,7 @@ export function buildStudyPrompt(
 	metrics: CourseMetrics | undefined,
 	examFocus?: TopicExamFocusSummary | null,
 	crossTopicOverlap?: readonly CrossTopicOverlapItem[] | null,
+	recurringMistakes?: readonly SavedMistakeInput[] | null,
 ): string {
 	const lines: string[] = [
 		`Vizsgafelkészülés — ${course.name}`,
@@ -1176,6 +1208,17 @@ export function buildStudyPrompt(
 		lines.push(`Saját jegyzetek: ${formattedNotes.text}`);
 	}
 	if (examFocus) lines.push("", formatExamFocusBlock(examFocus));
+	const recurringOnly = (recurringMistakes ?? []).filter(
+		(m) => (m.recurrenceCount !== undefined && m.recurrenceCount >= 2) || m.reemergedAfterClean === true,
+	);
+	if (recurringOnly.length > 0) {
+		const block = formatSavedMistakesBlock(recurringOnly, {
+			maxEntries: SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
+			maxChars: SINGLE_TOPIC_MISTAKES_MAX_CHARS,
+			fallbackConcept: topic.title,
+		});
+		if (block) lines.push("", block);
+	}
 	const overlapBlock = formatCrossTopicOverlapBlock(crossTopicOverlap);
 	if (overlapBlock) lines.push("", overlapBlock);
 	return lines.join("\n");

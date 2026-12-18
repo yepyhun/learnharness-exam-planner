@@ -73,6 +73,8 @@ export const MAX_SOURCE_ANCHOR_HEADING_LEN = 300;
 export const MAX_SOURCE_ANCHOR_NOTE_LEN = 500;
 export const MAX_SOURCE_RAW_BYTES = 25 * 1024 * 1024;
 export const MAX_RAW_SOURCE_READ_BYTES = 16 * 1024 * 1024;
+export const MAX_SOURCE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+export const MAX_SOURCE_PDF_PAGES = 1000;
 export const MAX_ASSET_BATCH_ITEMS = 10;
 export const MAX_ASSET_BATCH_BYTES = 10 * 1024 * 1024;
 export const MAX_SUBJECT_ALIASES = 10;
@@ -563,6 +565,8 @@ export interface CourseMockSessionLink {
 	createdAt: string;
 }
 
+export type MistakeRecurrenceLevel = "single" | "recurring" | "chronic";
+
 export interface SavedMistakeInput {
 	id?: string;
 	concept: string;
@@ -574,6 +578,11 @@ export interface SavedMistakeInput {
 	/** true (alapértelmezett) = aktív; false = tiszta gyakorlással csillapított, de 14 napos elővizsga-ablakban megőrzött */
 	active?: boolean;
 	windowTag?: "recent_window";
+	/** Különböző sessionök/napok száma, amelyeken a hiba visszatért (>= 2 esetén visszatérő). */
+	recurrenceCount?: number;
+	recurrenceLevel?: MistakeRecurrenceLevel;
+	/** Korábban csillapított fogalom későbbi új mentett bejegyzéssel tért vissza. */
+	reemergedAfterClean?: boolean;
 }
 
 export interface FormatSavedMistakesOptions {
@@ -591,6 +600,9 @@ export interface CompactMistakeContextItem {
 	createdAt?: string;
 	active: boolean;
 	windowTag?: "recent_window";
+	recurrenceCount?: number;
+	recurrenceLevel?: MistakeRecurrenceLevel;
+	reemergedAfterClean?: boolean;
 }
 
 export interface CourseMockTopicMeta {
@@ -1037,6 +1049,10 @@ export interface PracticeTopicProjection {
 	activeMistakeCount: number;
 	hasSevereMistake: boolean;
 	mistakeBoost: number;
+	maxRecurrenceCount?: number;
+	recurringMistakeCount?: number;
+	hasChronicMistake?: boolean;
+	hasReemergedMistake?: boolean;
 	openRetestCount: number;
 	evidence: TopicEvidenceSummary;
 	lastMissClass: string | null;
@@ -1513,6 +1529,28 @@ export interface ReadCourseSourceRawResult {
 	mimeType: string;
 	dataBase64: string;
 	byteLength: number;
+}
+
+export interface ReadCourseSourceChunkResult {
+	sourceId: string;
+	filename: string;
+	mimeType: string;
+	offset: number;
+	totalBytes: number;
+	dataBase64: string;
+	done: boolean;
+}
+
+export interface SourceUploadBeginResult {
+	uploadId: string;
+	maxChunkBytes: number;
+}
+
+export interface SourceUploadChunkResult {
+	uploadId: string;
+	seq: number;
+	receivedBytes: number;
+	totalBytes: number;
 }
 
 export interface BundleImportCommitResult {

@@ -169,7 +169,7 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 		assert.equal(searchSourceIndex(manyIdx, manySections, "   ").length, 0);
 	});
 
-	it("reads sections by exact/accent-insensitive heading with child inclusion and clean maxChars truncation (default 8000, hard cap 12000)", () => {
+	it("reads sections by exact/accent-insensitive heading with child inclusion and clean maxChars truncation (default 12000, adaptive fit 16000, hard cap 20000)", () => {
 		const md = [
 			"# Gráf",
 			"Alapvető leírás.",
@@ -194,9 +194,9 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 		assert.ok(sub.content.includes("Kruskal"));
 		assert.ok(!sub.content.includes("Alapvető leírás."));
 
-		// Default 8000 and hard cap 12000 with clean line/paragraph truncation
+		// Default 12000 (for > 16000 adaptive fit) and hard cap 20000 with clean line/paragraph truncation
 		const paragraphs = Array.from(
-			{ length: 200 },
+			{ length: 260 },
 			(_, i) => `Bekezdés ${i + 1}: ${"tartalom ".repeat(15)}vége.`,
 		).join("\n\n");
 		const hugeMd = `# Hosszú fejezet\n\n${paragraphs}`;
@@ -204,14 +204,14 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 
 		const defRes = readIndexedSection(hugeIdx, hugeMd, { heading: "Hosszú fejezet" });
 		assert.equal(defRes.truncated, true);
-		assert.ok(defRes.content.length <= 8000);
+		assert.ok(defRes.content.length <= 12000);
 		assert.equal(defRes.totalMatchedChars, hugeMd.length);
 		assert.ok(defRes.content.endsWith("vége."), "must truncate cleanly at paragraph/line boundary");
 
 		const cappedRes = readIndexedSection(hugeIdx, hugeMd, { heading: "Hosszú fejezet", maxChars: 50000 });
 		assert.equal(cappedRes.truncated, true);
-		assert.ok(cappedRes.content.length <= 12000);
-		assert.ok(cappedRes.content.length > 8000);
+		assert.ok(cappedRes.content.length <= 20000);
+		assert.ok(cappedRes.content.length > 12000);
 
 		const missing = readIndexedSection(idx, md, { heading: "Nem létező fejezet" });
 		assert.equal(missing.content, "");
@@ -269,7 +269,7 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 		assert.equal(idxH.sections[1]!.pageEnd, 3);
 	});
 
-	it("property: 60 deterministic generated Markdown/PDF-marker docs preserve hardCap <= 12000, maxChars, and offset invariants", () => {
+	it("property: 60 deterministic generated Markdown/PDF-marker docs preserve hardCap <= 20000, maxChars, and offset invariants", () => {
 		let seed = 0x51a7c3d1;
 		const nextU32 = (): number => {
 			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -290,7 +290,7 @@ describe("source-index: buildMarkdownSourceIndex, searchSourceIndex, readIndexed
 			"összetett",
 			"hullámfüggvény",
 		];
-		const maxCharSamples = [120, 500, 3500, 8000, 12000, 30000];
+		const maxCharSamples = [120, 500, 3500, 12000, 20000, 30000];
 
 		for (let docIdx = 0; docIdx < 60; docIdx += 1) {
 			const lines: string[] = [];

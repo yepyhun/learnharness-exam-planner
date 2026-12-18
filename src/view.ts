@@ -31,6 +31,9 @@ import {
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_BACKUP_BYTES,
 	MAX_COURSE_NOTES_LEN,
+	MAX_SOURCE_PDF_PAGES,
+	MAX_SOURCE_RAW_BYTES,
+	MAX_SOURCE_UPLOAD_CHUNK_BYTES,
 	MAX_TOPIC_DEEPENING_EXTRAS_LEN,
 	MAX_TOPIC_MANDATORY_MINIMUM_LEN,
 	MAX_TOPIC_NOTES_LEN,
@@ -59,7 +62,9 @@ import {
 	type PracticeTarget,
 	type PrepareSessionLaunchResult,
 	type ReadCourseAssetsBatchResult,
+	type ReadCourseSourceChunkResult,
 	type ReadCourseSourceRawResult,
+	type SourceUploadBeginResult,
 	type StrategyPlanPreview,
 	type SyncedLearningPath,
 	type Topic,
@@ -416,7 +421,140 @@ export function pickDefaultSelection(snap: PlannerSnapshot): SelectedContainer {
 	return null;
 }
 
-const MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB nyers PDF (<26 MiB Proxy limit)
+const MAX_INLINE_PDF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB inline RPC; 15..25 MiB uses chunked upload
+const PDF_MAGIC_BYTES = [0x25, 0x50, 0x44, 0x46, 0x2d] as const;
+
+type HostDocumentsWithPdfInfo = PluginFrontendContext["documents"] & {
+	pdfInfo?: (
+		file: File | Blob,
+		options?: { signal?: AbortSignal },
+	) => Promise<{ pageCount: number; title?: string; maxRenderPixels: number; maxBytes: number }>;
+};
+
+function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+	if (bytes.byteLength < PDF_MAGIC_BYTES.length) return false;
+	for (let i = 0; i < PDF_MAGIC_BYTES.length; i += 1) {
+		if (bytes[i] !== PDF_MAGIC_BYTES[i]) return false;
+	}
+	return true;
+}
+
+export function isNoExtractableTextPdfError(error: unknown): boolean {
+	const msg = error instanceof Error ? error.message : String(error ?? "");
+	return /ocr is not supported|no extractable text|blank or contains no extractable text/i.test(msg);
+}
+
+export async function extractPdfSourcePayload(
+	documents: PluginFrontendContext["documents"],
+	file: File,
+	signal: AbortSignal,
+): Promise<{ markdown: string; totalPages?: number; scannedFallback: boolean }> {
+	const hostDocs = documents as HostDocumentsWithPdfInfo;
+	let totalPages: number | undefined;
+	if (typeof hostDocs.pdfInfo === "function") {
+		const info = await hostDocs.pdfInfo(file, { signal });
+		if (signal.aborted) throw new Error("Művelet megszakítva.");
+		if (!Number.isInteger(info.pageCount) || info.pageCount < 1 || info.pageCount > MAX_SOURCE_PDF_PAGES) {
+			throw new Error(`A PDF oldalszáma 1 és ${MAX_SOURCE_PDF_PAGES} között lehet.`);
+		}
+		totalPages = info.pageCount;
+	}
+
+	try {
+		const converted = await documents.toMarkdown(file, { signal });
+		if (signal.aborted) throw new Error("Művelet megszakítva.");
+		return {
+			markdown: converted.markdown,
+			...(totalPages !== undefined ? { totalPages } : {}),
+			scannedFallback: false,
+		};
+	} catch (err) {
+		if (signal.aborted) throw err;
+		if (isNoExtractableTextPdfError(err) && totalPages !== undefined && totalPages >= 1) {
+			return {
+				markdown: "",
+				totalPages,
+				scannedFallback: true,
+			};
+		}
+		throw err;
+	}
+}
+
+async function readCourseSourceBytesChunked(
+	ctx: PluginFrontendContext,
+	courseId: string,
+	sourceId: string,
+): Promise<{ filename: string; bytes: Uint8Array }> {
+	const parts: Uint8Array[] = [];
+	let offset = 0;
+	let totalBytes = 0;
+	let filename = `${sourceId}.pdf`;
+	for (let guard = 0; guard < 16; guard += 1) {
+		const chunk = await ctx.call<ReadCourseSourceChunkResult>("read-course-source-chunk", {
+			courseId,
+			sourceId,
+			offset,
+			length: MAX_SOURCE_UPLOAD_CHUNK_BYTES,
+		});
+		filename = chunk.filename || filename;
+		const bytes = base64ToUint8(chunk.dataBase64);
+		parts.push(bytes);
+		offset += bytes.byteLength;
+		totalBytes = chunk.totalBytes;
+		if (chunk.done || bytes.byteLength === 0 || offset >= totalBytes) break;
+	}
+	const merged = new Uint8Array(offset);
+	let pos = 0;
+	for (const part of parts) {
+		merged.set(part, pos);
+		pos += part.byteLength;
+	}
+	return { filename, bytes: merged };
+}
+
+async function uploadPdfSourceChunked(
+	ctx: PluginFrontendContext,
+	opts: {
+		courseId: string;
+		title: string;
+		bytes: Uint8Array;
+		markdown: string;
+		totalPages?: number;
+		signal: AbortSignal;
+	},
+): Promise<PlannerSnapshot> {
+	const sha256 = await computeSha256Hex(opts.bytes);
+	if (opts.signal.aborted) throw new Error("Feltöltés megszakítva.");
+	const began = await ctx.call<SourceUploadBeginResult>("save-course-source-begin", {
+		courseId: opts.courseId,
+		title: opts.title,
+		totalBytes: opts.bytes.byteLength,
+		sha256,
+		markdown: opts.markdown,
+		...(opts.totalPages !== undefined ? { totalPages: opts.totalPages } : {}),
+	});
+	const chunkSize = Math.max(1, Math.min(MAX_SOURCE_UPLOAD_CHUNK_BYTES, began.maxChunkBytes));
+	try {
+		let seq = 0;
+		for (let offset = 0; offset < opts.bytes.byteLength; offset += chunkSize) {
+			if (opts.signal.aborted) throw new Error("Feltöltés megszakítva.");
+			const slice = opts.bytes.subarray(offset, Math.min(offset + chunkSize, opts.bytes.byteLength));
+			await ctx.call("save-course-source-chunk", {
+				uploadId: began.uploadId,
+				seq,
+				base64: uint8ToBase64(slice),
+			});
+			seq += 1;
+		}
+		return await ctx.call<PlannerSnapshot>("save-course-source-commit", {
+			uploadId: began.uploadId,
+		});
+	} catch (error) {
+		await ctx.call("save-course-source-abort", { uploadId: began.uploadId }).catch(() => {});
+		throw error;
+	}
+}
 
 function formatCharCount(value: number): string {
 	return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
@@ -1001,24 +1139,50 @@ export function mountPlannerView(
 			const isPdf = lowerName.endsWith(".pdf") || file.type === "application/pdf";
 			const stem = file.name.replace(/\.[^.]+$/, "").trim() || file.name;
 			if (isPdf) {
-				const converted = await ctx.documents.toMarkdown(file, { signal: mountSignal });
-				if (mountSignal.aborted) return;
-				let dataBase64: string | undefined;
-				if (file.size > 0 && file.size <= MAX_INLINE_PDF_UPLOAD_BYTES) {
-					const ab = await file.arrayBuffer();
-					dataBase64 = uint8ToBase64(new Uint8Array(ab));
+				if (file.size <= 0 || file.size > MAX_SOURCE_RAW_BYTES) {
+					throw new Error(
+						`A PDF fájl mérete 1 bájt és ${Math.floor(MAX_SOURCE_RAW_BYTES / (1024 * 1024))} MiB között lehet.`,
+					);
 				}
-				const next = await ctx.call<PlannerSnapshot>("save-course-source", {
-					courseId: course.id,
-					title: stem,
-					kind: "pdf",
-					markdown: converted.markdown,
-					...(dataBase64 ? { dataBase64 } : {}),
-				});
+				const ab = await file.arrayBuffer();
+				if (mountSignal.aborted) return;
+				const pdfBytes = new Uint8Array(ab);
+				if (!hasPdfMagicHeader(pdfBytes)) {
+					throw new Error("Érvénytelen PDF fájlfejléc (hiányzó %PDF- azonosító).");
+				}
+
+				const extracted = await extractPdfSourcePayload(ctx.documents, file, mountSignal);
+				if (mountSignal.aborted) return;
+				const { markdown, totalPages, scannedFallback } = extracted;
+
+				let next: PlannerSnapshot;
+				if (pdfBytes.byteLength <= MAX_INLINE_PDF_UPLOAD_BYTES) {
+					next = await ctx.call<PlannerSnapshot>("save-course-source", {
+						courseId: course.id,
+						title: stem,
+						kind: "pdf",
+						markdown,
+						dataBase64: uint8ToBase64(pdfBytes),
+						...(totalPages !== undefined ? { totalPages } : {}),
+					});
+				} else {
+					next = await uploadPdfSourceChunked(ctx, {
+						courseId: course.id,
+						title: stem,
+						bytes: pdfBytes,
+						markdown,
+						...(totalPages !== undefined ? { totalPages } : {}),
+						signal: mountSignal,
+					});
+				}
 				if (!mountSignal.aborted) {
 					expandedSourcesCourseIds.add(course.id);
 					adoptSnapshot(next);
-					showInfo(`PDF forrás mentve és indexelve: ${stem}`);
+					showInfo(
+						scannedFallback
+							? `Szkennelt PDF mentve (${totalPages} oldal — Vision-javításra kész): ${stem}`
+							: `PDF forrás mentve és indexelve: ${stem}`,
+					);
 				}
 			} else {
 				const text = await file.text();
@@ -1051,21 +1215,21 @@ export function mountPlannerView(
 		errorBanner = null;
 		render();
 		try {
-			const raw = await ctx.call<ReadCourseSourceRawResult>("read-course-source-raw", {
-				courseId,
-				sourceId: source.id,
-			});
+			const loaded = await readCourseSourceBytesChunked(ctx, courseId, source.id);
 			if (mountSignal.aborted) return false;
-			const bytes = base64ToUint8(raw.dataBase64);
-			const copy = new Uint8Array(bytes.byteLength);
-			copy.set(bytes);
-			const pdfFile = new File([copy.buffer], raw.filename, { type: "application/pdf" });
-			const converted = await ctx.documents.toMarkdown(pdfFile, { signal: mountSignal });
+			const copy = new Uint8Array(loaded.bytes.byteLength);
+			copy.set(loaded.bytes);
+			const pdfFile = new File([copy.buffer], loaded.filename, { type: "application/pdf" });
+
+			const extracted = await extractPdfSourcePayload(ctx.documents, pdfFile, mountSignal);
 			if (mountSignal.aborted) return false;
+			const { markdown, totalPages } = extracted;
+
 			const next = await ctx.call<PlannerSnapshot>("save-course-source-index", {
 				courseId,
 				sourceId: source.id,
-				markdown: converted.markdown,
+				markdown,
+				...(totalPages !== undefined ? { totalPages } : {}),
 			});
 			if (!mountSignal.aborted) {
 				adoptSnapshot(next);

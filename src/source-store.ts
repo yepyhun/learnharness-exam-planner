@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { truncateCleanAtBoundary } from "./planner.ts";
@@ -15,18 +15,26 @@ import {
 import {
 	MAX_ASSET_BATCH_BYTES,
 	MAX_ASSET_BATCH_ITEMS,
+	MAX_SOURCE_PDF_PAGES,
 	MAX_SOURCE_RAW_BYTES,
 	MAX_SOURCE_TITLE_LEN,
+	MAX_SOURCE_UPLOAD_CHUNK_BYTES,
 	type AssetRecognitionField,
 	type CourseAssetBatchItem,
 	type CourseAssetMime,
 	type CourseSourceRef,
 	type ExamQuestionItem,
 	type ReadCourseAssetsBatchResult,
+	type ReadCourseSourceChunkResult,
+	type SourceUploadBeginResult,
+	type SourceUploadChunkResult,
 } from "./types.ts";
 
 const PDF_MAGIC = Buffer.from("%PDF-", "ascii");
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+export const SOURCE_UPLOAD_TTL_MS = 10 * 60 * 1000;
+export const MAX_CONCURRENT_SOURCE_UPLOADS = 2;
 
 function sha256Hex(data: Buffer | string): string {
 	return createHash("sha256").update(data).digest("hex");
@@ -727,7 +735,12 @@ export interface SavePdfSourceInput {
 	title: string;
 	pdfBuffer?: Buffer;
 	markdown?: string;
+	totalPages?: number;
 	addedAt?: string;
+}
+
+export interface SaveSourceIndexOptions {
+	totalPages?: number;
 }
 
 /**
@@ -912,6 +925,22 @@ export class SourceStore {
 
 		const hasPdf = opts.pdfBuffer !== undefined;
 		const hasMd = typeof opts.markdown === "string" && opts.markdown.trim().length > 0;
+		const explicitTotalPages =
+			opts.totalPages !== undefined
+				? (() => {
+						if (
+							typeof opts.totalPages !== "number" ||
+							!Number.isInteger(opts.totalPages) ||
+							opts.totalPages < 1 ||
+							opts.totalPages > MAX_SOURCE_PDF_PAGES
+						) {
+							throw new Error(`A totalPages 1 és ${MAX_SOURCE_PDF_PAGES} közötti egész szám legyen.`);
+						}
+						return opts.totalPages;
+					})()
+				: undefined;
+		const hasScannedFallback = hasPdf && typeof opts.markdown === "string" && !hasMd && explicitTotalPages !== undefined;
+
 		if (!hasPdf && !hasMd) {
 			throw new Error("PDF forrás mentéséhez legalább a PDF tartalom vagy a kinyert Markdown szöveg szükséges.");
 		}
@@ -930,21 +959,26 @@ export class SourceStore {
 		}
 
 		let indexed = false;
-		let totalPages: number | undefined;
+		let totalPages: number | undefined = explicitTotalPages;
 		let sectionCount: number | undefined;
 
-		if (hasMd) {
-			const mdText = opts.markdown!;
+		if (hasMd || hasScannedFallback) {
+			const mdText = opts.markdown ?? "";
 			const mdBuf = Buffer.from(mdText, "utf8");
 			if (mdBuf.length > MAX_SOURCE_RAW_BYTES) {
 				throw new Error(`A kinyert PDF szöveg meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
 			}
-			const index = buildMarkdownSourceIndex(sourceId, "pdf", mdText);
+			const index = buildMarkdownSourceIndex(
+				sourceId,
+				"pdf",
+				mdText,
+				explicitTotalPages !== undefined ? { totalPages: explicitTotalPages } : undefined,
+			);
 			const indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
 			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.md`, mdBuf);
 			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.json`, indexBuf);
 			indexed = true;
-			totalPages = index.totalPages;
+			totalPages = index.totalPages ?? explicitTotalPages;
 			sectionCount = index.sections.length;
 			if (!sha) {
 				sha = sha256Hex(mdBuf);
@@ -966,13 +1000,37 @@ export class SourceStore {
 		return ref;
 	}
 
-	saveSourceIndex(courseId: string, sourceRef: CourseSourceRef, markdown: string): CourseSourceRef {
+	saveSourceIndex(
+		courseId: string,
+		sourceRef: CourseSourceRef,
+		markdown: string,
+		opts?: SaveSourceIndexOptions,
+	): CourseSourceRef {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
 		validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
 		validateSourceRelPath(sourceRef.indexRelPath, safeCourseId, "indexRelPath");
 
-		if (typeof markdown !== "string" || markdown.trim().length === 0) {
+		const explicitTotalPages =
+			opts?.totalPages !== undefined
+				? (() => {
+						if (
+							typeof opts.totalPages !== "number" ||
+							!Number.isInteger(opts.totalPages) ||
+							opts.totalPages < 1 ||
+							opts.totalPages > MAX_SOURCE_PDF_PAGES
+						) {
+							throw new Error(`A totalPages 1 és ${MAX_SOURCE_PDF_PAGES} közötti egész szám legyen.`);
+						}
+						return opts.totalPages;
+					})()
+				: undefined;
+
+		if (typeof markdown !== "string") {
+			throw new Error("Az indexelendő Markdown szöveg hiányzik.");
+		}
+		const allowEmptyScanned = sourceRef.kind === "pdf" && explicitTotalPages !== undefined;
+		if (markdown.trim().length === 0 && !allowEmptyScanned) {
 			throw new Error("Az indexelendő Markdown szöveg nem lehet üres.");
 		}
 		const mdBuf = Buffer.from(markdown, "utf8");
@@ -980,7 +1038,12 @@ export class SourceStore {
 			throw new Error(`Az indexelendő szöveg meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
 		}
 
-		const index = buildMarkdownSourceIndex(safeSourceId, sourceRef.kind, markdown);
+		const index = buildMarkdownSourceIndex(
+			safeSourceId,
+			sourceRef.kind,
+			markdown,
+			explicitTotalPages !== undefined ? { totalPages: explicitTotalPages } : undefined,
+		);
 		const indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
 
 		if (sourceRef.kind === "pdf") {
@@ -1062,6 +1125,91 @@ export class SourceStore {
 		};
 	}
 
+	readRawSourceChunk(
+		courseId: string,
+		sourceRef: CourseSourceRef,
+		offset: number,
+		length: number,
+	): ReadCourseSourceChunkResult | null {
+		const safeCourseId = validateSafePathSegment(courseId, "courseId");
+		validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
+		if (!Number.isInteger(offset) || offset < 0) {
+			throw new Error("Érvénytelen offset (nemnegatív egész szám szükséges).");
+		}
+		if (!Number.isInteger(length) || length < 1 || length > MAX_SOURCE_UPLOAD_CHUNK_BYTES) {
+			throw new Error(`Érvénytelen length (1..${MAX_SOURCE_UPLOAD_CHUNK_BYTES} bájt szükséges).`);
+		}
+		const subRel = sourceRef.relPath.slice("sources/".length);
+		const filePath = this.resolveExistingContainedFile(this.sourcesRoot, subRel);
+		if (!filePath) return null;
+		const stat = fs.lstatSync(filePath);
+		if (stat.size > MAX_SOURCE_RAW_BYTES) {
+			throw new Error(`A forrásfájl mérete meghaladja a megengedett korlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
+		}
+		const totalBytes = stat.size;
+		const filename = path.posix.basename(sourceRef.relPath);
+		const mimeType = sourceRef.kind === "pdf" ? "application/pdf" : "text/markdown;charset=utf-8";
+		if (offset >= totalBytes) {
+			return {
+				sourceId: sourceRef.id,
+				filename,
+				mimeType,
+				offset,
+				totalBytes,
+				dataBase64: "",
+				done: true,
+			};
+		}
+		const toRead = Math.min(length, totalBytes - offset);
+		const buf = Buffer.alloc(toRead);
+		let fd: number | null = null;
+		let bytesRead = 0;
+		try {
+			fd = fs.openSync(filePath, "r");
+			while (bytesRead < toRead) {
+				const n = fs.readSync(fd, buf, bytesRead, toRead - bytesRead, offset + bytesRead);
+				if (n <= 0) break;
+				bytesRead += n;
+			}
+		} finally {
+			if (fd !== null) {
+				try {
+					fs.closeSync(fd);
+				} catch {
+					// best-effort close
+				}
+			}
+		}
+		const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+		return {
+			sourceId: sourceRef.id,
+			filename,
+			mimeType,
+			offset,
+			totalBytes,
+			dataBase64: slice.toString("base64"),
+			done: offset + bytesRead >= totalBytes,
+		};
+	}
+
+	writeSourceAuxiliaryFile(courseId: string, fileName: string, data: Buffer): string {
+		const safeCourseId = validateSafePathSegment(courseId, "courseId");
+		if (data.length > MAX_SOURCE_RAW_BYTES) {
+			throw new Error(`A kiegészítő forrásfájl meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
+		}
+		return this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], fileName, data);
+	}
+
+	readSourceAuxiliaryFile(courseId: string, fileName: string, maxBytes = MAX_SOURCE_RAW_BYTES): string | null {
+		const safeCourseId = validateSafePathSegment(courseId, "courseId");
+		const safeLeaf = validateSafePathSegment(fileName, "fájlnév");
+		const filePath = this.resolveExistingContainedFile(this.sourcesRoot, `${safeCourseId}/${safeLeaf}`);
+		if (!filePath) return null;
+		const stat = fs.lstatSync(filePath);
+		if (stat.size > maxBytes) return null;
+		return fs.readFileSync(filePath, "utf8");
+	}
+
 	readSourceIndexMarkdown(courseId: string, sourceRef: CourseSourceRef): string | null {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
@@ -1080,6 +1228,7 @@ export class SourceStore {
 			`${safeCourseId}/${safeSourceId}.pdf`,
 			`${safeCourseId}/${safeSourceId}.index.md`,
 			`${safeCourseId}/${safeSourceId}.index.json`,
+			`${safeCourseId}/${safeSourceId}.vision.json`,
 		];
 		for (const rel of candidates) {
 			try {
@@ -1286,5 +1435,350 @@ export class SourceStore {
 		}
 
 		return { items };
+	}
+}
+
+export interface SourceUploadBeginInput {
+	courseId: string;
+	sourceId?: string;
+	title: string;
+	totalBytes: number;
+	sha256: string;
+	markdown?: string;
+	totalPages?: number;
+}
+
+export interface SourceUploadChunkInput {
+	uploadId: string;
+	seq: number;
+	base64: string;
+}
+
+export interface SourceUploadCommitResult {
+	courseId: string;
+	sourceId?: string;
+	title: string;
+	buffer: Buffer;
+	sha256: string;
+	markdown?: string;
+	totalPages?: number;
+}
+
+interface ActiveSourceUploadSession {
+	uploadId: string;
+	filePath: string;
+	courseId: string;
+	sourceId?: string;
+	title: string;
+	totalBytes: number;
+	expectedSha256: string;
+	markdown?: string;
+	totalPages?: number;
+	nextSeq: number;
+	receivedBytes: number;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface SourceUploadManagerOptions {
+	now?: () => number;
+	ttlMs?: number;
+	maxConcurrent?: number;
+	unlinkSync?: (filePath: string) => void;
+}
+
+function assertNotSymlinkIfExists(targetPath: string, label: string): void {
+	try {
+		const st = fs.lstatSync(targetPath);
+		if (st.isSymbolicLink()) {
+			throw new Error(`Symlink útvonal elutasítva (${label}): ${targetPath}`);
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+			throw error;
+		}
+	}
+}
+
+function unlinkBestEffortSync(filePath: string, unlinkFn: (p: string) => void): boolean {
+	try {
+		unlinkFn(filePath);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		return code === "ENOENT";
+	}
+}
+
+/**
+ * Chunked PDF source upload staging manager strictly scoped under `<dataDirectory>/.source-uploads/`.
+ * Mirrors W2 defenses from `bundle-io.ts`: `assertNotSymlinkIfExists`, concurrent upload cap,
+ * sequential chunk validation (`<= 4 MiB`/chunk, `<= 25 MiB` total), SHA-256 + `%PDF-` magic check on commit,
+ * TTL expiry cleanup, and `dispose()` cleanup on plugin deactivation.
+ */
+export class SourceUploadManager {
+	private readonly dataDirectory: string;
+	private readonly stagingDirectory: string;
+	private readonly now: () => number;
+	private readonly ttlMs: number;
+	private readonly maxConcurrent: number;
+	private readonly unlinkFn: (filePath: string) => void;
+	private readonly activeSessions = new Map<string, ActiveSourceUploadSession>();
+	private readonly pendingUnlinks = new Set<string>();
+
+	constructor(dataDirectory: string, options?: SourceUploadManagerOptions) {
+		this.dataDirectory = path.resolve(dataDirectory);
+		this.stagingDirectory = path.join(this.dataDirectory, ".source-uploads");
+		this.now = options?.now ?? (() => Date.now());
+		this.ttlMs = options?.ttlMs ?? SOURCE_UPLOAD_TTL_MS;
+		this.maxConcurrent = Math.max(1, options?.maxConcurrent ?? MAX_CONCURRENT_SOURCE_UPLOADS);
+		this.unlinkFn = options?.unlinkSync ?? fs.unlinkSync;
+	}
+
+	private tryUnlink(filePath: string): void {
+		if (unlinkBestEffortSync(filePath, this.unlinkFn)) {
+			this.pendingUnlinks.delete(filePath);
+		} else {
+			this.pendingUnlinks.add(filePath);
+		}
+	}
+
+	private ensureSafeStagingDir(): void {
+		assertNotSymlinkIfExists(this.dataDirectory, "dataDirectory");
+		assertNotSymlinkIfExists(this.stagingDirectory, "stagingDirectory");
+		fs.mkdirSync(this.stagingDirectory, { recursive: true });
+		assertNotSymlinkIfExists(this.stagingDirectory, "stagingDirectory");
+		assertRealpathWithin(this.dataDirectory, this.stagingDirectory);
+	}
+
+	private isExpired(session: ActiveSourceUploadSession): boolean {
+		return this.now() - session.updatedAt >= this.ttlMs;
+	}
+
+	private cleanupExpired(): void {
+		for (const [id, session] of Array.from(this.activeSessions.entries())) {
+			if (this.isExpired(session)) {
+				this.activeSessions.delete(id);
+				this.tryUnlink(session.filePath);
+			}
+		}
+
+		const activePaths = new Set(Array.from(this.activeSessions.values()).map((s) => s.filePath));
+		for (const stalePath of Array.from(this.pendingUnlinks)) {
+			if (activePaths.has(stalePath)) continue;
+			this.tryUnlink(stalePath);
+		}
+
+		try {
+			const stat = fs.lstatSync(this.stagingDirectory);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+			const activeNames = new Set(Array.from(this.activeSessions.values()).map((s) => path.basename(s.filePath)));
+			const nowMs = this.now();
+			for (const name of fs.readdirSync(this.stagingDirectory)) {
+				if (activeNames.has(name) || !name.endsWith(".part")) continue;
+				const full = path.join(this.stagingDirectory, name);
+				try {
+					const st = fs.lstatSync(full);
+					if (st.isSymbolicLink() || nowMs - st.mtimeMs >= this.ttlMs) {
+						this.tryUnlink(full);
+					}
+				} catch {
+					// ignore transient races
+				}
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+				throw error;
+			}
+		}
+	}
+
+	begin(opts: SourceUploadBeginInput): SourceUploadBeginResult {
+		this.cleanupExpired();
+
+		if (this.activeSessions.size >= this.maxConcurrent) {
+			throw new Error(
+				`Elérted a párhuzamos forrásfeltöltések korlátját (max ${this.maxConcurrent} aktív feltöltés).`,
+			);
+		}
+
+		const safeCourseId = validateSafePathSegment(opts.courseId, "courseId");
+		const safeSourceId = opts.sourceId ? validateSafePathSegment(opts.sourceId, "sourceId") : undefined;
+		if (typeof opts.title !== "string" || opts.title.trim().length < 1 || opts.title.trim().length > MAX_SOURCE_TITLE_LEN) {
+			throw new Error(`A forrás címe 1 és ${MAX_SOURCE_TITLE_LEN} karakter között legyen.`);
+		}
+		if (!Number.isInteger(opts.totalBytes) || opts.totalBytes < 1 || opts.totalBytes > MAX_SOURCE_RAW_BYTES) {
+			throw new Error(`Érvénytelen totalBytes: 1..${MAX_SOURCE_RAW_BYTES} bájt közötti egész szám szükséges.`);
+		}
+		if (typeof opts.sha256 !== "string" || !SHA256_HEX_RE.test(opts.sha256)) {
+			throw new Error("Érvénytelen sha256: 64 karakteres hexadecimális lenyomat szükséges.");
+		}
+		if (opts.totalPages !== undefined) {
+			if (
+				typeof opts.totalPages !== "number" ||
+				!Number.isInteger(opts.totalPages) ||
+				opts.totalPages < 1 ||
+				opts.totalPages > MAX_SOURCE_PDF_PAGES
+			) {
+				throw new Error(`A totalPages 1 és ${MAX_SOURCE_PDF_PAGES} közötti egész szám legyen.`);
+			}
+		}
+		if (opts.markdown !== undefined && typeof opts.markdown !== "string") {
+			throw new Error("A markdown mező szöveg kell legyen.");
+		}
+		if (typeof opts.markdown === "string" && Buffer.byteLength(opts.markdown, "utf8") > MAX_SOURCE_RAW_BYTES) {
+			throw new Error(`A markdown tartalom meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
+		}
+
+		this.ensureSafeStagingDir();
+
+		const uploadId = `supl_${randomBytes(16).toString("hex")}`;
+		const filePath = path.join(this.stagingDirectory, `${uploadId}.part`);
+		if (!isWithinResolved(this.stagingDirectory, filePath)) {
+			throw new Error("A staging fájl útvonala kiszökött a staging könyvtárból.");
+		}
+		assertNotSymlinkIfExists(filePath, "stagingFile");
+
+		const fd = fs.openSync(filePath, "wx", 0o600);
+		fs.closeSync(fd);
+
+		const ts = this.now();
+		this.activeSessions.set(uploadId, {
+			uploadId,
+			filePath,
+			courseId: safeCourseId,
+			...(safeSourceId ? { sourceId: safeSourceId } : {}),
+			title: opts.title.trim(),
+			totalBytes: opts.totalBytes,
+			expectedSha256: opts.sha256.toLowerCase(),
+			...(opts.markdown !== undefined ? { markdown: opts.markdown } : {}),
+			...(opts.totalPages !== undefined ? { totalPages: opts.totalPages } : {}),
+			nextSeq: 0,
+			receivedBytes: 0,
+			createdAt: ts,
+			updatedAt: ts,
+		});
+
+		return {
+			uploadId,
+			maxChunkBytes: MAX_SOURCE_UPLOAD_CHUNK_BYTES,
+		};
+	}
+
+	appendChunk(opts: SourceUploadChunkInput): SourceUploadChunkResult {
+		this.cleanupExpired();
+
+		const session = this.activeSessions.get(opts.uploadId);
+		if (!session) {
+			throw new Error(`Ismeretlen vagy lejárt forrásfeltöltés: ${opts.uploadId}`);
+		}
+		if (!Number.isInteger(opts.seq) || opts.seq !== session.nextSeq) {
+			throw new Error(`Sorrendi hiba (seq): elvárt ${session.nextSeq}, kapott ${String(opts.seq)}.`);
+		}
+
+		const chunk = decodeBase64Strict(opts.base64, MAX_SOURCE_UPLOAD_CHUNK_BYTES, "forrásfeltöltési blokk");
+		if (session.receivedBytes + chunk.length > session.totalBytes) {
+			throw new Error(
+				`Az összméret (${session.receivedBytes + chunk.length}) meghaladja a bejelentett totalBytes (${session.totalBytes}) értéket.`,
+			);
+		}
+
+		assertNotSymlinkIfExists(session.filePath, "stagingFile");
+		const stat = fs.lstatSync(session.filePath);
+		if (stat.isSymbolicLink() || !stat.isFile()) {
+			throw new Error("Nem reguláris staging fájl írása elutasítva.");
+		}
+		assertRealpathWithin(this.stagingDirectory, session.filePath);
+
+		fs.appendFileSync(session.filePath, chunk);
+		session.receivedBytes += chunk.length;
+		session.nextSeq += 1;
+		session.updatedAt = this.now();
+
+		return {
+			uploadId: session.uploadId,
+			seq: opts.seq,
+			receivedBytes: session.receivedBytes,
+			totalBytes: session.totalBytes,
+		};
+	}
+
+	commit(opts: { uploadId: string }): SourceUploadCommitResult {
+		this.cleanupExpired();
+
+		const session = this.activeSessions.get(opts.uploadId);
+		if (!session) {
+			throw new Error(`Ismeretlen vagy lejárt forrásfeltöltés: ${opts.uploadId}`);
+		}
+
+		try {
+			if (session.receivedBytes !== session.totalBytes) {
+				throw new Error(
+					`Hiányos forrásfeltöltés: ${session.receivedBytes} / ${session.totalBytes} bájt érkezett meg.`,
+				);
+			}
+			assertNotSymlinkIfExists(session.filePath, "stagingFile");
+			const stat = fs.lstatSync(session.filePath);
+			if (stat.isSymbolicLink() || !stat.isFile()) {
+				throw new Error("Nem reguláris staging fájl olvasása elutasítva.");
+			}
+			if (stat.size !== session.totalBytes) {
+				throw new Error(`Staging fájlméret eltérés: ${stat.size} != ${session.totalBytes}.`);
+			}
+			assertRealpathWithin(this.stagingDirectory, session.filePath);
+
+			const buffer = fs.readFileSync(session.filePath);
+			const actualSha = sha256Hex(buffer);
+			if (actualSha !== session.expectedSha256) {
+				throw new Error("SHA-256 ellenőrzési hiba a feltöltött PDF forrásnál.");
+			}
+			if (!isPdfBuffer(buffer)) {
+				throw new Error("Érvénytelen PDF fájlfejléc (hiányzó %PDF- azonosító a feltöltött fájlban).");
+			}
+
+			return {
+				courseId: session.courseId,
+				...(session.sourceId ? { sourceId: session.sourceId } : {}),
+				title: session.title,
+				buffer,
+				sha256: actualSha,
+				...(session.markdown !== undefined ? { markdown: session.markdown } : {}),
+				...(session.totalPages !== undefined ? { totalPages: session.totalPages } : {}),
+			};
+		} finally {
+			this.activeSessions.delete(session.uploadId);
+			this.tryUnlink(session.filePath);
+		}
+	}
+
+	abort(uploadId: string): boolean {
+		this.cleanupExpired();
+		const session = this.activeSessions.get(uploadId);
+		if (!session) return false;
+		this.activeSessions.delete(uploadId);
+		this.tryUnlink(session.filePath);
+		return true;
+	}
+
+	dispose(): void {
+		for (const session of this.activeSessions.values()) {
+			this.tryUnlink(session.filePath);
+		}
+		this.activeSessions.clear();
+		for (const stalePath of Array.from(this.pendingUnlinks)) {
+			this.tryUnlink(stalePath);
+		}
+		try {
+			const stat = fs.lstatSync(this.stagingDirectory);
+			if (stat.isDirectory() && !stat.isSymbolicLink()) {
+				for (const name of fs.readdirSync(this.stagingDirectory)) {
+					if (name.endsWith(".part")) {
+						this.tryUnlink(path.join(this.stagingDirectory, name));
+					}
+				}
+			}
+		} catch {
+			// best-effort dispose cleanup
+		}
 	}
 }

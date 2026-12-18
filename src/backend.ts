@@ -88,14 +88,35 @@ import {
 	resolveFreshAppliedProposalReason,
 	targetKeyOf,
 } from "./smart-practice.ts";
-import { HARD_SECTION_MAX_CHARS, readIndexedSection, searchSourceIndex } from "./source-index.ts";
+import { scanMarkdownPages, type PageQualityIssue } from "./pdf-quality.ts";
+import {
+	MAX_VERIFY_CITATIONS_BATCH,
+	verifyCitationsAgainstCourse,
+	type CitationVerifyInputItem,
+	type VerifySourceCitationsResponse,
+} from "./pdf-verifier.ts";
+import {
+	HARD_SECTION_MAX_CHARS,
+	buildMarkdownSourceIndex,
+	readIndexedSection,
+	searchSourceIndex,
+} from "./source-index.ts";
 import {
 	SourceStore,
+	SourceUploadManager,
 	buildAssetCardMetadata,
 	decodeBase64Strict,
 	type AssetCardMetadata,
 	type IndexedSourceContent,
 } from "./source-store.ts";
+import {
+	readVisionPageCache,
+	runVisionPageExtraction,
+	upsertVisionPageCacheEntry,
+	wrapVisionPageUntrusted,
+	type VisionFigureEntry,
+	type VisionPageEntry,
+} from "./vision-page-cache.ts";
 import {
 	ExamPlannerStore,
 	assertNoForbiddenKeys,
@@ -138,6 +159,7 @@ import {
 	MAX_PROPOSAL_CLAMPED_REASON_LEN,
 	MAX_QUESTIONS_PER_CONTAINER,
 	MAX_RAW_SOURCE_READ_BYTES,
+	MAX_SOURCE_PDF_PAGES,
 	MAX_SOURCE_RAW_BYTES,
 	MAX_SOURCES_PER_COURSE,
 	MAX_STUDY_CLIPS_PER_TOPIC,
@@ -190,8 +212,11 @@ import {
 	type PrepareSmartPracticeLaunchResult,
 	type QuestionBankState,
 	type ReadCourseAssetsBatchResult,
+	type ReadCourseSourceChunkResult,
 	type ReadCourseSourceRawResult,
 	type ReadMomentumSoundResult,
+	type SourceUploadBeginResult,
+	type SourceUploadChunkResult,
 	type RecoveryWarning,
 	type ResolveClipTargetResult,
 	type ResolvedNodeRef,
@@ -995,6 +1020,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const studyClipStore = new StudyClipStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
+	const sourceUploadManager = new SourceUploadManager(ctx.dataDirectory);
+	if (typeof ctx.cleanup === "function") {
+		ctx.cleanup(() => {
+			sourceUploadManager.dispose();
+		});
+	}
 	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 
 	const qBankLoaded = questionBankStore.load();
@@ -1582,12 +1613,110 @@ export function activate(ctx: PluginBackendContext): () => void {
 							if (!loadedSrc) {
 								throw new Error(`A forrás indexfájlja nem található a lemezen: "${foundSource.title}".`);
 							}
-							const res = readIndexedSection(loadedSrc.index, loadedSrc.rawText, {
+
+							const visionCache =
+								foundSource.kind === "pdf"
+									? readVisionPageCache(sourceStore, foundCourse.id, foundSource.id, foundSource.sha256)
+									: null;
+							const visionPages = visionCache?.pages ?? {};
+							const hasAnyVisionPages = Object.keys(visionPages).length > 0;
+
+							let effectiveIndex = loadedSrc.index;
+							let effectiveRawText = loadedSrc.rawText;
+							const pdfTextPages = new Set<number>();
+							const visionCachedPages = new Set<number>();
+
+							if (foundSource.kind === "pdf") {
+								const scanned = scanMarkdownPages(loadedSrc.rawText);
+								for (const [p, slice] of scanned.pages.entries()) {
+									if (slice.body.trim().length > 0) pdfTextPages.add(p);
+								}
+								if (scanned.pages.size === 0 && loadedSrc.rawText.trim().length > 0) {
+									pdfTextPages.add(1);
+								}
+								if (hasAnyVisionPages) {
+									const maxVisionPage = Math.max(
+										0,
+										...Object.keys(visionPages).map((k) => Number.parseInt(k, 10)).filter(Number.isFinite),
+									);
+									const totalPages = Math.max(
+										loadedSrc.index.totalPages ?? 0,
+										foundSource.totalPages ?? 0,
+										scanned.maxPage ?? 0,
+										maxVisionPage,
+									);
+									const mergedBlocks: string[] = [];
+									for (let p = 1; p <= totalPages; p += 1) {
+										const vEntry = visionPages[p];
+										if (vEntry) {
+											visionCachedPages.add(p);
+											mergedBlocks.push(
+												`--- Page ${p} ---\n${wrapVisionPageUntrusted(foundSource.id, p, vEntry.markdown)}`,
+											);
+										} else {
+											const rawSlice = scanned.pages.get(p);
+											if (rawSlice && rawSlice.body.trim().length > 0) {
+												mergedBlocks.push(`--- Page ${p} ---\n${rawSlice.body.trim()}`);
+											}
+										}
+									}
+									if (mergedBlocks.length > 0) {
+										effectiveRawText = mergedBlocks.join("\n\n");
+										effectiveIndex = buildMarkdownSourceIndex(foundSource.id, "pdf", effectiveRawText, {
+											...(totalPages >= 1 ? { totalPages } : {}),
+										});
+									}
+								}
+							}
+
+							const res = readIndexedSection(effectiveIndex, effectiveRawText, {
 								...(req.heading !== undefined ? { heading: req.heading } : {}),
 								...(req.pageStart !== undefined ? { pageStart: req.pageStart } : {}),
 								...(req.pageEnd !== undefined ? { pageEnd: req.pageEnd } : {}),
-								maxChars: Math.min(HARD_SECTION_MAX_CHARS, req.maxChars),
+								...(req.maxChars !== undefined ? { maxChars: Math.min(HARD_SECTION_MAX_CHARS, req.maxChars) } : {}),
+								...(req.offsetChars !== undefined ? { offsetChars: req.offsetChars } : {}),
 							});
+
+							// Determine page range for sourceLayer, figures, and unfixed pageQualityWarnings
+							const rangeStart = req.pageStart ?? res.pageStart ?? 1;
+							const rangeEnd =
+								req.pageEnd ??
+								res.pageEnd ??
+								(req.pageStart !== undefined ? req.pageStart : (loadedSrc.index.totalPages ?? foundSource.totalPages ?? rangeStart));
+
+							let usedPdfText = false;
+							let usedVision = false;
+							const figures: Array<VisionFigureEntry & { page: number }> = [];
+							if (foundSource.kind === "pdf") {
+								for (let p = rangeStart; p <= rangeEnd; p += 1) {
+									const vEntry = visionPages[p];
+									if (vEntry) {
+										usedVision = true;
+										for (const fig of vEntry.figures) {
+											figures.push({ ...fig, page: p });
+										}
+									} else if (pdfTextPages.has(p)) {
+										usedPdfText = true;
+									}
+								}
+							}
+							const sourceLayer: "pdf_text" | "vision_cache" | "mixed" =
+								usedVision && usedPdfText
+									? "mixed"
+									: usedVision
+										? "vision_cache"
+										: "pdf_text";
+
+							const pageQualityWarnings: PageQualityIssue[] =
+								foundSource.kind === "pdf" && Array.isArray(loadedSrc.index.suspectPages)
+									? loadedSrc.index.suspectPages.filter(
+											(issue) =>
+												issue.page >= rangeStart &&
+												issue.page <= rangeEnd &&
+												!visionPages[issue.page],
+										)
+									: [];
+
 							return {
 								sourceId: foundSource.id,
 								sourceTitle: foundSource.title,
@@ -1598,6 +1727,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 								content: res.content,
 								truncated: res.truncated,
 								totalMatchedChars: res.totalMatchedChars,
+								offsetChars: res.offsetChars,
+								...(res.nextOffsetChars !== undefined ? { nextOffsetChars: res.nextOffsetChars } : {}),
+								remainingChars: res.remainingChars,
+								sourceLayer,
+								...(figures.length > 0 ? { figures } : {}),
+								...(pageQualityWarnings.length > 0 ? { pageQualityWarnings } : {}),
 							};
 						},
 						getRoadmapContext: (todayIsoArg) => {
@@ -1861,7 +1996,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 			let prompt: string;
 			if (kind === "teach") {
 				const examFocus = buildExamFocusLookup(state, qBankState, dashboard)(targetKey, course.id);
-				prompt = buildStudyPrompt(course, topic, metrics, examFocus, crossTopicOverlap);
+				const topicCtx = dashboard.contextsByKey.get(targetKey);
+				const recurringMistakes = collectTopicSavedMistakes(topicCtx).filter(
+					(m) => (m.recurrenceCount !== undefined && m.recurrenceCount >= 2) || m.reemergedAfterClean === true,
+				);
+				prompt = buildStudyPrompt(course, topic, metrics, examFocus, crossTopicOverlap, recurringMistakes);
 			} else {
 				const topicCtx = dashboard.contextsByKey.get(targetKey);
 				const topicMistakes = collectTopicSavedMistakes(topicCtx);
@@ -3091,11 +3230,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 							? decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "PDF forrás")
 							: undefined;
 					const markdown = typeof input.markdown === "string" ? input.markdown : undefined;
+					const totalPages =
+						typeof input.totalPages === "number" && Number.isInteger(input.totalPages)
+							? input.totalPages
+							: undefined;
 					savedRef = sourceStore.savePdfSource(courseId, {
 						...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
 						title,
 						...(pdfBuffer !== undefined ? { pdfBuffer } : {}),
 						...(markdown !== undefined ? { markdown } : {}),
+						...(totalPages !== undefined ? { totalPages } : {}),
 					});
 				}
 
@@ -3142,7 +3286,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error(`Nem található forrás: "${sourceId}".`);
 				}
 
-				const updatedRef = sourceStore.saveSourceIndex(courseId, existingSources[srcIdx]!, input.markdown);
+				const totalPages =
+					typeof input.totalPages === "number" && Number.isInteger(input.totalPages)
+						? input.totalPages
+						: undefined;
+				const updatedRef = sourceStore.saveSourceIndex(
+					courseId,
+					existingSources[srcIdx]!,
+					input.markdown,
+					totalPages !== undefined ? { totalPages } : undefined,
+				);
 				const nextSources = [...existingSources];
 				nextSources[srcIdx] = updatedRef;
 				const nextCourses = [...state.courses];
@@ -3246,6 +3399,298 @@ export function activate(ctx: PluginBackendContext): () => void {
 				mimeType: loadedRaw.mimeType,
 				dataBase64: loadedRaw.buffer.toString("base64"),
 				byteLength: loadedRaw.buffer.length,
+			};
+		}),
+	);
+
+	// --- B2: Chunkolt 25 MiB PDF forrásfeltöltés & -olvasás + Vision cache + Citáció-verifikátor ---
+	unregisters.push(
+		ctx.handle("save-course-source-begin", (rawInput): SourceUploadBeginResult => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			const courseId = input.courseId.trim();
+			const course = state.courses.find((c) => c.id === courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${courseId}".`);
+			}
+			const existingSources = course.sources ?? [];
+			const explicitSourceId =
+				typeof input.sourceId === "string" && input.sourceId.trim() ? input.sourceId.trim() : undefined;
+			const isUpdate = explicitSourceId ? existingSources.some((s) => s.id === explicitSourceId) : false;
+			if (!isUpdate && existingSources.length >= MAX_SOURCES_PER_COURSE) {
+				throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forrás csatolható.`);
+			}
+			return sourceUploadManager.begin({
+				courseId,
+				...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
+				title: typeof input.title === "string" ? input.title : "",
+				totalBytes: input.totalBytes as number,
+				sha256: input.sha256 as string,
+				...(typeof input.markdown === "string" ? { markdown: input.markdown } : {}),
+				...(typeof input.totalPages === "number" ? { totalPages: input.totalPages } : {}),
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-course-source-chunk", (rawInput): SourceUploadChunkResult => {
+			const input = asInputObject(rawInput);
+			return sourceUploadManager.appendChunk({
+				uploadId: typeof input.uploadId === "string" ? input.uploadId : "",
+				seq: input.seq as number,
+				base64: input.base64 as string,
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-course-source-abort", (rawInput): { aborted: boolean } => {
+			const input = asInputObject(rawInput);
+			const uploadId = typeof input.uploadId === "string" ? input.uploadId : "";
+			return { aborted: sourceUploadManager.abort(uploadId) };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-course-source-commit", (rawInput) =>
+			store.transact((tx) => {
+				const state = tx.state;
+				const input = asInputObject(rawInput);
+				const resolved = resolveRequestToday(input.todayIso);
+				const uploadId = typeof input.uploadId === "string" ? input.uploadId.trim() : "";
+				if (!uploadId) {
+					throw new Error("Hiányzó uploadId.");
+				}
+				const committed = sourceUploadManager.commit({ uploadId });
+				const courseIdx = state.courses.findIndex((c) => c.id === committed.courseId);
+				if (courseIdx === -1) {
+					throw new Error(`Nem található tantárgy: "${committed.courseId}".`);
+				}
+				const course = state.courses[courseIdx]!;
+				const existingSources = course.sources ?? [];
+				const isUpdate = committed.sourceId ? existingSources.some((s) => s.id === committed.sourceId) : false;
+				if (!isUpdate && existingSources.length >= MAX_SOURCES_PER_COURSE) {
+					throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forrás csatolható.`);
+				}
+				const savedRef = sourceStore.savePdfSource(committed.courseId, {
+					...(committed.sourceId ? { sourceId: committed.sourceId } : {}),
+					title: committed.title,
+					pdfBuffer: committed.buffer,
+					...(committed.markdown !== undefined ? { markdown: committed.markdown } : {}),
+					...(committed.totalPages !== undefined ? { totalPages: committed.totalPages } : {}),
+				});
+				const nextSources = isUpdate
+					? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
+					: [...existingSources, savedRef];
+				const nextCourses = [...state.courses];
+				nextCourses[courseIdx] = {
+					...course,
+					sources: nextSources,
+					updatedAt: new Date().toISOString(),
+				};
+				tx.commit(withStatePreserved(state, { courses: nextCourses }));
+				return snapshotForRequest(resolved);
+			}),
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("read-course-source-chunk", (rawInput): ReadCourseSourceChunkResult => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			if (typeof input.courseId !== "string" || !input.courseId.trim()) {
+				throw new Error("Hiányzó courseId.");
+			}
+			if (typeof input.sourceId !== "string" || !input.sourceId.trim()) {
+				throw new Error("Hiányzó sourceId.");
+			}
+			const courseId = input.courseId.trim();
+			const sourceId = input.sourceId.trim();
+			const offset = typeof input.offset === "number" ? input.offset : 0;
+			const length = typeof input.length === "number" ? input.length : 4 * 1024 * 1024;
+			const course = state.courses.find((c) => c.id === courseId);
+			if (!course) {
+				throw new Error(`Nem található tantárgy: "${courseId}".`);
+			}
+			const source = (course.sources ?? []).find((s) => s.id === sourceId);
+			if (!source) {
+				throw new Error(`Nem található forrás: "${sourceId}".`);
+			}
+			const chunk = sourceStore.readRawSourceChunk(courseId, source, offset, length);
+			if (!chunk) {
+				throw new Error(`A forrásfájl nem található a lemezen: "${source.title}".`);
+			}
+			return chunk;
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle(
+			"process-pdf-page-vision",
+			async (
+				rawInput,
+			): Promise<{
+				cached: boolean;
+				sourceId: string;
+				page: number;
+				entry: VisionPageEntry;
+			}> => {
+				store.syncFromDisk({ strictOnInvalid: false });
+				const state = store.getState();
+				const input = asInputObject(rawInput);
+				const courseId = typeof input.courseId === "string" ? input.courseId.trim() : "";
+				const sourceId = typeof input.sourceId === "string" ? input.sourceId.trim() : "";
+				const page = typeof input.page === "number" ? input.page : Number.NaN;
+				const force = input.force === true;
+
+				if (!courseId) throw new Error("Hiányzó courseId.");
+				if (!sourceId) throw new Error("Hiányzó sourceId.");
+				if (!Number.isInteger(page) || page < 1 || page > MAX_SOURCE_PDF_PAGES) {
+					throw new Error(`Érvénytelen oldalszám (1..${MAX_SOURCE_PDF_PAGES} közötti egész szám szükséges).`);
+				}
+				const course = state.courses.find((c) => c.id === courseId);
+				if (!course) throw new Error(`Nem található tantárgy: "${courseId}".`);
+				const source = (course.sources ?? []).find((s) => s.id === sourceId);
+				if (!source) throw new Error(`Nem található forrás: "${sourceId}".`);
+				if (source.kind !== "pdf") {
+					throw new Error("A Vision oldal-feldolgozás kizárólag PDF forrásokra támogatott.");
+				}
+				if (source.totalPages !== undefined && page > source.totalPages) {
+					throw new Error(`A(z) ${page}. oldal tartományon kívül esik (1..${source.totalPages}).`);
+				}
+
+				// Cache-hit check BEFORE any AI call -> 0 AI tokens!
+				if (!force) {
+					const existingCache = readVisionPageCache(sourceStore, courseId, source.id, source.sha256);
+					const cachedEntry = existingCache?.pages[page];
+					if (cachedEntry && cachedEntry.sourceSha256 === source.sha256.toLowerCase()) {
+						return {
+							cached: true,
+							sourceId: source.id,
+							page,
+							entry: cachedEntry,
+						};
+					}
+				}
+
+				const { output, modelLabel } = await runVisionPageExtraction({
+					inference: ctx.inference,
+					aiSettings: resolveAiSettings(state),
+					sourceTitle: source.title,
+					page,
+					...(source.totalPages !== undefined ? { totalPages: source.totalPages } : {}),
+					pngBase64: input.pngBase64,
+					signal: ctx.signal,
+				});
+				if (ctx.signal.aborted) {
+					throw new Error("A művelet megszakadt (plugin leállítva).");
+				}
+
+				const entry: VisionPageEntry = {
+					page,
+					markdown: output.markdown,
+					figures: output.figures,
+					processedAt: new Date().toISOString(),
+					model: modelLabel,
+					sourceSha256: source.sha256.toLowerCase(),
+				};
+				upsertVisionPageCacheEntry(sourceStore, courseId, source.id, source.sha256, entry);
+				return {
+					cached: false,
+					sourceId: source.id,
+					page,
+					entry,
+				};
+			},
+		),
+	);
+
+	unregisters.push(
+		ctx.handle("verify-source-citations", (rawInput): VerifySourceCitationsResponse => {
+			store.syncFromDisk({ strictOnInvalid: false });
+			const state = store.getState();
+			const input = asInputObject(rawInput);
+			const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+			if (!chatId || !Array.isArray(input.citations)) {
+				return { boundCourseId: null, results: {} };
+			}
+
+			// Resolve bound course for this chatId
+			let boundCourse: Course | undefined;
+			const coldLink = state.coldCheckSessions?.[chatId];
+			if (coldLink) {
+				boundCourse = state.courses.find((c) => c.id === coldLink.courseId);
+			}
+			if (!boundCourse) {
+				const mockLink = state.courseMockSessions?.[chatId];
+				if (mockLink) {
+					boundCourse = state.courses.find((c) => c.id === mockLink.courseId);
+				}
+			}
+			if (!boundCourse) {
+				const matchedTopics = state.topics.filter((t) => t.linkedSessionIds.includes(chatId));
+				const courseIds = new Set(matchedTopics.map((t) => t.courseId));
+				if (courseIds.size === 1) {
+					const cid = [...courseIds][0]!;
+					boundCourse = state.courses.find((c) => c.id === cid);
+				}
+			}
+			if (!boundCourse) {
+				return { boundCourseId: null, results: {} };
+			}
+
+			const citations: CitationVerifyInputItem[] = [];
+			for (const rawItem of input.citations.slice(0, MAX_VERIFY_CITATIONS_BATCH)) {
+				if (!isPlainObject(rawItem)) continue;
+				const title = typeof rawItem.title === "string" ? rawItem.title.trim() : "";
+				const page = typeof rawItem.page === "number" ? rawItem.page : Number.NaN;
+				if (!title || !Number.isInteger(page)) continue;
+				citations.push({
+					title,
+					page,
+					...(typeof rawItem.raw === "string" ? { raw: rawItem.raw } : {}),
+					...(typeof rawItem.sourceIdHint === "string" && rawItem.sourceIdHint.trim()
+						? { sourceIdHint: rawItem.sourceIdHint.trim() }
+						: {}),
+					...(typeof rawItem.quote === "string" && rawItem.quote.trim()
+						? { quote: rawItem.quote.trim() }
+						: {}),
+					...(typeof rawItem.hash === "string" && rawItem.hash.trim()
+						? { hash: rawItem.hash.trim() }
+						: {}),
+				});
+			}
+
+			const course = boundCourse;
+			const results = verifyCitationsAgainstCourse({
+				courseId: course.id,
+				sources: course.sources ?? [],
+				citations,
+				loadSource: (src) => {
+					const fullRef = (course.sources ?? []).find((s) => s.id === src.id);
+					if (!fullRef) return null;
+					const loaded = fullRef.indexed ? sourceStore.loadIndexedSource(course.id, fullRef) : null;
+					const visionCache =
+						fullRef.kind === "pdf"
+							? readVisionPageCache(sourceStore, course.id, fullRef.id, fullRef.sha256)
+							: null;
+					return {
+						rawText: loaded?.rawText ?? "",
+						totalPages: loaded?.index.totalPages ?? fullRef.totalPages,
+						suspectPages: loaded?.index.suspectPages,
+						visionPages: visionCache?.pages,
+					};
+				},
+			});
+
+			return {
+				boundCourseId: course.id,
+				results,
 			};
 		}),
 	);
@@ -3823,6 +4268,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			unregister();
 		}
 		bundleService.dispose();
+		sourceUploadManager.dispose();
 		digestCache.dispose();
 		telemetryCache.dispose();
 		momentumSessionCache.clear();

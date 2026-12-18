@@ -509,14 +509,14 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 			assert.ok(secPageJson.content.length <= 12000);
 			assert.ok(secPageJson.totalMatchedChars > 12000);
 
-			// Kemény limit (>12000 kérés esetén is clampelve marad <=12000)
+			// Kemény limit (>20000 kérés esetén is clampelve marad <=20000)
 			const secOverCap = await readTool.execute(
 				"tc-read-cap",
 				{ sourceId, heading: "Elimináció", maxChars: 99999 },
 				new AbortController().signal,
 			);
 			const secOverJson = JSON.parse((secOverCap.content[0] as { text: string }).text) as { content: string };
-			assert.ok(secOverJson.content.length <= 12000);
+			assert.ok(secOverJson.content.length <= 20000);
 		} finally {
 			h.dispose();
 		}

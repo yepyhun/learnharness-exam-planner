@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { analyzePdfMarkdownQuality, type PageQualityIssue } from "./pdf-quality.ts";
 
 export const DEFAULT_SEARCH_LIMIT = 5;
 export const MAX_SEARCH_LIMIT = 10;
 export const MAX_SNIPPET_CHARS = 300;
-export const DEFAULT_SECTION_MAX_CHARS = 8000;
-export const HARD_SECTION_MAX_CHARS = 12000;
+export const DEFAULT_SECTION_MAX_CHARS = 12000;
+export const ADAPTIVE_SECTION_FIT_MAX_CHARS = 16000;
+export const HARD_SECTION_MAX_CHARS = 20000;
 
 export interface IndexedSection {
 	id: string;
@@ -24,7 +26,12 @@ export interface SourceIndex {
 	sha256: string;
 	totalChars: number;
 	totalPages?: number;
+	suspectPages?: PageQualityIssue[];
 	sections: IndexedSection[];
+}
+
+export interface BuildSourceIndexOptions {
+	totalPages?: number;
 }
 
 export interface SourceSearchHit {
@@ -45,6 +52,9 @@ export interface SourceSectionResult {
 	content: string;
 	truncated: boolean;
 	totalMatchedChars: number;
+	offsetChars: number;
+	nextOffsetChars?: number;
+	remainingChars: number;
 }
 
 export interface ReadIndexedSectionOptions {
@@ -52,6 +62,7 @@ export interface ReadIndexedSectionOptions {
 	pageStart?: number;
 	pageEnd?: number;
 	maxChars?: number;
+	offsetChars?: number;
 }
 
 interface ScannedLine {
@@ -257,12 +268,17 @@ export function buildMarkdownSourceIndex(
 	sourceId: string,
 	kind: "md" | "pdf",
 	text: string,
+	opts?: BuildSourceIndexOptions,
 ): SourceIndex {
 	const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
 	const totalChars = text.length;
+	const explicitTotalPages =
+		opts?.totalPages !== undefined && Number.isInteger(opts.totalPages) && opts.totalPages >= 1
+			? opts.totalPages
+			: undefined;
 
 	if (totalChars === 0) {
-		return {
+		const emptyIndex: SourceIndex = {
 			version: 1,
 			sourceId,
 			kind,
@@ -270,6 +286,14 @@ export function buildMarkdownSourceIndex(
 			totalChars: 0,
 			sections: [],
 		};
+		if (kind === "pdf" && explicitTotalPages !== undefined) {
+			emptyIndex.totalPages = explicitTotalPages;
+			const suspect = analyzePdfMarkdownQuality("", { totalPages: explicitTotalPages });
+			if (suspect.length > 0) {
+				emptyIndex.suspectPages = suspect;
+			}
+		}
+		return emptyIndex;
 	}
 
 	const { headings, pageMarkers, maxPage } = scanStructure(text);
@@ -352,8 +376,21 @@ export function buildMarkdownSourceIndex(
 		totalChars,
 		sections,
 	};
-	if (maxPage !== undefined) {
-		index.totalPages = maxPage;
+	const effectiveTotalPages =
+		explicitTotalPages !== undefined && maxPage !== undefined
+			? Math.max(explicitTotalPages, maxPage)
+			: (explicitTotalPages ?? maxPage);
+	if (effectiveTotalPages !== undefined) {
+		index.totalPages = effectiveTotalPages;
+	}
+	if (kind === "pdf") {
+		const suspect = analyzePdfMarkdownQuality(
+			text,
+			effectiveTotalPages !== undefined ? { totalPages: effectiveTotalPages } : undefined,
+		);
+		if (suspect.length > 0) {
+			index.suspectPages = suspect;
+		}
 	}
 	return index;
 }
@@ -534,49 +571,124 @@ export function searchSourceIndex(
 	return scored.slice(0, safeLimit).map((item) => item.hit);
 }
 
-function truncateCleanly(
+/**
+ * Adjust a UTF-16 code-unit index so slicing NEVER splits a UTF-16 surrogate pair.
+ * If `index` points at a low surrogate (0xDC00..0xDFFF) preceded by a high surrogate (0xD800..0xDBFF),
+ * shifts backward by 1 (default) or forward by 1.
+ */
+export function clampToSurrogateBoundary(
 	text: string,
-	maxChars: number,
-): { content: string; truncated: boolean; totalMatchedChars: number } {
+	index: number,
+	direction: "backward" | "forward" = "backward",
+): number {
+	const clamped = Math.max(0, Math.min(text.length, Math.floor(index)));
+	if (clamped <= 0 || clamped >= text.length) return clamped;
+	const code = text.charCodeAt(clamped);
+	const prev = text.charCodeAt(clamped - 1);
+	if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+		return direction === "forward" ? Math.min(text.length, clamped + 1) : clamped - 1;
+	}
+	return clamped;
+}
+
+interface PaginatedSliceResult {
+	content: string;
+	truncated: boolean;
+	totalMatchedChars: number;
+	offsetChars: number;
+	nextOffsetChars?: number;
+	remainingChars: number;
+}
+
+function paginateSlice(
+	text: string,
+	rawOffsetChars: number | undefined,
+	explicitMaxChars: number | undefined,
+): PaginatedSliceResult {
 	const totalMatchedChars = text.length;
-	if (totalMatchedChars <= maxChars) {
-		return { content: text, truncated: false, totalMatchedChars };
+	const requestedOffset =
+		rawOffsetChars !== undefined && Number.isFinite(rawOffsetChars)
+			? Math.max(0, Math.floor(rawOffsetChars))
+			: 0;
+
+	if (totalMatchedChars === 0 || requestedOffset >= totalMatchedChars) {
+		return {
+			content: "",
+			truncated: false,
+			totalMatchedChars,
+			offsetChars: Math.min(requestedOffset, totalMatchedChars),
+			remainingChars: 0,
+		};
 	}
 
-	const candidate = text.slice(0, maxChars);
-	const minCut = Math.floor(maxChars * 0.5);
+	const start = clampToSurrogateBoundary(text, requestedOffset, "backward");
+	const tailLength = totalMatchedChars - start;
+	const effectiveMax =
+		explicitMaxChars !== undefined
+			? Math.max(1, Math.min(HARD_SECTION_MAX_CHARS, Math.floor(explicitMaxChars)))
+			: tailLength <= ADAPTIVE_SECTION_FIT_MAX_CHARS
+				? ADAPTIVE_SECTION_FIT_MAX_CHARS
+				: DEFAULT_SECTION_MAX_CHARS;
+
+	if (tailLength <= effectiveMax) {
+		return {
+			content: text.slice(start),
+			truncated: false,
+			totalMatchedChars,
+			offsetChars: start,
+			remainingChars: 0,
+		};
+	}
+
+	let hardEnd = clampToSurrogateBoundary(text, start + effectiveMax, "backward");
+	if (hardEnd <= start) {
+		// Guaranteed forward progress when maxChars === 1 lands on a 2-unit surrogate pair
+		hardEnd = clampToSurrogateBoundary(text, start + 1, "forward");
+	}
+	const candidate = text.slice(start, hardEnd);
+	const minCut = Math.floor(candidate.length * 0.5);
+
+	let content: string;
+	let rawNextOffset: number;
 
 	const paraBreak = candidate.lastIndexOf("\n\n");
-	if (paraBreak >= minCut) {
-		return {
-			content: candidate.slice(0, paraBreak).trimEnd(),
-			truncated: true,
-			totalMatchedChars,
-		};
+	if (paraBreak >= minCut && paraBreak > 0) {
+		content = candidate.slice(0, paraBreak).trimEnd();
+		rawNextOffset = start + paraBreak + 2;
+	} else {
+		const lineBreak = candidate.lastIndexOf("\n");
+		if (lineBreak >= minCut && lineBreak > 0) {
+			content = candidate.slice(0, lineBreak).trimEnd();
+			rawNextOffset = start + lineBreak + 1;
+		} else {
+			const wordBreak = candidate.lastIndexOf(" ");
+			if (wordBreak >= Math.floor(candidate.length * 0.7) && wordBreak > 0) {
+				content = candidate.slice(0, wordBreak).trimEnd();
+				rawNextOffset = start + wordBreak + 1;
+			} else {
+				content = candidate;
+				rawNextOffset = hardEnd;
+			}
+		}
 	}
 
-	const lineBreak = candidate.lastIndexOf("\n");
-	if (lineBreak >= minCut) {
-		return {
-			content: candidate.slice(0, lineBreak).trimEnd(),
-			truncated: true,
-			totalMatchedChars,
-		};
+	let nextOffset = clampToSurrogateBoundary(
+		text,
+		Math.min(totalMatchedChars, Math.max(start + 1, rawNextOffset)),
+		"backward",
+	);
+	if (nextOffset <= start && start < totalMatchedChars) {
+		nextOffset = clampToSurrogateBoundary(text, start + 1, "forward");
 	}
-
-	const wordBreak = candidate.lastIndexOf(" ");
-	if (wordBreak >= Math.floor(maxChars * 0.7)) {
-		return {
-			content: candidate.slice(0, wordBreak).trimEnd(),
-			truncated: true,
-			totalMatchedChars,
-		};
-	}
-
+	const remainingChars = Math.max(0, totalMatchedChars - nextOffset);
+	const truncated = remainingChars > 0;
 	return {
-		content: candidate,
-		truncated: true,
+		content,
+		truncated,
 		totalMatchedChars,
+		offsetChars: start,
+		...(truncated ? { nextOffsetChars: nextOffset } : {}),
+		remainingChars,
 	};
 }
 
@@ -610,10 +722,14 @@ export function readIndexedSection(
 	rawText: string,
 	opts: ReadIndexedSectionOptions,
 ): SourceSectionResult {
-	const maxChars =
+	const explicitMaxChars =
 		opts.maxChars !== undefined && Number.isFinite(opts.maxChars)
 			? Math.max(1, Math.min(HARD_SECTION_MAX_CHARS, Math.floor(opts.maxChars)))
-			: DEFAULT_SECTION_MAX_CHARS;
+			: undefined;
+	const offsetChars =
+		opts.offsetChars !== undefined && Number.isFinite(opts.offsetChars)
+			? Math.max(0, Math.floor(opts.offsetChars))
+			: 0;
 
 	const headingQuery = opts.heading?.trim();
 	if (headingQuery) {
@@ -624,6 +740,8 @@ export function readIndexedSection(
 				content: "",
 				truncated: false,
 				totalMatchedChars: 0,
+				offsetChars: 0,
+				remainingChars: 0,
 			};
 		}
 
@@ -645,13 +763,16 @@ export function readIndexedSection(
 		}
 
 		const slice = rawText.slice(rootSec.startOffset, endOffset);
-		const trimmed = truncateCleanly(slice, maxChars);
+		const trimmed = paginateSlice(slice, offsetChars, explicitMaxChars);
 		const result: SourceSectionResult = {
 			sourceId: index.sourceId,
 			heading: rootSec.heading,
 			content: trimmed.content,
 			truncated: trimmed.truncated,
 			totalMatchedChars: trimmed.totalMatchedChars,
+			offsetChars: trimmed.offsetChars,
+			...(trimmed.nextOffsetChars !== undefined ? { nextOffsetChars: trimmed.nextOffsetChars } : {}),
+			remainingChars: trimmed.remainingChars,
 		};
 		if (pageStart !== undefined) result.pageStart = pageStart;
 		if (pageEnd !== undefined) result.pageEnd = pageEnd;
@@ -685,7 +806,7 @@ export function readIndexedSection(
 				}
 
 				const slice = rawText.slice(sliceStart, sliceEnd);
-				const trimmed = truncateCleanly(slice, maxChars);
+				const trimmed = paginateSlice(slice, offsetChars, explicitMaxChars);
 				const overlapping = index.sections.filter(
 					(s) => s.endOffset > sliceStart && s.startOffset < sliceEnd,
 				);
@@ -696,6 +817,9 @@ export function readIndexedSection(
 					content: trimmed.content,
 					truncated: trimmed.truncated,
 					totalMatchedChars: trimmed.totalMatchedChars,
+					offsetChars: trimmed.offsetChars,
+					...(trimmed.nextOffsetChars !== undefined ? { nextOffsetChars: trimmed.nextOffsetChars } : {}),
+					remainingChars: trimmed.remainingChars,
 				};
 				if (overlapping.length === 1) {
 					result.heading = overlapping[0]!.heading;
@@ -717,13 +841,15 @@ export function readIndexedSection(
 				content: "",
 				truncated: false,
 				totalMatchedChars: 0,
+				offsetChars: 0,
+				remainingChars: 0,
 			};
 		}
 
 		const sliceStart = matched[0]!.startOffset;
 		const sliceEnd = matched[matched.length - 1]!.endOffset;
 		const slice = rawText.slice(sliceStart, sliceEnd);
-		const trimmed = truncateCleanly(slice, maxChars);
+		const trimmed = paginateSlice(slice, offsetChars, explicitMaxChars);
 		const result: SourceSectionResult = {
 			sourceId: index.sourceId,
 			pageStart: matched[0]!.pageStart,
@@ -731,6 +857,9 @@ export function readIndexedSection(
 			content: trimmed.content,
 			truncated: trimmed.truncated,
 			totalMatchedChars: trimmed.totalMatchedChars,
+			offsetChars: trimmed.offsetChars,
+			...(trimmed.nextOffsetChars !== undefined ? { nextOffsetChars: trimmed.nextOffsetChars } : {}),
+			remainingChars: trimmed.remainingChars,
 		};
 		if (matched.length === 1) {
 			result.heading = matched[0]!.heading;
@@ -738,12 +867,15 @@ export function readIndexedSection(
 		return result;
 	}
 
-	const trimmed = truncateCleanly(rawText, maxChars);
+	const trimmed = paginateSlice(rawText, offsetChars, explicitMaxChars);
 	const result: SourceSectionResult = {
 		sourceId: index.sourceId,
 		content: trimmed.content,
 		truncated: trimmed.truncated,
 		totalMatchedChars: trimmed.totalMatchedChars,
+		offsetChars: trimmed.offsetChars,
+		...(trimmed.nextOffsetChars !== undefined ? { nextOffsetChars: trimmed.nextOffsetChars } : {}),
+		remainingChars: trimmed.remainingChars,
 	};
 	if (index.sections.length === 1) {
 		result.heading = index.sections[0]!.heading;
