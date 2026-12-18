@@ -6,13 +6,20 @@ import { afterEach, describe, it } from "node:test";
 import type { ChatListItem, GraphNode, GraphSnapshot, PluginBackendContext, PluginManifest } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
 import {
+	launchColdCheckSession,
 	launchCourseMockSession,
 	launchSmartSession,
 	launchTopicSession,
 	type FetchLike,
+	type PrepareColdCheckLaunchPayload,
 	type StorageLike,
 } from "../src/session-launcher.ts";
-import type { PlannerSnapshot, PrepareSessionLaunchResult } from "../src/types.ts";
+import type {
+	PlannerSnapshot,
+	PrepareCourseMockLaunchResult,
+	PrepareSessionLaunchResult,
+	PrepareSmartPracticeLaunchResult,
+} from "../src/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -510,6 +517,232 @@ describe("EARS-03 & EARS-05: 1-kattintásos Teach/Practice indítás, rollback �
 			assert.equal(byLabel.get("course-mock-sprint")!.kind, "practice");
 		} finally {
 			dispose?.();
+		}
+	});
+
+	it("PR-C1a connect: end-to-end backend prepare-* -> session-launcher sends folderName across all 4 launchers + linked/standalone path-node", async () => {
+		const dir = makeTempDir();
+		// Seed 2 Learning Paths in the harness learning directory: one linked to a course, one standalone.
+		const lpDir = path.join(dir, "plugins", "learning-path", "data", "paths");
+		fs.mkdirSync(lpDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(lpDir, "linked.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				revision: 1,
+				path: {
+					id: "lp-linked",
+					title: "Belső LP cím",
+					goal: "Kapcsolt tanulási út",
+					modules: [
+						{
+							id: "m-linked",
+							title: "Modul 1",
+							nodes: [{ id: "n-linked", type: "concept", title: "Kötött csomópont", goal: "Cél", progression: "in_progress", childSessions: [], errors: [] }],
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+		fs.writeFileSync(
+			path.join(lpDir, "standalone.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				revision: 1,
+				path: {
+					id: "lp-standalone",
+					title: "Önálló Algoritmusok LP",
+					goal: "Önálló út",
+					modules: [
+						{
+							id: "m-solo",
+							title: "Modul 1",
+							nodes: [{ id: "n-solo", type: "concept", title: "Gráfbejárások", goal: "Cél", progression: "in_progress", childSessions: [], errors: [] }],
+						},
+					],
+				},
+			}),
+			"utf8",
+		);
+
+		const h = createLiveHarness(dir);
+		const dispose = activate(h.ctx);
+		try {
+			const c = await h.call("save-course", {
+				name: "Analízis I.",
+				color: "#10b981",
+				examDate: "2026-06-25",
+				linkedPathId: "lp-linked",
+				todayIso: "2026-06-01",
+			});
+			const courseId = c.state.courses[0]!.id;
+			const t = await h.call("save-topic", {
+				courseId,
+				title: "Taylor-sorok",
+				status: "in_progress",
+				todayIso: "2026-06-01",
+			});
+			const topicId = t.state.topics[0]!.id;
+
+			let seq = 0;
+			let currentLabel = "";
+			const chatBodies = new Map<string, Record<string, unknown>>();
+			const mockFetch: FetchLike = async (url, init) => {
+				if (url === "/api/chats") {
+					const parsed = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+					chatBodies.set(currentLabel, parsed);
+					seq += 1;
+					return { ok: true, status: 200, json: async () => ({ id: `chat_c1a_${seq}`, title: parsed.title }) };
+				}
+				return { ok: true, status: 200, json: async () => ({ ok: true }) };
+			};
+
+			const deps = {
+				call: <T = unknown>(op: string, input?: unknown) => h.call<T>(op, input),
+				openSession: () => undefined,
+				fetchFn: mockFetch,
+				storage: createMemoryStorage(),
+				todayIso: "2026-06-01",
+			};
+
+			currentLabel = "topic-teach";
+			await launchTopicSession(deps, { topicId, kind: "teach" });
+			currentLabel = "topic-practice";
+			await launchTopicSession(deps, { topicId, kind: "practice" });
+			currentLabel = "smart-topic-teach";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId }, sessionKind: "teach" });
+			currentLabel = "smart-topic-practice";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId }, sessionKind: "practice" });
+			currentLabel = "smart-lp-linked-teach";
+			await launchSmartSession(deps, { target: { kind: "path-node", pathId: "lp-linked", nodeId: "n-linked" }, sessionKind: "teach" });
+			currentLabel = "smart-lp-standalone-practice";
+			await launchSmartSession(deps, { target: { kind: "path-node", pathId: "lp-standalone", nodeId: "n-solo" }, sessionKind: "practice" });
+			currentLabel = "course-mock";
+			await launchCourseMockSession(deps, { courseId, topicIds: [topicId], mode: "learner", questionCount: 5, mistakeWindow: "off" });
+			currentLabel = "cold-check";
+			await launchColdCheckSession(deps, { topicId });
+
+			assert.equal(chatBodies.get("topic-teach")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("topic-practice")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("smart-topic-teach")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("smart-topic-practice")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("smart-lp-linked-teach")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("smart-lp-standalone-practice")!.folderName, "Önálló Algoritmusok LP");
+			assert.equal(chatBodies.get("course-mock")!.folderName, "Analízis I.");
+			assert.equal(chatBodies.get("cold-check")!.folderName, "Analízis I.");
+		} finally {
+			dispose?.();
+		}
+	});
+
+	it("PR-C1a connect: trims folderName on all 4 launchers and omits folderName when courseName is empty, whitespace-only, or undefined", async () => {
+		const cases: Array<{ label: string; courseName: string | undefined; expected: string | undefined }> = [
+			{ label: "trimmed", courseName: "  Klasszikus mechanika II. \t ", expected: "Klasszikus mechanika II." },
+			{ label: "empty", courseName: "", expected: undefined },
+			{ label: "whitespace", courseName: "   \t\n  ", expected: undefined },
+			{ label: "missing", courseName: undefined, expected: undefined },
+		];
+
+		for (const tc of cases) {
+			const captured: Array<{ launcher: string; body: Record<string, unknown> }> = [];
+			let seq = 0;
+			let activeLauncher = "";
+			const mockFetch: FetchLike = async (url, init) => {
+				if (url === "/api/chats") {
+					const parsed = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+					captured.push({ launcher: activeLauncher, body: parsed });
+					seq += 1;
+					return { ok: true, status: 200, json: async () => ({ id: `chat_edge_${tc.label}_${seq}`, title: parsed.title }) };
+				}
+				return { ok: true, status: 200, json: async () => ({ ok: true }) };
+			};
+
+			const deps = {
+				call: async <T = unknown>(op: string): Promise<T> => {
+					if (op === "prepare-session-launch") {
+						const res: PrepareSessionLaunchResult = {
+							topicId: "t-1",
+							courseId: "c-1",
+							...(tc.courseName !== undefined ? { courseName: tc.courseName } : {}),
+							kind: "teach",
+							title: "Tétel",
+							prompt: "Prompt",
+							propositions: [],
+						};
+						return res as unknown as T;
+					}
+					if (op === "prepare-smart-practice-launch") {
+						const res: PrepareSmartPracticeLaunchResult = {
+							target: { kind: "topic", topicId: "t-1" },
+							...(tc.courseName !== undefined ? { courseName: tc.courseName } : {}),
+							sessionKind: "practice",
+							title: "Tétel",
+							prompt: "Prompt",
+							propositions: [],
+						};
+						return res as unknown as T;
+					}
+					if (op === "prepare-course-mock-launch") {
+						const res: PrepareCourseMockLaunchResult = {
+							courseId: "c-1",
+							courseName: tc.courseName ?? "",
+							sessionKind: "practice",
+							mode: "learner",
+							questionCount: 5,
+							mistakeWindow: "off",
+							title: "Főpróba",
+							prompt: "Prompt",
+							propositions: [],
+							selectedTopicIds: ["t-1"],
+							includedMistakeCount: 0,
+							includedQuestionSampleCount: 0,
+						};
+						return res as unknown as T;
+					}
+					if (op === "prepare-cold-check-launch") {
+						const res: PrepareColdCheckLaunchPayload = {
+							topicId: "t-1",
+							courseId: "c-1",
+							...(tc.courseName !== undefined ? { courseName: tc.courseName } : {}),
+							title: "Hideg próba",
+							prompt: "Prompt",
+							propositions: [],
+						};
+						return res as unknown as T;
+					}
+					return {} as T;
+				},
+				openSession: () => undefined,
+				fetchFn: mockFetch,
+				storage: createMemoryStorage(),
+			};
+
+			activeLauncher = "launchTopicSession";
+			await launchTopicSession(deps, { topicId: "t-1", kind: "teach" });
+			activeLauncher = "launchSmartSession";
+			await launchSmartSession(deps, { target: { kind: "topic", topicId: "t-1" }, sessionKind: "practice" });
+			activeLauncher = "launchCourseMockSession";
+			await launchCourseMockSession(deps, { courseId: "c-1" });
+			activeLauncher = "launchColdCheckSession";
+			await launchColdCheckSession(deps, { topicId: "t-1" });
+
+			assert.equal(captured.length, 4);
+			for (const entry of captured) {
+				if (tc.expected === undefined) {
+					assert.equal(
+						"folderName" in entry.body,
+						false,
+						`${entry.launcher} (${tc.label}) must omit folderName to avoid HTTP 400`,
+					);
+				} else {
+					assert.equal(
+						entry.body.folderName,
+						tc.expected,
+						`${entry.launcher} (${tc.label}) must send trimmed folderName`,
+					);
+				}
+			}
 		}
 	});
 });

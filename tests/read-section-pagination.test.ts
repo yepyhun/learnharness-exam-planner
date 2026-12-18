@@ -160,10 +160,15 @@ describe("read_section adaptive limit, offsetChars pagination, and UTF-16 surrog
 		assert.equal(out, emojis);
 	});
 
-	it("wires sourceLayer (pdf_text / vision_cache / mixed), figures, pageQualityWarnings, untrusted wrapper, and keeps BLOCKER-1 line 69 untouched", async () => {
-		assert.ok(
+	it("wires sourceLayer (pdf_text / vision_cache / mixed), figures, pageQualityWarnings, untrusted wrapper, and keeps PR-C3 closing-review teacher prompt invariant", async () => {
+		assert.equal(
 			EXAM_PLANNER_TEACHER_INSTRUCTIONS.includes("< 350 karakteres"),
-			"BLOCKER-1 invariant: < 350 karakter teacher prompt line must stay untouched",
+			false,
+			"Obsolete < 350 karakteres workaround must stay removed after PR-C3",
+		);
+		assert.ok(
+			EXAM_PLANNER_TEACHER_INSTRUCTIONS.includes("`closing-review`"),
+			"Teacher prompt must prescribe closing-review node ID for PR-C3",
 		);
 		assert.ok(EXAM_PLANNER_SHARED_INSTRUCTIONS.includes("[Forrás:"), "shared instructions must document pipe-free citation format");
 		const citeLine = EXAM_PLANNER_SHARED_INSTRUCTIONS.split("\n").find((l) => l.includes("[Forrás:")) ?? "";

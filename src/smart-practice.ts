@@ -1502,6 +1502,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (overlapBlock) lines.push("", overlapBlock);
 		return {
 			target: input.target,
+			courseName: containerName,
 			sessionKind: "teach",
 			title,
 			prompt: lines.join("\n"),
@@ -1604,6 +1605,7 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 
 	return {
 		target: input.target,
+		courseName: containerName,
 		sessionKind: "practice",
 		title,
 		prompt: lines.join("\n"),

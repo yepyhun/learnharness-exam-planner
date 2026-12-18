@@ -13,6 +13,11 @@ import type {
 	PluginManifest,
 	PluginTools,
 } from "learnharness-plugin-api";
+import {
+	EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS,
+	EXAM_PLANNER_SHARED_INSTRUCTIONS,
+	EXAM_PLANNER_TEACHER_INSTRUCTIONS,
+} from "../src/agent-tools.ts";
 import { activate } from "../src/backend.ts";
 import { pruneProposals } from "../src/store.ts";
 import {
@@ -1323,5 +1328,39 @@ describe("lh-bc4 exam focus in native tools", () => {
 		} finally {
 			dispose();
 		}
+	});
+
+	it("PR-C3 connect: removes obsolete <350 char/? closing workaround and prescribes plan_init node IDs matching core CLOSING_PLAN_NODE_RE / OPTIONAL_PLAN_NODE_RE", () => {
+		// Exact anchored regexes from learnharness-main src/agent/teacher-agent.ts (PR-C3).
+		const CLOSING_PLAN_NODE_RE =
+			/^(?:closing|wrap[\s_-]?up|recap|summary|final[\s_-]?(?:review|recap|summary|synthesis)|closing[\s_-]?(?:review|recap|summary|synthesis|skeleton))$/i;
+		const OPTIONAL_PLAN_NODE_RE =
+			/^(?:optional|deferred|bonus)(?:\s*:|(?:[\s_-]+(?:deepening|extension|practice|review|recap|summary|reading|notes?))?$)|^stretch(?:\s*:|[\s_-]+(?:deepening|extension|practice|review|recap|summary|reading|notes?)$)|[-_](?:optional|deferred|bonus)$|(?:\((?:optional|deferred|bonus|stretch)\)|\[(?:optional|deferred|bonus|stretch)\])$/i;
+
+		assert.doesNotMatch(EXAM_PLANNER_TEACHER_INSTRUCTIONS, /<\s*350\s*karakter/i);
+		assert.doesNotMatch(EXAM_PLANNER_TEACHER_INSTRUCTIONS, /`\?`-re végződő|\?-re végződő/i);
+		assert.match(EXAM_PLANNER_TEACHER_INSTRUCTIONS, /hideg záró-visszamondást/i);
+		assert.match(EXAM_PLANNER_TEACHER_INSTRUCTIONS, /4[–-]5 pontos önálló szerkezeti vázlat \+ kulcsterminusok/i);
+
+		const closingIdMatch = EXAM_PLANNER_TEACHER_INSTRUCTIONS.match(/closing recall\/recap node, use node ID `([^`]+)`/i);
+		assert.ok(closingIdMatch, "Teacher instructions must prescribe closing node ID in rule 10");
+		assert.equal(closingIdMatch[1], "closing-review");
+		assert.equal(
+			CLOSING_PLAN_NODE_RE.test(closingIdMatch[1]!),
+			true,
+			`Prescribed closing node ID "${closingIdMatch[1]}" must match core CLOSING_PLAN_NODE_RE`,
+		);
+
+		const optionalIdMatch = EXAM_PLANNER_TEACHER_INSTRUCTIONS.match(/optional deepening node, use node ID `([^`]+)`/i);
+		assert.ok(optionalIdMatch, "Teacher instructions must prescribe optional deepening node ID in rule 10");
+		assert.equal(optionalIdMatch[1], "deepening-optional");
+		assert.equal(
+			OPTIONAL_PLAN_NODE_RE.test(optionalIdMatch[1]!),
+			true,
+			`Prescribed optional node ID "${optionalIdMatch[1]}" must match core OPTIONAL_PLAN_NODE_RE`,
+		);
+
+		assert.doesNotMatch(EXAM_PLANNER_SHARED_INSTRUCTIONS, /closing-review|deepening-optional/i);
+		assert.doesNotMatch(EXAM_PLANNER_PRACTICE_PROPOSAL_INSTRUCTIONS, /closing-review|deepening-optional/i);
 	});
 });

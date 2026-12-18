@@ -2022,6 +2022,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			return {
 				topicId: topic.id,
 				courseId: course.id,
+				courseName: course.name,
 				kind,
 				title,
 				prompt,
@@ -2637,6 +2638,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 			return {
 				courseId: course.id,
+				courseName: course.name,
 				topicId: topic.id,
 				title: buildSessionTitle(`Hideg próba — ${course.name}`, topic.title),
 				prompt,

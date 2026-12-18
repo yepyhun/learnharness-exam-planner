@@ -921,6 +921,7 @@ export interface PrepareSessionLaunchInput {
 export interface PrepareSessionLaunchResult {
 	topicId: string;
 	courseId: string;
+	courseName?: string;
 	kind: "teach" | "practice";
 	title: string;
 	prompt: string;
@@ -1252,6 +1253,7 @@ export interface PrepareSmartPracticeLaunchInput {
 
 export interface PrepareSmartPracticeLaunchResult {
 	target: PracticeTarget;
+	courseName?: string;
 	sessionKind: "practice" | "teach";
 	title: string;
 	prompt: string;

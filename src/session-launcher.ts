@@ -12,6 +12,12 @@ import type {
 export const OPENING_PROMPT_PREFIX = "lh.openingPrompt.";
 export const VALID_CHAT_ID_RE = /^[A-Za-z0-9_-]+$/;
 
+function normalizeFolderName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export interface StorageLike {
 	setItem(key: string, value: string): void;
 	getItem(key: string): string | null;
@@ -92,8 +98,10 @@ export async function launchTopicSession(
 		throw new Error("A munkamenet indítása megszakadt.");
 	}
 
+	const folderName = normalizeFolderName(prepared.courseName);
 	const body: Record<string, unknown> = {
 		title: prepared.title,
+		...(folderName ? { folderName } : {}),
 		...(input.kind === "practice" ? { kind: "practice" } : {}),
 		...(input.kind === "teach" && prepared.skipProbing === true ? { skipProbing: true } : {}),
 		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
@@ -190,8 +198,10 @@ export async function launchSmartSession(
 		throw new Error("A munkamenet indítása megszakadt.");
 	}
 
+	const folderName = normalizeFolderName(prepared.courseName);
 	const body: Record<string, unknown> = {
 		title: prepared.title,
+		...(folderName ? { folderName } : {}),
 		...(input.sessionKind === "practice" ? { kind: "practice" } : {}),
 		...(input.sessionKind === "teach" && prepared.skipProbing === true ? { skipProbing: true } : {}),
 		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
@@ -328,8 +338,10 @@ export async function launchCourseMockSession(
 		throw new Error("A főpróba indítása megszakadt.");
 	}
 
+	const folderName = normalizeFolderName(prepared.courseName);
 	const body: Record<string, unknown> = {
 		title: prepared.title,
+		...(folderName ? { folderName } : {}),
 		kind: "practice",
 		...(prepared.propositions.length > 0 ? { graphContext: { propositions: prepared.propositions } } : {}),
 	};
@@ -409,6 +421,7 @@ export interface LaunchColdCheckInput {
 export interface PrepareColdCheckLaunchPayload {
 	topicId: string;
 	courseId: string;
+	courseName?: string;
 	title: string;
 	prompt: string;
 	propositions?: GraphContextPick[];
@@ -432,8 +445,10 @@ export async function launchColdCheckSession(
 	}
 
 	const propositions = Array.isArray(prepared.propositions) ? prepared.propositions : [];
+	const folderName = normalizeFolderName(prepared.courseName);
 	const body: Record<string, unknown> = {
 		title: prepared.title,
+		...(folderName ? { folderName } : {}),
 		kind: "practice",
 		...(propositions.length > 0 ? { graphContext: { propositions } } : {}),
 	};
