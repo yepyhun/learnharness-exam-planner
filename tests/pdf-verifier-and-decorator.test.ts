@@ -17,6 +17,7 @@ type AssistantMessage = Awaited<ReturnType<PluginInference["complete"]>>;
 import { activate } from "../src/backend.ts";
 import {
 	CITATION_KEY_PREFIX,
+	CITATION_STATUS_META,
 	registerCitationDecorator,
 	type HostInlineDecorator,
 } from "../src/citation-decorator.ts";
@@ -24,6 +25,7 @@ import {
 	buildCitationDecoratorKey,
 	matchQuoteAgainstPageText,
 	parseSourceCitations,
+	verifyCitationsAgainstCourse,
 } from "../src/pdf-verifier.ts";
 import type { PlannerSnapshot } from "../src/types.ts";
 
@@ -875,6 +877,382 @@ describe("citation-decorator: sync match, 120ms debounce + dedup, negative cache
 			assert.equal(disposedButtons, mountedButtons, "popover abort must dispose final mountButton handle");
 
 			controller.dispose();
+		} finally {
+			(globalThis as { document?: unknown }).document = prevDocument;
+		}
+	});
+});
+
+describe("P0-3 & P0-4: unpaginated .md verification, anti-placebo page_verified/1-word guard, and digit-sequence parity", () => {
+	it("P0-3: verifies unpaginated .md sources on p. 1 (verified / quote_mismatch / page_verified), rejects p. 2, and keeps PDF strict without totalPages", async () => {
+		const dir = makeTempDir("ep-p0-md-");
+		const backend = createBackendForCitations(dir);
+		try {
+			const snap1 = await backend.call<PlannerSnapshot>("save-course", {
+				name: "Termodinamika",
+				examDate: "2026-06-20",
+				color: "#22c55e",
+			});
+			const courseId = snap1.state.courses[0]!.id;
+			const snap2 = await backend.call<PlannerSnapshot>("save-topic", {
+				courseId,
+				title: "Carnot-körfolyamat",
+			});
+			await backend.call("link-topic-session", { topicId: snap2.state.topics[0]!.id, chatId: "chat-alg" });
+
+			// Unpaginated .md source (NO --- Page N --- markers -> totalPages === undefined)
+			const mdSnap = await backend.call<PlannerSnapshot>("save-course-source", {
+				courseId,
+				title: "Termodinamika Jegyzet",
+				kind: "md",
+				text: "# Carnot-körfolyamat\n\nAz ideális hőerőgép két izotermikus és két adiabatikus állapotváltozásból áll, hatásfoka csak a hőmérsékletektől függ.",
+			});
+			const mdSource = mdSnap.state.courses[0]!.sources![0]!;
+			assert.equal(mdSource.kind, "md");
+			assert.equal(mdSource.totalPages, undefined, "unpaginated .md has undefined totalPages in store");
+
+			const cits = parseSourceCitations(
+				[
+					`[Forrás: Termodinamika Jegyzet, p. 1 — "két izotermikus és két adiabatikus"]`,
+					`[Forrás: Termodinamika Jegyzet, p. 1 — "teljesen hamis idézet ami nem létezik"]`,
+					`[Forrás: Termodinamika Jegyzet, p. 1]`,
+					`[Forrás: Termodinamika Jegyzet, p. 2]`,
+				].join("\n"),
+			);
+			assert.equal(cits.length, 4);
+
+			const res = await backend.call<{
+				boundCourseId: string | null;
+				results: Record<string, { status: string; totalPages?: number; sourceKind?: string }>;
+			}>("verify-source-citations", {
+				chatId: "chat-alg",
+				citations: cits,
+			});
+
+			assert.equal(res.results[cits[0]!.hash]?.status, "verified");
+			assert.equal(res.results[cits[0]!.hash]?.totalPages, 1);
+			assert.equal(res.results[cits[0]!.hash]?.sourceKind, "md");
+			assert.equal(res.results[cits[1]!.hash]?.status, "quote_mismatch");
+			assert.equal(res.results[cits[1]!.hash]?.totalPages, 1);
+			assert.equal(res.results[cits[2]!.hash]?.status, "page_verified");
+			assert.equal(res.results[cits[2]!.hash]?.totalPages, 1);
+			assert.equal(res.results[cits[3]!.hash]?.status, "page_out_of_range");
+			assert.equal(res.results[cits[3]!.hash]?.totalPages, 1);
+		} finally {
+			backend.dispose();
+		}
+
+		// PDF source WITHOUT totalPages MUST stay strictly page_out_of_range (NO totalPages = 1 fallback!)
+		const pdfCit = parseSourceCitations(`[Forrás: Nyers PDF, p. 1 — "valamilyen szöveg"]`);
+		const pdfResults = verifyCitationsAgainstCourse({
+			courseId: "c-pdf",
+			sources: [
+				{
+					id: "src_pdf_nopage",
+					title: "Nyers PDF",
+					kind: "pdf",
+					sha256: "c".repeat(64),
+					indexed: true,
+				},
+			],
+			citations: pdfCit,
+			loadSource: () => ({
+				rawText: "valamilyen szöveg egy oldalszám nélküli pdf-ben",
+				totalPages: undefined,
+			}),
+		});
+		assert.equal(
+			pdfResults[pdfCit[0]!.hash]?.status,
+			"page_out_of_range",
+			"PDF without totalPages must remain strictly page_out_of_range",
+		);
+	});
+
+	it("P0-4: separates page_verified to neutral info tone (metadata, CSS, popover DOM), downgrades 1-word quotes, and enforces strict digit-sequence parity", async () => {
+		// 1. Metadata tones & labels
+		assert.deepEqual(CITATION_STATUS_META.verified, { label: "Idézet megtalálva", tone: "ok" });
+		assert.deepEqual(CITATION_STATUS_META.page_verified, {
+			label: "Oldalhivatkozás (idézet nélkül)",
+			tone: "info",
+		});
+
+		// 2. CSS check: page_verified is detached from green --lh-success, uses neutral/info token, and defines .ep-cite-tone-info without transition: all
+		const stylesCss = fs.readFileSync(path.join(process.cwd(), "src", "styles.css"), "utf8");
+		const citeSectionStart = stylesCss.indexOf("/* --- B2: Verified PDF Inline Citation Chips");
+		assert.ok(citeSectionStart > 0);
+		const citeCss = stylesCss.slice(citeSectionStart);
+		assert.equal(
+			/ep-cite:verified:[^}]*ep-cite:page_verified:/.test(citeCss),
+			false,
+			"page_verified must NOT share the green verified rule",
+		);
+		assert.ok(
+			/\.lh-plugin-inline-decorator\[data-decorator-key\^="ep-cite:page_verified:"\]\s*\{[^}]*--lh-info/.test(citeCss),
+			"page_verified inline decorator must use neutral/info styling",
+		);
+		assert.ok(/\.ep-cite-tone-info\s*\{[^}]*--lh-info/.test(citeCss), ".ep-cite-tone-info pill rule must exist");
+		assert.equal(/transition\s*:\s*all\b/i.test(citeCss), false, "must never use transition: all");
+
+		// 3. 1-word quote anti-placebo (present -> page_verified + message; absent or substring-only -> quote_mismatch)
+		const singleWordCits = parseSourceCitations(
+			[
+				`[Forrás: Fizika Kézikönyv, p. 1 — "hullám"]`, // whole word present -> page_verified (NOT verified!)
+				`[Forrás: Fizika Kézikönyv, p. 1 — "hullámhossz"]`, // whole word absent on p. 1 -> quote_mismatch
+				`[Forrás: Fizika Kézikönyv, p. 2 — "hullám"]`, // only "hullámhossz" on p. 2 -> quote_mismatch (must NOT substring-match!)
+				`[Forrás: Fizika Kézikönyv, p. 1 — "a hullám terjedése"]`, // multi-word present -> verified!
+				`[Forrás: Fizika Kézikönyv, p. 3 — "entrópia"]`, // Vision cache 1-word hit -> page_verified + vision_cache!
+			].join("\n"),
+		);
+		const swRes = verifyCitationsAgainstCourse({
+			courseId: "c-phys",
+			sources: [
+				{
+					id: "src_phys",
+					title: "Fizika Kézikönyv",
+					kind: "pdf",
+					sha256: "d".repeat(64),
+					indexed: true,
+					totalPages: 3,
+				},
+			],
+			citations: singleWordCits,
+			loadSource: () => ({
+				rawText: [
+					"--- Page 1 ---",
+					"A hullám terjedése homogén közegben állandó fázissebességgel történik.",
+					"--- Page 2 ---",
+					"A hullámhossz és a frekvencia szorzata adja a terjedési sebességet.",
+				].join("\n"),
+				totalPages: 3,
+				visionPages: {
+					3: { markdown: "Az entrópia zárt rendszerben nem csökkenhet spontán módon." },
+				},
+			}),
+		});
+		assert.equal(swRes[singleWordCits[0]!.hash]?.status, "page_verified");
+		assert.ok(swRes[singleWordCits[0]!.hash]?.message, "1-word page_verified must explain limitation");
+		assert.equal(swRes[singleWordCits[1]!.hash]?.status, "quote_mismatch");
+		assert.equal(swRes[singleWordCits[2]!.hash]?.status, "quote_mismatch");
+		assert.equal(swRes[singleWordCits[3]!.hash]?.status, "verified");
+		assert.equal(swRes[singleWordCits[4]!.hash]?.status, "page_verified");
+		assert.equal(swRes[singleWordCits[4]!.hash]?.sourceLayer, "vision_cache");
+
+		// 4. Digit-sequence parity (/\d+/g) & digit-boundary regressions
+		assert.equal(matchQuoteAgainstPageText("50 mg", "A laboratóriumi bemérés 500 mg volt.").matched, false);
+		assert.equal(matchQuoteAgainstPageText("50 mg", "A laboratóriumi bemérés 150 mg volt.").matched, false);
+		assert.equal(matchQuoteAgainstPageText("dózis 50", "A sugárzási dózis 500 mSv értéket ért el.").matched, false);
+		assert.equal(
+			matchQuoteAgainstPageText("dózis 50", "A sugárzási dózis 500 mSv, szűrt esetben dózis 50 mSv.").matched,
+			true,
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A C5 kondenzátor töltése lineárisan növekszik a kapcsolási fázisban",
+				"A C6 kondenzátor töltése lineárisan növekszik a kapcsolási fázisban",
+			).matched,
+			false,
+			"C5 vs C6 must fail despite >= 0.80 lexical overlap",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A pufferoldat koncentrációja 140 mM körül marad szabványos mérésnél",
+				"A pufferoldat koncentrációja 14 mM körül marad szabványos mérésnél",
+			).matched,
+			false,
+			"140 mM vs 14 mM must fail despite >= 0.80 lexical overlap",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A laboratóriumi protokoll szerint a mintatömeg 50 mg minden mérésnél",
+				"A laboratóriumi protokoll szerint a mintatömeg 500 mg minden mérésnél. 50 minta került elemzésre.",
+			).matched,
+			false,
+			"unrelated '50' right after the matched window must NOT satisfy digit parity",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A sorozatban 50 mg só és 50 mg oldószer szerepel a leírás szerint",
+				"A sorozatban 50 mg só és 100 mg oldószer szerepel a leírás szerint",
+			).matched,
+			false,
+			"digit multiset parity must reject [50, 50] against [50, 100]",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText("100-200 mg minta tömeg", "100200 mg minta tömeg").matched,
+			false,
+			"hyphenless matching must NOT collapse digit-hyphen-digit ranges",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A C5 kondenzátor töltése lineárisan növekszik a kapcsolási fázisban",
+				"A C5 kondenzator toltese linearisan novekszik a kapcsoIasi fazisban",
+			).matched,
+			true,
+			"intact digit with minor OCR word typo must still verify",
+		);
+
+		// W1: Decimal separator preservation (0,50 vs 50 = 100x dose guard, 37,5 vs 5, pH 7 vs pH 7.4, 7,4 vs 7,45)
+		assert.equal(matchQuoteAgainstPageText("50 mg", "A javasolt adag 0,50 mg naponta.").matched, false);
+		assert.equal(matchQuoteAgainstPageText("5 mg", "A javasolt adag 37,5 mg naponta.").matched, false);
+		assert.equal(matchQuoteAgainstPageText("pH 7", "Az oldat pH 7.4 értéken stabil.").matched, false);
+		assert.equal(matchQuoteAgainstPageText("7,4", "Az oldat pH 7,45 értéken stabil.").matched, false);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"Az oldat pH 7,4 értéken stabil marad a teljes kísérlet során",
+				"Az oldat pH 7,45 értéken stabil marad a teljes kísérlet során",
+			).matched,
+			false,
+			"decimal mismatch 7,4 vs 7,45 must fail despite >= 0.80 lexical overlap",
+		);
+		assert.equal(
+			matchQuoteAgainstPageText(
+				"A minta javasolt adagja 50 mg naponta a szabványos protokoll szerint",
+				"A minta javasolt adagja 0,50 mg naponta a szabványos protokoll szerint",
+			).matched,
+			false,
+			"100x decimal mismatch 50 mg vs 0,50 mg must fail in bigram/window branch",
+		);
+		assert.equal(matchQuoteAgainstPageText("0,50 mg dózis", "A 0.50 mg dózis pontosan bemérve.").matched, true);
+		assert.equal(
+			matchQuoteAgainstPageText("37,5 °C hőmérséklet", "A 37.5 °C hőmérséklet állandó maradt.").matched,
+			true,
+		);
+		assert.equal(matchQuoteAgainstPageText("pH 7,4 vér", "Az artériás pH 7.4 vér minta értéke.").matched, true);
+
+		// End-to-end verifyCitationsAgainstCourse check for W1 decimal quote_mismatch vs verified
+		const decimalCits = parseSourceCitations(
+			[
+				`[Forrás: Kémia Jegyzet, p. 1 — "50 mg"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "5 mg"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "pH 7"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "7,4"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "0,50 mg dózis"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "37,5 °C hőmérséklet"]`,
+				`[Forrás: Kémia Jegyzet, p. 1 — "pH 7,4 vér"]`,
+			].join("\n"),
+		);
+		const decimalRes = verifyCitationsAgainstCourse({
+			courseId: "c-chem",
+			sources: [
+				{
+					id: "src_chem",
+					title: "Kémia Jegyzet",
+					kind: "md",
+					sha256: "f".repeat(64),
+					indexed: true,
+				},
+			],
+			citations: decimalCits,
+			loadSource: () => ({
+				rawText:
+					"A 0.50 mg dózis mellett 37,5 mg tartalék és 37.5 °C hőmérséklet, valamint pH 7.4 vér és pH 7,45 kontroll érték szerepel.",
+			}),
+		});
+		assert.equal(decimalRes[decimalCits[0]!.hash]?.status, "quote_mismatch");
+		assert.equal(decimalRes[decimalCits[1]!.hash]?.status, "quote_mismatch");
+		assert.equal(decimalRes[decimalCits[2]!.hash]?.status, "quote_mismatch");
+		assert.equal(decimalRes[decimalCits[3]!.hash]?.status, "page_verified", "1-word decimal match downgrades to page_verified");
+		assert.equal(decimalRes[decimalCits[4]!.hash]?.status, "verified");
+		assert.equal(decimalRes[decimalCits[5]!.hash]?.status, "verified");
+		assert.equal(decimalRes[decimalCits[6]!.hash]?.status, "verified");
+
+		const dec745Cit = parseSourceCitations(`[Forrás: Kémia Jegyzet, p. 1 — "7,4"]`);
+		const dec745Res = verifyCitationsAgainstCourse({
+			courseId: "c-chem",
+			sources: [
+				{
+					id: "src_chem",
+					title: "Kémia Jegyzet",
+					kind: "md",
+					sha256: "f".repeat(64),
+					indexed: true,
+				},
+			],
+			citations: dec745Cit,
+			loadSource: () => ({ rawText: "A minta értéke pH 7,45 volt." }),
+		});
+		assert.equal(dec745Res[dec745Cit[0]!.hash]?.status, "quote_mismatch");
+
+		// 5. Popover DOM check: page_verified renders neutral .ep-cite-tone-info pill (NEVER .ep-cite-tone-ok)
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		(globalThis as { document?: unknown }).document = {
+			createElement: (tag: string) => new FakeEl(tag),
+			createTextNode: (text: string) => {
+				const n = new FakeEl("#text");
+				n.textContent = text;
+				return n;
+			},
+		};
+		try {
+			const registeredRef: { current: HostInlineDecorator | null } = { current: null };
+			let popoverRoot: FakeEl | null = null;
+			const ac = new AbortController();
+			const ctx = {
+				signal: ac.signal,
+				app: { pathname: () => "/chat/chat-info-tone" },
+				onNotification: () => () => {},
+				registerInlineDecorator: (dec: HostInlineDecorator) => {
+					registeredRef.current = dec;
+					return () => {};
+				},
+				refreshInlineDecorators: () => {},
+				documents: { toMarkdown: async () => ({ name: "x.md", markdown: "", notices: [] }) },
+				ui: {
+					openPopover: (
+						_anchor: HTMLElement,
+						props: { content: (c: HTMLElement, s: AbortSignal) => void | (() => void) },
+						options: { signal: AbortSignal },
+					) => {
+						popoverRoot = new FakeEl("div");
+						props.content(popoverRoot as unknown as HTMLElement, options.signal);
+						return { update() {}, dispose() {} };
+					},
+					mountButton: () => ({ update() {}, dispose() {} }),
+				},
+				call: async (_op: string, input: { citations: Array<{ hash: string }> }) => ({
+					boundCourseId: "c1",
+					results: Object.fromEntries(
+						input.citations.map((c) => [
+							c.hash,
+							{
+								hash: c.hash,
+								status: "page_verified",
+								courseId: "c1",
+								sourceId: "src_md",
+								sourceKind: "md",
+								sourceTitle: "Fizika Jegyzet",
+								sourceSha256: "e".repeat(64),
+								page: 1,
+								totalPages: 1,
+								sourceLayer: "pdf_text",
+								excerpt: "A hullám terjedése...",
+							},
+						]),
+					),
+				}),
+			} as unknown as PluginFrontendContext;
+
+			const ctrl = registerCitationDecorator(ctx, { debounceMs: 10 });
+			const dec = registeredRef.current!;
+			const sample = "[Forrás: Fizika Jegyzet, p. 1]";
+			dec.match(sample, { scope: "teaching:settled" });
+			await new Promise((r) => setTimeout(r, 35));
+			const ranges = dec.match(sample, { scope: "teaching:settled" });
+			assert.ok(ranges[0]!.key.startsWith("ep-cite:page_verified:"));
+			dec.onActivate!({
+				element: new FakeEl("span") as unknown as HTMLElement,
+				key: ranges[0]!.key,
+				matchedText: sample,
+				scope: "teaching:settled",
+				inputType: "mouse",
+			});
+			assert.ok(popoverRoot, "popover mounted");
+			const pills = (popoverRoot as FakeEl).findAll((el) => el.className.includes("ep-cite-status-pill"));
+			assert.equal(pills.length, 1);
+			assert.ok(pills[0]!.className.includes("ep-cite-tone-info"), "page_verified pill must use info tone");
+			assert.equal(pills[0]!.className.includes("ep-cite-tone-ok"), false, "page_verified pill must NOT be green");
+			assert.equal(pills[0]!.textContent, "Oldalhivatkozás (idézet nélkül)");
+			ctrl.dispose();
 		} finally {
 			(globalThis as { document?: unknown }).document = prevDocument;
 		}

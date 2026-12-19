@@ -471,7 +471,7 @@ describe("lh-vd7 S2: Prompt-time budgeting, courseNotes & sourceAnchors launch w
 		const practiceUnder = buildPracticePrompt(course, topicUnderBudget, undefined);
 		for (const p of [studyUnder, practiceUnder]) {
 			assert.ok(p.includes("END_6700"), "6.7K notes must stay completely intact");
-			assert.ok(p.includes('Forráshelyek: Lineáris algebra jegyzet [p. 12–18, "Sajátvektorok"]'));
+			assert.ok(p.includes('Forráshelyek: Lineáris algebra jegyzet (#src-la) [p. 12–18, "Sajátvektorok"]'));
 			assert.equal((p.match(/Tantárgyi irányelvek:/g) ?? []).length, 1);
 			const cnMatch = /Tantárgyi irányelvek: ([\s\S]+?)\nForráshelyek:/.exec(p)!;
 			assert.ok(cnMatch[1]!.length <= LAUNCH_COURSE_NOTES_BUDGET);
@@ -527,7 +527,7 @@ describe("lh-vd7 S2: Prompt-time budgeting, courseNotes & sourceAnchors launch w
 				});
 				assert.equal((smart.prompt.match(/Tantárgyi irányelvek:/g) ?? []).length, 1);
 				assert.ok(smart.prompt.includes("Fókusz: hullámoptika"));
-				assert.ok(smart.prompt.includes('Forráshelyek: Optika előadás [p. 5–9, "Interferencia"]'));
+				assert.ok(smart.prompt.includes('Forráshelyek: Optika előadás (#optika-jegyzet) [p. 5–9, "Interferencia"]'));
 				assert.ok(smart.prompt.includes(`exam_planner_get_context(scope:"topic", topicId:"${topicId}")`));
 				assert.equal(smart.prompt.includes("FINAL_OPTICS"), false);
 			}
@@ -538,7 +538,7 @@ describe("lh-vd7 S2: Prompt-time budgeting, courseNotes & sourceAnchors launch w
 				todayIso: "2026-06-01",
 			});
 			assert.ok(legacy.prompt.includes("Tantárgyi irányelvek: Fókusz: hullámoptika"));
-			assert.ok(legacy.prompt.includes('Forráshelyek: Optika előadás [p. 5–9, "Interferencia"]'));
+			assert.ok(legacy.prompt.includes('Forráshelyek: Optika előadás (#optika-jegyzet) [p. 5–9, "Interferencia"]'));
 		} finally {
 			dispose();
 		}

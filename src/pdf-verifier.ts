@@ -179,14 +179,18 @@ function normalizeForQuoteMatch(raw: string): string {
 		.toLowerCase()
 		// Normalize all dash variants
 		.replace(/[\u2010-\u2015\u2212-]/g, "-")
-		// Collapse punctuation (except hyphens kept in one pass) and whitespace
-		.replace(/[^\p{L}\p{N}-]+/gu, " ")
+		// Preserve decimal separators between digits as "." ("0,50" -> "0.50", "37,5" -> "37.5")
+		.replace(/(?<=\d)[.,](?=\d)/g, "\u0001")
+		// Collapse other punctuation (except hyphens & preserved decimal dots) and whitespace
+		.replace(/[^\p{L}\p{N}\u0001-]+/gu, " ")
+		.replace(/\u0001/g, ".")
 		.replace(/\s+/g, " ")
 		.trim();
 }
 
 function normalizeHyphenless(raw: string): string {
-	return normalizeForQuoteMatch(raw).replace(/-/g, "");
+	// Keep hyphens between digits (e.g. "100-200") so numeric ranges never collapse into "100200".
+	return normalizeForQuoteMatch(raw).replace(/(?<!\d)-|-(?!\d)/g, "");
 }
 
 function tokenizeNormalizedWords(raw: string): string[] {
@@ -194,6 +198,50 @@ function tokenizeNormalizedWords(raw: string): string[] {
 		.replace(/-/g, " ")
 		.split(/\s+/)
 		.filter((w) => w.length > 0);
+}
+
+function extractDigitSequences(text: string): string[] {
+	return text.match(/\d+(?:\.\d+)*/g) ?? [];
+}
+
+function hasDigitMultiset(quoteDigits: readonly string[], candidateText: string): boolean {
+	if (quoteDigits.length === 0) return true;
+	const candDigits = extractDigitSequences(candidateText);
+	if (candDigits.length < quoteDigits.length) return false;
+	const counts = new Map<string, number>();
+	for (const d of candDigits) {
+		counts.set(d, (counts.get(d) ?? 0) + 1);
+	}
+	for (const d of quoteDigits) {
+		const left = counts.get(d) ?? 0;
+		if (left <= 0) return false;
+		counts.set(d, left - 1);
+	}
+	return true;
+}
+
+function isDigitChar(ch: string | undefined): boolean {
+	return ch !== undefined && ch >= "0" && ch <= "9";
+}
+
+function isNumericTokenChar(ch: string | undefined): boolean {
+	return isDigitChar(ch) || ch === ".";
+}
+
+function includesWithDigitBoundary(haystack: string, needle: string): boolean {
+	if (!needle) return false;
+	const startsWithDigit = isDigitChar(needle[0]);
+	const endsWithDigit = isDigitChar(needle[needle.length - 1]);
+	let pos = 0;
+	while (pos <= haystack.length - needle.length) {
+		const idx = haystack.indexOf(needle, pos);
+		if (idx === -1) return false;
+		const okStart = !startsWithDigit || !isNumericTokenChar(haystack[idx - 1]);
+		const okEnd = !endsWithDigit || !isNumericTokenChar(haystack[idx + needle.length]);
+		if (okStart && okEnd) return true;
+		pos = idx + 1;
+	}
+	return false;
 }
 
 function buildQuoteExcerpt(pageText: string, quote?: string, maxLen = 240): string {
@@ -220,9 +268,10 @@ function buildQuoteExcerpt(pageText: string, quote?: string, maxLen = 240): stri
 
 /**
  * Verify quote against page text:
- * 1. Accent / whitespace / hyphen normalized substring match (hyphen-joined AND hyphen-spaced).
- * 2. Word n-gram coverage >= 0.80 (adjacent bigrams OR local sliding-window ordered match to resist OCR typos
- *    while defeating scattered unrelated words).
+ * 1. Single-word quotes match whole normalized tokens only (caller downgrades to neutral `page_verified`).
+ * 2. Accent / whitespace / hyphen normalized substring match (digit-boundary safe so "dózis 50" never matches "dózis 500").
+ * 3. Word n-gram coverage >= 0.80 (adjacent bigrams OR local sliding-window ordered match to resist OCR typos
+ *    while defeating scattered unrelated words AND enforcing exact `/\d+/g` multiset parity in the matched window).
  */
 export function matchQuoteAgainstPageText(
 	quote: string,
@@ -234,21 +283,6 @@ export function matchQuoteAgainstPageText(
 		return { matched: false, score: 0, excerpt: "" };
 	}
 
-	// 1. Direct normalized substring match (with hyphens normalized, joined, or spaced)
-	const qSpaced = qNorm.replace(/-/g, " ").replace(/\s+/g, " ").trim();
-	const pSpaced = pNorm.replace(/-/g, " ").replace(/\s+/g, " ").trim();
-	const qJoined = normalizeHyphenless(quote);
-	const pJoined = normalizeHyphenless(pageText);
-
-	if (
-		pNorm.includes(qNorm) ||
-		(qSpaced.length > 0 && pSpaced.includes(qSpaced)) ||
-		(qJoined.length >= 4 && pJoined.includes(qJoined))
-	) {
-		return { matched: true, score: 1, excerpt: buildQuoteExcerpt(pageText, quote) };
-	}
-
-	// 2. Word n-gram coverage >= 0.80
 	const qWords = tokenizeNormalizedWords(quote);
 	const pWords = tokenizeNormalizedWords(pageText);
 	if (qWords.length === 0 || pWords.length === 0) {
@@ -256,55 +290,137 @@ export function matchQuoteAgainstPageText(
 	}
 
 	if (qWords.length === 1) {
-		const hit = pWords.includes(qWords[0]!);
+		const targetWord = qWords[0]!;
+		const pJoinedWords = normalizeHyphenless(pageText)
+			.split(/\s+/)
+			.filter((w) => w.length > 0);
+		const hit = pWords.includes(targetWord) || pJoinedWords.includes(targetWord);
 		return { matched: hit, score: hit ? 1 : 0, excerpt: hit ? buildQuoteExcerpt(pageText, quote) : "" };
 	}
 
-	// Bigram coverage (preserves local adjacency)
+	const quoteDigits = extractDigitSequences(qNorm);
+
+	// 1. Direct normalized substring match (with hyphens normalized, spaced, or letter-joined)
+	// guarded at digit boundaries so "dózis 50" never matches "dózis 500".
+	const qSpaced = qNorm.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+	const pSpaced = pNorm.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+	const qJoined = normalizeHyphenless(quote);
+	const pJoined = normalizeHyphenless(pageText);
+
+	if (
+		includesWithDigitBoundary(pNorm, qNorm) ||
+		(qSpaced.length > 0 && includesWithDigitBoundary(pSpaced, qSpaced)) ||
+		(qJoined.length >= 4 && includesWithDigitBoundary(pJoined, qJoined))
+	) {
+		return { matched: true, score: 1, excerpt: buildQuoteExcerpt(pageText, quote) };
+	}
+
+	// 2. Word n-gram coverage >= 0.80
 	const pBigrams = new Set<string>();
 	for (let i = 0; i < pWords.length - 1; i += 1) {
 		pBigrams.add(`${pWords[i]!}\u0000${pWords[i + 1]!}`);
 	}
 	let matchedBigrams = 0;
 	const totalBigrams = qWords.length - 1;
+	const qBigrams: string[] = [];
 	for (let i = 0; i < totalBigrams; i += 1) {
-		if (pBigrams.has(`${qWords[i]!}\u0000${qWords[i + 1]!}`)) {
+		const bg = `${qWords[i]!}\u0000${qWords[i + 1]!}`;
+		qBigrams.push(bg);
+		if (pBigrams.has(bg)) {
 			matchedBigrams += 1;
 		}
 	}
 	const bigramScore = totalBigrams > 0 ? matchedBigrams / totalBigrams : 0;
+	const winLen = Math.min(pWords.length, qWords.length + Math.max(2, Math.ceil(qWords.length * 0.35)));
+	const qSet = new Set(qWords);
+
 	if (bigramScore >= QUOTE_NGRAM_THRESHOLD) {
-		return { matched: true, score: bigramScore, excerpt: buildQuoteExcerpt(pageText, quote) };
+		if (quoteDigits.length === 0) {
+			return { matched: true, score: bigramScore, excerpt: buildQuoteExcerpt(pageText, quote) };
+		}
+		// Enforce exact digit-sequence multiset parity inside a concrete local matched window
+		for (let start = 0; start < pWords.length; start += 1) {
+			if (!qSet.has(pWords[start]!)) continue;
+			const end = Math.min(pWords.length, start + winLen);
+			const winBigramFirstPos = new Map<string, number>();
+			const winBigramLastPos = new Map<string, number>();
+			for (let pi = start; pi < end - 1; pi += 1) {
+				const bg = `${pWords[pi]!}\u0000${pWords[pi + 1]!}`;
+				if (!winBigramFirstPos.has(bg)) winBigramFirstPos.set(bg, pi);
+				winBigramLastPos.set(bg, pi);
+			}
+			let localMatched = 0;
+			let minPagePos = Number.POSITIVE_INFINITY;
+			let maxPagePos = -1;
+			let minQuotePos = Number.POSITIVE_INFINITY;
+			let maxQuotePos = -1;
+			for (let qi = 0; qi < totalBigrams; qi += 1) {
+				const bg = qBigrams[qi]!;
+				const firstP = winBigramFirstPos.get(bg);
+				if (firstP !== undefined) {
+					localMatched += 1;
+					const lastP = winBigramLastPos.get(bg)!;
+					if (firstP < minPagePos) minPagePos = firstP;
+					if (lastP > maxPagePos) maxPagePos = lastP;
+					if (qi < minQuotePos) minQuotePos = qi;
+					if (qi > maxQuotePos) maxQuotePos = qi;
+				}
+			}
+			const localScore = localMatched / totalBigrams;
+			if (localScore >= QUOTE_NGRAM_THRESHOLD && maxPagePos >= 0) {
+				const spanStart = Math.max(start, minPagePos - minQuotePos);
+				const spanEnd = Math.min(end, maxPagePos + 2 + (qWords.length - 2 - maxQuotePos));
+				if (hasDigitMultiset(quoteDigits, pWords.slice(spanStart, spanEnd).join(" "))) {
+					return { matched: true, score: localScore, excerpt: buildQuoteExcerpt(pageText, quote) };
+				}
+			}
+		}
 	}
 
-	// Local sliding-window sequential coverage for OCR single-word glitches on >= 4-word quotes
+	// 3. Local sliding-window sequential coverage for OCR single-word glitches on >= 4-word quotes
 	let bestWindowScore = 0;
 	if (qWords.length >= 4) {
-		const winLen = Math.min(pWords.length, qWords.length + Math.max(2, Math.ceil(qWords.length * 0.35)));
-		const qSet = new Set(qWords);
 		// Only evaluate windows anchored at a matching token for speed
 		for (let start = 0; start < pWords.length; start += 1) {
 			if (!qSet.has(pWords[start]!)) continue;
 			const end = Math.min(pWords.length, start + winLen);
 			let qi = 0;
 			let orderedHits = 0;
+			let firstMatchedPi = -1;
+			let firstMatchedQi = -1;
+			let lastMatchedPi = -1;
+			let lastMatchedQi = -1;
 			for (let pi = start; pi < end && qi < qWords.length; pi += 1) {
 				if (pWords[pi] === qWords[qi]) {
+					if (firstMatchedPi === -1) {
+						firstMatchedPi = pi;
+						firstMatchedQi = qi;
+					}
+					lastMatchedPi = pi;
+					lastMatchedQi = qi;
 					orderedHits += 1;
 					qi += 1;
-				} else {
+				} else if (qi + 1 < qWords.length && pWords[pi] === qWords[qi + 1]) {
 					// Look ahead 1 word in quote in case 1 OCR word dropped/corrupted
-					if (qi + 1 < qWords.length && pWords[pi] === qWords[qi + 1]) {
-						orderedHits += 1;
-						qi += 2;
+					if (firstMatchedPi === -1) {
+						firstMatchedPi = pi;
+						firstMatchedQi = qi + 1;
 					}
+					lastMatchedPi = pi;
+					lastMatchedQi = qi + 1;
+					orderedHits += 1;
+					qi += 2;
 				}
 			}
 			const score = orderedHits / qWords.length;
 			if (score > bestWindowScore) {
 				bestWindowScore = score;
-				if (bestWindowScore >= QUOTE_NGRAM_THRESHOLD) {
-					return { matched: true, score: bestWindowScore, excerpt: buildQuoteExcerpt(pageText, quote) };
+			}
+			if (score >= QUOTE_NGRAM_THRESHOLD && lastMatchedPi >= 0) {
+				const spanStart = Math.max(start, firstMatchedPi - firstMatchedQi);
+				const spanEnd = Math.min(end, lastMatchedPi + 1 + (qWords.length - 1 - lastMatchedQi));
+				if (hasDigitMultiset(quoteDigits, pWords.slice(spanStart, spanEnd).join(" "))) {
+					return { matched: true, score, excerpt: buildQuoteExcerpt(pageText, quote) };
 				}
 			}
 		}
@@ -399,7 +515,11 @@ export function verifyCitationsAgainstCourse(opts: {
 
 		const source = resolved.source;
 		const loaded = getLoaded(source);
-		const totalPages = loaded?.totalPages ?? source.totalPages;
+		const rawText = loaded?.rawText ?? "";
+		const hasNonEmptyRawText = rawText.trim().length > 0;
+		const rawTotalPages = loaded?.totalPages ?? source.totalPages;
+		const isUnpaginatedMd = source.kind === "md" && rawTotalPages === undefined && hasNonEmptyRawText;
+		const totalPages = isUnpaginatedMd ? 1 : rawTotalPages;
 		if (!Number.isInteger(cit.page) || cit.page < 1 || totalPages === undefined || cit.page > totalPages) {
 			results[hash] = {
 				hash,
@@ -420,18 +540,22 @@ export function verifyCitationsAgainstCourse(opts: {
 		}
 
 		const visionText = loaded?.visionPages?.[cit.page]?.markdown;
-		const pdfPageText = loaded?.rawText ? extractPageBodyFromMarkdown(loaded.rawText, cit.page) : null;
+		const extractedPageText = hasNonEmptyRawText ? extractPageBodyFromMarkdown(rawText, cit.page) : null;
+		const pdfPageText = extractedPageText ?? (isUnpaginatedMd && cit.page === 1 ? rawText : null);
 		const suspectIssue = loaded?.suspectPages?.find((s) => s.page === cit.page);
 		const trimmedQuote = cit.quote?.trim();
 
 		if (trimmedQuote) {
+			const isSingleWordQuote = tokenizeNormalizedWords(trimmedQuote).length === 1;
+			const singleWordMsg =
+				"Egyszavas idézet — a szó megtalálható ezen az oldalon, de egyetlen szó nem igazol teljes állítást.";
 			// Check Vision cache FIRST, then .index.md page p
 			if (visionText) {
 				const vMatch = matchQuoteAgainstPageText(trimmedQuote, visionText);
 				if (vMatch.matched) {
 					results[hash] = {
 						hash,
-						status: "verified",
+						status: isSingleWordQuote ? "page_verified" : "verified",
 						courseId: opts.courseId,
 						sourceId: source.id,
 						sourceKind: source.kind,
@@ -441,6 +565,7 @@ export function verifyCitationsAgainstCourse(opts: {
 						totalPages,
 						sourceLayer: "vision_cache",
 						excerpt: vMatch.excerpt,
+						...(isSingleWordQuote ? { message: singleWordMsg } : {}),
 					};
 					continue;
 				}
@@ -450,7 +575,7 @@ export function verifyCitationsAgainstCourse(opts: {
 				if (pMatch.matched) {
 					results[hash] = {
 						hash,
-						status: "verified",
+						status: isSingleWordQuote ? "page_verified" : "verified",
 						courseId: opts.courseId,
 						sourceId: source.id,
 						sourceKind: source.kind,
@@ -460,6 +585,7 @@ export function verifyCitationsAgainstCourse(opts: {
 						totalPages,
 						sourceLayer: "pdf_text",
 						excerpt: pMatch.excerpt,
+						...(isSingleWordQuote ? { message: singleWordMsg } : {}),
 					};
 					continue;
 				}

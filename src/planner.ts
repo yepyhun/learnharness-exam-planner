@@ -956,6 +956,7 @@ export function formatCompactSourceAnchors(
 	const parts: string[] = [];
 	for (const anchor of anchors) {
 		const title = titleById.get(anchor.sourceId) ?? anchor.sourceId;
+		const label = title !== anchor.sourceId ? `${title} (#${anchor.sourceId})` : title;
 		const meta: string[] = [];
 		if (anchor.pageStart !== undefined && anchor.pageEnd !== undefined && anchor.pageEnd !== anchor.pageStart) {
 			meta.push(`p. ${anchor.pageStart}–${anchor.pageEnd}`);
@@ -970,7 +971,7 @@ export function formatCompactSourceAnchors(
 		if (anchor.note?.trim()) {
 			meta.push(anchor.note.trim());
 		}
-		parts.push(meta.length > 0 ? `${title} [${meta.join(", ")}]` : title);
+		parts.push(meta.length > 0 ? `${label} [${meta.join(", ")}]` : label);
 	}
 	return truncateCleanAtBoundary(parts.join("; "), maxLen, "…");
 }

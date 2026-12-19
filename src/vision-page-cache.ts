@@ -4,9 +4,11 @@ import type {
 	PluginInferenceRequest,
 	PluginModelSpec,
 } from "learnharness-plugin-api";
+import { scanMarkdownPages } from "./pdf-quality.ts";
+import { buildMarkdownSourceIndex, type IndexedSection, type SourceIndex } from "./source-index.ts";
 import { decodeBase64Strict, type SourceStore } from "./source-store.ts";
 import { assertNoForbiddenKeys, isPlainObject } from "./store.ts";
-import type { ExamPlannerAiSettings } from "./types.ts";
+import type { CourseSourceRef, ExamPlannerAiSettings } from "./types.ts";
 
 type ModelCatalogEntry = ModelCatalogResponse["models"][number];
 type VisionAssistantMessage = Awaited<ReturnType<PluginInference["complete"]>>;
@@ -17,6 +19,7 @@ export const MAX_VISION_MARKDOWN_CHARS = 32_000;
 export const MAX_VISION_FIGURES_PER_PAGE = 12;
 export const MAX_VISION_LABELS_PER_FIGURE = 30;
 export const DEFAULT_VISION_TIMEOUT_MS = 90_000;
+export const MAX_VISION_SEARCH_CACHE_ENTRIES = 32;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const ANTIGRAVITY_PROVIDER = "antigravity";
@@ -418,6 +421,396 @@ export function upsertVisionPageCacheEntry(
 	const buf = Buffer.from(JSON.stringify(next, null, "\t") + "\n", "utf8");
 	sourceStore.writeSourceAuxiliaryFile(courseId, `${sourceId}.vision.json`, buf);
 	return next;
+}
+
+interface MergedPageBlockRange {
+	page: number;
+	startOffset: number;
+	endOffset: number;
+	isVision: boolean;
+}
+
+export interface MergedVisionPdfSource {
+	index: SourceIndex;
+	rawText: string;
+	pdfTextPages: Set<number>;
+	visionCachedPages: Set<number>;
+	hasVisionOverlay: boolean;
+}
+
+function splitSectionsAtVisionPages(
+	sections: readonly IndexedSection[],
+	rawText: string,
+	pageBlocks: readonly MergedPageBlockRange[],
+): IndexedSection[] {
+	const visionBlocks = pageBlocks.filter((b) => b.isVision);
+	if (visionBlocks.length === 0 || sections.length === 0) {
+		return [...sections];
+	}
+
+	const computePagesForSlice = (segStart: number, segEnd: number): { pageStart?: number; pageEnd?: number } => {
+		let pageStart: number | undefined;
+		let pageEnd: number | undefined;
+		for (const block of pageBlocks) {
+			if (block.endOffset <= segStart) continue;
+			if (block.startOffset >= segEnd) break;
+			const overlap = rawText.slice(Math.max(segStart, block.startOffset), Math.min(segEnd, block.endOffset));
+			const withoutMarker = overlap.replace(/^[ \t]*---[ \t]*page[ \t]*:?[ \t]*\d+[ \t]*---[ \t]*$/gim, "").trim();
+			if (!withoutMarker) continue;
+			if (pageStart === undefined || block.page < pageStart) pageStart = block.page;
+			if (pageEnd === undefined || block.page > pageEnd) pageEnd = block.page;
+		}
+		return {
+			...(pageStart !== undefined ? { pageStart } : {}),
+			...(pageEnd !== undefined ? { pageEnd } : {}),
+		};
+	};
+
+	const result: IndexedSection[] = [];
+	for (const sec of sections) {
+		if (sec.pageStart !== undefined && sec.pageEnd !== undefined && sec.pageStart === sec.pageEnd) {
+			result.push({ ...sec });
+			continue;
+		}
+		const overlappingVision = visionBlocks.filter(
+			(vb) => vb.endOffset > sec.startOffset && vb.startOffset < sec.endOffset,
+		);
+		if (overlappingVision.length === 0) {
+			result.push({ ...sec });
+			continue;
+		}
+
+		const cutSet = new Set<number>([sec.startOffset, sec.endOffset]);
+		for (const vb of overlappingVision) {
+			if (vb.startOffset > sec.startOffset && vb.startOffset < sec.endOffset) cutSet.add(vb.startOffset);
+			if (vb.endOffset > sec.startOffset && vb.endOffset < sec.endOffset) cutSet.add(vb.endOffset);
+		}
+		const cuts = [...cutSet].sort((a, b) => a - b);
+
+		for (let i = 0; i < cuts.length - 1; i += 1) {
+			const segStart = cuts[i]!;
+			const segEnd = cuts[i + 1]!;
+			if (segEnd <= segStart) continue;
+			const segSlice = rawText.slice(segStart, segEnd);
+			if (!segSlice.trim()) continue;
+
+			const visionOwner = overlappingVision.find((vb) => segStart >= vb.startOffset && segEnd <= vb.endOffset);
+			if (visionOwner) {
+				const heading =
+					sec.startOffset >= visionOwner.startOffset && sec.heading !== "Document"
+						? sec.heading
+						: `Page ${visionOwner.page}`;
+				result.push({
+					id: `sec_${result.length + 1}`,
+					heading,
+					level: sec.level,
+					pageStart: visionOwner.page,
+					pageEnd: visionOwner.page,
+					startOffset: segStart,
+					endOffset: segEnd,
+					charLength: segEnd - segStart,
+				});
+			} else {
+				const pages = computePagesForSlice(segStart, segEnd);
+				if (
+					pages.pageStart === undefined &&
+					!segSlice.replace(/^[ \t]*---[ \t]*page[ \t]*:?[ \t]*\d+[ \t]*---[ \t]*$/gim, "").trim()
+				) {
+					continue;
+				}
+				const heading =
+					sec.startOffset === segStart
+						? sec.heading
+						: pages.pageStart !== undefined && pages.pageStart === pages.pageEnd
+							? `Page ${pages.pageStart}`
+							: sec.heading;
+				const item: IndexedSection = {
+					id: `sec_${result.length + 1}`,
+					heading,
+					level: sec.level,
+					startOffset: segStart,
+					endOffset: segEnd,
+					charLength: segEnd - segStart,
+				};
+				if (pages.pageStart !== undefined) item.pageStart = pages.pageStart;
+				if (pages.pageEnd !== undefined) item.pageEnd = pages.pageEnd;
+				result.push(item);
+			}
+		}
+	}
+
+	return result.map((sec, idx) => ({
+		...sec,
+		id: `sec_${idx + 1}`,
+	}));
+}
+
+/**
+ * Shared pure merger for `.index.md` + `.vision.json` PDF pages used by both
+ * `exam_planner_read_section` (with `wrapVisionUntrusted: true`) and
+ * `exam_planner_search_source` (with `wrapVisionUntrusted: false, splitVisionSectionsForSearch: true`).
+ */
+export function mergeIndexedPdfWithVisionPages(opts: {
+	sourceId: string;
+	loadedIndex: SourceIndex;
+	loadedRawText: string;
+	sourceTotalPages?: number;
+	visionPages?: Readonly<Record<number, VisionPageEntry>> | null;
+	wrapVisionUntrusted: boolean;
+	splitVisionSectionsForSearch?: boolean;
+}): MergedVisionPdfSource {
+	const visionPages = opts.visionPages ?? {};
+	const visionKeys = Object.keys(visionPages);
+	const hasAnyVisionPages = visionKeys.length > 0;
+	const pdfTextPages = new Set<number>();
+	const visionCachedPages = new Set<number>();
+
+	if (!hasAnyVisionPages && !opts.wrapVisionUntrusted) {
+		return {
+			index: opts.loadedIndex,
+			rawText: opts.loadedRawText,
+			pdfTextPages,
+			visionCachedPages,
+			hasVisionOverlay: false,
+		};
+	}
+
+	const scanned = scanMarkdownPages(opts.loadedRawText);
+	for (const [p, slice] of scanned.pages.entries()) {
+		if (slice.body.trim().length > 0) pdfTextPages.add(p);
+	}
+	if (scanned.pages.size === 0 && opts.loadedRawText.trim().length > 0) {
+		pdfTextPages.add(1);
+	}
+
+	if (!hasAnyVisionPages) {
+		return {
+			index: opts.loadedIndex,
+			rawText: opts.loadedRawText,
+			pdfTextPages,
+			visionCachedPages,
+			hasVisionOverlay: false,
+		};
+	}
+
+	const maxVisionPage = Math.max(
+		0,
+		...visionKeys.map((k) => Number.parseInt(k, 10)).filter(Number.isFinite),
+	);
+	const totalPages = Math.max(
+		opts.loadedIndex.totalPages ?? 0,
+		opts.sourceTotalPages ?? 0,
+		scanned.maxPage ?? 0,
+		maxVisionPage,
+	);
+
+	const mergedBlocks: string[] = [];
+	const pageBlocks: MergedPageBlockRange[] = [];
+	let cursor = 0;
+
+	for (let p = 1; p <= totalPages; p += 1) {
+		const vEntry = visionPages[p];
+		let block: string | null = null;
+		let isVision = false;
+		if (vEntry) {
+			visionCachedPages.add(p);
+			const body = opts.wrapVisionUntrusted
+				? wrapVisionPageUntrusted(opts.sourceId, p, vEntry.markdown)
+				: stripUnsafeControlChars(vEntry.markdown).trim();
+			if (opts.wrapVisionUntrusted || body.length > 0) {
+				block = `--- Page ${p} ---\n${body}`;
+				isVision = true;
+			}
+		} else {
+			const rawBody =
+				scanned.pages.size > 0
+					? scanned.pages.get(p)?.body
+					: p === 1
+						? opts.loadedRawText
+						: undefined;
+			if (rawBody && rawBody.trim().length > 0) {
+				block = `--- Page ${p} ---\n${rawBody.trim()}`;
+			}
+		}
+		if (block !== null) {
+			if (mergedBlocks.length > 0) cursor += 2; // "\n\n"
+			const startOffset = cursor;
+			mergedBlocks.push(block);
+			cursor += block.length;
+			pageBlocks.push({ page: p, startOffset, endOffset: cursor, isVision });
+		}
+	}
+
+	if (mergedBlocks.length === 0) {
+		return {
+			index: opts.loadedIndex,
+			rawText: opts.loadedRawText,
+			pdfTextPages,
+			visionCachedPages,
+			hasVisionOverlay: false,
+		};
+	}
+
+	const effectiveRawText = mergedBlocks.join("\n\n");
+	let effectiveIndex = buildMarkdownSourceIndex(opts.sourceId, "pdf", effectiveRawText, {
+		...(totalPages >= 1 ? { totalPages } : {}),
+	});
+	if (opts.splitVisionSectionsForSearch) {
+		effectiveIndex = {
+			...effectiveIndex,
+			sections: splitSectionsAtVisionPages(effectiveIndex.sections, effectiveRawText, pageBlocks),
+		};
+	}
+
+	return {
+		index: effectiveIndex,
+		rawText: effectiveRawText,
+		pdfTextPages,
+		visionCachedPages,
+		hasVisionOverlay: true,
+	};
+}
+
+interface VisionSearchCacheEntry {
+	courseId: string;
+	sourceId: string;
+	hasVisionOverlay: boolean;
+	index?: SourceIndex;
+	rawText?: string;
+}
+
+/**
+ * Bounded LRU cache (max 32 entries) for Vision-merged PDF search indexes.
+ * Keyed by `courseId + sourceId + sourceSha256 + indexSha256 + visionMtimeMs + visionSize`
+ * so repeated searches skip re-parsing `.vision.json`, while any update invalidates immediately.
+ * Non-PDF sources and PDFs without `.vision.json` bypass the cache with zero overhead.
+ */
+export class VisionMergedSearchCache {
+	private readonly maxEntries: number;
+	private readonly entries = new Map<string, VisionSearchCacheEntry>();
+
+	constructor(maxEntries = MAX_VISION_SEARCH_CACHE_ENTRIES) {
+		this.maxEntries = Math.max(1, Math.floor(maxEntries));
+	}
+
+	get size(): number {
+		return this.entries.size;
+	}
+
+	getOrBuild(opts: {
+		sourceStore: Pick<SourceStore, "statSourceAuxiliaryFile" | "readSourceAuxiliaryFile">;
+		courseId: string;
+		source: Pick<CourseSourceRef, "id" | "kind" | "sha256" | "totalPages">;
+		loadedSrc: { index: SourceIndex; rawText: string };
+	}): { index: SourceIndex; rawText: string; cacheHit: boolean; hasVisionOverlay: boolean } {
+		if (opts.source.kind !== "pdf") {
+			return {
+				index: opts.loadedSrc.index,
+				rawText: opts.loadedSrc.rawText,
+				cacheHit: false,
+				hasVisionOverlay: false,
+			};
+		}
+
+		const visionStat = opts.sourceStore.statSourceAuxiliaryFile(
+			opts.courseId,
+			`${opts.source.id}.vision.json`,
+		);
+		if (!visionStat) {
+			return {
+				index: opts.loadedSrc.index,
+				rawText: opts.loadedSrc.rawText,
+				cacheHit: false,
+				hasVisionOverlay: false,
+			};
+		}
+
+		const cacheKey = `${opts.courseId}\u0000${opts.source.id}\u0000${opts.source.sha256.toLowerCase()}\u0000${opts.loadedSrc.index.sha256}\u0000${visionStat.mtimeMs}\u0000${visionStat.size}`;
+		const cached = this.entries.get(cacheKey);
+		if (cached) {
+			this.entries.delete(cacheKey);
+			this.entries.set(cacheKey, cached);
+			return {
+				index: cached.hasVisionOverlay && cached.index ? cached.index : opts.loadedSrc.index,
+				rawText: cached.hasVisionOverlay && cached.rawText !== undefined ? cached.rawText : opts.loadedSrc.rawText,
+				cacheHit: true,
+				hasVisionOverlay: cached.hasVisionOverlay,
+			};
+		}
+
+		const visionCache = readVisionPageCache(
+			opts.sourceStore,
+			opts.courseId,
+			opts.source.id,
+			opts.source.sha256,
+		);
+		const visionPages = visionCache?.pages ?? {};
+		if (Object.keys(visionPages).length === 0) {
+			this.setLru(cacheKey, {
+				courseId: opts.courseId,
+				sourceId: opts.source.id,
+				hasVisionOverlay: false,
+			});
+			return {
+				index: opts.loadedSrc.index,
+				rawText: opts.loadedSrc.rawText,
+				cacheHit: false,
+				hasVisionOverlay: false,
+			};
+		}
+
+		const merged = mergeIndexedPdfWithVisionPages({
+			sourceId: opts.source.id,
+			loadedIndex: opts.loadedSrc.index,
+			loadedRawText: opts.loadedSrc.rawText,
+			...(opts.source.totalPages !== undefined ? { sourceTotalPages: opts.source.totalPages } : {}),
+			visionPages,
+			wrapVisionUntrusted: false,
+			splitVisionSectionsForSearch: true,
+		});
+		this.setLru(cacheKey, {
+			courseId: opts.courseId,
+			sourceId: opts.source.id,
+			hasVisionOverlay: merged.hasVisionOverlay,
+			...(merged.hasVisionOverlay ? { index: merged.index, rawText: merged.rawText } : {}),
+		});
+		return {
+			index: merged.index,
+			rawText: merged.rawText,
+			cacheHit: false,
+			hasVisionOverlay: merged.hasVisionOverlay,
+		};
+	}
+
+	invalidateSource(courseId: string, sourceId: string): void {
+		for (const [key, entry] of this.entries.entries()) {
+			if (entry.courseId === courseId && entry.sourceId === sourceId) {
+				this.entries.delete(key);
+			}
+		}
+	}
+
+	invalidateCourse(courseId: string): void {
+		for (const [key, entry] of this.entries.entries()) {
+			if (entry.courseId === courseId) {
+				this.entries.delete(key);
+			}
+		}
+	}
+
+	clear(): void {
+		this.entries.clear();
+	}
+
+	private setLru(key: string, entry: VisionSearchCacheEntry): void {
+		if (this.entries.has(key)) this.entries.delete(key);
+		this.entries.set(key, entry);
+		while (this.entries.size > this.maxEntries) {
+			const oldest = this.entries.keys().next().value;
+			if (oldest === undefined) break;
+			this.entries.delete(oldest);
+		}
+	}
 }
 
 type ThinkingLevelValue = NonNullable<PluginModelSpec["thinkingLevel"]>;

@@ -2249,6 +2249,9 @@ export function mountPlannerView(
 					);
 					learningDepthSelect.value = editing?.learningDepth ?? "";
 
+					const strictGroundingCheck = createEl("input", { attrs: { type: "checkbox" } });
+					strictGroundingCheck.checked = editing?.strictGrounding === true;
+
 					// Advanced fields inside collapsed <details class="ep-course-advanced">
 					const availablePaths = snapshot?.smartDashboard.availableLearningPaths ?? [];
 					const linkedPathSelect = createEl("select", { className: "ep-select" });
@@ -2355,6 +2358,22 @@ export function mountPlannerView(
 							text: "A Sprint mód tömörebben, felesleges körök nélkül tanít a teljes tananyag megtartásával. A Gyakorlás változatlan marad.",
 						}),
 					);
+					form.appendChild(
+						createEl(
+							"div",
+							{ className: "ep-field" },
+							createEl(
+								"label",
+								{ className: "ep-check-row ep-small" },
+								strictGroundingCheck,
+								createEl("span", { text: "Forráskötött mód (tény-sűrű tárgyakhoz)" }),
+							),
+							createEl("p", {
+								className: "ep-muted ep-small ep-profile-helper",
+								text: "Alapból kikapcsolva. Bekapcsolva a tanár minden fordulóban látja a tétel forrás-azonosítóit, de a tanulási ritmust nem akasztja meg.",
+							}),
+						),
+					);
 
 					// Collapsed Haladó beállítások
 					const advancedDetails = createEl("details", { className: "ep-course-advanced" });
@@ -2406,6 +2425,7 @@ export function mountPlannerView(
 						color: hexInput.value.trim().toLowerCase(),
 						pace: learningPaceSelect.value,
 						depth: learningDepthSelect.value,
+						strictGrounding: strictGroundingCheck.checked,
 						linkedPath: linkedPathSelect.value,
 						aliases: aliasesInput.value,
 						notes: courseNotesInput.value,
@@ -2419,6 +2439,7 @@ export function mountPlannerView(
 						hexInput.value.trim().toLowerCase() !== initialSnap.color ||
 						learningPaceSelect.value !== initialSnap.pace ||
 						learningDepthSelect.value !== initialSnap.depth ||
+						strictGroundingCheck.checked !== initialSnap.strictGrounding ||
 						linkedPathSelect.value !== initialSnap.linkedPath ||
 						aliasesInput.value !== initialSnap.aliases ||
 						courseNotesInput.value !== initialSnap.notes;
@@ -2457,6 +2478,7 @@ export function mountPlannerView(
 								courseNotes: courseNotesInput.value,
 								learningDepth: (learningDepthSelect.value as CourseLearningDepth) || null,
 								learningPace: (learningPaceSelect.value as CourseLearningPace) || null,
+								strictGrounding: strictGroundingCheck.checked ? true : null,
 								linkedPathId: linkedPathVal || null,
 								subjectAliases: parsedAliases,
 							});

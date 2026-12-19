@@ -108,9 +108,12 @@ export interface CitationDecoratorController {
 	dispose(): void;
 }
 
-const STATUS_META: Record<CitationUiStatus, { label: string; tone: "ok" | "warn" | "danger" | "muted" }> = {
-	verified: { label: "Ellenőrzött idézet", tone: "ok" },
-	page_verified: { label: "Ellenőrzött oldal", tone: "ok" },
+export const CITATION_STATUS_META: Record<
+	CitationUiStatus,
+	{ label: string; tone: "ok" | "info" | "warn" | "danger" | "muted" }
+> = {
+	verified: { label: "Idézet megtalálva", tone: "ok" },
+	page_verified: { label: "Oldalhivatkozás (idézet nélkül)", tone: "info" },
 	needs_vision_check: { label: "Vision-ellenőrzés ajánlott", tone: "warn" },
 	quote_mismatch: { label: "Idézet eltérés", tone: "danger" },
 	page_out_of_range: { label: "Oldalszám tartományon kívül", tone: "danger" },
@@ -452,7 +455,7 @@ export function registerCitationDecorator(
 		const paint = (): void => {
 			disposeVisionBtn();
 			if (signal.aborted) return;
-			const meta = STATUS_META[state.status] ?? STATUS_META.error;
+			const meta = CITATION_STATUS_META[state.status] ?? CITATION_STATUS_META.error;
 			const res = state.result;
 
 			const root = createEl("div", { className: "ep-cite-popover" });

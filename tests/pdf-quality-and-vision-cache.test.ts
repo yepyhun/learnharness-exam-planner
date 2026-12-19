@@ -12,6 +12,8 @@ import type {
 	PluginInference,
 	PluginInferenceRequest,
 	PluginManifest,
+	PluginToolContext,
+	PluginTools,
 } from "learnharness-plugin-api";
 
 type AssistantMessage = Awaited<ReturnType<PluginInference["complete"]>>;
@@ -23,7 +25,10 @@ import type { PlannerSnapshot } from "../src/types.ts";
 import { extractPdfSourcePayload } from "../src/view.ts";
 import {
 	MAX_VISION_PNG_BYTES,
+	MAX_VISION_SEARCH_CACHE_ENTRIES,
+	VisionMergedSearchCache,
 	parseAndValidateVisionOutput,
+	upsertVisionPageCacheEntry,
 	validateVisionPngBase64,
 	wrapVisionPageUntrusted,
 } from "../src/vision-page-cache.ts";
@@ -87,6 +92,7 @@ function createVisionBackendHarness(options: {
 	includeManagedComplete?: boolean;
 }) {
 	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const toolFactories: Array<PluginTools["create"]> = [];
 	const cleanups: Array<() => void | Promise<void>> = [];
 	const abortController = new AbortController();
 	const graph: GraphSnapshot = {
@@ -154,7 +160,10 @@ function createVisionBackendHarness(options: {
 			throw new Error("not used");
 		},
 		registerInstructions: () => () => {},
-		registerTools: () => () => {},
+		registerTools: (reg: PluginTools) => {
+			toolFactories.push(reg.create);
+			return () => {};
+		},
 		registerQuestionType: () => () => {},
 		registerProblemType: () => () => {},
 		handle: (name: string, fn: (input: unknown) => unknown | Promise<unknown>) => {
@@ -175,6 +184,9 @@ function createVisionBackendHarness(options: {
 		ctx,
 		completeCalls,
 		managedCompleteCalls,
+		createTools(toolCtx: PluginToolContext) {
+			return toolFactories.flatMap((f) => f(toolCtx));
+		},
 		async call<T = unknown>(name: string, input?: unknown): Promise<T> {
 			const fn = handlers.get(name);
 			assert.ok(fn, `RPC handler missing: ${name}`);
@@ -694,5 +706,223 @@ describe("process-pdf-page-vision RPC + provider dispatch + cache invalidation +
 		assert.equal(stagingFiles.length, 0, "dispose() must clean up all active .part files");
 		const store = new SourceStore(mgrDir);
 		assert.ok(store);
+	});
+});
+
+describe("P0-2: exam_planner_search_source Vision-cache integration & bounded LRU invalidation", () => {
+	it("searches Vision-cached PDF page 42 (absent from .index.md) with exact pageStart=42 and invalidates immediately when .vision.json mtime updates", async () => {
+		const dir = makeTempDir("ep-p0-vision-search-");
+		const catalog: ModelCatalogResponse = {
+			models: [
+				{
+					id: "gpt-4o",
+					name: "GPT-4o",
+					provider: "openai",
+					reasoning: false,
+					input: ["text", "image"],
+					supportedLevels: [],
+					cost: null,
+					contextWindow: 128000,
+					maxTokens: 4096,
+				},
+			],
+			defaults: { model: { provider: "openai", id: "gpt-4o" } },
+			rolePins: {} as ModelCatalogResponse["rolePins"],
+			slots: { strong: null, cheap: null, vision: { model: { provider: "openai", id: "gpt-4o" } } } as unknown as ModelCatalogResponse["slots"],
+			providers: [{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true }],
+		};
+
+		const tableV1 = [
+			"| Algoritmus | Időbonyolultság | Tárigény | Megjegyzés |",
+			"| --- | --- | --- | --- |",
+			"| Bellman-Ford relaxáció | O(V*E) | O(V) | negatív él-súlyok kezelése |",
+		].join("\n");
+
+		const harness = createVisionBackendHarness({
+			dataDirectory: dir,
+			catalog,
+			onComplete: async () =>
+				makeAssistantText(JSON.stringify({ markdown: tableV1, figures: [] })),
+		});
+
+		try {
+			const snap1 = await harness.call<PlannerSnapshot>("save-course", {
+				name: "Gráfelmélet",
+				examDate: "2026-06-22",
+				color: "#22c55e",
+			});
+			const courseId = snap1.state.courses[0]!.id;
+			const pdfBytes = Buffer.from("%PDF-1.7\n% graph algorithms handbook\n", "ascii");
+			const indexMd = [
+				"--- Page 1 ---",
+				"# Legrövidebb utak bevezetés",
+				"A súlyozott irányított gráfok áttekintése; a 42. oldal szkennelt táblázatként szerepel, szövegréteg nélkül.",
+			].join("\n");
+
+			const snap2 = await harness.call<PlannerSnapshot>("save-course-source", {
+				courseId,
+				title: "Gráfelmélet Atlasz",
+				kind: "pdf",
+				dataBase64: pdfBytes.toString("base64"),
+				markdown: indexMd,
+				totalPages: 50,
+			});
+			const sourceRef = snap2.state.courses[0]!.sources![0]!;
+			const sourceId = sourceRef.id;
+
+			const tools = harness.createTools({ chatId: "chat-graph", agent: "teacher" } as PluginToolContext);
+			const searchTool = tools.find((t) => t.name === "exam_planner_search_source")!;
+			const readTool = tools.find((t) => t.name === "exam_planner_read_section")!;
+			assert.ok(searchTool && readTool);
+
+			// Before Vision cache: table term on scanned page 42 is NOT in .index.md -> 0 hits
+			const beforeOut = await searchTool.execute("tc-s0", { query: "Bellman-Ford relaxacio", limit: 5 });
+			const beforeJson = JSON.parse((beforeOut.content[0] as { text: string }).text) as {
+				hits: Array<{ sourceId: string; pageStart?: number; pageEnd?: number; snippet: string }>;
+			};
+			assert.equal(beforeJson.hits.length, 0);
+
+			// Populate page 42 via process-pdf-page-vision
+			await harness.call("process-pdf-page-vision", {
+				courseId,
+				sourceId,
+				page: 42,
+				pngBase64: makeMinimalPng(400, 300).toString("base64"),
+			});
+
+			// Now exam_planner_search_source finds it with exact pageStart=42, pageEnd=42, clean snippet (no untrusted XML tags!)
+			const hit1Out = await searchTool.execute("tc-s1", { query: "Bellman-Ford relaxacio", limit: 5 });
+			const hit1Json = JSON.parse((hit1Out.content[0] as { text: string }).text) as {
+				hits: Array<{ sourceId: string; pageStart?: number; pageEnd?: number; snippet: string }>;
+			};
+			assert.equal(hit1Json.hits.length, 1);
+			assert.equal(hit1Json.hits[0]!.sourceId, sourceId);
+			assert.equal(hit1Json.hits[0]!.pageStart, 42);
+			assert.equal(hit1Json.hits[0]!.pageEnd, 42);
+			assert.ok(hit1Json.hits[0]!.snippet.includes("Bellman-Ford"));
+			assert.equal(hit1Json.hits[0]!.snippet.includes("<pdf_vision_page"), false);
+
+			// Original Page 1 content still matches with pageStart=1, pageEnd=1
+			const p1Out = await searchTool.execute("tc-p1", { query: "sulyozott iranyitott grafok", limit: 5 });
+			const p1Json = JSON.parse((p1Out.content[0] as { text: string }).text) as {
+				hits: Array<{ pageStart?: number; pageEnd?: number }>;
+			};
+			assert.equal(p1Json.hits.length, 1);
+			assert.equal(p1Json.hits[0]!.pageStart, 1);
+			assert.equal(p1Json.hits[0]!.pageEnd, 1);
+
+			// Shared merger still wraps Vision pages in untrusted XML inside exam_planner_read_section
+			const readP42 = await readTool.execute("tc-r42", { sourceId, pageStart: 42, pageEnd: 42 });
+			const readP42Json = JSON.parse((readP42.content[0] as { text: string }).text) as {
+				content: string;
+				sourceLayer: string;
+			};
+			assert.equal(readP42Json.sourceLayer, "vision_cache");
+			assert.ok(readP42Json.content.includes(`<pdf_vision_page sourceId="${sourceId}" page="42" untrusted_data="true">`));
+
+			// Mutate .vision.json on disk and bump mtime -> cache MUST invalidate immediately!
+			const visionPath = path.join(dir, "sources", courseId, `${sourceId}.vision.json`);
+			const prevStat = fs.statSync(visionPath);
+			const parsedVision = JSON.parse(fs.readFileSync(visionPath, "utf8")) as {
+				pages: Record<string, { markdown: string }>;
+			};
+			parsedVision.pages["42"]!.markdown =
+				"| Algoritmus | Időbonyolultság |\n| --- | --- |\n| Floyd-Warshall mátrix | O(V^3) |";
+			fs.writeFileSync(visionPath, JSON.stringify(parsedVision, null, "\t") + "\n", "utf8");
+			const bumpedMtime = new Date(prevStat.mtimeMs + 5000);
+			fs.utimesSync(visionPath, bumpedMtime, bumpedMtime);
+
+			const hitUpdatedOut = await searchTool.execute("tc-s2", { query: "Floyd-Warshall matrix", limit: 5 });
+			const hitUpdatedJson = JSON.parse((hitUpdatedOut.content[0] as { text: string }).text) as {
+				hits: Array<{ sourceId: string; pageStart?: number; pageEnd?: number; snippet: string }>;
+			};
+			assert.equal(hitUpdatedJson.hits.length, 1);
+			assert.equal(hitUpdatedJson.hits[0]!.pageStart, 42);
+			assert.equal(hitUpdatedJson.hits[0]!.pageEnd, 42);
+			assert.ok(hitUpdatedJson.hits[0]!.snippet.includes("Floyd-Warshall"));
+
+			const staleOut = await searchTool.execute("tc-s3", { query: "Bellman-Ford relaxacio", limit: 5 });
+			const staleJson = JSON.parse((staleOut.content[0] as { text: string }).text) as { hits: unknown[] };
+			assert.equal(staleJson.hits.length, 0, "stale term must disappear after .vision.json mtime update");
+		} finally {
+			await harness.disposeAll();
+		}
+	});
+
+	it("VisionMergedSearchCache has 0 overhead without .vision.json, reuses cached merged index on hit, invalidates on mtime change, and caps LRU at 32", () => {
+		const dir = makeTempDir("ep-p0-vcache-lru-");
+		const store = new SourceStore(dir);
+		const cache = new VisionMergedSearchCache();
+		assert.equal(MAX_VISION_SEARCH_CACHE_ENTRIES, 32);
+
+		let readCalls = 0;
+		const countedStore = {
+			statSourceAuxiliaryFile: (cId: string, name: string) => store.statSourceAuxiliaryFile(cId, name),
+			readSourceAuxiliaryFile: (cId: string, name: string) => {
+				readCalls += 1;
+				return store.readSourceAuxiliaryFile(cId, name);
+			},
+		};
+
+		const pdfBuf = Buffer.from("%PDF-1.7\n% lru test\n", "ascii");
+		const savedRef = store.savePdfSource("c1", {
+			sourceId: "src_p1",
+			title: "Atlas",
+			pdfBuffer: pdfBuf,
+			markdown: "--- Page 1 ---\nElső oldal szövege",
+			totalPages: 5,
+		});
+		const loadedSrc = store.loadIndexedSource("c1", savedRef)!;
+
+		// 1. Without .vision.json -> 0 readSourceAuxiliaryFile calls, 0 cache entries, original object returned
+		const fast = cache.getOrBuild({ sourceStore: countedStore, courseId: "c1", source: savedRef, loadedSrc });
+		assert.equal(fast.cacheHit, false);
+		assert.equal(fast.hasVisionOverlay, false);
+		assert.equal(fast.index, loadedSrc.index);
+		assert.equal(readCalls, 0);
+		assert.equal(cache.size, 0);
+
+		// 2. With .vision.json -> first call builds (readCalls=1), second call hits cache (readCalls still 1!)
+		upsertVisionPageCacheEntry(store, "c1", savedRef.id, savedRef.sha256, {
+			page: 3,
+			markdown: "Harmadik oldal vision tartalom",
+			figures: [],
+			processedAt: "2026-06-01T10:00:00.000Z",
+			model: "openai/gpt-4o",
+			sourceSha256: savedRef.sha256,
+		});
+		const miss1 = cache.getOrBuild({ sourceStore: countedStore, courseId: "c1", source: savedRef, loadedSrc });
+		assert.equal(miss1.cacheHit, false);
+		assert.equal(miss1.hasVisionOverlay, true);
+		assert.equal(readCalls, 1);
+
+		const hit1 = cache.getOrBuild({ sourceStore: countedStore, courseId: "c1", source: savedRef, loadedSrc });
+		assert.equal(hit1.cacheHit, true);
+		assert.equal(hit1.index, miss1.index);
+		assert.equal(readCalls, 1, "cache hit must NOT re-read or re-parse .vision.json");
+
+		// 3. Bounded LRU cap = 32
+		const smallCache = new VisionMergedSearchCache(32);
+		for (let i = 0; i < 35; i += 1) {
+			const sid = `src_cap_${i}`;
+			const ref = store.savePdfSource("c2", {
+				sourceId: sid,
+				title: `Doc ${i}`,
+				pdfBuffer: Buffer.from(`%PDF-1.7\n% doc ${i}\n`, "ascii"),
+				markdown: "--- Page 1 ---\nAlap",
+				totalPages: 2,
+			});
+			upsertVisionPageCacheEntry(store, "c2", ref.id, ref.sha256, {
+				page: 2,
+				markdown: `Vision oldal ${i}`,
+				figures: [],
+				processedAt: "2026-06-01T10:00:00.000Z",
+				model: "openai/gpt-4o",
+				sourceSha256: ref.sha256,
+			});
+			const loaded = store.loadIndexedSource("c2", ref)!;
+			smallCache.getOrBuild({ sourceStore: store, courseId: "c2", source: ref, loadedSrc: loaded });
+		}
+		assert.equal(smallCache.size, 32, "VisionMergedSearchCache must enforce max 32 entries");
 	});
 });

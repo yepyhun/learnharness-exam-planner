@@ -516,6 +516,7 @@ export interface Course {
 	courseNotes?: string;
 	learningDepth?: CourseLearningDepth;
 	learningPace?: CourseLearningPace;
+	strictGrounding?: boolean;
 	sources?: CourseSourceRef[];
 	linkedPathId?: string;
 	subjectAliases?: string[];
@@ -833,6 +834,7 @@ export interface SaveCourseInput {
 	courseNotes?: string | null;
 	learningDepth?: CourseLearningDepth | null;
 	learningPace?: CourseLearningPace | null;
+	strictGrounding?: boolean | null;
 	linkedPathId?: string | null;
 	subjectAliases?: string[];
 	todayIso?: string;

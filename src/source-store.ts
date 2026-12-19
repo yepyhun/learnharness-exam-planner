@@ -1210,6 +1210,16 @@ export class SourceStore {
 		return fs.readFileSync(filePath, "utf8");
 	}
 
+	statSourceAuxiliaryFile(courseId: string, fileName: string): { mtimeMs: number; size: number } | null {
+		const safeCourseId = validateSafePathSegment(courseId, "courseId");
+		const safeLeaf = validateSafePathSegment(fileName, "fájlnév");
+		const filePath = this.resolveExistingContainedFile(this.sourcesRoot, `${safeCourseId}/${safeLeaf}`);
+		if (!filePath) return null;
+		const stat = fs.lstatSync(filePath);
+		if (stat.isSymbolicLink() || !stat.isFile()) return null;
+		return { mtimeMs: stat.mtimeMs, size: stat.size };
+	}
+
 	readSourceIndexMarkdown(courseId: string, sourceRef: CourseSourceRef): string | null {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");

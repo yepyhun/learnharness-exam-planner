@@ -575,6 +575,12 @@ export function validateLearningPace(raw: unknown): CourseLearningPace | undefin
 	throw new Error('Érvénytelen learningPace (elvárt: "normal" vagy "sprint").');
 }
 
+export function validateStrictGrounding(raw: unknown): boolean | undefined {
+	if (raw === undefined || raw === null || raw === false) return undefined;
+	if (raw === true) return true;
+	throw new Error("Érvénytelen strictGrounding (elvárt: logikai érték).");
+}
+
 export function validateCourseRecord(raw: unknown, options?: { allowOversizedNotes?: boolean }): Course {
 	if (!isPlainObject(raw)) throw new Error("A tantárgy rekord objektum kell legyen.");
 	const id = validateNonEmptyId(raw.id, "tantárgy");
@@ -604,6 +610,12 @@ export function validateCourseRecord(raw: unknown, options?: { allowOversizedNot
 		const learningPace = validateLearningPace(raw.learningPace);
 		if (learningPace !== undefined) {
 			course.learningPace = learningPace;
+		}
+	}
+	if (raw.strictGrounding !== undefined) {
+		const strictGrounding = validateStrictGrounding(raw.strictGrounding);
+		if (strictGrounding !== undefined) {
+			course.strictGrounding = strictGrounding;
 		}
 	}
 	if (raw.sources !== undefined) {
@@ -2439,6 +2451,10 @@ export class ExamPlannerStore {
 				const parsedLearningDepth = hasLearningDepthInput ? validateLearningDepth(input.learningDepth) : undefined;
 				const hasLearningPaceInput = "learningPace" in input;
 				const parsedLearningPace = hasLearningPaceInput ? validateLearningPace(input.learningPace) : undefined;
+				const hasStrictGroundingInput = "strictGrounding" in input;
+				const parsedStrictGrounding = hasStrictGroundingInput
+					? validateStrictGrounding(input.strictGrounding)
+					: undefined;
 				const hasLinkedPathInput = "linkedPathId" in input;
 				const parsedLinkedPathId = hasLinkedPathInput ? validateLinkedPathId(input.linkedPathId) : undefined;
 				const hasAliasesInput = "subjectAliases" in input && input.subjectAliases !== undefined;
@@ -2468,6 +2484,7 @@ export class ExamPlannerStore {
 					const nextCourseNotes = hasCourseNotesInput ? parsedCourseNotes : prev.courseNotes;
 					const nextLearningDepth = hasLearningDepthInput ? parsedLearningDepth : prev.learningDepth;
 					const nextLearningPace = hasLearningPaceInput ? parsedLearningPace : prev.learningPace;
+					const nextStrictGrounding = hasStrictGroundingInput ? parsedStrictGrounding : prev.strictGrounding;
 					const nextLinkedPathId = hasLinkedPathInput ? parsedLinkedPathId : prev.linkedPathId;
 					const nextAliases = hasAliasesInput ? parsedAliases : prev.subjectAliases;
 					const updated: Course = {
@@ -2493,6 +2510,11 @@ export class ExamPlannerStore {
 						updated.learningPace = nextLearningPace;
 					} else {
 						delete updated.learningPace;
+					}
+					if (nextStrictGrounding !== undefined) {
+						updated.strictGrounding = nextStrictGrounding;
+					} else {
+						delete updated.strictGrounding;
 					}
 					if (nextLinkedPathId !== undefined) {
 						updated.linkedPathId = nextLinkedPathId;
@@ -2525,6 +2547,7 @@ export class ExamPlannerStore {
 						...(parsedCourseNotes !== undefined ? { courseNotes: parsedCourseNotes } : {}),
 						...(parsedLearningDepth !== undefined ? { learningDepth: parsedLearningDepth } : {}),
 						...(parsedLearningPace !== undefined ? { learningPace: parsedLearningPace } : {}),
+						...(parsedStrictGrounding !== undefined ? { strictGrounding: parsedStrictGrounding } : {}),
 						...(parsedLinkedPathId !== undefined ? { linkedPathId: parsedLinkedPathId } : {}),
 						...(parsedAliases && parsedAliases.length > 0 ? { subjectAliases: parsedAliases } : {}),
 						createdAt: nowIso,

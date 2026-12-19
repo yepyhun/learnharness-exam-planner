@@ -88,7 +88,7 @@ import {
 	resolveFreshAppliedProposalReason,
 	targetKeyOf,
 } from "./smart-practice.ts";
-import { scanMarkdownPages, type PageQualityIssue } from "./pdf-quality.ts";
+import type { PageQualityIssue } from "./pdf-quality.ts";
 import {
 	MAX_VERIFY_CITATIONS_BATCH,
 	verifyCitationsAgainstCourse,
@@ -97,7 +97,6 @@ import {
 } from "./pdf-verifier.ts";
 import {
 	HARD_SECTION_MAX_CHARS,
-	buildMarkdownSourceIndex,
 	readIndexedSection,
 	searchSourceIndex,
 } from "./source-index.ts";
@@ -110,10 +109,11 @@ import {
 	type IndexedSourceContent,
 } from "./source-store.ts";
 import {
+	VisionMergedSearchCache,
+	mergeIndexedPdfWithVisionPages,
 	readVisionPageCache,
 	runVisionPageExtraction,
 	upsertVisionPageCacheEntry,
-	wrapVisionPageUntrusted,
 	type VisionFigureEntry,
 	type VisionPageEntry,
 } from "./vision-page-cache.ts";
@@ -1020,6 +1020,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const questionUsageStore = new QuestionUsageStore(ctx.dataDirectory);
 	const studyClipStore = new StudyClipStore(ctx.dataDirectory);
 	const sourceStore = new SourceStore(ctx.dataDirectory);
+	const visionSearchCache = new VisionMergedSearchCache();
 	const sourceUploadManager = new SourceUploadManager(ctx.dataDirectory);
 	if (typeof ctx.cleanup === "function") {
 		ctx.cleanup(() => {
@@ -1557,7 +1558,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 								const loadedSrc = sourceStore.loadIndexedSource(course.id, source);
 								if (!loadedSrc) continue;
 								searchedSourceCount += 1;
-								const hits = searchSourceIndex(loadedSrc.index, loadedSrc.rawText, req.query, safeLimit);
+								const searchable = visionSearchCache.getOrBuild({
+									sourceStore,
+									courseId: course.id,
+									source,
+									loadedSrc,
+								});
+								const hits = searchSourceIndex(searchable.index, searchable.rawText, req.query, safeLimit);
 								for (const h of hits) {
 									scored.push({
 										score: h.score,
@@ -1619,55 +1626,21 @@ export function activate(ctx: PluginBackendContext): () => void {
 									? readVisionPageCache(sourceStore, foundCourse.id, foundSource.id, foundSource.sha256)
 									: null;
 							const visionPages = visionCache?.pages ?? {};
-							const hasAnyVisionPages = Object.keys(visionPages).length > 0;
 
-							let effectiveIndex = loadedSrc.index;
-							let effectiveRawText = loadedSrc.rawText;
-							const pdfTextPages = new Set<number>();
-							const visionCachedPages = new Set<number>();
-
-							if (foundSource.kind === "pdf") {
-								const scanned = scanMarkdownPages(loadedSrc.rawText);
-								for (const [p, slice] of scanned.pages.entries()) {
-									if (slice.body.trim().length > 0) pdfTextPages.add(p);
-								}
-								if (scanned.pages.size === 0 && loadedSrc.rawText.trim().length > 0) {
-									pdfTextPages.add(1);
-								}
-								if (hasAnyVisionPages) {
-									const maxVisionPage = Math.max(
-										0,
-										...Object.keys(visionPages).map((k) => Number.parseInt(k, 10)).filter(Number.isFinite),
-									);
-									const totalPages = Math.max(
-										loadedSrc.index.totalPages ?? 0,
-										foundSource.totalPages ?? 0,
-										scanned.maxPage ?? 0,
-										maxVisionPage,
-									);
-									const mergedBlocks: string[] = [];
-									for (let p = 1; p <= totalPages; p += 1) {
-										const vEntry = visionPages[p];
-										if (vEntry) {
-											visionCachedPages.add(p);
-											mergedBlocks.push(
-												`--- Page ${p} ---\n${wrapVisionPageUntrusted(foundSource.id, p, vEntry.markdown)}`,
-											);
-										} else {
-											const rawSlice = scanned.pages.get(p);
-											if (rawSlice && rawSlice.body.trim().length > 0) {
-												mergedBlocks.push(`--- Page ${p} ---\n${rawSlice.body.trim()}`);
-											}
-										}
-									}
-									if (mergedBlocks.length > 0) {
-										effectiveRawText = mergedBlocks.join("\n\n");
-										effectiveIndex = buildMarkdownSourceIndex(foundSource.id, "pdf", effectiveRawText, {
-											...(totalPages >= 1 ? { totalPages } : {}),
-										});
-									}
-								}
-							}
+							const merged =
+								foundSource.kind === "pdf"
+									? mergeIndexedPdfWithVisionPages({
+											sourceId: foundSource.id,
+											loadedIndex: loadedSrc.index,
+											loadedRawText: loadedSrc.rawText,
+											...(foundSource.totalPages !== undefined ? { sourceTotalPages: foundSource.totalPages } : {}),
+											visionPages,
+											wrapVisionUntrusted: true,
+										})
+									: null;
+							const effectiveIndex = merged?.index ?? loadedSrc.index;
+							const effectiveRawText = merged?.rawText ?? loadedSrc.rawText;
+							const pdfTextPages = merged?.pdfTextPages ?? new Set<number>();
 
 							const res = readIndexedSection(effectiveIndex, effectiveRawText, {
 								...(req.heading !== undefined ? { heading: req.heading } : {}),
@@ -1840,6 +1813,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const resolved = resolveRequestToday(input.todayIso);
 				const deletedId = tx.deleteCourse(input.id, { collectValidTargetKeys: collectCurrentValidTargetKeys });
 				sourceStore.deleteCourseDirectories(deletedId);
+				visionSearchCache.invalidateCourse(deletedId);
 				const prunedQBank = pruneQuestionBankForDeletedCourse(qBankState, deletedId);
 				if (prunedQBank !== qBankState) {
 					commitQuestionBank(prunedQBank);
@@ -3255,6 +3229,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					updatedAt: new Date().toISOString(),
 				};
 				tx.commit(withStatePreserved(state, { courses: nextCourses }));
+				visionSearchCache.invalidateSource(courseId, savedRef.id);
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -3298,6 +3273,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					input.markdown,
 					totalPages !== undefined ? { totalPages } : undefined,
 				);
+				visionSearchCache.invalidateSource(courseId, updatedRef.id);
 				const nextSources = [...existingSources];
 				nextSources[srcIdx] = updatedRef;
 				const nextCourses = [...state.courses];
@@ -3365,6 +3341,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				tx.commit(withStatePreserved(state, { courses: nextCourses, topics: nextTopics }));
 				sourceStore.deleteSourceFiles(courseId, targetSource);
+				visionSearchCache.invalidateSource(courseId, targetSource.id);
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -3485,6 +3462,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(committed.markdown !== undefined ? { markdown: committed.markdown } : {}),
 					...(committed.totalPages !== undefined ? { totalPages: committed.totalPages } : {}),
 				});
+				visionSearchCache.invalidateSource(committed.courseId, savedRef.id);
 				const nextSources = isUpdate
 					? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
 					: [...existingSources, savedRef];
@@ -3602,6 +3580,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					sourceSha256: source.sha256.toLowerCase(),
 				};
 				upsertVisionPageCacheEntry(sourceStore, courseId, source.id, source.sha256, entry);
+				visionSearchCache.invalidateSource(courseId, source.id);
 				return {
 					cached: false,
 					sourceId: source.id,
@@ -4274,5 +4253,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 		digestCache.dispose();
 		telemetryCache.dispose();
 		momentumSessionCache.clear();
+		visionSearchCache.clear();
 	};
 }

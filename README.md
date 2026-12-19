@@ -3,9 +3,9 @@
 > **Turn LearnHarness into a local-first exam command center** with two-layer FSRS-6 exam-day retrievability (`R_exam`), interleaved course-wide mock exams, a live 90px focus & pace momentum ring, 3-second study clip capture, an AI roadmap strategist, and 5 native AI tutor tools.
 
 ![Version](https://img.shields.io/badge/version-v4.11.0-2563eb)
-![Tests](https://img.shields.io/badge/tests-510%20passing-16a34a)
+![Tests](https://img.shields.io/badge/tests-543%20passing-16a34a)
 ![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-0d9488)
-![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20%7C%20v0.8.0%2B-6366f1)
+![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20%7C%20v0.8.0%2B%20%7C%20v0.9.2%2B-6366f1)
 ![License](https://img.shields.io/badge/license-MPL--2.0-f59e0b)
 
 > [!NOTE]
@@ -31,8 +31,8 @@ LearnHarness stores learned propositions inside a single core Knowledge Graph, w
 | **Study Clips & Pre-Exam Flipbook** | Elaborative Encoding + Rapid Review | Captures chat text, tables, math, Mermaid diagrams, and images in 3 seconds into course-organized keyboard-navigable review decks. |
 | **AI Strategist & Roadmap Timeline** | Metacognitive Planning + Time-Boxed Pacing | Distributes multi-exam workloads with an interactive What-If daily minutes slider, live ETA preview, and approval-gated AI strategy overlays. |
 | **Unified FSRS Card Load, Flashcards Freeze & Wobble Loop** | Cross-Modal Spaced Repetition + Error Routing | Read-only FSRS-6 sync across Flashcards and Image Occlusion with Tier 0 topic binding, wobbling-card tracking, and 1-click Freeze-to-Flashcards vs Targeted Practice routing. |
-| **ExamBundle (`.zip`), Question Bank & Sources** | Transfer-Appropriate Processing + Grounding | Atomic `.zip` course sharing/backup, real past-exam rotation with TF-IDF concept ranking, and chapter/page-indexed canonical notes. |
-| **5 Native LearnHarness Agent Tools** | Scaffolded Tutoring + Human-in-the-Loop | Grounds `prober`, `teacher`, and `practice` sessions in real syllabus/source data with inline approval cards and `amend_conclude` support. |
+| **ExamBundle (`.zip`), Question Bank & Verified Sources** | Transfer-Appropriate Processing + Grounding | Atomic `.zip` course sharing/backup, past-exam rotation with TF-IDF concept ranking, verified PDF/Markdown citations with anti-placebo checks, searchable lazy Vision cache, and optional invisible course-level strict grounding. |
+| **5 Native LearnHarness Agent Tools** | Scaffolded Tutoring + Human-in-the-Loop | Grounds `prober`, `teacher`, and `practice` sessions with 1-round `sourceId` anchors, adaptive `read_section` pagination, automatic course-folder chat placement (`v0.9.2+`), inline approval cards, and `amend_conclude` fidelity. |
 
 ---
 
@@ -72,7 +72,7 @@ flowchart LR
 ### 3. Interleaved Course-Wide Mock Exam Studio
 - **Multi-topic interleaved simulations**: Assemble cross-topic mock exams from any subset of a course's syllabus using quick presets (`weak_and_mistakes`, `all_studied`, `all_course`), per-topic checkboxes, and configurable length (`5`, `8`, or `12` questions) with a live deduplicated preview before launch.
 - **`learner` and `strict` modes**: Switch between guided `learner` tutoring feedback and `strict` exam-simulation grading, backed by FSRS-safe session linking that tracks mock performance without distorting per-topic review intervals.
-- **Sanitized Mistracker blind re-testing**: Reads active or 14-day mistakes (`active_14d`, `active_only`, `off`) from Mistracker, strips answers into token-budgeted `<saved_mistakes>` blocks, and injects them into 1-topic Practice, Course Mock Practice, and `exam_planner_get_context` for genuine blind re-testing.
+- **Sanitized Mistracker blind re-testing & cross-session recurrence**: Reads active or 14-day mistakes (`active_14d`, `active_only`, `off`) from Mistracker, tracks cross-session mistake recurrence across linked sessions, strips answers into token-budgeted `<saved_mistakes>` blocks, and injects them into 1-topic Practice, Course Mock Practice, and `exam_planner_get_context` for genuine blind re-testing.
 
 ### 4. Study Clips & Pre-Exam Flipbook
 - **3-second capture from chat**: Save high-yield takeaways from any LearnHarness conversation via text-selection capture or a delegated hover bookmark button on images and Mermaid diagrams — preserving Markdown, GFM tables (including partial row selections with automatic header recovery), KaTeX math, Mermaid diagrams, and rasterized images, plus direct clipboard image paste.
@@ -88,10 +88,12 @@ flowchart LR
 - **Flashcards Freeze bridge & 3-way tool-card routing**: Detects Flashcards plugin availability and surfaces 1-click **Freeze to Flashcards** directly on progress proposal cards for recall gaps, hides Freeze cleanly when Flashcards is unavailable, and routes `structural_error` gaps to **Targeted Practice** instead.
 - **Expired-exam filtering & per-course breakdown**: Automatically excludes decks tied to expired exams from daily due totals and displays per-course card-load breakdowns alongside topic-level card health and batch asset handoff metadata.
 
-### 7. Portable ExamBundle (`.zip`) Import/Export, Real Exam Question Bank & Indexed Course Sources
-- **Portable ExamBundle (`.zip`)**: Export and import complete courses — including syllabi, question banks, and indexed sources — via chunked, pre-validated atomic `.zip` transfers (`merge` or `replace` mode) with zip-bomb guards and safe merge preservation.
+### 7. Portable ExamBundle (`.zip`), Question Bank, Verified Sources & Lazy Vision Cache
+- **Portable ExamBundle (`.zip`)**: Export and import complete courses — including syllabi, question banks, indexed sources, and optional `strictGrounding` settings — via chunked, pre-validated atomic `.zip` transfers (`merge` or `replace` mode) with zip-bomb guards and safe merge preservation.
 - **Real Exam Question Bank**: Ingest past exams (`.pdf`, `.md`, `.txt`) via LearnHarness document conversion or zero-AI line-by-line bulk paste with an editable preview table, course-level TF-IDF top-tested concept ranking, and LRU/stratified question rotation.
-- **Indexed Course Sources**: Index canonical notes and PDFs by heading and page range so AI tutors can verify facts and pull exact passages on demand.
+- **Verified PDF/Markdown inline citations with anti-placebo guards**: Deterministically verifies inline citations against indexed PDFs and both paginated and unpaginated Markdown sources with 1-click page preview popovers. Reserves green `verified` chips strictly for verified multi-word quotes, styles quote-free or single-word references in a neutral `info` tone (`page_verified`), and enforces exact digit-sequence multiset/boundary parity (`/\d+/g`) so mismatched numbers never false-pass.
+- **Searchable lazy Vision→Markdown cache & figure manifest**: Transcribes scanned or image-only PDF pages on demand into a local `.vision.json` cache with structured figure manifests (`UNLABELED_FIGURE` anti-hallucination guard). `exam_planner_search_source` searches Vision-cached pages alongside `.index.md` via a bounded 32-entry LRU cache with immediate `mtime` invalidation and zero overhead on PDFs without Vision cache.
+- **Direct 1-round `sourceId` anchors & optional invisible strict grounding**: Launch prompts preserve `(#sourceId)` directly inside compact source anchors for single-round `exam_planner_read_section` reads, and an optional per-course `strictGrounding` checkbox injects bounded (`<= 1,600` chars) per-turn source references into `exam_planner_read_section` exclusively for bound chats with sources — adding zero chat UI clutter and zero bytes to non-strict chats.
 
 ### 8. Native LearnHarness Agent Tools & `amend_conclude` Support
 
@@ -102,16 +104,17 @@ All tools are registered per turn only when the planner has active courses or sy
 | `exam_planner_get_context` | `prober`, `teacher`, `practice` | Supplies active course, exam countdown, syllabus, confidence, and budgeted `<saved_mistakes>` context. |
 | `exam_planner_propose_progress` | `teacher`, `practice` | Proposes calibrated `1-10` confidence and status updates via reload-safe inline approval cards. |
 | `exam_planner_sample_questions` | `practice`, `teacher` | Rotates real exam questions with deduplicated LRU usage tracking and visual `showImageUri` support. |
-| `exam_planner_search_source` | `prober`, `teacher`, `practice` | Searches indexed canonical course sources and returns concise chapter/page snippets. |
-| `exam_planner_read_section` | `prober`, `teacher`, `practice` | Reads a targeted heading or page range (`pageStart..pageEnd`) from an indexed canonical source. |
+| `exam_planner_search_source` | `prober`, `teacher`, `practice` | Searches indexed canonical course sources (including Vision-cached PDF pages) and returns concise chapter/page snippets. |
+| `exam_planner_read_section` | `prober`, `teacher`, `practice` | Reads a targeted heading or page range (`pageStart..pageEnd`) with adaptive pagination (`12k`/`16k`/`20k` chars, UTF-16-safe `offsetChars`), figure manifests, and page-quality warnings. |
 
 - **`amend_conclude` fidelity**: When a LearnHarness practice verdict is amended via `amend_conclude`, Exam Planner folds the corrected outcome cleanly into practice digests, readiness projections, and daily momentum pace without double-counting.
+- **Automatic course-folder chat placement (`v0.9.2+`)**: Feature-detects LearnHarness `0.9.2+` folder placement across all session launchers so new study, practice, cold-check, and mock chats are organized under their course folder while degrading cleanly on older hosts.
 
 ---
 
 ## 30-Second Quick Start
 
-Requires **Node.js 22+** and **LearnHarness `v0.7.0+`** (tested with `v0.7.0+` / `v0.8.0+`).
+Requires **Node.js 22+** and **LearnHarness `v0.7.0+`** (tested with `v0.7.0+` / `v0.8.0+` / `v0.9.2+`).
 
 ```bash
 # 1. Clone and install dev dependencies (TypeScript + esbuild + tsx)
@@ -140,7 +143,7 @@ npm test
 - **Local-first & zero telemetry**: All state, clips, question banks, sources, and focus telemetry stay on your machine inside the plugin data directory. No analytics, no cloud sync, no external API calls.
 - **Zero external runtime dependencies**: `"dependencies": {}` in `package.json`, enforced at build time by `scripts/build.mjs` and verified by static security checks (`dist/main.js` contains `0` `node:*` imports; `dist/backend.cjs` contains `0` `fetch(` calls).
 - **Atomic, crash-resilient persistence**: Serialized store transactions, atomic temp-file writes with Windows `EPERM`/`EBUSY` retry handling, `.bak` recovery, and stale temp-file sweeps.
-- **510 automated tests**: `510` passing tests across `41` test files (`0` failures) covering FSRS-6 scheduling, Cold Exam Check gating, Flashcards Freeze & wobble feedback, minimum/deepening depth guards, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
+- **543 automated tests**: `543` passing tests across `46` test files (`0` failures) covering FSRS-6 scheduling, Cold Exam Check gating, Flashcards Freeze & wobble feedback, minimum/deepening depth guards, verified PDF/Markdown citations & anti-placebo checks, searchable Vision cache, adaptive `read_section` pagination, optional strict-grounding isolation, transactional storage, `.zip` bundle safety, study clips, momentum state transitions, agent tool scoping, and host compatibility.
 - **FSRS-6 attribution**: Portions of `src/fsrs-practice.ts` are adapted from [`ts-fsrs@5.2.3`](https://github.com/open-spaced-repetition/ts-fsrs) (MIT License, see `FSRS-LICENSE.txt`).
 
 ---

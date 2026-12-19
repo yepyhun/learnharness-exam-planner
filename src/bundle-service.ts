@@ -43,6 +43,7 @@ import {
 	validateLearningPace,
 	validatePlannerStateForSave,
 	validateSafePathSegment,
+	validateStrictGrounding,
 	validateSourceRelPath,
 	validateTopicDeepeningExtras,
 	validateTopicMandatoryMinimum,
@@ -392,6 +393,15 @@ export class ExamBundleService {
 			? manifestLearningPace
 			: mode === "merge"
 				? existingCourse?.learningPace
+				: undefined;
+		const hasManifestStrictGrounding = "strictGrounding" in rawCourse && rawCourse.strictGrounding !== undefined;
+		const manifestStrictGrounding = hasManifestStrictGrounding
+			? validateStrictGrounding(rawCourse.strictGrounding)
+			: undefined;
+		const nextStrictGrounding = hasManifestStrictGrounding
+			? manifestStrictGrounding
+			: mode === "merge"
+				? existingCourse?.strictGrounding
 				: undefined;
 		const sourceHints = parseManifestSourceHints(rawCourse.sources);
 
@@ -774,6 +784,7 @@ export class ExamBundleService {
 				...(nextCourseNotes !== undefined ? { courseNotes: nextCourseNotes } : {}),
 				...(nextLearningDepth !== undefined ? { learningDepth: nextLearningDepth } : {}),
 				...(nextLearningPace !== undefined ? { learningPace: nextLearningPace } : {}),
+				...(nextStrictGrounding !== undefined ? { strictGrounding: nextStrictGrounding } : {}),
 				...(courseSources.length > 0 ? { sources: courseSources } : {}),
 				...(existingCourse?.linkedPathId !== undefined ? { linkedPathId: existingCourse.linkedPathId } : {}),
 				...(existingCourse?.subjectAliases && existingCourse.subjectAliases.length > 0
@@ -1041,6 +1052,7 @@ export class ExamBundleService {
 				...(course.courseNotes ? { courseNotes: course.courseNotes } : {}),
 				...(course.learningDepth ? { learningDepth: course.learningDepth } : {}),
 				...(course.learningPace ? { learningPace: course.learningPace } : {}),
+				...(course.strictGrounding ? { strictGrounding: true } : {}),
 				...(styleProfile ? { styleProfile } : {}),
 				...(manifestSources.length > 0 ? { sources: manifestSources } : {}),
 			},

@@ -12,6 +12,7 @@ import {
 	buildCompactMistakesForContext,
 	buildTodayFocus,
 	calculateCourseMetrics,
+	formatCompactSourceAnchors,
 	localTodayIso,
 	truncateCleanAtBoundary,
 } from "./planner.ts";
@@ -35,6 +36,7 @@ import {
 	TOPIC_STATUSES,
 	type ColdCheckOutcome,
 	type ConfidenceLevel,
+	type Course,
 	type CourseLearningDepth,
 	type CourseLearningPace,
 	type CourseMetrics,
@@ -44,6 +46,7 @@ import {
 	type FlashcardCandidate,
 	type SavedMistakeInput,
 	type SmartPracticeRow,
+	type SourceAnchor,
 	type SyncedLearningPath,
 	type SyncedLearningPathNode,
 	type Topic,
@@ -53,6 +56,60 @@ import {
 } from "./types.ts";
 
 export const EXAM_PLANNER_AGENT_KINDS: PluginAgentKind[] = ["prober", "teacher", "practice"];
+export const MAX_READ_SECTION_DESCRIPTION_CHARS = 1600;
+
+const BASE_READ_SECTION_DESCRIPTION = `Egy konkrét kanonikus forrás megadott fejezetét (heading) vagy oldaltartományát (pageStart..pageEnd) olvassa be célzottan (elhagyott maxChars esetén <= ${ADAPTIVE_SECTION_FIT_MAX_CHARS} kar. csonkolatlanul, különben ${DEFAULT_SECTION_MAX_CHARS}, kemény plafon ${HARD_SECTION_MAX_CHARS} kar.; offsetChars lapozással).`;
+
+const STRICT_GROUNDING_READ_SECTION_RULES =
+	"Forráskötött mód aktív (tény-sűrű tárgy): előbb mindig a tiszta tételjegyzetekből és alapminimumból taníts felesleges tool-kör nélkül; csak hiányzó vagy vitatott konkrét ténynél olvass rá forrásból. A szokratikus tanítást ne akaszd meg merev elutasítással — ha nincs megerősítés a csatolt tananyagban, első személyben őszintén jelezd („A csatolt tananyagban erre nincs megerősítés…”). Szelektív, szó szerinti idézetet (2–8 szó) csak tényjavításnál vagy PDF-keresésnél tegyél.";
+
+function buildReadSectionDescription(
+	boundCourse: Course | undefined,
+	boundTopics: readonly Topic[],
+): string {
+	if (!boundCourse || boundCourse.strictGrounding !== true || !boundCourse.sources || boundCourse.sources.length === 0) {
+		return BASE_READ_SECTION_DESCRIPTION;
+	}
+
+	const header = `${BASE_READ_SECTION_DESCRIPTION} ${STRICT_GROUNDING_READ_SECTION_RULES}`;
+	const remainingBudget = MAX_READ_SECTION_DESCRIPTION_CHARS - header.length - 1;
+	if (remainingBudget <= 20) {
+		return truncateCleanAtBoundary(header, MAX_READ_SECTION_DESCRIPTION_CHARS, "…");
+	}
+
+	const dedupAnchors: SourceAnchor[] = [];
+	const seenAnchorKey = new Set<string>();
+	const anchoredSourceIds = new Set<string>();
+	for (const topic of boundTopics) {
+		for (const anchor of topic.sourceAnchors ?? []) {
+			const key = `${anchor.sourceId}\u0000${anchor.pageStart ?? ""}\u0000${anchor.pageEnd ?? ""}\u0000${anchor.heading?.trim() ?? ""}`;
+			if (seenAnchorKey.has(key)) continue;
+			seenAnchorKey.add(key);
+			dedupAnchors.push(anchor);
+			anchoredSourceIds.add(anchor.sourceId);
+		}
+	}
+
+	const refParts: string[] = [];
+	if (dedupAnchors.length > 0) {
+		const anchorsText = formatCompactSourceAnchors(dedupAnchors, boundCourse.sources, remainingBudget);
+		if (anchorsText) {
+			refParts.push(`Aktív forráshelyek: ${anchorsText}.`);
+		}
+	}
+	const otherSources = boundCourse.sources.filter((s) => !anchoredSourceIds.has(s.id));
+	if (otherSources.length > 0) {
+		const srcLabels = otherSources.map((s) => (s.title !== s.id ? `${s.title} (#${s.id})` : s.id));
+		const prefix = dedupAnchors.length > 0 ? "További források: " : "Kurzusforrások: ";
+		refParts.push(`${prefix}${srcLabels.join("; ")}.`);
+	}
+
+	if (refParts.length === 0) {
+		return truncateCleanAtBoundary(header, MAX_READ_SECTION_DESCRIPTION_CHARS, "…");
+	}
+	const refsText = truncateCleanAtBoundary(refParts.join(" "), remainingBudget, "…");
+	return truncateCleanAtBoundary(`${header} ${refsText}`, MAX_READ_SECTION_DESCRIPTION_CHARS, "…");
+}
 
 export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 	"Vizsgatervező (Exam Planner) együttműködési szabályok:",
@@ -1313,10 +1370,26 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 
 	if (deps.readSection) {
 		const readFn = deps.readSection;
+		let strictBoundCourse: Course | undefined;
+		let strictBoundTopics: Topic[] = [];
+		if (hasSnapshotColdCheck && snapshotColdCheckCourse && snapshotColdCheckTopic) {
+			strictBoundCourse = snapshotColdCheckCourse;
+			strictBoundTopics = [snapshotColdCheckTopic];
+		} else if (hasSnapshotMock && snapshotMockCourse) {
+			strictBoundCourse = snapshotMockCourse;
+			const mockTopicSet = new Set(snapshotMockTopicIds);
+			strictBoundTopics = snapshotState.topics.filter((t) => mockTopicSet.has(t.id));
+		} else if (linkedTopics.length > 0) {
+			const linkedCourseIds = new Set(linkedTopics.map((t) => t.courseId));
+			if (linkedCourseIds.size === 1) {
+				strictBoundCourse = courseMap.get([...linkedCourseIds][0]!);
+				strictBoundTopics = linkedTopics;
+			}
+		}
 		const readSectionTool: NativeTool = {
 			name: "exam_planner_read_section",
 			label: "Forrásszakasz olvasása",
-			description: `Egy konkrét kanonikus forrás megadott fejezetét (heading) vagy oldaltartományát (pageStart..pageEnd) olvassa be célzottan (elhagyott maxChars esetén <= ${ADAPTIVE_SECTION_FIT_MAX_CHARS} kar. csonkolatlanul, különben ${DEFAULT_SECTION_MAX_CHARS}, kemény plafon ${HARD_SECTION_MAX_CHARS} kar.; offsetChars lapozással).`,
+			description: buildReadSectionDescription(strictBoundCourse, strictBoundTopics),
 			parameters: READ_SECTION_SCHEMA as unknown as NativeTool["parameters"],
 			async execute(_toolCallId: string, rawParams: unknown, signal?: AbortSignal) {
 				if (signal?.aborted) throw new Error("Művelet megszakítva.");

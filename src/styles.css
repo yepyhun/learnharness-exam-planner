@@ -5845,10 +5845,14 @@ button.ep-sp-reason {
 	opacity: 0.82;
 }
 
-.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:verified:"],
-.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:page_verified:"] {
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:verified:"] {
 	color: var(--lh-success, #16a34a);
 	background: color-mix(in srgb, var(--lh-success, #22c55e) 12%, transparent);
+}
+
+.lh-plugin-inline-decorator[data-decorator-key^="ep-cite:page_verified:"] {
+	color: var(--lh-info, #3b82f6);
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 11%, transparent);
 }
 
 .lh-plugin-inline-decorator[data-decorator-key^="ep-cite:needs_vision_check:"],
@@ -5903,6 +5907,12 @@ button.ep-sp-reason {
 	color: var(--lh-success, #16a34a);
 	border-color: color-mix(in srgb, var(--lh-success, #22c55e) 50%, var(--border));
 	background: color-mix(in srgb, var(--lh-success, #22c55e) 12%, var(--card));
+}
+
+.ep-cite-tone-info {
+	color: var(--lh-info, #3b82f6);
+	border-color: color-mix(in srgb, var(--lh-info, #3b82f6) 45%, var(--border));
+	background: color-mix(in srgb, var(--lh-info, #3b82f6) 10%, var(--card));
 }
 
 .ep-cite-tone-warn {

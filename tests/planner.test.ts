@@ -6,6 +6,7 @@ import {
 	buildTodayFocus,
 	calculateCourseMetrics,
 	diffCalendarDays,
+	formatCompactSourceAnchors,
 	formatCourseLearningProfileLine,
 	localTodayIso,
 	parseBulkTopicLines,
@@ -309,5 +310,56 @@ describe("EARS-1: Dátum-matematika és ütemterv-metrikák", () => {
 		const sprintPractice = formatCourseLearningProfileLine({ learningDepth: "deep", learningPace: "sprint" }, "practice");
 		assert.ok(sprintPractice?.includes("mélyítés"));
 		assert.equal(/Tempó:|sprint|probe|predict/i.test(sprintPractice ?? ""), false, "Practice must strictly isolate learningPace");
+	});
+
+	it("P0-1: formatCompactSourceAnchors preserves (#sourceId) for 1-round read_section without duplicating fallback or self-titled IDs", () => {
+		const sources = [
+			{
+				id: "src_alg1",
+				title: "Algoritmusok Kézikönyv",
+				relPath: "sources/c1/src_alg1.pdf",
+				indexRelPath: "sources/c1/src_alg1.index.json",
+				kind: "pdf" as const,
+				sha256: "a".repeat(64),
+				indexed: true,
+				addedAt: "2026-06-01T00:00:00.000Z",
+			},
+			{
+				id: "src_same",
+				title: "src_same",
+				relPath: "sources/c1/src_same.md",
+				indexRelPath: "sources/c1/src_same.index.json",
+				kind: "md" as const,
+				sha256: "b".repeat(64),
+				indexed: true,
+				addedAt: "2026-06-01T00:00:00.000Z",
+			},
+		];
+
+		// Resolved title with metadata -> Title (#sourceId) [meta]
+		assert.equal(
+			formatCompactSourceAnchors(
+				[{ sourceId: "src_alg1", pageStart: 42, pageEnd: 45, heading: "Gráfalgoritmusok", note: "táblázat" }],
+				sources,
+			),
+			'Algoritmusok Kézikönyv (#src_alg1) [p. 42–45, "Gráfalgoritmusok", táblázat]',
+		);
+
+		// Resolved title without metadata -> Title (#sourceId)
+		assert.equal(
+			formatCompactSourceAnchors([{ sourceId: "src_alg1" }], sources),
+			"Algoritmusok Kézikönyv (#src_alg1)",
+		);
+
+		// Fallback when sourceId not found in sources -> NO duplicate (#id)
+		assert.equal(
+			formatCompactSourceAnchors([{ sourceId: "src_missing", pageStart: 7 }], sources),
+			"src_missing [p. 7]",
+		);
+		assert.equal(formatCompactSourceAnchors([{ sourceId: "src_missing" }], sources), "src_missing");
+
+		// Source whose title equals its own id -> NO duplicate (#id)
+		assert.equal(formatCompactSourceAnchors([{ sourceId: "src_same", pageStart: 1 }], sources), "src_same [p. 1]");
+		assert.equal(formatCompactSourceAnchors([{ sourceId: "src_same" }], sources), "src_same");
 	});
 });
