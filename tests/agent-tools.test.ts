@@ -766,6 +766,10 @@ describe("lh-bc4 exam focus in native tools", () => {
 				.join("\n");
 			assert.match(teacherText, /^10\..*plan_init.*node map.*dedicated nodes.*zero-hit side details/im);
 			assert.match(teacherText, /^11\..*park.*needs_review.*ask_user_question/im);
+			assert.match(
+				teacherText,
+				/^11\..*explicitly wants to move on or still stalls after one narrowed sub-step.*repeated 'I don't know'/im,
+			);
 			assert.match(teacherText, /^12\..*visual.*demo.*quiz.*YouTube/im);
 			assert.match(teacherText, /^12\..*Never paste raw TikZ code.*multistage 3D or biological processes.*prefer a step-by-step interactive demo over a crowded static SVG/im);
 			assert.doesNotMatch(practiceText, /\bplan_init\b|\bask_user_question\b|\bvisual\b|\bdemo\b/i);
