@@ -266,6 +266,67 @@ export function buildPluginAssetUri(imageRef: string): string {
 	return `${PLUGIN_ASSET_URI_PREFIX}${validated}`;
 }
 
+export interface TopicImageSummary {
+	sourceName?: string;
+	label?: string;
+	showImageUri: string;
+}
+
+const MAX_TOPIC_IMAGE_LABEL_LEN = 100;
+const MAX_TOPIC_IMAGE_SOURCE_NAME_LEN = 120;
+
+function deriveTopicImageLabel(imageRef: string): string | undefined {
+	const base = path.posix.basename(imageRef);
+	const dot = base.lastIndexOf(".");
+	const rawStem = dot > 0 ? base.slice(0, dot) : base;
+	const cleaned = sanitizeReferenceText(rawStem.replace(/[_-]+/g, " "), MAX_TOPIC_IMAGE_LABEL_LEN);
+	return cleaned || undefined;
+}
+
+/**
+ * Collects deduplicated, spoiler-free pre-cropped question-bank image assets for a topic or path node.
+ * Never includes question text or answer keys; validates every URI via buildPluginAssetUri.
+ */
+export function collectTopicImages(input: {
+	targetKey: string;
+	inheritedTargetKeys?: readonly string[];
+	containerIds: readonly string[];
+	questions: readonly ExamQuestionItem[];
+}): TopicImageSummary[] {
+	const targetKeys = new Set([input.targetKey, ...(input.inheritedTargetKeys ?? [])]);
+	const containerIds = new Set(input.containerIds);
+	const byUri = new Map<string, TopicImageSummary>();
+
+	for (const q of input.questions) {
+		if (!q.imageRef || q.targetKey === null) continue;
+		if (!containerIds.has(q.containerId) || !targetKeys.has(q.targetKey)) continue;
+		let showImageUri: string;
+		try {
+			showImageUri = buildPluginAssetUri(q.imageRef);
+		} catch {
+			continue;
+		}
+		const sourceName = q.sourceName
+			? sanitizeReferenceText(q.sourceName, MAX_TOPIC_IMAGE_SOURCE_NAME_LEN) || undefined
+			: undefined;
+		const existing = byUri.get(showImageUri);
+		if (existing) {
+			if (!existing.sourceName && sourceName) {
+				existing.sourceName = sourceName;
+			}
+			continue;
+		}
+		const label = deriveTopicImageLabel(q.imageRef);
+		byUri.set(showImageUri, {
+			...(sourceName ? { sourceName } : {}),
+			...(label ? { label } : {}),
+			showImageUri,
+		});
+	}
+
+	return [...byUri.values()];
+}
+
 /**
  * Determinisztikus LRU + típus-stratified mintakérdés-rotátor:
  * 1. Rendezés: servedCount ASC -> lastServedAt ASC (null/hiányzó elöl) -> id ASC.

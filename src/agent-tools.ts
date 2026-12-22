@@ -16,11 +16,13 @@ import {
 	localTodayIso,
 	truncateCleanAtBoundary,
 } from "./planner.ts";
+import type { TopicImageSummary } from "./question-bank.ts";
 import {
 	ADAPTIVE_SECTION_FIT_MAX_CHARS,
 	DEFAULT_SECTION_MAX_CHARS,
 	HARD_SECTION_MAX_CHARS,
 } from "./source-index.ts";
+import { buildPluginPdfSourceUri } from "./source-store.ts";
 import type { VisionFigureEntry } from "./vision-page-cache.ts";
 import {
 	COLD_CHECK_OUTCOMES,
@@ -120,7 +122,7 @@ export const EXAM_PLANNER_SHARED_INSTRUCTIONS = [
 	"5. A javaslat csak jóváhagyásra váró kártyát hoz létre — a tanuló fogja az inline kártyán jóváhagyni, szerkeszteni vagy elvetni.",
 	"6. Soha ne találj ki topicId-t: mindig az exam_planner_get_context válaszából vagy az aktív kötési sorból vett valódi topicId-t használd.",
 	"7. Ha az exam_planner_sample_questions eszköz elérhető (practice, teacher), kérhetsz vele további valódi vizsgakérdés-mintákat a témához (excludeIds-szel elkerülve az ismétlést). Ha egy kérdésnél showImageUri szerepel, a show_image eszközzel megmutathatod a vizsgaképet a tanulónak.",
-	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra. PDF oldalra hivatkozáskor pipe (`|`) nélküli formátumot használj: `[Forrás: <cím>, p. N]` vagy idézettel `[Forrás: <cím>, p. N — \"idézet\"]` (azonos című forrásnál `[Forrás: <cím> (#src_<id>), p. N]`).",
+	"8. Ha a kurzusnak vagy tételnek kanonikus forrásai (sources / sourceAnchors) vannak, a tananyag ellenőrzéséhez használd az exam_planner_search_source és exam_planner_read_section eszközöket célzott fejezet-/oldalolvasásra; ha egy PDF forrásnál `pdfUri` szerepel, a `pdf({ path: pdfUri })` eszközzel oldalakat is áttekinthetsz. PDF oldalra hivatkozáskor pipe (`|`) nélküli formátumot használj: `[Forrás: <cím>, p. N]` vagy idézettel `[Forrás: <cím>, p. N — \"idézet\"]` (azonos című forrásnál `[Forrás: <cím> (#src_<id>), p. N]`).",
 	"9. A magabiztosság 1–10-es kalibrált skálán működik. Ha exam_planner_propose_progress-t hívsz:\n" +
 		"  - 7–10/10 kizárólag önálló, segítség nélküli Practice bizonyítékkal adható.\n" +
 		"  - Azonos napi első sikeres Practice után: legfeljebb 9/10.\n" +
@@ -132,7 +134,7 @@ export const EXAM_PLANNER_TEACHER_INSTRUCTIONS = [
 	"Teach módban az első napi cél (időkorlát nélkül, teljes ok-okozati kifejtéssel) a tétel működőképes alapállapotának (~70–80%) felépítése: miután a fő csomópontokon végigértetek, bármilyen összefoglaló vagy terminológiai recap ELŐTT tarts 1 rövid hideg záró-visszamondást (4–5 pontos önálló szerkezeti vázlat + kulcsterminusok), és legfeljebb 1–2 célzott javítókört a hiányos („piros”) foltokra, a finomcsiszolást pedig hagyd Practice-re. Köztes haladáskártyát (`exam_planner_propose_progress`) kizárólag a tétel félbehagyásakor vagy kifejezett tanulói kérésre hívj. Tételzáráskor az exam_planner_propose_progress eszközt CSAK a záró hideg visszamondás és a legfeljebb 1–2 célzott piros-folt javítókör UTÁN, a végső értékeléssel egy fordulóban hívd meg (fordulónként legfeljebb 1×; Teach-only önálló, segítség nélküli Practice bizonyíték nélkül: legfeljebb 6/10). A reason mezőben (max. 500 kar.) elöl kiemelve add meg az 1–2 konkrét maradék gyenge pontot / következő Practice fókuszt, és jelezd, hogy önálló gyakorlás még hátravan; a noteAppend mező kizárólag tartós tételjegyzet-kiegészítésre szolgál. A zárásnál ajánld fel a tiszta befejezést; ha a tanuló további kört kér, folytasd, és a végén újra meghívhatod az exam_planner_propose_progress eszközt (az új javaslat automatikusan leváltja a korábbi függő kártyát).",
 	"10. In exam Teach, use <exam_focus> or examFocus to weight the initial plan_init node map and teaching depth toward high-hit concepts and the observed question style. Do not create dedicated nodes for zero-hit side details. If the plan includes a closing recall/recap node, use node ID `closing-review`; if it includes an optional deepening node, use node ID `deepening-optional`. Leave exam-item drills to Practice.",
 	"11. If the learner explicitly wants to move on or still stalls after one narrowed sub-step (30% or below, or repeated 'I don't know'), give a one-line takeaway for zero-hit or low-hit details, park them without marking them understood or assigning 7–10/10 confidence, and advance to higher-yield material. For high-yield material, state its exam weight and switch modality or offer needs_review via ask_user_question.",
-	"12. For exam 3D topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
+	"12. For exam 3D or dynamic-motion topics, hold one model. Wait for the visual or demo before a spatial quiz. Never paste raw TikZ code. For multistage 3D or biological processes, prefer a step-by-step interactive demo over a crowded static SVG. For pre-cropped `topicImages`, prefer `show_image` (`showImageUri`), and for PDF sources with `pdfUri`, crop/show a page figure via `visual({ pdf: { path: pdfUri, page } })` (crop-only). If the visual or demo is unavailable or still fails, offer one concrete YouTube search query in the learner's language naming the motion.",
 	"13. Core depth fail-safety: when the course uses core depth and the topic specifies a mandatory core checklist, verify every essential core item before closing. If any essential item is missing or broken, remediate and re-verify before closing; passing `mandatoryMinimumVerified: false` blocks marking the topic `understood`. If the core minimum is solid and only optional extras remain uncovered, close Day-1 cleanly with `mandatoryMinimumVerified: true` and `deepeningDeferred: true`. Never echo internal field names or jargon (`mandatoryMinimum`, `deepeningExtras`, `deepeningDeferred`, `learningDepth: \"core\"`, `bukásvédelmi minimum`) to the learner; speak naturally in Hungarian.",
 ].join("\n");
 
@@ -215,6 +217,7 @@ export interface SearchSourceHitItem {
 	sourceId: string;
 	sourceTitle: string;
 	courseId: string;
+	pdfUri?: string;
 	heading: string;
 	pageStart?: number;
 	pageEnd?: number;
@@ -245,6 +248,7 @@ export interface ReadSectionResult {
 	sourceId: string;
 	sourceTitle: string;
 	kind: "md" | "pdf";
+	pdfUri?: string;
 	heading?: string;
 	pageStart?: number;
 	pageEnd?: number;
@@ -265,6 +269,7 @@ export interface AgentToolDeps {
 	createProposal: (req: CreateProposalRequest) => Promise<TopicProgressProposal>;
 	sampleQuestions?: (req: SampleQuestionsRequest) => SampleQuestionsResult;
 	getExamFocus?: (targetKey: string, containerId: string) => TopicExamFocusSummary | null;
+	getTopicImages?: (targetKey: string, containerId: string) => readonly TopicImageSummary[] | undefined;
 	searchSource?: (req: SearchSourceRequest) => SearchSourceResult;
 	readSection?: (req: ReadSectionRequest) => ReadSectionResult;
 	getTodayIso?: () => string;
@@ -277,6 +282,7 @@ export interface AgentToolDeps {
 		todayPracticeRows?: readonly SmartPracticeRow[];
 		gpsByContainer: ReadonlyMap<string, { status: string; marginDays: number | null; etaDate: string | null }>;
 		getExamFocus?: AgentToolDeps["getExamFocus"];
+		getTopicImages?: AgentToolDeps["getTopicImages"];
 		getTopicSessionIds?: (topicId: string) => readonly string[] | undefined;
 		questionCountByContainer?: Readonly<Record<string, number>>;
 		getTopicMistakes?: (topicId: string) => readonly SavedMistakeInput[] | undefined;
@@ -549,14 +555,18 @@ function buildPropositionLookup(learning: PluginBackendContext["learning"]) {
 
 function summarizeCourseSources(sources: readonly CourseSourceRef[] | undefined) {
 	if (!sources || sources.length === 0) return undefined;
-	return sources.map((s) => ({
-		id: s.id,
-		title: s.title,
-		kind: s.kind,
-		indexed: s.indexed,
-		...(s.totalPages !== undefined ? { totalPages: s.totalPages } : {}),
-		...(s.sectionCount !== undefined ? { sectionCount: s.sectionCount } : {}),
-	}));
+	return sources.map((s) => {
+		const pdfUri = s.kind === "pdf" ? buildPluginPdfSourceUri(s.relPath) : undefined;
+		return {
+			id: s.id,
+			title: s.title,
+			kind: s.kind,
+			indexed: s.indexed,
+			...(pdfUri ? { pdfUri } : {}),
+			...(s.totalPages !== undefined ? { totalPages: s.totalPages } : {}),
+			...(s.sectionCount !== undefined ? { sectionCount: s.sectionCount } : {}),
+		};
+	});
 }
 
 function formatContextTopicNotes(notes: string, noteMode: "full" | "snippet") {
@@ -801,6 +811,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const paths = roadmap?.syncedPaths ?? deps.getSyncedPaths?.(todayIso) ?? [];
 			const gpsByContainer = roadmap?.gpsByContainer ?? deps.getGpsStatusByContainer?.(todayIso) ?? new Map();
 			const getExamFocus = roadmap?.getExamFocus ?? deps.getExamFocus;
+			const getTopicImages = roadmap?.getTopicImages ?? deps.getTopicImages;
 			const countByContainer = roadmap?.questionCountByContainer;
 			const courseQuestionCount = (id: string, linkedPathId?: string) =>
 				(countByContainer?.[id] ?? 0) + (linkedPathId && linkedPathId !== id ? countByContainer?.[linkedPathId] ?? 0 : 0);
@@ -854,6 +865,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			) => {
 				const course = coursesById.get(topic.courseId);
 				const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
+				const topicImages = getTopicImages?.("topic:" + topic.id, topic.courseId);
 				const activeMistakes =
 					viewOptions.includeMistakes === true
 						? buildCompactMistakesForContext(
@@ -881,6 +893,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						},
 					),
 					...(examFocus ? { examFocus } : {}),
+					...(topicImages && topicImages.length > 0 ? { topicImages } : {}),
 					...(activeMistakes.length > 0 ? { activeMistakes } : {}),
 				};
 			};
@@ -942,6 +955,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				const detailedPathNodes = currentLinkedPaths.map((m) => {
 					const gps = gpsByContainer.get(m.gpsContainerId) ?? null;
 					const examFocus = getExamFocus?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
+					const topicImages = getTopicImages?.("lp:" + m.pathId + ":" + m.node.id, m.pathId);
 					const nodeMistakes = buildCompactMistakesForContext(
 						roadmap?.getPathNodeMistakes?.(m.pathId, m.node.id) ?? [],
 						SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
@@ -960,6 +974,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						activeErrors: m.node.activeErrors,
 						...(nodeMistakes.length > 0 ? { activeMistakes: nodeMistakes } : {}),
 						...(examFocus ? { examFocus } : {}),
+						...(topicImages && topicImages.length > 0 ? { topicImages } : {}),
 						gpsStatus: gps,
 					};
 				});
@@ -1175,7 +1190,13 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						)
 						.sort((a, b) => a.order - b.order)
 						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }));
-					const { courseNotes: targetCourseNotes, learningPace: targetLearningPace, ...targetCourseRest } = targetCourse;
+					const {
+						courseNotes: targetCourseNotes,
+						learningPace: targetLearningPace,
+						sources: targetCourseSources,
+						...targetCourseRest
+					} = targetCourse;
+					const compactCourseSources = summarizeCourseSources(targetCourseSources);
 					const courseMistakes = buildCompactMistakesForContext(
 						roadmap?.getCourseMistakes?.(targetCourse.id, { mistakeWindow: "active_14d" }) ?? [],
 						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
@@ -1186,6 +1207,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						found: true,
 						course: {
 							...targetCourseRest,
+							...(compactCourseSources ? { sources: compactCourseSources } : {}),
 							...(exposeLearningPace && targetLearningPace ? { learningPace: targetLearningPace } : {}),
 							...(includeNotes && targetCourseNotes ? { courseNotes: targetCourseNotes } : {}),
 							metrics: metricsByCourse[targetCourse.id],
@@ -1457,6 +1479,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 					details: {
 						sourceId: result.sourceId,
 						sourceTitle: result.sourceTitle,
+						...(result.pdfUri ? { pdfUri: result.pdfUri } : {}),
 						...(result.heading ? { heading: result.heading } : {}),
 						...(result.pageStart !== undefined ? { pageStart: result.pageStart } : {}),
 						...(result.pageEnd !== undefined ? { pageEnd: result.pageEnd } : {}),

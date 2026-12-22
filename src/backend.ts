@@ -50,6 +50,7 @@ import {
 	MAX_LAUNCH_SAMPLES,
 	QuestionBankStore,
 	buildPluginAssetUri,
+	collectTopicImages,
 	computeCourseExamYieldMultiplier,
 	extractExamQuestions,
 	formatExamReferenceSamplesWithIds,
@@ -60,6 +61,7 @@ import {
 	summarizeQuestionBank,
 	validateQuestionBankBackupPayload,
 	validateQuestionItem,
+	type TopicImageSummary,
 } from "./question-bank.ts";
 import { QuestionUsageStore } from "./question-usage.ts";
 import { generateStrategyPlan, roundEffortWeight } from "./roadmap-strategist.ts";
@@ -104,6 +106,7 @@ import {
 	SourceStore,
 	SourceUploadManager,
 	buildAssetCardMetadata,
+	buildPluginPdfSourceUri,
 	decodeBase64Strict,
 	type AssetCardMetadata,
 	type IndexedSourceContent,
@@ -554,6 +557,40 @@ function buildExamFocusLookup(
 			? [...questions, ...(questionsByContainer.get(linkedPathId) ?? [])]
 			: questions;
 		return getTargetExamFocus(targetKey, containerId, course, dashboard, allQuestions, bank.styleProfileByContainer);
+	};
+}
+
+function buildTopicImagesLookup(
+	state: ExamPlannerState,
+	bank: QuestionBankState,
+	dashboard: ReturnType<typeof buildInternalDashboardContext>,
+) {
+	const courseById = new Map(state.courses.map((course) => [course.id, course]));
+	const courseByPathId = new Map(
+		state.courses.filter((course) => course.linkedPathId).map((course) => [course.linkedPathId, course]),
+	);
+	const questionsByContainer = new Map<string, ExamQuestionItem[]>();
+	for (const question of bank.questions) {
+		if (!question.imageRef) continue;
+		const list = questionsByContainer.get(question.containerId) ?? [];
+		list.push(question);
+		questionsByContainer.set(question.containerId, list);
+	}
+	return (targetKey: string, containerId: string): TopicImageSummary[] => {
+		const course = (targetKey.startsWith("topic:") ? courseById : courseByPathId).get(containerId);
+		const containerIds = [...new Set([course?.id ?? containerId, course?.linkedPathId ?? containerId])];
+		const allQuestions: ExamQuestionItem[] = [];
+		for (const cid of containerIds) {
+			const list = questionsByContainer.get(cid);
+			if (list) allQuestions.push(...list);
+		}
+		if (allQuestions.length === 0) return [];
+		return collectTopicImages({
+			targetKey,
+			inheritedTargetKeys: dashboard.inheritedKeysByTopicKey.get(targetKey),
+			containerIds,
+			questions: allQuestions,
+		});
 	};
 }
 
@@ -1565,6 +1602,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 									loadedSrc,
 								});
 								const hits = searchSourceIndex(searchable.index, searchable.rawText, req.query, safeLimit);
+								const pdfUri = source.kind === "pdf" ? buildPluginPdfSourceUri(source.relPath) : undefined;
 								for (const h of hits) {
 									scored.push({
 										score: h.score,
@@ -1572,6 +1610,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 											sourceId: source.id,
 											sourceTitle: source.title,
 											courseId: course.id,
+											...(pdfUri ? { pdfUri } : {}),
 											heading: h.heading,
 											...(h.pageStart !== undefined ? { pageStart: h.pageStart } : {}),
 											...(h.pageEnd !== undefined ? { pageEnd: h.pageEnd } : {}),
@@ -1690,10 +1729,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 										)
 									: [];
 
+							const pdfUri = foundSource.kind === "pdf" ? buildPluginPdfSourceUri(foundSource.relPath) : undefined;
+
 							return {
 								sourceId: foundSource.id,
 								sourceTitle: foundSource.title,
 								kind: foundSource.kind,
+								...(pdfUri ? { pdfUri } : {}),
 								...(res.heading !== undefined ? { heading: res.heading } : {}),
 								...(res.pageStart !== undefined ? { pageStart: res.pageStart } : {}),
 								...(res.pageEnd !== undefined ? { pageEnd: res.pageEnd } : {}),
@@ -1746,6 +1788,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 								})),
 								gpsByContainer,
 								getExamFocus: buildExamFocusLookup(state, qBankState, dashboard),
+								getTopicImages: buildTopicImagesLookup(state, qBankState, dashboard),
 								getTopicSessionIds: (topicId: string) => dashboard.contextsByKey.get("topic:" + topicId)?.projection.linkedSessionIds,
 								questionCountByContainer: snapshot.questionBankSummary.questionCountByContainer,
 								getTopicMistakes: (topicId: string) =>

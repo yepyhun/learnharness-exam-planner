@@ -17,6 +17,7 @@ import {
 	MAX_ASSET_BATCH_ITEMS,
 	MAX_SOURCE_PDF_PAGES,
 	MAX_SOURCE_RAW_BYTES,
+	MAX_SOURCE_REL_PATH_LEN,
 	MAX_SOURCE_TITLE_LEN,
 	MAX_SOURCE_UPLOAD_CHUNK_BYTES,
 	type AssetRecognitionField,
@@ -35,6 +36,46 @@ const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 export const SOURCE_UPLOAD_TTL_MS = 10 * 60 * 1000;
 export const MAX_CONCURRENT_SOURCE_UPLOADS = 2;
+export const PLUGIN_PDF_SOURCE_URI_PREFIX = "plugin-asset://exam-planner/sources/";
+const PDF_SOURCE_REL_CHAR_RE = /^[A-Za-z0-9._/-]+$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/;
+
+/**
+ * Pure validator/builder for exam-planner PDF source URIs.
+ * Accepts strictly POSIX-normalized `sources/<courseId>/<sourceId>.pdf` (2 segments under `sources/`),
+ * returning `plugin-asset://exam-planner/sources/<courseId>/<fileName>` or `undefined` on any invalid path.
+ */
+export function buildPluginPdfSourceUri(relPath: string | undefined): string | undefined {
+	if (typeof relPath !== "string") return undefined;
+	if (CONTROL_CHAR_RE.test(relPath)) return undefined;
+	const trimmed = relPath.trim();
+	if (!trimmed || trimmed.length > MAX_SOURCE_REL_PATH_LEN) return undefined;
+	if (
+		trimmed.includes("\\") ||
+		trimmed.includes(":") ||
+		trimmed.includes("..") ||
+		trimmed.startsWith("/") ||
+		trimmed.endsWith("/") ||
+		trimmed.includes("//") ||
+		!PDF_SOURCE_REL_CHAR_RE.test(trimmed)
+	) {
+		return undefined;
+	}
+	if (path.posix.normalize(trimmed) !== trimmed) return undefined;
+	const segments = trimmed.split("/");
+	if (segments.length !== 3 || segments[0] !== "sources") return undefined;
+	let courseId: string;
+	let fileName: string;
+	try {
+		courseId = validateSafePathSegment(segments[1], "courseId");
+		fileName = validateSafePathSegment(segments[2], "sourceId");
+	} catch {
+		return undefined;
+	}
+	const dotIdx = fileName.lastIndexOf(".");
+	if (dotIdx <= 0 || !fileName.toLowerCase().endsWith(".pdf")) return undefined;
+	return `${PLUGIN_PDF_SOURCE_URI_PREFIX}${courseId}/${fileName}`;
+}
 
 function sha256Hex(data: Buffer | string): string {
 	return createHash("sha256").update(data).digest("hex");
