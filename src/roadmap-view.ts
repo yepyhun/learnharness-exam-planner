@@ -131,12 +131,25 @@ export function partitionRoadmapItemsByDay(
 // Pure exported helpers for Timeline SVG & 2-Second AI Strategist Preview
 // ---------------------------------------------------------------------------
 
+export type TimelineTextAnchor = "start" | "middle" | "end";
+
+export interface TimelineLabelPlacement {
+	x: number;
+	y: number;
+	anchor: TimelineTextAnchor;
+	minX: number;
+	maxX: number;
+}
+
 export interface TimelineGeometryInput {
 	daysUntilExam: number;
 	bufferDays: number;
 	etaDays: number | null;
 	completedPct: number;
 	maxDaySpan: number;
+	todayLabel?: string;
+	examLabel?: string;
+	etaLabel?: string;
 }
 
 export interface TimelineGeometry {
@@ -151,16 +164,79 @@ export interface TimelineGeometry {
 	etaX: number | null;
 	isOverdue: boolean;
 	staggerEtaLabel: boolean;
+	todayLabel: TimelineLabelPlacement;
+	examLabel: TimelineLabelPlacement;
+	etaLabel: TimelineLabelPlacement | null;
 }
+
+const TIMELINE_VIEW_WIDTH = 600;
+const TIMELINE_VIEW_HEIGHT = 48;
+const TIMELINE_PAD_X = 16;
+const TIMELINE_TRACK_Y = 20;
+const TIMELINE_TOP_LABEL_Y = 10;
+const TIMELINE_BOTTOM_LABEL_Y = 41;
+const TIMELINE_LABEL_EDGE_PAD = 4;
+const TIMELINE_LABEL_MIN_GAP = 14;
+// Conservative SVG user-unit width per character for 11px weight 500/600 labels (covers sans-serif & monospace)
+const TIMELINE_CHAR_WIDTH = 7.4;
+const TIMELINE_LABEL_BASE_PAD = 4;
+const DEFAULT_TODAY_LABEL = "Ma";
+const DEFAULT_EXAM_LABEL = "Vizsga · 2027. szept. 30.";
+const DEFAULT_ETA_LABEL = "Befejezés · 2027. szept. 30.";
 
 function clampPct(v: number): number {
 	return Math.max(0, Math.min(100, v));
 }
 
+function estimateTimelineLabelWidth(label: string): number {
+	return Math.max(20, Math.ceil(label.length * TIMELINE_CHAR_WIDTH + TIMELINE_LABEL_BASE_PAD));
+}
+
+function placeHorizontalLabel(
+	markerX: number,
+	width: number,
+	viewWidth: number,
+	edgePad: number,
+	forcedAnchor?: TimelineTextAnchor,
+): { x: number; anchor: TimelineTextAnchor; minX: number; maxX: number } {
+	const half = width / 2;
+	let anchor: TimelineTextAnchor = forcedAnchor ?? "middle";
+	if (!forcedAnchor) {
+		if (markerX + half > viewWidth - edgePad) {
+			anchor = "end";
+		} else if (markerX - half < edgePad) {
+			anchor = "start";
+		}
+	}
+
+	if (anchor === "start") {
+		const maxStart = Math.max(edgePad, viewWidth - edgePad - width);
+		const x = Math.max(edgePad, Math.min(maxStart, markerX));
+		return { x, anchor, minX: x, maxX: x + width };
+	}
+	if (anchor === "end") {
+		const minEnd = Math.min(viewWidth - edgePad, edgePad + width);
+		const x = Math.max(minEnd, Math.min(viewWidth - edgePad, markerX));
+		return { x, anchor, minX: x - width, maxX: x };
+	}
+	const minMid = Math.min(viewWidth / 2, edgePad + half);
+	const maxMid = Math.max(viewWidth / 2, viewWidth - edgePad - half);
+	const x = Math.max(minMid, Math.min(maxMid, markerX));
+	return { x, anchor, minX: x - half, maxX: x + half };
+}
+
+function labelsOverlapHorizontally(
+	a: { minX: number; maxX: number },
+	b: { minX: number; maxX: number },
+	minGap: number,
+): boolean {
+	return a.minX < b.maxX + minGap && b.minX < a.maxX + minGap;
+}
+
 export function buildTimelineGeometry(input: TimelineGeometryInput): TimelineGeometry {
-	const viewWidth = 600;
-	const viewHeight = 48;
-	const padX = 16;
+	const viewWidth = TIMELINE_VIEW_WIDTH;
+	const viewHeight = TIMELINE_VIEW_HEIGHT;
+	const padX = TIMELINE_PAD_X;
 	const trackWidth = viewWidth - padX * 2;
 	const span = Math.max(14, input.maxDaySpan, input.daysUntilExam, input.etaDays ?? 0);
 	const toX = (days: number): number => padX + (clampPct((Math.max(0, days) / span) * 100) / 100) * trackWidth;
@@ -171,12 +247,75 @@ export function buildTimelineGeometry(input: TimelineGeometryInput): TimelineGeo
 	const progressEndX = todayX + (clampPct(input.completedPct) / 100) * Math.max(0, examX - todayX);
 	const etaX = input.etaDays !== null ? toX(input.etaDays) : null;
 	const isOverdue = input.etaDays !== null && input.etaDays > input.daysUntilExam;
-	const staggerEtaLabel = etaX !== null && Math.abs(etaX - examX) < trackWidth * 0.18;
+
+	const todayWidth = estimateTimelineLabelWidth(input.todayLabel ?? DEFAULT_TODAY_LABEL);
+	const examWidth = estimateTimelineLabelWidth(input.examLabel ?? DEFAULT_EXAM_LABEL);
+	const etaWidth = etaX !== null ? estimateTimelineLabelWidth(input.etaLabel ?? DEFAULT_ETA_LABEL) : 0;
+
+	const todayH = placeHorizontalLabel(todayX, todayWidth, viewWidth, TIMELINE_LABEL_EDGE_PAD, "start");
+	let examH = placeHorizontalLabel(examX, examWidth, viewWidth, TIMELINE_LABEL_EDGE_PAD);
+	let etaH = etaX !== null ? placeHorizontalLabel(etaX, etaWidth, viewWidth, TIMELINE_LABEL_EDGE_PAD) : null;
+
+	let examY = TIMELINE_BOTTOM_LABEL_Y;
+	let etaY = TIMELINE_BOTTOM_LABEL_Y;
+
+	const hitTodayExam = labelsOverlapHorizontally(todayH, examH, TIMELINE_LABEL_MIN_GAP);
+	if (etaH === null || etaX === null) {
+		if (hitTodayExam) {
+			examY = TIMELINE_TOP_LABEL_Y;
+		}
+	} else {
+		const hitTodayEta = labelsOverlapHorizontally(todayH, etaH, TIMELINE_LABEL_MIN_GAP);
+		const hitExamEta = labelsOverlapHorizontally(examH, etaH, TIMELINE_LABEL_MIN_GAP);
+
+		if (hitTodayExam && hitTodayEta) {
+			if (!hitExamEta) {
+				examY = TIMELINE_TOP_LABEL_Y;
+				etaY = TIMELINE_TOP_LABEL_Y;
+			} else if (etaX < examX) {
+				// Place ETA (closer to today) above the track and nudge Exam clear of Ma on the bottom row
+				etaY = TIMELINE_TOP_LABEL_Y;
+				examH = placeHorizontalLabel(
+					Math.max(examX, todayH.maxX + TIMELINE_LABEL_MIN_GAP),
+					examWidth,
+					viewWidth,
+					TIMELINE_LABEL_EDGE_PAD,
+					"start",
+				);
+			} else {
+				// Place Exam above the track and nudge ETA clear of Ma on the bottom row
+				examY = TIMELINE_TOP_LABEL_Y;
+				etaH = placeHorizontalLabel(
+					Math.max(etaX, todayH.maxX + TIMELINE_LABEL_MIN_GAP),
+					etaWidth,
+					viewWidth,
+					TIMELINE_LABEL_EDGE_PAD,
+					"start",
+				);
+			}
+		} else if (hitTodayExam) {
+			// Exam collides with Ma (and possibly ETA), while ETA is clear of Ma -> lift Exam above track
+			examY = TIMELINE_TOP_LABEL_Y;
+		} else if (hitTodayEta) {
+			// ETA collides with Ma (and possibly Exam), while Exam is clear of Ma -> lift ETA above track
+			etaY = TIMELINE_TOP_LABEL_Y;
+		} else if (hitExamEta) {
+			// Exam and ETA collide while both are clear of Ma -> lift Exam above track
+			examY = TIMELINE_TOP_LABEL_Y;
+		}
+	}
+
+	const todayLabel: TimelineLabelPlacement = { ...todayH, y: TIMELINE_BOTTOM_LABEL_Y };
+	const examLabel: TimelineLabelPlacement = { ...examH, y: examY };
+	const etaLabel: TimelineLabelPlacement | null = etaH !== null ? { ...etaH, y: etaY } : null;
+	const staggerEtaLabel =
+		examLabel.y !== TIMELINE_BOTTOM_LABEL_Y ||
+		(etaLabel !== null && etaLabel.y !== TIMELINE_BOTTOM_LABEL_Y);
 
 	return {
 		viewWidth,
 		viewHeight,
-		trackY: 20,
+		trackY: TIMELINE_TRACK_Y,
 		todayX,
 		trackEndX: viewWidth - padX,
 		examX,
@@ -185,6 +324,9 @@ export function buildTimelineGeometry(input: TimelineGeometryInput): TimelineGeo
 		etaX,
 		isOverdue,
 		staggerEtaLabel,
+		todayLabel,
+		examLabel,
+		etaLabel,
 	};
 }
 
@@ -418,12 +560,18 @@ function buildExamTimelineSvg(
 	const etaDays = ex.etaDate && parseCalendarDate(ex.etaDate) && parseCalendarDate(todayIso)
 		? Math.max(0, diffCalendarDays(todayIso, ex.etaDate))
 		: null;
+	const todayText = DEFAULT_TODAY_LABEL;
+	const examText = `Vizsga · ${formatShortHuDate(ex.examDate, refYear)}`;
+	const etaText = etaDays !== null && ex.etaDate ? `Befejezés · ${formatShortHuDate(ex.etaDate, refYear)}` : undefined;
 	const g = buildTimelineGeometry({
 		daysUntilExam: Math.max(0, ex.daysUntilExam),
 		bufferDays: Math.max(0, ex.bufferDays),
 		etaDays,
 		completedPct: ex.completedPct,
 		maxDaySpan,
+		todayLabel: todayText,
+		examLabel: examText,
+		etaLabel: etaText,
 	});
 
 	const svg = createSvgEl("svg", {
@@ -505,11 +653,11 @@ function buildExamTimelineSvg(
 			"text",
 			{
 				class: "ep-tl-label ep-tl-label-today",
-				x: g.todayX,
-				y: 41,
-				"text-anchor": "start",
+				x: g.todayLabel.x,
+				y: g.todayLabel.y,
+				"text-anchor": g.todayLabel.anchor,
 			},
-			"Ma",
+			todayText,
 		),
 	);
 
@@ -524,22 +672,21 @@ function buildExamTimelineSvg(
 			"stroke-width": 2,
 		}),
 	);
-	const examAnchor = g.examX > g.viewWidth - 96 ? "end" : g.examX < 72 ? "start" : "middle";
 	svg.appendChild(
 		createSvgEl(
 			"text",
 			{
 				class: "ep-tl-label ep-tl-label-exam",
-				x: g.examX,
-				y: g.staggerEtaLabel ? 10 : 41,
-				"text-anchor": examAnchor,
+				x: g.examLabel.x,
+				y: g.examLabel.y,
+				"text-anchor": g.examLabel.anchor,
 			},
-			`Vizsga · ${formatShortHuDate(ex.examDate, refYear)}`,
+			examText,
 		),
 	);
 
 	// ETA diamond marker (◆)
-	if (g.etaX !== null && ex.etaDate) {
+	if (g.etaX !== null && g.etaLabel !== null && etaText) {
 		const d = 4.5;
 		const pts = `${g.etaX},${g.trackY - d} ${g.etaX + d},${g.trackY} ${g.etaX},${g.trackY + d} ${g.etaX - d},${g.trackY}`;
 		svg.appendChild(
@@ -548,17 +695,16 @@ function buildExamTimelineSvg(
 				points: pts,
 			}),
 		);
-		const etaAnchor = g.etaX > g.viewWidth - 110 ? "end" : g.etaX < 90 ? "start" : "middle";
 		svg.appendChild(
 			createSvgEl(
 				"text",
 				{
 					class: g.isOverdue ? "ep-tl-label ep-tl-label-eta ep-tl-label-overdue" : "ep-tl-label ep-tl-label-eta",
-					x: g.etaX,
-					y: 41,
-					"text-anchor": etaAnchor,
+					x: g.etaLabel.x,
+					y: g.etaLabel.y,
+					"text-anchor": g.etaLabel.anchor,
 				},
-				`Befejezés · ${formatShortHuDate(ex.etaDate, refYear)}`,
+				etaText,
 			),
 		);
 	}
