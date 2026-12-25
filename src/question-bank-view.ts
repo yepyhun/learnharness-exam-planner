@@ -28,6 +28,19 @@ export interface QuestionBankTargetOption {
 export interface QuestionBankPanelCallbacks {
 	onSnapshotUpdated: (next: PlannerSnapshot, infoMessage?: string) => void;
 	onError: (error: unknown) => void;
+	dialogSignal?: AbortSignal;
+}
+
+export interface QuestionBankPanelUpdateProps {
+	containerName: string;
+	targets: readonly QuestionBankTargetOption[];
+	expectedQuestionCount?: number;
+}
+
+export interface QuestionBankPanelController {
+	readonly element: HTMLElement;
+	update(props: QuestionBankPanelUpdateProps): void;
+	dispose(): void;
 }
 
 const DIFFICULTY_LABEL: Record<QuestionDifficulty, string> = {
@@ -36,23 +49,46 @@ const DIFFICULTY_LABEL: Record<QuestionDifficulty, string> = {
 	hard: "Nehéz",
 };
 
-/** v4.1 Karcsú Vizsgakérdés-Bank panel (0 ai_variant, tiszta DOM-építés; ctx.documents.toMarkdown + OCR fallback). */
-export function renderQuestionBankPanel(
+function targetsEqual(
+	a: readonly QuestionBankTargetOption[],
+	b: readonly QuestionBankTargetOption[],
+): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		if (a[i]!.targetKey !== b[i]!.targetKey || a[i]!.title !== b[i]!.title) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Perzisztens Vizsgakérdés-Bank vezérlő: snapshot frissítéskor `.update()`-tel frissül, a futó műveletek és dialógusok életben maradnak. */
+export function createQuestionBankController(
 	ctx: PluginFrontendContext,
 	containerId: string,
 	containerName: string,
 	targets: readonly QuestionBankTargetOption[],
 	signal: AbortSignal,
 	callbacks: QuestionBankPanelCallbacks,
-): HTMLElement {
+): QuestionBankPanelController {
 	const root = createEl("div", { className: "ep-qbank-panel" });
-	const targetTitleByKey = new Map(targets.map((t) => [t.targetKey, t.title]));
+	const modalSignal = callbacks.dialogSignal ?? signal;
+
+	let currentContainerName = containerName;
+	let currentTargets: readonly QuestionBankTargetOption[] = [...targets];
+	let targetTitleByKey = new Map(currentTargets.map((t) => [t.targetKey, t.title]));
 
 	let loadedData: GetQuestionBankResult | null = null;
 	let loading = true;
+	let readingFile = false;
 	let extracting = false;
 	let saving = false;
+	let exporting = false;
 	let savingStyleProfile = false;
+	let styleProfileDirty = false;
+	let dialogMutating = 0;
+	let loadQuestionsSeq = 0;
+	const deletingQuestionIds = new Set<string>();
 	let styleProfileDraft = "";
 	let rawPaperText = "";
 	let sourceName: string | null = null;
@@ -64,34 +100,40 @@ export function renderQuestionBankPanel(
 	root.appendChild(innerHost);
 
 	let innerAbort: AbortController | null = null;
-	signal.addEventListener(
-		"abort",
-		() => {
-			innerAbort?.abort();
-		},
-		{ once: true },
-	);
+	let disposed = false;
+
+	const cleanupInner = (): void => {
+		innerAbort?.abort();
+		innerAbort = null;
+	};
+	signal.addEventListener("abort", cleanupInner, { once: true });
 
 	async function loadQuestions(): Promise<void> {
+		if (disposed || signal.aborted) return;
+		const mySeq = ++loadQuestionsSeq;
 		loading = true;
 		renderInner();
 		try {
 			const res = await ctx.call<GetQuestionBankResult>("get-question-bank", { containerId });
-			if (signal.aborted) return;
+			if (disposed || signal.aborted || mySeq !== loadQuestionsSeq) return;
 			loadedData = res;
-			styleProfileDraft = res.styleProfile;
+			if (!styleProfileDirty) {
+				styleProfileDraft = res.styleProfile;
+			}
 			localError = null;
 		} catch (err) {
-			if (signal.aborted) return;
+			if (disposed || signal.aborted || mySeq !== loadQuestionsSeq) return;
 			localError = formatErrorMessage(err);
 		} finally {
-			loading = false;
-			if (!signal.aborted) renderInner();
+			if (mySeq === loadQuestionsSeq) {
+				loading = false;
+				if (!disposed && !signal.aborted) renderInner();
+			}
 		}
 	}
 
 	function openManualQuestionDialog(): void {
-		if (signal.aborted) return;
+		if (disposed || modalSignal.aborted) return;
 		const handle = ctx.ui.openDialog(
 			{
 				title: "Új vizsgakérdés felvétele",
@@ -105,7 +147,7 @@ export function renderQuestionBankPanel(
 					});
 					const targetSelect = createEl("select", { className: "ep-select" });
 					targetSelect.appendChild(createEl("option", { text: "— Nincs tételhez rendelve —", attrs: { value: "" } }));
-					for (const t of targets) {
+					for (const t of currentTargets) {
 						targetSelect.appendChild(createEl("option", { text: t.title, attrs: { value: t.targetKey } }));
 					}
 					const typeInput = createEl("input", {
@@ -145,17 +187,30 @@ export function renderQuestionBankPanel(
 					box.appendChild(footer);
 					dlgEl.appendChild(box);
 
-					ctx.ui.mountButton(
+					let dialogSaving = false;
+					const cancelBtn = ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => handle.dispose() },
+						{
+							label: "Mégse",
+							variant: "ghost",
+							onClick: () => {
+								if (dialogSaving) return;
+								handle.dispose();
+							},
+						},
 						{ signal: dlgSignal },
 					);
-					ctx.ui.mountButton(
+					const saveBtn = ctx.ui.mountButton(
 						saveSlot,
 						{
 							label: "Mentés",
 							variant: "default",
 							onClick: async () => {
+								if (dialogSaving || dlgSignal.aborted) return;
+								dialogSaving = true;
+								dialogMutating += 1;
+								saveBtn.update({ label: "Mentés...", disabled: true });
+								cancelBtn.update({ disabled: true });
 								errEl.hidden = true;
 								try {
 									const next = await ctx.call<PlannerSnapshot>("save-exam-questions", {
@@ -171,11 +226,22 @@ export function renderQuestionBankPanel(
 										],
 									});
 									handle.dispose();
-									callbacks.onSnapshotUpdated(next, "Vizsgakérdés elmentve.");
-									await loadQuestions();
+									if (!modalSignal.aborted) {
+										callbacks.onSnapshotUpdated(next, "Vizsgakérdés elmentve.");
+									}
+									if (!disposed && !signal.aborted) {
+										await loadQuestions();
+									}
 								} catch (err) {
-									errEl.textContent = formatErrorMessage(err);
-									errEl.hidden = false;
+									if (!dlgSignal.aborted) {
+										dialogSaving = false;
+										saveBtn.update({ label: "Mentés", disabled: false });
+										cancelBtn.update({ disabled: false });
+										errEl.textContent = formatErrorMessage(err);
+										errEl.hidden = false;
+									}
+								} finally {
+									dialogMutating -= 1;
 								}
 							},
 						},
@@ -183,12 +249,12 @@ export function renderQuestionBankPanel(
 					);
 				},
 			},
-			{ signal },
+			{ signal: modalSignal },
 		);
 	}
 
 	function openImportQuestionsDialog(): void {
-		if (signal.aborted) return;
+		if (disposed || modalSignal.aborted) return;
 		const handle = ctx.ui.openDialog(
 			{
 				title: "Kérdésbank import (.json)",
@@ -210,17 +276,30 @@ export function renderQuestionBankPanel(
 					box.appendChild(footer);
 					dlgEl.appendChild(box);
 
-					ctx.ui.mountButton(
+					let dialogImporting = false;
+					const cancelBtn = ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => handle.dispose() },
+						{
+							label: "Mégse",
+							variant: "ghost",
+							onClick: () => {
+								if (dialogImporting) return;
+								handle.dispose();
+							},
+						},
 						{ signal: dlgSignal },
 					);
-					ctx.ui.mountButton(
+					const mergeBtn = ctx.ui.mountButton(
 						mergeSlot,
 						{
 							label: "Importálás (összefésülés)",
 							variant: "default",
 							onClick: async () => {
+								if (dialogImporting || dlgSignal.aborted) return;
+								dialogImporting = true;
+								dialogMutating += 1;
+								mergeBtn.update({ label: "Importálás...", disabled: true });
+								cancelBtn.update({ disabled: true });
 								errEl.hidden = true;
 								try {
 									const next = await ctx.call<PlannerSnapshot>("import-question-bank", {
@@ -228,11 +307,22 @@ export function renderQuestionBankPanel(
 										rawJson: area.value,
 									});
 									handle.dispose();
-									callbacks.onSnapshotUpdated(next, "Kérdésbank sikeresen importálva.");
-									await loadQuestions();
+									if (!modalSignal.aborted) {
+										callbacks.onSnapshotUpdated(next, "Kérdésbank sikeresen importálva.");
+									}
+									if (!disposed && !signal.aborted) {
+										await loadQuestions();
+									}
 								} catch (err) {
-									errEl.textContent = formatErrorMessage(err);
-									errEl.hidden = false;
+									if (!dlgSignal.aborted) {
+										dialogImporting = false;
+										mergeBtn.update({ label: "Importálás (összefésülés)", disabled: false });
+										cancelBtn.update({ disabled: false });
+										errEl.textContent = formatErrorMessage(err);
+										errEl.hidden = false;
+									}
+								} finally {
+									dialogMutating -= 1;
 								}
 							},
 						},
@@ -240,12 +330,12 @@ export function renderQuestionBankPanel(
 					);
 				},
 			},
-			{ signal },
+			{ signal: modalSignal },
 		);
 	}
 
 	function renderInner(): void {
-		if (signal.aborted) return;
+		if (disposed || signal.aborted) return;
 		innerAbort?.abort();
 		innerAbort = new AbortController();
 		const s = innerAbort.signal;
@@ -260,7 +350,7 @@ export function renderQuestionBankPanel(
 		topBar.appendChild(
 			createEl("span", {
 				className: "ep-muted ep-small",
-				text: `${containerName} — valódi vizsgakérdések (Practice referencia-minták)`,
+				text: `${currentContainerName} — valódi vizsgakérdések (Practice referencia-minták)`,
 			}),
 		);
 		const btnGroup = createEl("div", { className: "ep-action-group" });
@@ -273,19 +363,27 @@ export function renderQuestionBankPanel(
 			{ label: "Kézi kérdés", icon: STATIC_PLUS_SVG, variant: "outline", size: "xs", onClick: openManualQuestionDialog },
 			{ signal: s },
 		);
-		ctx.ui.mountButton(
+		const expBtn = ctx.ui.mountButton(
 			expSlot,
 			{
-				label: "Export",
+				label: exporting ? "Export..." : "Export",
 				icon: STATIC_EXPORT_SVG,
 				variant: "ghost",
 				size: "xs",
+				disabled: exporting,
 				onClick: async () => {
+					if (exporting || disposed || modalSignal.aborted) return;
+					exporting = true;
+					expBtn.update({ label: "Export...", disabled: true });
 					try {
 						const res = await ctx.call<ExportQuestionBankResult>("export-question-bank", {});
-						await copyTextWithDialogFallback(ctx, "Kérdésbank export (.json)", res.json, s);
+						if (disposed || modalSignal.aborted) return;
+						await copyTextWithDialogFallback(ctx, "Kérdésbank export (.json)", res.json, modalSignal);
 					} catch (err) {
-						callbacks.onError(err);
+						if (!disposed && !signal.aborted) callbacks.onError(err);
+					} finally {
+						exporting = false;
+						if (!disposed && !signal.aborted) renderInner();
 					}
 				},
 			},
@@ -306,10 +404,11 @@ export function renderQuestionBankPanel(
 			className: "ep-sr-only",
 			attrs: { type: "file", accept: ".pdf,.md,.txt,text/plain,text/markdown,application/pdf" },
 		});
+		fileInput.disabled = readingFile || extracting || saving;
 		const fileLabelBtn = createEl(
 			"label",
 			{ className: "ep-file-picker-btn" },
-			createEl("span", { text: "Fájl kiválasztása (PDF / MD / TXT)" }),
+			createEl("span", { text: readingFile ? "Fájl feldolgozása..." : "Fájl kiválasztása (PDF / MD / TXT)" }),
 			fileInput,
 		);
 		const fileHint = createEl("span", {
@@ -319,12 +418,16 @@ export function renderQuestionBankPanel(
 		fileInput.addEventListener(
 			"change",
 			async () => {
+				if (readingFile || extracting || saving || disposed || signal.aborted) return;
 				const file = fileInput.files?.[0];
 				if (!file) return;
+				readingFile = true;
 				localError = null;
 				sourceName = file.name;
+				renderInner();
 				try {
-					const converted = await ctx.documents.toMarkdown(file, { signal: s });
+					const converted = await ctx.documents.toMarkdown(file, { signal });
+					if (disposed || signal.aborted) return;
 					const md = converted.markdown?.trim() ?? "";
 					if (!md) {
 						localError =
@@ -333,9 +436,13 @@ export function renderQuestionBankPanel(
 						rawPaperText = md;
 					}
 				} catch (err) {
-					localError = `${formatDocumentExtractionError(err)} Beillesztheted a szöveget közvetlenül az alábbi mezőbe is.`;
+					if (!disposed && !signal.aborted) {
+						localError = `${formatDocumentExtractionError(err)} Beillesztheted a szöveget közvetlenül az alábbi mezőbe is.`;
+					}
+				} finally {
+					readingFile = false;
+					if (!disposed && !signal.aborted) renderInner();
 				}
-				if (!signal.aborted) renderInner();
 			},
 			{ signal: s },
 		);
@@ -369,8 +476,9 @@ export function renderQuestionBankPanel(
 				icon: STATIC_SPARKLES_SVG,
 				variant: "secondary",
 				size: "sm",
-				disabled: extracting || saving,
+				disabled: readingFile || extracting || saving,
 				onClick: async () => {
+					if (readingFile || extracting || saving || disposed || signal.aborted) return;
 					if (!rawPaperText.trim()) {
 						localError = "Illessz be vizsgasor szöveget vagy tölts fel egy fájlt előbb.";
 						renderInner();
@@ -385,14 +493,14 @@ export function renderQuestionBankPanel(
 							rawText: rawPaperText,
 							sourceName,
 						});
-						if (signal.aborted) return;
+						if (disposed || signal.aborted) return;
 						preview = res;
 						previewChecked = res.questions.map(() => true);
 					} catch (err) {
-						if (!signal.aborted) localError = formatErrorMessage(err);
+						if (!disposed && !signal.aborted) localError = formatErrorMessage(err);
 					} finally {
 						extracting = false;
-						if (!signal.aborted) renderInner();
+						if (!disposed && !signal.aborted) renderInner();
 					}
 				},
 			},
@@ -449,9 +557,9 @@ export function renderQuestionBankPanel(
 					label: saving ? "Mentés..." : "Kijelöltek mentése",
 					variant: "default",
 					size: "sm",
-					disabled: saving,
+					disabled: saving || extracting || readingFile,
 					onClick: async () => {
-						if (!preview) return;
+						if (saving || extracting || readingFile || !preview || disposed || signal.aborted) return;
 						const chosen = preview.questions.filter((_, idx) => previewChecked[idx] !== false);
 						if (chosen.length === 0) {
 							localError = "Legalább egy kérdést jelölj ki mentéshez.";
@@ -468,16 +576,16 @@ export function renderQuestionBankPanel(
 								styleProfile: preview.styleProfile,
 								sourceName,
 							});
-							if (signal.aborted) return;
+							if (disposed || signal.aborted) return;
 							preview = null;
 							rawPaperText = "";
 							callbacks.onSnapshotUpdated(next, `${chosen.length} vizsgakérdés elmentve.`);
 							await loadQuestions();
 						} catch (err) {
-							if (!signal.aborted) localError = formatErrorMessage(err);
+							if (!disposed && !signal.aborted) localError = formatErrorMessage(err);
 						} finally {
 							saving = false;
-							if (!signal.aborted) renderInner();
+							if (!disposed && !signal.aborted) renderInner();
 						}
 					},
 				},
@@ -489,7 +597,9 @@ export function renderQuestionBankPanel(
 					label: "Elvetés",
 					variant: "ghost",
 					size: "sm",
+					disabled: saving,
 					onClick: () => {
+						if (saving) return;
 						preview = null;
 						renderInner();
 					},
@@ -541,7 +651,7 @@ export function renderQuestionBankPanel(
 				size: "xs",
 				disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN,
 				onClick: async () => {
-					if (savingStyleProfile) return;
+					if (savingStyleProfile || disposed || signal.aborted) return;
 					savingStyleProfile = true;
 					localError = null;
 					renderInner();
@@ -550,17 +660,18 @@ export function renderQuestionBankPanel(
 							containerId,
 							styleProfile: styleProfileDraft,
 						});
-						if (signal.aborted) return;
+						if (disposed || signal.aborted) return;
+						styleProfileDirty = false;
 						savingStyleProfile = false;
 						callbacks.onSnapshotUpdated(next, "Vizsgastílus-profil elmentve.");
 						await loadQuestions();
 					} catch (err) {
-						if (!signal.aborted) {
+						if (!disposed && !signal.aborted) {
 							localError = formatErrorMessage(err);
 						}
 					} finally {
 						savingStyleProfile = false;
-						if (!signal.aborted) {
+						if (!disposed && !signal.aborted) {
 							renderInner();
 						}
 					}
@@ -572,6 +683,7 @@ export function renderQuestionBankPanel(
 			"input",
 			() => {
 				styleProfileDraft = styleArea.value;
+				styleProfileDirty = true;
 				styleCounter.textContent = `${styleProfileDraft.length} / ${MAX_STYLE_PROFILE_LEN}`;
 				styleSaveBtn.update({
 					disabled: savingStyleProfile || styleProfileDraft.length > MAX_STYLE_PROFILE_LEN,
@@ -625,21 +737,30 @@ export function renderQuestionBankPanel(
 			info.appendChild(meta);
 
 			const delSlot = createEl("span");
-			ctx.ui.mountButton(
+			const isDeleting = deletingQuestionIds.has(q.id);
+			const delBtn = ctx.ui.mountButton(
 				delSlot,
 				{
-					label: "Törlés",
+					label: isDeleting ? "Törlés..." : "Törlés",
 					variant: "ghost",
 					size: "xs",
+					disabled: isDeleting,
 					onClick: async () => {
+						if (deletingQuestionIds.has(q.id) || disposed || signal.aborted) return;
+						deletingQuestionIds.add(q.id);
+						delBtn.update({ label: "Törlés...", disabled: true });
 						try {
 							const next = await ctx.call<PlannerSnapshot>("delete-exam-question", {
 								questionId: q.id,
 							});
+							if (disposed || signal.aborted) return;
 							callbacks.onSnapshotUpdated(next, "Vizsgakérdés törölve.");
 							await loadQuestions();
 						} catch (err) {
-							callbacks.onError(err);
+							if (!disposed && !signal.aborted) callbacks.onError(err);
+						} finally {
+							deletingQuestionIds.delete(q.id);
+							if (!disposed && !signal.aborted) renderInner();
 						}
 					},
 				},
@@ -652,5 +773,57 @@ export function renderQuestionBankPanel(
 	}
 
 	void loadQuestions();
-	return root;
+
+	return {
+		element: root,
+		update(next: QuestionBankPanelUpdateProps): void {
+			if (disposed || signal.aborted) return;
+			const nameChanged = next.containerName !== currentContainerName;
+			const targetListChanged = !targetsEqual(currentTargets, next.targets);
+			if (nameChanged) {
+				currentContainerName = next.containerName;
+			}
+			if (targetListChanged) {
+				currentTargets = [...next.targets];
+				targetTitleByKey = new Map(currentTargets.map((t) => [t.targetKey, t.title]));
+			}
+			if (
+				next.expectedQuestionCount !== undefined &&
+				loadedData !== null &&
+				next.expectedQuestionCount !== loadedData.questions.length &&
+				!loading &&
+				!saving &&
+				!savingStyleProfile &&
+				!extracting &&
+				!readingFile &&
+				dialogMutating === 0 &&
+				deletingQuestionIds.size === 0
+			) {
+				void loadQuestions();
+				return;
+			}
+			if ((nameChanged || targetListChanged) && !loading) {
+				renderInner();
+			}
+		},
+		dispose(): void {
+			if (disposed) return;
+			disposed = true;
+			signal.removeEventListener("abort", cleanupInner);
+			cleanupInner();
+			innerHost.replaceChildren();
+		},
+	};
+}
+
+/** v4.1 Karcsú Vizsgakérdés-Bank panel (0 ai_variant, tiszta DOM-építés; ctx.documents.toMarkdown + OCR fallback). */
+export function renderQuestionBankPanel(
+	ctx: PluginFrontendContext,
+	containerId: string,
+	containerName: string,
+	targets: readonly QuestionBankTargetOption[],
+	signal: AbortSignal,
+	callbacks: QuestionBankPanelCallbacks,
+): HTMLElement {
+	return createQuestionBankController(ctx, containerId, containerName, targets, signal, callbacks).element;
 }

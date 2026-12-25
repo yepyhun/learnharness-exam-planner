@@ -38,6 +38,9 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 		let errorText: string | null = null;
 		let infoText: string | null = null;
 		let renderAbort: AbortController | null = null;
+		let loadSeq = 0;
+		let saveSeq = 0;
+		let lastRevision = -1;
 
 		const buildSchema = (loaded: ListAiModelsResult): PluginSettingsSchema => {
 			const defaultLabel = loaded.effectiveDefault
@@ -207,16 +210,26 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 
 		const loadModels = async (): Promise<void> => {
 			if (signal.aborted) return;
+			const myLoadSeq = ++loadSeq;
 			try {
 				const [modelsRes, snap] = await Promise.all([
 					ctx.call<ListAiModelsResult>("list-ai-models", {}),
 					ctx.call<PlannerSnapshot>("get-state", {}),
 				]);
-				if (signal.aborted) return;
-				data = modelsRes;
+				if (signal.aborted || myLoadSeq !== loadSeq) return;
+				const snapRev = typeof snap?.state?.revision === "number" ? snap.state.revision : -1;
+				if (snapRev >= 0 && snapRev < lastRevision) return;
+				if (snapRev >= 0) {
+					lastRevision = snapRev;
+				}
+				data = {
+					...modelsRes,
+					aiSettings: snap.aiSettings ?? modelsRes.aiSettings,
+				};
 				practiceSettings = snap.practiceSettings ?? { ...DEFAULT_PRACTICE_SETTINGS };
 				errorText = null;
 			} catch (error) {
+				if (signal.aborted || myLoadSeq !== loadSeq) return;
 				errorText = formatErrorMessage(error);
 			}
 			render();
@@ -224,6 +237,8 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 
 		const savePracticePatch = async (patch: Partial<PracticeFsrsSettings>): Promise<void> => {
 			if (signal.aborted) return;
+			loadSeq += 1;
+			const mySaveSeq = ++saveSeq;
 			errorText = null;
 			infoText = null;
 			try {
@@ -231,18 +246,35 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 					...patch,
 				});
 				if (signal.aborted) return;
+				const snapRev = typeof snap?.state?.revision === "number" ? snap.state.revision : -1;
+				if (snapRev >= 0) {
+					if (snapRev < lastRevision) return;
+					lastRevision = snapRev;
+				} else if (mySaveSeq !== saveSeq) {
+					return;
+				}
 				practiceSettings = snap.practiceSettings;
-				infoText = "Gyakorlási beállítások elmentve.";
+				if (data && snap.aiSettings) {
+					data = { ...data, aiSettings: snap.aiSettings };
+				}
+				if (mySaveSeq === saveSeq) {
+					infoText = "Gyakorlási beállítások elmentve.";
+				}
 				render();
 			} catch (error) {
-				errorText = formatErrorMessage(error);
-				render();
+				if (signal.aborted) return;
+				if (mySaveSeq === saveSeq) {
+					errorText = formatErrorMessage(error);
+					render();
+				}
 				throw error;
 			}
 		};
 
 		const savePatch = async (patch: Partial<ExamPlannerAiSettings>): Promise<void> => {
 			if (signal.aborted) return;
+			loadSeq += 1;
+			const mySaveSeq = ++saveSeq;
 			errorText = null;
 			infoText = null;
 			try {
@@ -250,14 +282,29 @@ export function registerExamPlannerSettings(ctx: PluginFrontendContext): () => v
 					...patch,
 				});
 				if (signal.aborted) return;
-				if (data) {
+				const snapRev = typeof snap?.state?.revision === "number" ? snap.state.revision : -1;
+				if (snapRev >= 0) {
+					if (snapRev < lastRevision) return;
+					lastRevision = snapRev;
+				} else if (mySaveSeq !== saveSeq) {
+					return;
+				}
+				if (data && snap.aiSettings) {
 					data = { ...data, aiSettings: snap.aiSettings };
 				}
-				infoText = "Beállítások elmentve.";
+				if (snap.practiceSettings) {
+					practiceSettings = snap.practiceSettings;
+				}
+				if (mySaveSeq === saveSeq) {
+					infoText = "Beállítások elmentve.";
+				}
 				render();
 			} catch (error) {
-				errorText = formatErrorMessage(error);
-				render();
+				if (signal.aborted) return;
+				if (mySaveSeq === saveSeq) {
+					errorText = formatErrorMessage(error);
+					render();
+				}
 				throw error;
 			}
 		};

@@ -1770,6 +1770,7 @@ describe("S7: C-03 Real disk E2E on built dist/backend.cjs (plugin-message -> mo
 
 		const nowMs = Date.now();
 		const reviewAt1 = nowMs - 60_000;
+		const futureExamDate = new Date(nowMs + 30 * 86_400_000).toISOString().slice(0, 10);
 		const futureDueDay = "2099-01-01";
 		const pastDueDay = "2020-01-01";
 
@@ -1844,7 +1845,7 @@ describe("S7: C-03 Real disk E2E on built dist/backend.cjs (plugin-message -> mo
 			const cSnap = await h.call<PlannerSnapshot>("save-course", {
 				name: "Adatszerkezetek",
 				color: "#3b82f6",
-				examDate: "2026-12-20",
+				examDate: futureExamDate,
 				subjectAliases: ["DSA"],
 			});
 			const courseId = cSnap.state.courses[0]!.id;

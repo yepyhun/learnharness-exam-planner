@@ -150,6 +150,7 @@ function mountProposeProgressCard(
 	let loading = proposalId !== null && tool.state === "output-available";
 	let busy = false;
 	let practiceBusy = false;
+	let loadSeq = 0;
 	let cardError: string | null = null;
 
 	// Non-blocking Flashcards availability & freeze state
@@ -359,6 +360,7 @@ function mountProposeProgressCard(
 			);
 		} else {
 			// Pending + létező tétel -> inline szerkeszthető űrlap
+			const controlsLocked = busy || practiceBusy;
 			card.appendChild(
 				createEl("div", {
 					className: "ep-muted ep-small",
@@ -378,7 +380,7 @@ function mountProposeProgressCard(
 				if (st === draftStatus) opt.selected = true;
 				statusSelect.appendChild(opt);
 			}
-			statusSelect.disabled = busy;
+			statusSelect.disabled = controlsLocked;
 			statusSelect.addEventListener(
 				"change",
 				() => {
@@ -390,7 +392,7 @@ function mountProposeProgressCard(
 
 			const confWidget = createConfidenceSelectWidget({
 				value: draftConfidence,
-				disabled: busy,
+				disabled: controlsLocked,
 				ariaLabel: "Javasolt magabiztosság",
 				signal: rSignal,
 				onChange: (next) => {
@@ -410,7 +412,7 @@ function mountProposeProgressCard(
 				},
 			});
 			noteArea.value = draftNoteAppend;
-			noteArea.disabled = busy;
+			noteArea.disabled = controlsLocked;
 			const noteHeadroom = createEl("div", { className: "ep-notes-meta ep-small ep-tabular" });
 			const syncNoteHeadroom = (): void => {
 				const existingNotes = loaded?.currentTopic?.notes ?? "";
@@ -446,10 +448,11 @@ function mountProposeProgressCard(
 					label: busy ? "Mentés..." : "Jóváhagyás",
 					variant: "default",
 					size: "sm",
-					disabled: busy,
+					disabled: controlsLocked,
 					onClick: async () => {
-						if (busy || !proposalId) return;
+						if (busy || practiceBusy || !proposalId) return;
 						busy = true;
+						loadSeq += 1;
 						cardError = null;
 						render();
 						try {
@@ -461,6 +464,7 @@ function mountProposeProgressCard(
 								linkCurrentSession: draftLinkSession,
 							});
 							if (!signal.aborted) {
+								loadSeq += 1;
 								loaded = {
 									proposal: res.proposal,
 									topicExists: true,
@@ -488,10 +492,11 @@ function mountProposeProgressCard(
 					label: "Elvetés",
 					variant: "ghost",
 					size: "sm",
-					disabled: busy,
+					disabled: controlsLocked,
 					onClick: async () => {
-						if (busy || !proposalId) return;
+						if (busy || practiceBusy || !proposalId) return;
 						busy = true;
+						loadSeq += 1;
 						cardError = null;
 						render();
 						try {
@@ -499,6 +504,7 @@ function mountProposeProgressCard(
 								proposalId,
 							});
 							if (!signal.aborted) {
+								loadSeq += 1;
 								loaded = {
 									proposal: res.proposal,
 									topicExists: loaded?.topicExists ?? true,
@@ -721,6 +727,7 @@ function mountProposeProgressCard(
 					onClick: async () => {
 						if (busy || practiceBusy || signal.aborted) return;
 						practiceBusy = true;
+						loadSeq += 1;
 						cardError = null;
 						render();
 						try {
@@ -736,6 +743,7 @@ function mountProposeProgressCard(
 									},
 								);
 								if (signal.aborted) return;
+								loadSeq += 1;
 								loaded = {
 									proposal: appliedRes.proposal,
 									topicExists: true,
@@ -779,12 +787,17 @@ function mountProposeProgressCard(
 
 	const loadProposal = async (): Promise<void> => {
 		if (!proposalId || signal.aborted) return;
+		const mySeq = ++loadSeq;
 		try {
-			const prevStatus = loaded?.proposal?.status;
 			const hadError = cardError !== null;
 			const res = await ctx.call<GetProgressProposalResult>("get-progress-proposal", { proposalId });
-			if (signal.aborted) return;
-			const statusChanged = prevStatus !== res.proposal?.status;
+			if (signal.aborted || mySeq !== loadSeq || busy || practiceBusy) return;
+			const prevStatus = loaded?.proposal?.status;
+			const nextStatus = res.proposal?.status;
+			if ((prevStatus === "applied" || prevStatus === "dismissed") && nextStatus === "pending") {
+				return;
+			}
+			const statusChanged = prevStatus !== nextStatus;
 			loaded = res;
 			loading = false;
 			cardError = null;
@@ -796,7 +809,7 @@ function mountProposeProgressCard(
 				render();
 			}
 		} catch (error) {
-			if (signal.aborted) return;
+			if (signal.aborted || mySeq !== loadSeq || busy || practiceBusy) return;
 			loading = false;
 			cardError = formatErrorMessage(error);
 			render();

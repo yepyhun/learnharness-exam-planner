@@ -322,27 +322,48 @@ export interface StudyClipsPanelOptions {
 	blobCache: ClipImageBlobCache;
 	onSummaryChanged?: (summary: StudyClipsSummary, infoMessage?: string) => void;
 	onError?: (error: unknown) => void;
+	dialogSignal?: AbortSignal;
+	expectedCourseClipCount?: number;
 }
 
-export function renderStudyClipsPanel(
+export interface StudyClipsPanelController {
+	readonly element: HTMLElement;
+	update(nextOpts: StudyClipsPanelOptions): void;
+	dispose(): void;
+}
+
+function topicMetadataSignature(topics: readonly Topic[]): string {
+	return topics.map((t) => `${t.id}:${t.order}:${t.title}`).join("|");
+}
+
+/** Perzisztens Hasznos részek vezérlő: snapshot frissítéskor `.update()`-tel frissül, az 5 mp-es undo toast és a dialógusok életben maradnak. */
+export function createStudyClipsController(
 	ctx: PluginFrontendContext,
-	opts: StudyClipsPanelOptions,
+	initialOpts: StudyClipsPanelOptions,
 	signal: AbortSignal,
-): HTMLElement {
+): StudyClipsPanelController {
+	let opts = initialOpts;
+	const modalSignal = opts.dialogSignal ?? signal;
+
 	const root = createEl("div", { className: "ep-clips-panel" });
 	const innerHost = createEl("div", { className: "ep-clips-inner" });
 	root.appendChild(innerHost);
 
-	const courseTopics = opts.allTopics
+	let courseTopics = opts.allTopics
 		.filter((t) => t.courseId === opts.course.id)
 		.sort((a, b) => a.order - b.order);
+	let lastTopicSig = topicMetadataSignature(courseTopics);
 
 	let clips: StudyClip[] = [];
 	let loading = true;
+	let mutatingClips = 0;
+	let loadClipsSeq = 0;
+	let disposed = false;
 	let localError: string | null = null;
 	let undoToast: { clipId: string; message: string } | null = null;
 	let undoTimer: ReturnType<typeof setTimeout> | null = null;
 	let innerAbort: AbortController | null = null;
+	const listenerAbort = new AbortController();
 
 	const clearUndoTimer = () => {
 		if (undoTimer) {
@@ -351,15 +372,16 @@ export function renderStudyClipsPanel(
 		}
 	};
 
-	signal.addEventListener(
-		"abort",
-		() => {
-			clearUndoTimer();
-			innerAbort?.abort();
-			innerAbort = null;
-		},
-		{ once: true },
-	);
+	const cleanupController = () => {
+		if (disposed) return;
+		disposed = true;
+		clearUndoTimer();
+		innerAbort?.abort();
+		innerAbort = null;
+		listenerAbort.abort();
+	};
+
+	signal.addEventListener("abort", cleanupController, { once: true });
 
 	function getEntries(): FlipbookEntry[] {
 		return buildFlipbookEntries({
@@ -384,23 +406,28 @@ export function renderStudyClipsPanel(
 	}
 
 	async function loadClips(): Promise<void> {
+		if (disposed || signal.aborted) return;
+		const mySeq = ++loadClipsSeq;
 		loading = true;
 		renderInner();
 		try {
 			const res = await ctx.call<GetStudyClipsResult>("get-study-clips", { courseId: opts.course.id });
-			if (signal.aborted) return;
+			if (disposed || signal.aborted || mySeq !== loadClipsSeq) return;
 			clips = res.clips;
 			localError = null;
 		} catch (err) {
-			if (signal.aborted) return;
+			if (disposed || signal.aborted || mySeq !== loadClipsSeq) return;
 			localError = formatErrorMessage(err);
 		} finally {
-			loading = false;
-			if (!signal.aborted) renderInner();
+			if (mySeq === loadClipsSeq) {
+				loading = false;
+				if (!disposed && !signal.aborted) renderInner();
+			}
 		}
 	}
 
 	async function savePastedImageFile(file: File): Promise<void> {
+		if (disposed || signal.aborted) return;
 		const targetTopic = getActiveTopicForPaste();
 		if (!targetTopic) {
 			localError = "Adj hozzá legalább egy tételt ehhez a tantárgyhoz, mielőtt képet illesztesz be.";
@@ -412,9 +439,10 @@ export function renderStudyClipsPanel(
 			renderInner();
 			return;
 		}
+		mutatingClips += 1;
 		try {
 			const ab = await file.arrayBuffer();
-			if (signal.aborted) return;
+			if (disposed || signal.aborted) return;
 			const dataBase64 = uint8ToBase64(new Uint8Array(ab));
 			const alt = file.name && file.name !== "image.png" ? file.name.replace(/\.[^.]+$/, "").trim() : undefined;
 			const saved = await ctx.call<SaveStudyClipResult>("save-study-clip", {
@@ -422,7 +450,9 @@ export function renderStudyClipsPanel(
 				topicId: targetTopic.id,
 				blocks: [{ kind: "image-upload", dataBase64, ...(alt ? { alt } : {}) }],
 			});
-			if (signal.aborted) return;
+			if (disposed || signal.aborted) return;
+			loadClipsSeq += 1;
+			loading = false;
 			clips = [...clips, saved.clip];
 			opts.viewState.focusedTopicId = targetTopic.id;
 			localError = null;
@@ -432,20 +462,26 @@ export function renderStudyClipsPanel(
 				message: `✓ Kép elmentve · ${saved.topicTitle}`,
 			};
 			undoTimer = setTimeout(() => {
+				undoTimer = null;
 				undoToast = null;
-				if (!signal.aborted) renderInner();
+				if (!disposed && !signal.aborted) renderInner();
 			}, 5000);
+			if (typeof (undoTimer as { unref?: () => void }).unref === "function") {
+				(undoTimer as { unref?: () => void }).unref!();
+			}
 			opts.onSummaryChanged?.(saved.summary);
 			renderInner();
 		} catch (err) {
-			if (signal.aborted) return;
+			if (disposed || signal.aborted) return;
 			localError = formatErrorMessage(err);
 			renderInner();
+		} finally {
+			mutatingClips -= 1;
 		}
 	}
 
 	function openImageLightbox(url: string, alt?: string): void {
-		if (signal.aborted) return;
+		if (disposed || modalSignal.aborted) return;
 		const handle = ctx.ui.openDialog(
 			{
 				title: alt || "Mentett ábra",
@@ -471,12 +507,12 @@ export function renderStudyClipsPanel(
 					);
 				},
 			},
-			{ signal },
+			{ signal: modalSignal },
 		);
 	}
 
 	function openMoveClipDialog(clip: StudyClip): void {
-		if (signal.aborted) return;
+		if (disposed || modalSignal.aborted) return;
 		const coursesWithTopics = opts.allCourses
 			.map((c) => ({
 				course: c,
@@ -555,9 +591,17 @@ export function renderStudyClipsPanel(
 					box.appendChild(footer);
 					dlgEl.appendChild(box);
 
-					ctx.ui.mountButton(
+					let moving = false;
+					const cancelBtn = ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => handle.dispose() },
+						{
+							label: "Mégse",
+							variant: "ghost",
+							onClick: () => {
+								if (moving) return;
+								handle.dispose();
+							},
+						},
 						{ signal: dlgSignal },
 					);
 					const moveBtn = ctx.ui.mountButton(
@@ -566,7 +610,11 @@ export function renderStudyClipsPanel(
 							label: "Áthelyezés",
 							variant: "default",
 							onClick: async () => {
+								if (moving || dlgSignal.aborted) return;
+								moving = true;
+								mutatingClips += 1;
 								moveBtn.update({ label: "Mentés...", disabled: true });
+								cancelBtn.update({ disabled: true });
 								errEl.hidden = true;
 								try {
 									const res = await ctx.call<MoveStudyClipResult>("move-study-clip", {
@@ -575,6 +623,8 @@ export function renderStudyClipsPanel(
 										targetTopicId,
 									});
 									handle.dispose();
+									loadClipsSeq += 1;
+									loading = false;
 									if (targetCourseId === opts.course.id) {
 										clips = clips.map((c) => (c.id === clip.id ? res.clip : c));
 										opts.viewState.focusedTopicId = targetTopicId;
@@ -582,11 +632,17 @@ export function renderStudyClipsPanel(
 										clips = clips.filter((c) => c.id !== clip.id);
 									}
 									opts.onSummaryChanged?.(res.summary, "Mentés áthelyezve.");
-									if (!signal.aborted) renderInner();
+									if (!disposed && !signal.aborted) renderInner();
 								} catch (err) {
-									moveBtn.update({ label: "Áthelyezés", disabled: false });
-									errEl.textContent = formatErrorMessage(err);
-									errEl.hidden = false;
+									if (!dlgSignal.aborted) {
+										moving = false;
+										moveBtn.update({ label: "Áthelyezés", disabled: false });
+										cancelBtn.update({ disabled: false });
+										errEl.textContent = formatErrorMessage(err);
+										errEl.hidden = false;
+									}
+								} finally {
+									mutatingClips -= 1;
 								}
 							},
 						},
@@ -594,12 +650,12 @@ export function renderStudyClipsPanel(
 					);
 				},
 			},
-			{ signal },
+			{ signal: modalSignal },
 		);
 	}
 
 	function openDeleteClipConfirm(clip: StudyClip): void {
-		if (signal.aborted) return;
+		if (disposed || modalSignal.aborted) return;
 		const handle = ctx.ui.openDialog(
 			{
 				title: "Mentés törlése",
@@ -619,28 +675,45 @@ export function renderStudyClipsPanel(
 					box.appendChild(footer);
 					dlgEl.appendChild(box);
 
-					ctx.ui.mountButton(
+					let deleting = false;
+					const cancelBtn = ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => handle.dispose() },
+						{
+							label: "Mégse",
+							variant: "ghost",
+							onClick: () => {
+								if (deleting) return;
+								handle.dispose();
+							},
+						},
 						{ signal: dlgSignal },
 					);
-					ctx.ui.mountButton(
+					const delBtn = ctx.ui.mountButton(
 						delSlot,
 						{
 							label: "Törlés",
 							variant: "destructive",
 							onClick: async () => {
+								if (deleting || dlgSignal.aborted) return;
+								deleting = true;
+								mutatingClips += 1;
+								delBtn.update({ label: "Törlés...", disabled: true });
+								cancelBtn.update({ disabled: true });
 								try {
 									const res = await ctx.call<DeleteStudyClipResult>("delete-study-clip", {
 										clipId: clip.id,
 									});
 									handle.dispose();
+									loadClipsSeq += 1;
+									loading = false;
 									clips = clips.filter((c) => c.id !== clip.id);
 									opts.onSummaryChanged?.(res.summary, "Mentés törölve.");
-									if (!signal.aborted) renderInner();
+									if (!disposed && !signal.aborted) renderInner();
 								} catch (err) {
 									handle.dispose();
 									opts.onError?.(err);
+								} finally {
+									mutatingClips -= 1;
 								}
 							},
 						},
@@ -648,7 +721,7 @@ export function renderStudyClipsPanel(
 					);
 				},
 			},
-			{ signal },
+			{ signal: modalSignal },
 		);
 	}
 
@@ -840,15 +913,22 @@ export function renderStudyClipsPanel(
 					async () => {
 						undoBtn.disabled = true;
 						clearUndoTimer();
+						mutatingClips += 1;
 						try {
 							const res = await ctx.call<DeleteStudyClipResult>("delete-study-clip", { clipId: clipIdToUndo });
+							if (disposed || signal.aborted) return;
+							loadClipsSeq += 1;
+							loading = false;
 							clips = clips.filter((c) => c.id !== clipIdToUndo);
 							undoToast = null;
 							opts.onSummaryChanged?.(res.summary, "Mentés visszavonva.");
-							if (!signal.aborted) renderInner();
+							renderInner();
 						} catch (err) {
+							if (disposed || signal.aborted) return;
 							localError = formatErrorMessage(err);
-							if (!signal.aborted) renderInner();
+							renderInner();
+						} finally {
+							mutatingClips -= 1;
 						}
 					},
 					{ signal: innerSignal },
@@ -1060,7 +1140,7 @@ export function renderStudyClipsPanel(
 	// Billentyű-navigáció (← / →) és Ctrl+V képbeillesztés
 	if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
 		const onKeyDown = (ev: KeyboardEvent) => {
-			if (signal.aborted) return;
+			if (disposed || signal.aborted) return;
 			if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
 			if (shouldIgnoreFlipbookKeyEvent(ev, document)) return;
 			const entries = getEntries();
@@ -1070,7 +1150,7 @@ export function renderStudyClipsPanel(
 		};
 
 		const onPaste = (ev: ClipboardEvent) => {
-			if (signal.aborted) return;
+			if (disposed || signal.aborted) return;
 			if (shouldIgnoreFlipbookKeyEvent({ target: ev.target }, document)) return;
 			const items = ev.clipboardData?.items;
 			if (!items) return;
@@ -1087,10 +1167,49 @@ export function renderStudyClipsPanel(
 			}
 		};
 
-		document.addEventListener("keydown", onKeyDown, { signal });
-		document.addEventListener("paste", onPaste, { signal });
+		document.addEventListener("keydown", onKeyDown, { signal: listenerAbort.signal });
+		document.addEventListener("paste", onPaste, { signal: listenerAbort.signal });
 	}
 
 	void loadClips();
-	return root;
+
+	return {
+		element: root,
+		update(nextOpts: StudyClipsPanelOptions): void {
+			if (disposed || signal.aborted) return;
+			opts = nextOpts;
+			courseTopics = opts.allTopics
+				.filter((t) => t.courseId === opts.course.id)
+				.sort((a, b) => a.order - b.order);
+			const nextTopicSig = topicMetadataSignature(courseTopics);
+			const topicsChanged = nextTopicSig !== lastTopicSig;
+			lastTopicSig = nextTopicSig;
+
+			if (
+				opts.expectedCourseClipCount !== undefined &&
+				opts.expectedCourseClipCount !== clips.length &&
+				!loading &&
+				mutatingClips === 0
+			) {
+				void loadClips();
+				return;
+			}
+			if (topicsChanged && !loading) {
+				renderInner();
+			}
+		},
+		dispose(): void {
+			signal.removeEventListener("abort", cleanupController);
+			cleanupController();
+			innerHost.replaceChildren();
+		},
+	};
+}
+
+export function renderStudyClipsPanel(
+	ctx: PluginFrontendContext,
+	opts: StudyClipsPanelOptions,
+	signal: AbortSignal,
+): HTMLElement {
+	return createStudyClipsController(ctx, opts, signal).element;
 }

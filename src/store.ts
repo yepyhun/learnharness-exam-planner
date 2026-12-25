@@ -2280,7 +2280,9 @@ export interface LinkColdCheckSessionInput {
 
 export interface StoreTransaction {
 	readonly state: ExamPlannerState;
-	commit(nextState: ExamPlannerState): ExamPlannerState;
+	commit(nextState: ExamPlannerState, opts?: { emitStateChanged?: boolean }): ExamPlannerState;
+	emitStateChanged(): void;
+	rollbackCommit(prevState: ExamPlannerState): void;
 	upsertCourse(input: Record<string, unknown>, todayIso: string): Course;
 	setCourseLearningPace(courseId: unknown, learningPace: unknown, todayIso: string): Course;
 	deleteCourse(
@@ -2408,6 +2410,17 @@ export class ExamPlannerStore {
 		return nextState;
 	}
 
+	emitStateChanged(): void {
+		if (!this.options.signal?.aborted) {
+			this.options.onStateChanged?.(this.currentState.revision);
+		}
+	}
+
+	rollbackCommit(prevState: ExamPlannerState): void {
+		this.save(prevState);
+		this.currentState = prevState;
+	}
+
 	transact<R>(fn: (tx: StoreTransaction) => R | Promise<R>): Promise<R> {
 		const next = this.queue.then(async () => {
 			if (this.options.signal?.aborted) {
@@ -2430,8 +2443,14 @@ export class ExamPlannerStore {
 			get state(): ExamPlannerState {
 				return store.currentState;
 			},
-			commit(nextState: ExamPlannerState): ExamPlannerState {
-				return store.commit(nextState);
+			commit(nextState: ExamPlannerState, opts?: { emitStateChanged?: boolean }): ExamPlannerState {
+				return store.commit(nextState, opts);
+			},
+			emitStateChanged(): void {
+				store.emitStateChanged();
+			},
+			rollbackCommit(prevState: ExamPlannerState): void {
+				store.rollbackCommit(prevState);
 			},
 			upsertCourse(input: Record<string, unknown>, todayIso: string): Course {
 				const state = store.currentState;

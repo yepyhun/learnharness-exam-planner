@@ -784,6 +784,227 @@ export interface SaveSourceIndexOptions {
 	totalPages?: number;
 }
 
+interface StagedWriteEntry {
+	baseRoot: string;
+	targetDir: string;
+	targetPath: string;
+	stagePath: string;
+}
+
+/**
+ * Tranzakcionális fájl-staging batch `sources/` és `assets/` írásokhoz.
+ * Az összes bájtot előbb egyedi `.ep-stage-*.tmp` fájlba írja a célkönyvtárba (az élő fájlok érintése nélkül),
+ * és csak `commit()` híváskor cseréli át atomi `rename`-mel; hiba esetén `rollback()` mindent tisztán visszaállít.
+ */
+export class SourceWriteBatch {
+	private readonly store: SourceStore;
+	private readonly staged = new Map<string, StagedWriteEntry>();
+	private readonly createdDirs: string[] = [];
+	private settled = false;
+
+	constructor(store: SourceStore) {
+		this.store = store;
+	}
+
+	private assertOpen(): void {
+		if (this.settled) {
+			throw new Error("A SourceWriteBatch már lezárult (commit vagy rollback után nem módosítható).");
+		}
+	}
+
+	private stageFile(baseRoot: string, dirSegments: readonly string[], fileName: string, data: Buffer): string {
+		this.assertOpen();
+		const safeLeaf = validateSafePathSegment(fileName, "fájlnév");
+		const targetDir = this.store.ensureSafeDirChainWithTracking(baseRoot, dirSegments, this.createdDirs);
+		const targetPath = path.join(targetDir, safeLeaf);
+		if (!isWithinResolved(baseRoot, targetPath)) {
+			throw new Error(`Könyvtáron kívüli írás elutasítva: ${targetPath}`);
+		}
+		const existingStat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+		if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+			throw new Error(`Symlink vagy nem-fájl cél elutasítva: ${targetPath}`);
+		}
+		assertRealpathWithin(baseRoot, targetPath);
+
+		const stagePath = path.join(targetDir, `.ep-stage-${randomUUID()}.tmp`);
+		let fd: number | null = null;
+		let written = false;
+		try {
+			fd = fs.openSync(stagePath, "wx", 0o600);
+			fs.writeFileSync(fd, data);
+			fs.fsyncSync(fd);
+			fs.closeSync(fd);
+			fd = null;
+			written = true;
+		} finally {
+			if (fd !== null) {
+				try {
+					fs.closeSync(fd);
+				} catch {
+					// best-effort close
+				}
+			}
+			if (!written) {
+				try {
+					fs.unlinkSync(stagePath);
+				} catch {
+					// best-effort cleanup
+				}
+			}
+		}
+
+		const prev = this.staged.get(targetPath);
+		if (prev) {
+			try {
+				fs.unlinkSync(prev.stagePath);
+			} catch {
+				// best-effort cleanup of superseded stage file
+			}
+		}
+		this.staged.set(targetPath, { baseRoot, targetDir, targetPath, stagePath });
+		return targetPath;
+	}
+
+	stageMarkdownSource(courseId: string, opts: SaveMarkdownSourceInput): CourseSourceRef {
+		this.assertOpen();
+		const prepared = this.store.prepareMarkdownSource(courseId, opts);
+		this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.sourceId}.md`, prepared.rawBuf);
+		this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.sourceId}.index.json`, prepared.indexBuf);
+		return prepared.ref;
+	}
+
+	stagePdfSource(courseId: string, opts: SavePdfSourceInput): CourseSourceRef {
+		this.assertOpen();
+		const prepared = this.store.preparePdfSource(courseId, opts);
+		if (prepared.pdfBuf) {
+			this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.sourceId}.pdf`, prepared.pdfBuf);
+		}
+		if (prepared.mdBuf && prepared.indexBuf) {
+			this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.sourceId}.index.md`, prepared.mdBuf);
+			this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.sourceId}.index.json`, prepared.indexBuf);
+		}
+		return prepared.ref;
+	}
+
+	stageSourceIndex(
+		courseId: string,
+		sourceRef: CourseSourceRef,
+		markdown: string,
+		opts?: SaveSourceIndexOptions,
+	): CourseSourceRef {
+		this.assertOpen();
+		const prepared = this.store.prepareSourceIndex(courseId, sourceRef, markdown, opts);
+		const textFileName = sourceRef.kind === "pdf" ? `${prepared.safeSourceId}.index.md` : `${prepared.safeSourceId}.md`;
+		this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], textFileName, prepared.mdBuf);
+		this.stageFile(this.store.sourcesRoot, [prepared.safeCourseId], `${prepared.safeSourceId}.index.json`, prepared.indexBuf);
+		return prepared.updated;
+	}
+
+	stageCourseAsset(courseId: string, subRelPath: string, data: Buffer): string {
+		this.assertOpen();
+		const prepared = this.store.prepareCourseAsset(courseId, subRelPath, data);
+		this.stageFile(this.store.assetsRoot, prepared.dirSegments, prepared.fileName, data);
+		return prepared.canonicalRef;
+	}
+
+	private cleanupEmptyCreatedDirs(): void {
+		for (let i = this.createdDirs.length - 1; i >= 0; i -= 1) {
+			try {
+				fs.rmdirSync(this.createdDirs[i]!);
+			} catch {
+				// Non-empty or already removed
+			}
+		}
+		this.createdDirs.length = 0;
+	}
+
+	commit(): void {
+		if (this.settled) return;
+		this.settled = true;
+
+		const entries = Array.from(this.staged.values());
+		const applied: Array<{ targetPath: string; backupPath: string | null }> = [];
+		const backupsToClean: string[] = [];
+
+		try {
+			for (const entry of entries) {
+				if (!isWithinResolved(entry.baseRoot, entry.targetPath)) {
+					throw new Error(`Könyvtáron kívüli írás elutasítva: ${entry.targetPath}`);
+				}
+				const existingStat = fs.lstatSync(entry.targetPath, { throwIfNoEntry: false });
+				if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+					throw new Error(`Symlink vagy nem-fájl cél elutasítva: ${entry.targetPath}`);
+				}
+				assertRealpathWithin(entry.baseRoot, entry.targetPath);
+
+				let backupPath: string | null = null;
+				if (existingStat) {
+					backupPath = path.join(entry.targetDir, `.ep-bak-${randomUUID()}.tmp`);
+					fs.copyFileSync(entry.targetPath, backupPath, fs.constants.COPYFILE_EXCL);
+					backupsToClean.push(backupPath);
+				}
+
+				renameWithRetrySync(entry.stagePath, entry.targetPath);
+				applied.push({ targetPath: entry.targetPath, backupPath });
+			}
+		} catch (err) {
+			for (let i = applied.length - 1; i >= 0; i -= 1) {
+				const item = applied[i]!;
+				try {
+					if (item.backupPath !== null) {
+						renameWithRetrySync(item.backupPath, item.targetPath);
+					} else {
+						fs.unlinkSync(item.targetPath);
+					}
+				} catch {
+					// best-effort rollback of already swapped target
+				}
+			}
+			for (const bak of backupsToClean) {
+				try {
+					fs.unlinkSync(bak);
+				} catch {
+					// best-effort cleanup
+				}
+			}
+			for (const entry of entries) {
+				try {
+					fs.unlinkSync(entry.stagePath);
+				} catch {
+					// best-effort cleanup of remaining staged files
+				}
+			}
+			this.staged.clear();
+			this.cleanupEmptyCreatedDirs();
+			throw err;
+		}
+
+		for (const bak of backupsToClean) {
+			try {
+				fs.unlinkSync(bak);
+			} catch {
+				// best-effort cleanup of backups after successful swap
+			}
+		}
+		this.staged.clear();
+		this.createdDirs.length = 0;
+	}
+
+	rollback(): void {
+		if (this.settled) return;
+		this.settled = true;
+		for (const entry of this.staged.values()) {
+			try {
+				fs.unlinkSync(entry.stagePath);
+			} catch {
+				// best-effort cleanup
+			}
+		}
+		this.staged.clear();
+		this.cleanupEmptyCreatedDirs();
+	}
+}
+
 /**
  * Kanonikus forrás- és ábra-tároló szigorúan `<dataDirectory>/sources/<courseId>/`
  * és `<dataDirectory>/assets/<courseId>/` alatt, szegmensenkénti symlink- és
@@ -800,13 +1021,24 @@ export class SourceStore {
 		this.assetsRoot = path.join(this.dataDirectory, "assets");
 	}
 
-	private ensureSafeDirChain(baseRoot: string, segments: readonly string[]): string {
+	beginWriteBatch(): SourceWriteBatch {
+		return new SourceWriteBatch(this);
+	}
+
+	/** @internal */
+	ensureSafeDirChainWithTracking(
+		baseRoot: string,
+		segments: readonly string[],
+		createdDirs?: string[],
+	): string {
 		assertNotSymlinkDirectory(this.dataDirectory);
 		fs.mkdirSync(this.dataDirectory, { recursive: true });
 		assertNotSymlinkDirectory(this.dataDirectory);
 
 		assertNotSymlinkDirectory(baseRoot);
+		const rootExisted = fs.lstatSync(baseRoot, { throwIfNoEntry: false }) !== undefined;
 		fs.mkdirSync(baseRoot, { recursive: true });
+		if (!rootExisted && createdDirs) createdDirs.push(baseRoot);
 		assertNotSymlinkDirectory(baseRoot);
 		assertRealpathWithin(this.dataDirectory, baseRoot);
 
@@ -818,11 +1050,17 @@ export class SourceStore {
 				throw new Error(`Könyvtáron kívüli útvonal elutasítva: ${current}`);
 			}
 			assertNotSymlinkDirectory(current);
+			const existed = fs.lstatSync(current, { throwIfNoEntry: false }) !== undefined;
 			fs.mkdirSync(current, { recursive: true });
+			if (!existed && createdDirs) createdDirs.push(current);
 			assertNotSymlinkDirectory(current);
 			assertRealpathWithin(baseRoot, current);
 		}
 		return current;
+	}
+
+	private ensureSafeDirChain(baseRoot: string, segments: readonly string[]): string {
+		return this.ensureSafeDirChainWithTracking(baseRoot, segments);
 	}
 
 	private resolveExistingContainedFile(baseRoot: string, relPosix: string): string | null {
@@ -919,7 +1157,11 @@ export class SourceStore {
 		return trimmed;
 	}
 
-	saveMarkdownSource(courseId: string, opts: SaveMarkdownSourceInput): CourseSourceRef {
+	/** @internal */
+	prepareMarkdownSource(
+		courseId: string,
+		opts: SaveMarkdownSourceInput,
+	): { safeCourseId: string; sourceId: string; rawBuf: Buffer; indexBuf: Buffer; ref: CourseSourceRef } {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const sourceId = opts.sourceId
 			? validateSafePathSegment(opts.sourceId, "sourceId")
@@ -937,9 +1179,6 @@ export class SourceStore {
 		const index = buildMarkdownSourceIndex(sourceId, "md", opts.text);
 		const indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
 
-		this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.md`, rawBuf);
-		this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.json`, indexBuf);
-
 		const ref: CourseSourceRef = {
 			id: sourceId,
 			title,
@@ -954,10 +1193,33 @@ export class SourceStore {
 		if (index.totalPages !== undefined) {
 			ref.totalPages = index.totalPages;
 		}
-		return ref;
+		return { safeCourseId, sourceId, rawBuf, indexBuf, ref };
 	}
 
-	savePdfSource(courseId: string, opts: SavePdfSourceInput): CourseSourceRef {
+	saveMarkdownSource(courseId: string, opts: SaveMarkdownSourceInput): CourseSourceRef {
+		const batch = this.beginWriteBatch();
+		try {
+			const ref = batch.stageMarkdownSource(courseId, opts);
+			batch.commit();
+			return ref;
+		} catch (err) {
+			batch.rollback();
+			throw err;
+		}
+	}
+
+	/** @internal */
+	preparePdfSource(
+		courseId: string,
+		opts: SavePdfSourceInput,
+	): {
+		safeCourseId: string;
+		sourceId: string;
+		pdfBuf?: Buffer;
+		mdBuf?: Buffer;
+		indexBuf?: Buffer;
+		ref: CourseSourceRef;
+	} {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const sourceId = opts.sourceId
 			? validateSafePathSegment(opts.sourceId, "sourceId")
@@ -987,25 +1249,27 @@ export class SourceStore {
 		}
 
 		let sha = "";
+		let pdfBuf: Buffer | undefined;
 		if (hasPdf) {
-			const pdfBuf = opts.pdfBuffer!;
+			pdfBuf = opts.pdfBuffer!;
 			if (!Buffer.isBuffer(pdfBuf) || pdfBuf.length === 0 || pdfBuf.length > MAX_SOURCE_RAW_BYTES) {
 				throw new Error(`A PDF fájl mérete 1 bájt és ${MAX_SOURCE_RAW_BYTES} bájt között lehet.`);
 			}
 			if (!isPdfBuffer(pdfBuf)) {
 				throw new Error("Érvénytelen PDF fájlfejléc (hiányzó %PDF- azonosító).");
 			}
-			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.pdf`, pdfBuf);
 			sha = sha256Hex(pdfBuf);
 		}
 
 		let indexed = false;
 		let totalPages: number | undefined = explicitTotalPages;
 		let sectionCount: number | undefined;
+		let mdBuf: Buffer | undefined;
+		let indexBuf: Buffer | undefined;
 
 		if (hasMd || hasScannedFallback) {
 			const mdText = opts.markdown ?? "";
-			const mdBuf = Buffer.from(mdText, "utf8");
+			mdBuf = Buffer.from(mdText, "utf8");
 			if (mdBuf.length > MAX_SOURCE_RAW_BYTES) {
 				throw new Error(`A kinyert PDF szöveg meghaladja a méretkorlátot (${MAX_SOURCE_RAW_BYTES} bájt).`);
 			}
@@ -1015,9 +1279,7 @@ export class SourceStore {
 				mdText,
 				explicitTotalPages !== undefined ? { totalPages: explicitTotalPages } : undefined,
 			);
-			const indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
-			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.md`, mdBuf);
-			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${sourceId}.index.json`, indexBuf);
+			indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
 			indexed = true;
 			totalPages = index.totalPages ?? explicitTotalPages;
 			sectionCount = index.sections.length;
@@ -1038,15 +1300,41 @@ export class SourceStore {
 		};
 		if (totalPages !== undefined) ref.totalPages = totalPages;
 		if (sectionCount !== undefined) ref.sectionCount = sectionCount;
-		return ref;
+		return {
+			safeCourseId,
+			sourceId,
+			...(pdfBuf !== undefined ? { pdfBuf } : {}),
+			...(mdBuf !== undefined ? { mdBuf } : {}),
+			...(indexBuf !== undefined ? { indexBuf } : {}),
+			ref,
+		};
 	}
 
-	saveSourceIndex(
+	savePdfSource(courseId: string, opts: SavePdfSourceInput): CourseSourceRef {
+		const batch = this.beginWriteBatch();
+		try {
+			const ref = batch.stagePdfSource(courseId, opts);
+			batch.commit();
+			return ref;
+		} catch (err) {
+			batch.rollback();
+			throw err;
+		}
+	}
+
+	/** @internal */
+	prepareSourceIndex(
 		courseId: string,
 		sourceRef: CourseSourceRef,
 		markdown: string,
 		opts?: SaveSourceIndexOptions,
-	): CourseSourceRef {
+	): {
+		safeCourseId: string;
+		safeSourceId: string;
+		mdBuf: Buffer;
+		indexBuf: Buffer;
+		updated: CourseSourceRef;
+	} {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const safeSourceId = validateSafePathSegment(sourceRef.id, "sourceId");
 		validateSourceRelPath(sourceRef.relPath, safeCourseId, "relPath");
@@ -1087,13 +1375,6 @@ export class SourceStore {
 		);
 		const indexBuf = Buffer.from(JSON.stringify(index, null, "\t") + "\n", "utf8");
 
-		if (sourceRef.kind === "pdf") {
-			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.index.md`, mdBuf);
-		} else {
-			this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.md`, mdBuf);
-		}
-		this.writeAtomicUnderRoot(this.sourcesRoot, [safeCourseId], `${safeSourceId}.index.json`, indexBuf);
-
 		const updated: CourseSourceRef = {
 			...sourceRef,
 			indexed: true,
@@ -1105,7 +1386,24 @@ export class SourceStore {
 		} else {
 			delete updated.totalPages;
 		}
-		return updated;
+		return { safeCourseId, safeSourceId, mdBuf, indexBuf, updated };
+	}
+
+	saveSourceIndex(
+		courseId: string,
+		sourceRef: CourseSourceRef,
+		markdown: string,
+		opts?: SaveSourceIndexOptions,
+	): CourseSourceRef {
+		const batch = this.beginWriteBatch();
+		try {
+			const updated = batch.stageSourceIndex(courseId, sourceRef, markdown, opts);
+			batch.commit();
+			return updated;
+		} catch (err) {
+			batch.rollback();
+			throw err;
+		}
 	}
 
 	loadIndexedSource(courseId: string, sourceRef: CourseSourceRef): { index: SourceIndex; rawText: string } | null {
@@ -1323,7 +1621,12 @@ export class SourceStore {
 		}
 	}
 
-	saveCourseAsset(courseId: string, subRelPath: string, data: Buffer): string {
+	/** @internal */
+	prepareCourseAsset(
+		courseId: string,
+		subRelPath: string,
+		data: Buffer,
+	): { canonicalRef: string; dirSegments: string[]; fileName: string } {
 		const safeCourseId = validateSafePathSegment(courseId, "courseId");
 		const canonicalRef = validateQuestionImageRef(`${safeCourseId}/${subRelPath}`);
 		if (!canonicalRef) {
@@ -1340,8 +1643,19 @@ export class SourceStore {
 		const segments = canonicalRef.split("/");
 		const dirSegments = segments.slice(0, -1);
 		const fileName = segments[segments.length - 1]!;
-		this.writeAtomicUnderRoot(this.assetsRoot, dirSegments, fileName, data);
-		return canonicalRef;
+		return { canonicalRef, dirSegments, fileName };
+	}
+
+	saveCourseAsset(courseId: string, subRelPath: string, data: Buffer): string {
+		const batch = this.beginWriteBatch();
+		try {
+			const canonicalRef = batch.stageCourseAsset(courseId, subRelPath, data);
+			batch.commit();
+			return canonicalRef;
+		} catch (err) {
+			batch.rollback();
+			throw err;
+		}
 	}
 
 	deleteCourseAssetFile(courseId: string, imageRef: string): void {

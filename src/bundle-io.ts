@@ -997,4 +997,20 @@ export class BundleUploadManager {
 		}
 		return { aborted: false };
 	}
+
+	dispose(): void {
+		if (this.activeSession) {
+			const filePath = this.activeSession.filePath;
+			this.activeSession = null;
+			this.tryUnlink(filePath);
+		}
+		for (const stalePath of Array.from(this.pendingUnlinks)) {
+			this.tryUnlink(stalePath);
+		}
+		try {
+			this.cleanupExpired();
+		} catch {
+			// best-effort cleanup on dispose
+		}
+	}
 }

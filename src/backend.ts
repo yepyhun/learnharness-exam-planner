@@ -128,6 +128,7 @@ import {
 	resolveAiSettings,
 	resolvePracticeSettings,
 	validateModelRef,
+	validatePlannerStateForSave,
 	validateRoadmapOverlay,
 	withStatePreserved,
 } from "./store.ts";
@@ -1059,12 +1060,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const sourceStore = new SourceStore(ctx.dataDirectory);
 	const visionSearchCache = new VisionMergedSearchCache();
 	const sourceUploadManager = new SourceUploadManager(ctx.dataDirectory);
+	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 	if (typeof ctx.cleanup === "function") {
 		ctx.cleanup(() => {
 			sourceUploadManager.dispose();
+			bundleService.dispose();
 		});
 	}
-	const bundleService = new ExamBundleService(ctx.dataDirectory, sourceStore);
 
 	const qBankLoaded = questionBankStore.load();
 	let qBankState: QuestionBankState = qBankLoaded.state;
@@ -3200,6 +3202,26 @@ export function activate(ctx: PluginBackendContext): () => void {
 		),
 	);
 
+	const assertPlannerSaveSafe = (opts?: { checkQuestionBank?: boolean; contextLabel?: string }): void => {
+		if (ctx.signal.aborted) {
+			throw new Error(
+				opts?.contextLabel
+					? `A plugin deaktiválva lett, ${opts.contextLabel} megszakítva.`
+					: "A plugin deaktiválva lett, a mentés megszakítva.",
+			);
+		}
+		if (store.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
+		}
+		if (opts?.checkQuestionBank && questionBankStore.hasExternalDiskChange()) {
+			throw new Error(
+				"Külső módosítás észlelve a question-bank.json fájlban a mentés előtt; a felülírás megszakítva.",
+			);
+		}
+	};
+
 	// --- Fázis 3: Kanonikus forrás-tárolás & Heading/Oldal Index RPC-k ---
 	unregisters.push(
 		ctx.handle("save-course-source", (rawInput) =>
@@ -3228,51 +3250,73 @@ export function activate(ctx: PluginBackendContext): () => void {
 				}
 				const title = typeof input.title === "string" ? input.title : "";
 
-				let savedRef: CourseSourceRef;
-				if (input.kind === "md") {
-					let mdText: string;
-					if (typeof input.text === "string") {
-						mdText = input.text;
-					} else if (typeof input.dataBase64 === "string") {
-						mdText = decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "Markdown forrás").toString("utf8");
-					} else {
-						throw new Error("Markdown forráshoz text vagy dataBase64 tartalom szükséges.");
-					}
-					savedRef = sourceStore.saveMarkdownSource(courseId, {
-						...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
-						title,
-						text: mdText,
-					});
-				} else {
-					const pdfBuffer =
-						typeof input.dataBase64 === "string" && input.dataBase64.trim()
-							? decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "PDF forrás")
-							: undefined;
-					const markdown = typeof input.markdown === "string" ? input.markdown : undefined;
-					const totalPages =
-						typeof input.totalPages === "number" && Number.isInteger(input.totalPages)
-							? input.totalPages
-							: undefined;
-					savedRef = sourceStore.savePdfSource(courseId, {
-						...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
-						title,
-						...(pdfBuffer !== undefined ? { pdfBuffer } : {}),
-						...(markdown !== undefined ? { markdown } : {}),
-						...(totalPages !== undefined ? { totalPages } : {}),
-					});
-				}
+				assertPlannerSaveSafe();
 
-				const nextSources = isUpdate
-					? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
-					: [...existingSources, savedRef];
-				const nextCourses = [...state.courses];
-				nextCourses[courseIdx] = {
-					...course,
-					sources: nextSources,
-					updatedAt: new Date().toISOString(),
-				};
-				tx.commit(withStatePreserved(state, { courses: nextCourses }));
+				const writeBatch = sourceStore.beginWriteBatch();
+				let savedRef: CourseSourceRef;
+				try {
+					if (input.kind === "md") {
+						let mdText: string;
+						if (typeof input.text === "string") {
+							mdText = input.text;
+						} else if (typeof input.dataBase64 === "string") {
+							mdText = decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "Markdown forrás").toString("utf8");
+						} else {
+							throw new Error("Markdown forráshoz text vagy dataBase64 tartalom szükséges.");
+						}
+						savedRef = writeBatch.stageMarkdownSource(courseId, {
+							...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
+							title,
+							text: mdText,
+						});
+					} else {
+						const pdfBuffer =
+							typeof input.dataBase64 === "string" && input.dataBase64.trim()
+								? decodeBase64Strict(input.dataBase64, MAX_SOURCE_RAW_BYTES, "PDF forrás")
+								: undefined;
+						const markdown = typeof input.markdown === "string" ? input.markdown : undefined;
+						const totalPages =
+							typeof input.totalPages === "number" && Number.isInteger(input.totalPages)
+								? input.totalPages
+								: undefined;
+						savedRef = writeBatch.stagePdfSource(courseId, {
+							...(explicitSourceId ? { sourceId: explicitSourceId } : {}),
+							title,
+							...(pdfBuffer !== undefined ? { pdfBuffer } : {}),
+							...(markdown !== undefined ? { markdown } : {}),
+							...(totalPages !== undefined ? { totalPages } : {}),
+						});
+					}
+
+					const nextSources = isUpdate
+						? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
+						: [...existingSources, savedRef];
+					const nextCourses = [...state.courses];
+					nextCourses[courseIdx] = {
+						...course,
+						sources: nextSources,
+						updatedAt: new Date().toISOString(),
+					};
+					const nextState = withStatePreserved(state, { courses: nextCourses });
+					validatePlannerStateForSave(nextState);
+					assertPlannerSaveSafe();
+					tx.commit(nextState, { emitStateChanged: false });
+					try {
+						writeBatch.commit();
+					} catch (swapErr) {
+						try {
+							tx.rollbackCommit(state);
+						} catch {
+							// best-effort rollback
+						}
+						throw swapErr;
+					}
+				} catch (err) {
+					writeBatch.rollback();
+					throw err;
+				}
 				visionSearchCache.invalidateSource(courseId, savedRef.id);
+				tx.emitStateChanged();
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -3310,22 +3354,46 @@ export function activate(ctx: PluginBackendContext): () => void {
 					typeof input.totalPages === "number" && Number.isInteger(input.totalPages)
 						? input.totalPages
 						: undefined;
-				const updatedRef = sourceStore.saveSourceIndex(
-					courseId,
-					existingSources[srcIdx]!,
-					input.markdown,
-					totalPages !== undefined ? { totalPages } : undefined,
-				);
+
+				assertPlannerSaveSafe();
+
+				const writeBatch = sourceStore.beginWriteBatch();
+				let updatedRef: CourseSourceRef;
+				try {
+					updatedRef = writeBatch.stageSourceIndex(
+						courseId,
+						existingSources[srcIdx]!,
+						input.markdown,
+						totalPages !== undefined ? { totalPages } : undefined,
+					);
+					const nextSources = [...existingSources];
+					nextSources[srcIdx] = updatedRef;
+					const nextCourses = [...state.courses];
+					nextCourses[courseIdx] = {
+						...course,
+						sources: nextSources,
+						updatedAt: new Date().toISOString(),
+					};
+					const nextState = withStatePreserved(state, { courses: nextCourses });
+					validatePlannerStateForSave(nextState);
+					assertPlannerSaveSafe();
+					tx.commit(nextState, { emitStateChanged: false });
+					try {
+						writeBatch.commit();
+					} catch (swapErr) {
+						try {
+							tx.rollbackCommit(state);
+						} catch {
+							// best-effort rollback
+						}
+						throw swapErr;
+					}
+				} catch (err) {
+					writeBatch.rollback();
+					throw err;
+				}
 				visionSearchCache.invalidateSource(courseId, updatedRef.id);
-				const nextSources = [...existingSources];
-				nextSources[srcIdx] = updatedRef;
-				const nextCourses = [...state.courses];
-				nextCourses[courseIdx] = {
-					...course,
-					sources: nextSources,
-					updatedAt: new Date().toISOString(),
-				};
-				tx.commit(withStatePreserved(state, { courses: nextCourses }));
+				tx.emitStateChanged();
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -3498,24 +3566,48 @@ export function activate(ctx: PluginBackendContext): () => void {
 				if (!isUpdate && existingSources.length >= MAX_SOURCES_PER_COURSE) {
 					throw new Error(`Egy tantárgyhoz legfeljebb ${MAX_SOURCES_PER_COURSE} forrás csatolható.`);
 				}
-				const savedRef = sourceStore.savePdfSource(committed.courseId, {
-					...(committed.sourceId ? { sourceId: committed.sourceId } : {}),
-					title: committed.title,
-					pdfBuffer: committed.buffer,
-					...(committed.markdown !== undefined ? { markdown: committed.markdown } : {}),
-					...(committed.totalPages !== undefined ? { totalPages: committed.totalPages } : {}),
-				});
+
+				assertPlannerSaveSafe();
+
+				const writeBatch = sourceStore.beginWriteBatch();
+				let savedRef: CourseSourceRef;
+				try {
+					savedRef = writeBatch.stagePdfSource(committed.courseId, {
+						...(committed.sourceId ? { sourceId: committed.sourceId } : {}),
+						title: committed.title,
+						pdfBuffer: committed.buffer,
+						...(committed.markdown !== undefined ? { markdown: committed.markdown } : {}),
+						...(committed.totalPages !== undefined ? { totalPages: committed.totalPages } : {}),
+					});
+					const nextSources = isUpdate
+						? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
+						: [...existingSources, savedRef];
+					const nextCourses = [...state.courses];
+					nextCourses[courseIdx] = {
+						...course,
+						sources: nextSources,
+						updatedAt: new Date().toISOString(),
+					};
+					const nextState = withStatePreserved(state, { courses: nextCourses });
+					validatePlannerStateForSave(nextState);
+					assertPlannerSaveSafe();
+					tx.commit(nextState, { emitStateChanged: false });
+					try {
+						writeBatch.commit();
+					} catch (swapErr) {
+						try {
+							tx.rollbackCommit(state);
+						} catch {
+							// best-effort rollback
+						}
+						throw swapErr;
+					}
+				} catch (err) {
+					writeBatch.rollback();
+					throw err;
+				}
 				visionSearchCache.invalidateSource(committed.courseId, savedRef.id);
-				const nextSources = isUpdate
-					? existingSources.map((s) => (s.id === savedRef.id ? savedRef : s))
-					: [...existingSources, savedRef];
-				const nextCourses = [...state.courses];
-				nextCourses[courseIdx] = {
-					...course,
-					sources: nextSources,
-					updatedAt: new Date().toISOString(),
-				};
-				tx.commit(withStatePreserved(state, { courses: nextCourses }));
+				tx.emitStateChanged();
 				return snapshotForRequest(resolved);
 			}),
 		),
@@ -3587,11 +3679,13 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error(`A(z) ${page}. oldal tartományon kívül esik (1..${source.totalPages}).`);
 				}
 
+				const capturedSha256 = source.sha256.toLowerCase();
+
 				// Cache-hit check BEFORE any AI call -> 0 AI tokens!
 				if (!force) {
-					const existingCache = readVisionPageCache(sourceStore, courseId, source.id, source.sha256);
+					const existingCache = readVisionPageCache(sourceStore, courseId, source.id, capturedSha256);
 					const cachedEntry = existingCache?.pages[page];
-					if (cachedEntry && cachedEntry.sourceSha256 === source.sha256.toLowerCase()) {
+					if (cachedEntry && cachedEntry.sourceSha256 === capturedSha256) {
 						return {
 							cached: true,
 							sourceId: source.id,
@@ -3620,16 +3714,37 @@ export function activate(ctx: PluginBackendContext): () => void {
 					figures: output.figures,
 					processedAt: new Date().toISOString(),
 					model: modelLabel,
-					sourceSha256: source.sha256.toLowerCase(),
+					sourceSha256: capturedSha256,
 				};
-				upsertVisionPageCacheEntry(sourceStore, courseId, source.id, source.sha256, entry);
-				visionSearchCache.invalidateSource(courseId, source.id);
-				return {
-					cached: false,
-					sourceId: source.id,
-					page,
-					entry,
-				};
+
+				return store.transact((tx) => {
+					const latestCourse = tx.state.courses.find((c) => c.id === courseId);
+					if (!latestCourse) {
+						throw new Error(`A(z) "${courseId}" tantárgy törlődött a Vision feldolgozás közben.`);
+					}
+					const latestSource = (latestCourse.sources ?? []).find((s) => s.id === sourceId);
+					if (!latestSource) {
+						throw new Error(`A(z) "${sourceId}" forrás törlődött a Vision feldolgozás közben.`);
+					}
+					if (latestSource.kind !== "pdf") {
+						throw new Error("A Vision oldal-feldolgozás kizárólag PDF forrásokra támogatott.");
+					}
+					if (latestSource.sha256.toLowerCase() !== capturedSha256) {
+						throw new Error("A PDF forrás tartalma megváltozott a Vision feldolgozás közben; az elavult eredmény eldobva.");
+					}
+					if (latestSource.totalPages !== undefined && page > latestSource.totalPages) {
+						throw new Error(`A(z) ${page}. oldal tartományon kívül esik (1..${latestSource.totalPages}).`);
+					}
+
+					upsertVisionPageCacheEntry(sourceStore, courseId, latestSource.id, latestSource.sha256, entry);
+					visionSearchCache.invalidateSource(courseId, latestSource.id);
+					return {
+						cached: false,
+						sourceId: latestSource.id,
+						page,
+						entry,
+					};
+				});
 			},
 		),
 	);
@@ -3760,50 +3875,58 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new Error("Hiányzó uploadId.");
 				}
 				const assertImportSaveSafe = (): void => {
-					if (ctx.signal.aborted) {
-						throw new Error("A plugin deaktiválva lett, a vizsgacsomag importja megszakítva.");
-					}
-					if (store.hasExternalDiskChange()) {
-						throw new Error(
-							"Külső módosítás észlelve az exam-planner.json fájlban a mentés előtt; a felülírás megszakítva.",
-						);
-					}
-					if (questionBankStore.hasExternalDiskChange()) {
-						throw new Error(
-							"Külső módosítás észlelve a question-bank.json fájlban a mentés előtt; a felülírás megszakítva.",
-						);
-					}
+					assertPlannerSaveSafe({
+						checkQuestionBank: true,
+						contextLabel: "a vizsgacsomag importja",
+					});
 				};
 				const { todayIso } = resolveRequestToday(input.todayIso);
 				const commitResult = bundleService.commitUpload(input.uploadId.trim());
+				assertImportSaveSafe();
+				const prevState = tx.state;
+				const prevQBankState = qBankState;
 				const applied = bundleService.applyImportedBundle({
 					commitResult,
-					state: tx.state,
-					qBankState,
+					state: prevState,
+					qBankState: prevQBankState,
 					todayIso,
 					collectValidTargetKeys: collectCurrentValidTargetKeys,
 					deferReplaceCleanup: true,
+					deferDiskCommit: true,
 				});
-				const prevQBankState = qBankState;
-				if (applied.qBankChanged) {
+				let qBankSaved = false;
+				let stateCommitted = false;
+				try {
 					assertImportSaveSafe();
-					questionBankStore.save(applied.nextQBankState);
-					qBankState = applied.nextQBankState;
-					try {
-						tx.commit(applied.nextState);
-					} catch (err) {
+					if (applied.qBankChanged) {
+						questionBankStore.save(applied.nextQBankState);
+						qBankState = applied.nextQBankState;
+						qBankSaved = true;
+					}
+					tx.commit(applied.nextState, { emitStateChanged: false });
+					stateCommitted = true;
+					applied.commitDiskWrites();
+				} catch (err) {
+					if (stateCommitted) {
+						try {
+							tx.rollbackCommit(prevState);
+						} catch {
+							// best-effort rollback
+						}
+					}
+					if (qBankSaved) {
 						try {
 							questionBankStore.save(prevQBankState);
 							qBankState = prevQBankState;
 						} catch {
 							// best-effort rollback
 						}
-						throw err;
 					}
-				} else {
-					tx.commit(applied.nextState);
+					applied.rollbackDiskWrites();
+					throw err;
 				}
 				applied.cleanupReplacedFiles();
+				tx.emitStateChanged();
 				return applied.result;
 			}),
 		),

@@ -1612,6 +1612,8 @@ export function registerMomentumTopBar(
 	let baseSnapshot: MomentumSnapshot = createInitialPlaceholderSnapshot();
 	let displaySnapshot: MomentumSnapshot = baseSnapshot;
 	let hasHydrated = false;
+	let snapshotEpoch = 0;
+	let hydrateSeq = 0;
 	let focusClockState: LiveFocusClockState = createInitialLiveFocusClockState();
 	let excludedInactiveMs = 0;
 	let inactiveSinceMs: number | null = null;
@@ -1986,6 +1988,7 @@ export function registerMomentumTopBar(
 		isPaused: () => baseSnapshot.paused,
 		onFlush: async (intervals) => {
 			if (ctx.signal.aborted || intervals.length === 0) return false;
+			snapshotEpoch += 1;
 			try {
 				const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", {
 					action: "record-away",
@@ -1993,6 +1996,7 @@ export function registerMomentumTopBar(
 					activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId,
 				});
 				if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+					snapshotEpoch += 1;
 					applySnapshot(snap);
 				}
 				return true;
@@ -2002,6 +2006,7 @@ export function registerMomentumTopBar(
 		},
 		onFlushTelemetry: async (batch) => {
 			if (ctx.signal.aborted) return false;
+			snapshotEpoch += 1;
 			try {
 				const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", {
 					action: "record-telemetry",
@@ -2009,6 +2014,7 @@ export function registerMomentumTopBar(
 					activeChatId: activeDialogChatId ?? activeRouteChatId ?? baseSnapshot.activeChatId,
 				});
 				if (!ctx.signal.aborted && isMomentumSnapshot(snap)) {
+					snapshotEpoch += 1;
 					applySnapshot(snap);
 				}
 				return true;
@@ -2883,8 +2889,23 @@ export function registerMomentumTopBar(
 		handle?.dispose();
 	}
 
-	function applySnapshot(next: MomentumSnapshot, opts: { isLiveProjection?: boolean } = {}): void {
+	function applySnapshot(
+		next: MomentumSnapshot,
+		opts: { isLiveProjection?: boolean; authoritativePush?: boolean } = {},
+	): void {
 		const isLiveProjection = opts.isLiveProjection === true;
+		const isAuthoritativePush = opts.authoritativePush === true;
+		if (
+			hasHydrated &&
+			!isLiveProjection &&
+			!isAuthoritativePush &&
+			next.studyDay === baseSnapshot.studyDay &&
+			Number.isFinite(next.computedAtMs) &&
+			Number.isFinite(baseSnapshot.computedAtMs) &&
+			next.computedAtMs < baseSnapshot.computedAtMs
+		) {
+			return;
+		}
 		if (hasHydrated && !isLiveProjection) {
 			if (
 				next.studyDay !== baseSnapshot.studyDay ||
@@ -2978,10 +2999,12 @@ export function registerMomentumTopBar(
 
 	async function hydrate(explicitChatId?: string | null): Promise<void> {
 		if (ctx.signal.aborted) return;
+		const myHydrateSeq = ++hydrateSeq;
+		const reqEpoch = snapshotEpoch;
 		const chatId = explicitChatId !== undefined ? explicitChatId : resolveActiveChatId(ctx);
 		try {
 			const snap = await ctx.call<MomentumSnapshot>("get-momentum", { activeChatId: chatId });
-			if (ctx.signal.aborted) return;
+			if (ctx.signal.aborted || myHydrateSeq !== hydrateSeq || reqEpoch !== snapshotEpoch) return;
 			if (isMomentumSnapshot(snap)) {
 				applySnapshot(snap);
 			}
@@ -2993,12 +3016,14 @@ export function registerMomentumTopBar(
 	async function runMomentumUpdate(payload: Record<string, unknown>): Promise<void> {
 		if (actionBusy || ctx.signal.aborted) return;
 		actionBusy = true;
+		snapshotEpoch += 1;
 		syncSidebarBusyState();
 		if (openDialogContainer) renderPopoverContent(false);
 		try {
 			const snap = await ctx.call<MomentumSnapshot>("update-momentum-state", payload);
 			if (ctx.signal.aborted) return;
 			if (isMomentumSnapshot(snap)) {
+				snapshotEpoch += 1;
 				applySnapshot(snap);
 			}
 		} catch {
@@ -3109,7 +3134,8 @@ export function registerMomentumTopBar(
 		if (ctx.signal.aborted) return;
 		if (event.topic === "momentum-updated" && isMomentumSnapshot(event.data)) {
 			cancelStateChangeHydrate();
-			applySnapshot(event.data);
+			snapshotEpoch += 1;
+			applySnapshot(event.data, { authoritativePush: true });
 		} else if (event.topic === "state-changed") {
 			cancelStateChangeHydrate();
 			stateChangeHydrateTimer = setTimeout(() => {

@@ -1,5 +1,11 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { ClipImageBlobCache, renderStudyClipsPanel, type ClipsViewState } from "./clips-view.ts";
+import {
+	ClipImageBlobCache,
+	createStudyClipsController,
+	type ClipsViewState,
+	type StudyClipsPanelController,
+	type StudyClipsPanelOptions,
+} from "./clips-view.ts";
 import { formatConfidenceOption } from "./confidence.ts";
 import { createConfidencePill, createConfidenceRadioWidget } from "./confidence-ui.ts";
 import { openCourseMockDialog } from "./course-mock-dialog.ts";
@@ -11,7 +17,11 @@ import {
 	localTodayIso,
 	parseBulkTopicLines,
 } from "./planner.ts";
-import { renderQuestionBankPanel } from "./question-bank-view.ts";
+import {
+	createQuestionBankController,
+	type QuestionBankPanelController,
+	type QuestionBankTargetOption,
+} from "./question-bank-view.ts";
 import { renderRoadmapView } from "./roadmap-view.ts";
 import { launchColdCheckSession, launchSmartSession } from "./session-launcher.ts";
 import { formatDocumentExtractionError } from "./syllabus-extractor.ts";
@@ -1113,8 +1123,150 @@ export function mountPlannerView(
 
 	let requestSeq = 0;
 	let renderAbort: AbortController | null = null;
+	let errorBannerAbort: AbortController | null = null;
+	const errorBannerHost = createEl("div", { className: "ep-banner-slot" });
+	const infoBannerHost = createEl("div", { className: "ep-banner-slot" });
 	let appEventDebounce: ReturnType<typeof setTimeout> | null = null;
 	let infoTimer: ReturnType<typeof setTimeout> | null = null;
+
+	type MountedSubTab =
+		| {
+				kind: "questions";
+				key: string;
+				abort: AbortController;
+				controller: QuestionBankPanelController;
+		  }
+		| {
+				kind: "clips";
+				key: string;
+				abort: AbortController;
+				controller: StudyClipsPanelController;
+		  };
+	let mountedSubTab: MountedSubTab | null = null;
+	let renderedSubTabKey: string | null = null;
+
+	function disposeMountedSubTab(): void {
+		if (!mountedSubTab) return;
+		const prev = mountedSubTab;
+		mountedSubTab = null;
+		prev.controller.dispose();
+		prev.abort.abort();
+	}
+
+	function syncErrorBannerDom(): void {
+		errorBannerAbort?.abort();
+		errorBannerAbort = null;
+		errorBannerHost.replaceChildren();
+		if (errorBanner && !mountSignal.aborted) {
+			errorBannerHost.hidden = false;
+			errorBannerHost.style.display = "contents";
+			errorBannerAbort = new AbortController();
+			const errEl = createEl("div", { className: "ep-banner ep-banner-error" });
+			errEl.appendChild(createEl("span", { text: errorBanner }));
+			const closeSlot = createEl("span");
+			ctx.ui.mountButton(
+				closeSlot,
+				{
+					label: "Bezárás",
+					variant: "ghost",
+					size: "xs",
+					onClick: () => {
+						errorBanner = null;
+						syncErrorBannerDom();
+					},
+				},
+				{ signal: errorBannerAbort.signal },
+			);
+			errEl.appendChild(closeSlot);
+			errorBannerHost.appendChild(errEl);
+		} else {
+			errorBannerHost.hidden = true;
+			errorBannerHost.style.display = "none";
+		}
+	}
+
+	function syncInfoBannerDom(): void {
+		infoBannerHost.replaceChildren();
+		if (infoBanner && !mountSignal.aborted) {
+			infoBannerHost.hidden = false;
+			infoBannerHost.style.display = "contents";
+			infoBannerHost.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoBanner }));
+		} else {
+			infoBannerHost.hidden = true;
+			infoBannerHost.style.display = "none";
+		}
+	}
+
+	function mountOrUpdateQuestionBank(
+		containerKind: "course" | "path",
+		containerId: string,
+		containerName: string,
+		targets: readonly QuestionBankTargetOption[],
+		expectedQuestionCount: number,
+	): HTMLElement {
+		const key = `${containerKind}:${containerId}`;
+		renderedSubTabKey = `questions:${key}`;
+		if (mountedSubTab && mountedSubTab.kind === "questions" && mountedSubTab.key === key) {
+			mountedSubTab.controller.update({
+				containerName,
+				targets,
+				expectedQuestionCount,
+			});
+			return mountedSubTab.controller.element;
+		}
+		disposeMountedSubTab();
+		const subAbort = new AbortController();
+		const controller = createQuestionBankController(ctx, containerId, containerName, targets, subAbort.signal, {
+			dialogSignal: mountSignal,
+			onSnapshotUpdated: (next, msg) => {
+				adoptSnapshot(next);
+				if (msg) showInfo(msg);
+			},
+			onError: setError,
+		});
+		mountedSubTab = { kind: "questions", key, abort: subAbort, controller };
+		return controller.element;
+	}
+
+	function mountOrUpdateStudyClips(selectedCourse: Course, snap: PlannerSnapshot): HTMLElement {
+		const key = `course:${selectedCourse.id}`;
+		renderedSubTabKey = `clips:${key}`;
+		const nextOpts: StudyClipsPanelOptions = {
+			course: selectedCourse,
+			allCourses: snap.state.courses,
+			allTopics: snap.state.topics,
+			projectionsByKey: snap.smartDashboard.projectionsByKey,
+			targetRetention: snap.practiceSettings.targetRetention,
+			viewState: clipsViewState,
+			blobCache: clipBlobCache,
+			dialogSignal: mountSignal,
+			expectedCourseClipCount: snap.studyClipsSummary?.countByCourse?.[selectedCourse.id] ?? 0,
+			onSummaryChanged: (summary, msg) => {
+				if (snapshot) {
+					snapshot = { ...snapshot, studyClipsSummary: summary };
+					const nextCount = summary.countByCourse?.[selectedCourse.id] ?? 0;
+					const clipsTabBtn =
+						typeof container.querySelector === "function"
+							? container.querySelector<HTMLElement>('[data-ep-subtab="clips"]')
+							: null;
+					if (clipsTabBtn) {
+						clipsTabBtn.textContent = `Hasznos részek (${nextCount})`;
+					}
+				}
+				if (msg) showInfo(msg);
+			},
+			onError: setError,
+		};
+		if (mountedSubTab && mountedSubTab.kind === "clips" && mountedSubTab.key === key) {
+			mountedSubTab.controller.update(nextOpts);
+			return mountedSubTab.controller.element;
+		}
+		disposeMountedSubTab();
+		const subAbort = new AbortController();
+		const controller = createStudyClipsController(ctx, nextOpts, subAbort.signal);
+		mountedSubTab = { kind: "clips", key, abort: subAbort, controller };
+		return controller.element;
+	}
 	const launchingKeys = new Set<string>();
 	const busyProposalIds = new Set<string>();
 	const expandedSourcesCourseIds = new Set<string>();
@@ -1822,9 +1974,13 @@ export function mountPlannerView(
 
 	async function handleResetOverlay(): Promise<void> {
 		if (mountSignal.aborted) return;
-		const ok = await runMutation("reset-strategy-overlay", {});
-		if (ok) {
+		const ok = await runMutation<PlannerSnapshot>("reset-strategy-overlay", {}, (next) => {
 			strategyPreview = null;
+			if (!adoptSnapshot(next)) {
+				render();
+			}
+		});
+		if (ok) {
 			showInfo("AI súlyozás visszaállítva az alapértékre.");
 		}
 	}
@@ -1901,12 +2057,15 @@ export function mountPlannerView(
 						learningPace: nextPace,
 					});
 					if (mountSignal.aborted) return;
+					const savedCourse = next.state.courses.find((c) => c.id === courseId);
+					confirmedPaceByCourse.set(courseId, savedCourse?.learningPace);
+					if (selfPaceRevisions.size > 32) {
+						selfPaceRevisions.clear();
+					}
+					selfPaceRevisions.add(next.state.revision);
 					const latest = pendingPaceByCourse.get(courseId);
 					if (latest && latest.writeSeq === mySeq) {
-						const savedCourse = next.state.courses.find((c) => c.id === courseId);
-						confirmedPaceByCourse.set(courseId, savedCourse?.learningPace);
 						pendingPaceByCourse.delete(courseId);
-						selfPaceRevisions.add(next.state.revision);
 						const merged = applyPendingPacesToSnapshot(next);
 						const active = typeof document !== "undefined" ? document.activeElement : null;
 						const focusedOnSprint = Boolean(
@@ -2053,24 +2212,30 @@ export function mountPlannerView(
 	}
 
 	function showInfo(message: string): void {
+		if (mountSignal.aborted) return;
 		infoBanner = message;
 		if (infoTimer) clearTimeout(infoTimer);
 		infoTimer = setTimeout(() => {
+			infoTimer = null;
 			if (mountSignal.aborted) return;
 			infoBanner = null;
-			render();
+			syncInfoBannerDom();
 		}, 4000);
-		render();
+		if (typeof (infoTimer as { unref?: () => void }).unref === "function") {
+			(infoTimer as { unref?: () => void }).unref!();
+		}
+		syncInfoBannerDom();
 	}
 
 	function setError(error: unknown): void {
+		if (mountSignal.aborted) return;
 		errorBanner = formatErrorMessage(error);
-		render();
+		syncErrorBannerDom();
 	}
 
-	function adoptSnapshot(next: PlannerSnapshot): void {
+	function adoptSnapshot(next: PlannerSnapshot): boolean {
 		if (snapshot && next.state.revision < snapshot.state.revision) {
-			return;
+			return false;
 		}
 		for (const course of next.state.courses) {
 			if (!pendingPaceByCourse.has(course.id)) {
@@ -2090,6 +2255,7 @@ export function mountPlannerView(
 			selected = pickDefaultSelection(merged);
 		}
 		render();
+		return true;
 	}
 
 	async function refreshState(): Promise<void> {
@@ -2099,11 +2265,14 @@ export function mountPlannerView(
 			const next = await ctx.call<PlannerSnapshot>("get-state", {});
 			if (mountSignal.aborted || seq !== requestSeq) return;
 			errorBanner = null;
+			syncErrorBannerDom();
 			adoptSnapshot(next);
 		} catch (error) {
 			if (mountSignal.aborted || seq !== requestSeq) return;
+			const wasLoading = loading;
 			loading = false;
 			setError(error);
+			if (wasLoading) render();
 		}
 	}
 
@@ -2113,11 +2282,11 @@ export function mountPlannerView(
 		onSuccess?: (result: T) => void,
 	): Promise<boolean> {
 		if (mountSignal.aborted) return false;
-		const seq = ++requestSeq;
 		try {
 			const result = await ctx.call<T>(operation, payload);
-			if (mountSignal.aborted || seq !== requestSeq) return false;
+			if (mountSignal.aborted) return false;
 			errorBanner = null;
+			syncErrorBannerDom();
 			if (onSuccess) {
 				onSuccess(result);
 			} else {
@@ -3681,19 +3850,35 @@ export function mountPlannerView(
 					root.appendChild(footer);
 					dialogContainer.appendChild(root);
 
-					ctx.ui.mountButton(
+					let deleting = false;
+					const cancelBtn = ctx.ui.mountButton(
 						cancelSlot,
-						{ label: "Mégse", variant: "ghost", onClick: () => dialogHandle.dispose() },
+						{
+							label: "Mégse",
+							variant: "ghost",
+							onClick: () => {
+								if (deleting) return;
+								dialogHandle.dispose();
+							},
+						},
 						{ signal: dialogSignal },
 					);
-					ctx.ui.mountButton(
+					const delBtn = ctx.ui.mountButton(
 						delSlot,
 						{
 							label: "Törlés",
 							variant: "destructive",
 							onClick: async () => {
-								await onConfirm();
-								dialogHandle.dispose();
+								if (deleting || dialogSignal.aborted) return;
+								deleting = true;
+								delBtn.update({ label: "Törlés...", disabled: true });
+								cancelBtn.update({ disabled: true });
+								try {
+									await onConfirm();
+								} finally {
+									deleting = false;
+									dialogHandle.dispose();
+								}
 							},
 						},
 						{ signal: dialogSignal },
@@ -4610,7 +4795,12 @@ export function mountPlannerView(
 			const btn = createEl("button", {
 				className: `ep-subtab${courseSubTab === def.id ? " ep-subtab-active" : ""}`,
 				text: def.label,
-				attrs: { type: "button", role: "tab", "aria-selected": String(courseSubTab === def.id) },
+				attrs: {
+					type: "button",
+					role: "tab",
+					"aria-selected": String(courseSubTab === def.id),
+					"data-ep-subtab": def.id,
+				},
 			});
 			btn.addEventListener(
 				"click",
@@ -4672,15 +4862,7 @@ export function mountPlannerView(
 			const pathTargets = sp.modules.flatMap((m) =>
 				m.nodes.map((n) => ({ targetKey: `lp:${sp.id}:${n.id}`, title: n.title })),
 			);
-			detail.appendChild(
-				renderQuestionBankPanel(ctx, sp.id, sp.title, pathTargets, signal, {
-					onSnapshotUpdated: (next, msg) => {
-						adoptSnapshot(next);
-						if (msg) showInfo(msg);
-					},
-					onError: setError,
-				}),
-			);
+			detail.appendChild(mountOrUpdateQuestionBank("path", sp.id, sp.title, pathTargets, pathQCount));
 			return detail;
 		}
 
@@ -5403,11 +5585,13 @@ export function mountPlannerView(
 								"Forrás törlése",
 								`Biztosan törlöd ezt a forrást: „${src.title}”?`,
 								async () => {
-									await runMutation("delete-course-source", {
+									const ok = await runMutation("delete-course-source", {
 										courseId: selectedCourse.id,
 										sourceId: src.id,
 									});
-									showInfo(`Forrás törölve: ${src.title}`);
+									if (ok) {
+										showInfo(`Forrás törölve: ${src.title}`);
+									}
 								},
 							),
 					},
@@ -5431,28 +5615,7 @@ export function mountPlannerView(
 		);
 
 		if (courseSubTab === "clips") {
-			detail.appendChild(
-				renderStudyClipsPanel(
-					ctx,
-					{
-						course: selectedCourse,
-						allCourses: snap.state.courses,
-						allTopics: snap.state.topics,
-						projectionsByKey: snap.smartDashboard.projectionsByKey,
-						targetRetention: snap.practiceSettings.targetRetention,
-						viewState: clipsViewState,
-						blobCache: clipBlobCache,
-						onSummaryChanged: (summary, msg) => {
-							if (snapshot) {
-								snapshot = { ...snapshot, studyClipsSummary: summary };
-							}
-							if (msg) showInfo(msg);
-						},
-						onError: setError,
-					},
-					signal,
-				),
-			);
+			detail.appendChild(mountOrUpdateStudyClips(selectedCourse, snap));
 			layout.appendChild(detail);
 			wrapper.appendChild(layout);
 			return wrapper;
@@ -5464,13 +5627,7 @@ export function mountPlannerView(
 				title: t.title,
 			}));
 			detail.appendChild(
-				renderQuestionBankPanel(ctx, selectedCourse.id, selectedCourse.name, courseTargets, signal, {
-					onSnapshotUpdated: (next, msg) => {
-						adoptSnapshot(next);
-						if (msg) showInfo(msg);
-					},
-					onError: setError,
-				}),
+				mountOrUpdateQuestionBank("course", selectedCourse.id, selectedCourse.name, courseTargets, courseQCount),
 			);
 			layout.appendChild(detail);
 			wrapper.appendChild(layout);
@@ -5546,11 +5703,33 @@ export function mountPlannerView(
 	function render(): void {
 		if (mountSignal.aborted) return;
 
-		const activeEl = document.activeElement;
+		const activeEl = typeof document !== "undefined" ? document.activeElement : null;
 		let restoreSearchSelection: { start: number | null; end: number | null } | null = null;
-		if (activeEl instanceof HTMLInputElement && activeEl.dataset.epSearch === "true") {
+		if (
+			activeEl &&
+			typeof HTMLInputElement !== "undefined" &&
+			activeEl instanceof HTMLInputElement &&
+			activeEl.dataset.epSearch === "true"
+		) {
 			restoreSearchSelection = { start: activeEl.selectionStart, end: activeEl.selectionEnd };
 		}
+		let restoreSubTabFocus: { el: HTMLElement; start: number | null; end: number | null } | null = null;
+		if (
+			activeEl &&
+			mountedSubTab &&
+			typeof mountedSubTab.controller.element.contains === "function" &&
+			mountedSubTab.controller.element.contains(activeEl as Node) &&
+			typeof (activeEl as HTMLElement).focus === "function"
+		) {
+			const inputLike = activeEl as HTMLInputElement;
+			restoreSubTabFocus = {
+				el: activeEl as HTMLElement,
+				start: typeof inputLike.selectionStart === "number" ? inputLike.selectionStart : null,
+				end: typeof inputLike.selectionEnd === "number" ? inputLike.selectionEnd : null,
+			};
+		}
+
+		renderedSubTabKey = null;
 
 		// Per-render child AbortController: replaceChildren() előtt minden előző widget/listener megszakítása!
 		renderAbort?.abort();
@@ -5730,30 +5909,10 @@ export function mountPlannerView(
 			root.appendChild(banner);
 		}
 
-		if (errorBanner) {
-			const errEl = createEl("div", { className: "ep-banner ep-banner-error" });
-			errEl.appendChild(createEl("span", { text: errorBanner }));
-			const closeSlot = createEl("span");
-			ctx.ui.mountButton(
-				closeSlot,
-				{
-					label: "Bezárás",
-					variant: "ghost",
-					size: "xs",
-					onClick: () => {
-						errorBanner = null;
-						render();
-					},
-				},
-				{ signal },
-			);
-			errEl.appendChild(closeSlot);
-			root.appendChild(errEl);
-		}
-
-		if (infoBanner) {
-			root.appendChild(createEl("div", { className: "ep-banner ep-banner-info", text: infoBanner }));
-		}
+		syncErrorBannerDom();
+		root.appendChild(errorBannerHost);
+		syncInfoBannerDom();
+		root.appendChild(infoBannerHost);
 
 		// Függő AI javaslatok kompakt sávja (csak teacher chatekből!)
 		if (snapshot && snapshot.pendingProposals.length > 0) {
@@ -5834,12 +5993,14 @@ export function mountPlannerView(
 		}
 
 		if (loading && !snapshot) {
+			disposeMountedSubTab();
 			root.appendChild(createEl("div", { className: "ep-muted ep-loading", text: "Vizsgatervező betöltése..." }));
 			container.appendChild(root);
 			return;
 		}
 
 		if (!snapshot) {
+			disposeMountedSubTab();
 			container.appendChild(root);
 			return;
 		}
@@ -5949,6 +6110,10 @@ export function mountPlannerView(
 			root.appendChild(renderCoursesTab(snapshot, signal));
 		}
 
+		if (mountedSubTab && renderedSubTabKey !== `${mountedSubTab.kind}:${mountedSubTab.key}`) {
+			disposeMountedSubTab();
+		}
+
 		container.appendChild(root);
 
 		if (restoreSearchSelection) {
@@ -5959,11 +6124,31 @@ export function mountPlannerView(
 					nextSearch.setSelectionRange(restoreSearchSelection.start, restoreSearchSelection.end);
 				}
 			}
+		} else if (
+			restoreSubTabFocus &&
+			mountedSubTab &&
+			typeof mountedSubTab.controller.element.contains === "function" &&
+			mountedSubTab.controller.element.contains(restoreSubTabFocus.el)
+		) {
+			restoreSubTabFocus.el.focus();
+			if (
+				restoreSubTabFocus.start !== null &&
+				restoreSubTabFocus.end !== null &&
+				typeof (restoreSubTabFocus.el as HTMLInputElement).setSelectionRange === "function"
+			) {
+				(restoreSubTabFocus.el as HTMLInputElement).setSelectionRange(
+					restoreSubTabFocus.start,
+					restoreSubTabFocus.end,
+				);
+			}
 		}
 	}
 
 	const onMountAbort = () => {
+		disposeMountedSubTab();
 		clipBlobCache.revokeAll();
+		errorBannerAbort?.abort();
+		errorBannerAbort = null;
 		renderAbort?.abort();
 		renderAbort = null;
 		if (appEventDebounce) {

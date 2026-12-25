@@ -247,12 +247,15 @@ export interface ApplyImportedBundleInput {
 	todayIso: string;
 	collectValidTargetKeys: (nextState: ExamPlannerState) => Set<string>;
 	deferReplaceCleanup?: boolean;
+	deferDiskCommit?: boolean;
 }
 
 export interface ApplyImportedBundleOutput {
 	nextState: ExamPlannerState;
 	nextQBankState: QuestionBankState;
 	qBankChanged: boolean;
+	commitDiskWrites: () => void;
+	rollbackDiskWrites: () => void;
 	cleanupReplacedFiles: () => void;
 	result: BundleImportCommitResult;
 }
@@ -808,71 +811,90 @@ export class ExamBundleService {
 
 		validatePlannerStateForSave(buildNextPlannerState(existingSources));
 
-		// 6. Atomi fájlrendszeri mentés (források + ábrák); replace-mód törlései csak validáció/commit után futnak!
+		// 6. Tranzakcionális fájlrendszeri staging (források + ábrák); az élő fájlok csak commitDiskWrites() hívásnál cserélődnek!
 		const importedSourceRefs: CourseSourceRef[] = [];
 		const unindexedPdfSourceIds: string[] = [];
-
-		for (const plan of plannedSources) {
-			if (plan.kind === "md") {
-				const ref = this.sourceStore.saveMarkdownSource(courseId, {
-					sourceId: plan.sourceId,
-					title: plan.title,
-					text: plan.text,
-					addedAt: nowIso,
-				});
-				importedSourceRefs.push(ref);
-			} else {
-				const ref = this.sourceStore.savePdfSource(courseId, {
-					sourceId: plan.sourceId,
-					title: plan.title,
-					pdfBuffer: plan.pdfBuffer,
-					...(plan.companionMarkdown !== undefined ? { markdown: plan.companionMarkdown } : {}),
-					addedAt: nowIso,
-				});
-				importedSourceRefs.push(ref);
-				if (!ref.indexed) {
-					unindexedPdfSourceIds.push(ref.id);
-				}
-			}
-		}
-
 		const assetRefs: string[] = [];
-		for (const aw of assetWrites) {
-			const savedRef = this.sourceStore.saveCourseAsset(courseId, aw.subRelPath, aw.data);
-			assetRefs.push(savedRef);
-		}
+		const writeBatch = this.sourceStore.beginWriteBatch();
 
-		const replacedAssetRefsToDelete: string[] = [];
-		if (mode === "replace") {
-			const keptAssetsLower = new Set(assetRefs.map((r) => r.toLowerCase()));
-			for (const existingRef of this.sourceStore.listCourseAssetRefs(courseId)) {
-				if (!keptAssetsLower.has(existingRef.toLowerCase())) {
-					replacedAssetRefsToDelete.push(existingRef);
-				}
-			}
-		}
-
-		// Forrás-lista összevonása vagy cseréje
 		let nextCourseSources: CourseSourceRef[];
+		const replacedAssetRefsToDelete: string[] = [];
 		const replacedSourcesToDelete: CourseSourceRef[] = [];
-		if (mode === "merge") {
-			const byId = new Map<string, CourseSourceRef>();
-			for (const s of existingSources) byId.set(s.id, s);
-			for (const s of importedSourceRefs) byId.set(s.id, s);
-			nextCourseSources = [...byId.values()];
-		} else {
-			nextCourseSources = importedSourceRefs;
-			const keptIds = new Set(nextCourseSources.map((s) => s.id));
-			for (const oldSrc of existingSources) {
-				if (!keptIds.has(oldSrc.id)) {
-					replacedSourcesToDelete.push(oldSrc);
+		let nextState: ExamPlannerState;
+
+		try {
+			for (const plan of plannedSources) {
+				if (plan.kind === "md") {
+					const ref = writeBatch.stageMarkdownSource(courseId, {
+						sourceId: plan.sourceId,
+						title: plan.title,
+						text: plan.text,
+						addedAt: nowIso,
+					});
+					importedSourceRefs.push(ref);
+				} else {
+					const ref = writeBatch.stagePdfSource(courseId, {
+						sourceId: plan.sourceId,
+						title: plan.title,
+						pdfBuffer: plan.pdfBuffer,
+						...(plan.companionMarkdown !== undefined ? { markdown: plan.companionMarkdown } : {}),
+						addedAt: nowIso,
+					});
+					importedSourceRefs.push(ref);
+					if (!ref.indexed) {
+						unindexedPdfSourceIds.push(ref.id);
+					}
 				}
 			}
+
+			for (const aw of assetWrites) {
+				const savedRef = writeBatch.stageCourseAsset(courseId, aw.subRelPath, aw.data);
+				assetRefs.push(savedRef);
+			}
+
+			if (mode === "replace") {
+				const keptAssetsLower = new Set(assetRefs.map((r) => r.toLowerCase()));
+				for (const existingRef of this.sourceStore.listCourseAssetRefs(courseId)) {
+					if (!keptAssetsLower.has(existingRef.toLowerCase())) {
+						replacedAssetRefsToDelete.push(existingRef);
+					}
+				}
+			}
+
+			// Forrás-lista összevonása vagy cseréje
+			if (mode === "merge") {
+				const byId = new Map<string, CourseSourceRef>();
+				for (const s of existingSources) byId.set(s.id, s);
+				for (const s of importedSourceRefs) byId.set(s.id, s);
+				nextCourseSources = [...byId.values()];
+			} else {
+				nextCourseSources = importedSourceRefs;
+				const keptIds = new Set(nextCourseSources.map((s) => s.id));
+				for (const oldSrc of existingSources) {
+					if (!keptIds.has(oldSrc.id)) {
+						replacedSourcesToDelete.push(oldSrc);
+					}
+				}
+			}
+
+			// Árva proposalok, mock sessionök és (replace módban) roadmapOverlay tisztítása + végleges validáció
+			nextState = buildNextPlannerState(nextCourseSources);
+			validatePlannerStateForSave(nextState);
+
+			if (opts.deferDiskCommit !== true) {
+				writeBatch.commit();
+			}
+		} catch (err) {
+			writeBatch.rollback();
+			throw err;
 		}
 
-		// Árva proposalok, mock sessionök és (replace módban) roadmapOverlay tisztítása + végleges validáció
-		const nextState = buildNextPlannerState(nextCourseSources);
-		validatePlannerStateForSave(nextState);
+		const commitDiskWrites = (): void => {
+			writeBatch.commit();
+		};
+		const rollbackDiskWrites = (): void => {
+			writeBatch.rollback();
+		};
 
 		let cleanedUp = false;
 		const cleanupReplacedFiles = (): void => {
@@ -885,7 +907,7 @@ export class ExamBundleService {
 				this.sourceStore.deleteSourceFiles(courseId, oldSrc);
 			}
 		};
-		if (opts.deferReplaceCleanup !== true) {
+		if (opts.deferReplaceCleanup !== true && opts.deferDiskCommit !== true) {
 			cleanupReplacedFiles();
 		}
 
@@ -915,6 +937,8 @@ export class ExamBundleService {
 			nextState,
 			nextQBankState,
 			qBankChanged,
+			commitDiskWrites,
+			rollbackDiskWrites,
 			cleanupReplacedFiles,
 			result: {
 				courseId,
@@ -1229,6 +1253,7 @@ export class ExamBundleService {
 	}
 
 	dispose(): void {
+		this.uploadManager.dispose();
 		for (const sess of this.activeExports.values()) {
 			this.tryUnlinkExport(sess.filePath);
 		}

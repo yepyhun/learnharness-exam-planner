@@ -489,6 +489,11 @@ export class SessionTelemetryCache {
 	private disposed = false;
 	private saveTimer: ReturnType<typeof setTimeout> | null = null;
 	private hydratingPromise: Promise<void> | null = null;
+	private pendingRehydrate: {
+		missing: Map<string, ChatListItem>;
+		getSession: (id: string) => ChatRecord | null;
+		dayStartHour: number;
+	} | null = null;
 	private signal?: AbortSignal;
 	private onHydrated?: () => void;
 
@@ -572,6 +577,7 @@ export class SessionTelemetryCache {
 			this.dayStartHour = dayStartHour;
 			this.entries.clear();
 			this.dirty = true;
+			this.scheduleSave();
 		}
 	}
 
@@ -646,8 +652,25 @@ export class SessionTelemetryCache {
 			}
 		}
 
-		if (missing.length > 0 && !this.disposed && !this.signal?.aborted && !this.hydratingPromise) {
-			this.startBackgroundHydration(missing, getSession, dayStartHour);
+		if (missing.length > 0 && !this.disposed && !this.signal?.aborted) {
+			if (!this.hydratingPromise) {
+				this.startBackgroundHydration(missing, getSession, dayStartHour);
+			} else if (this.pendingRehydrate && this.pendingRehydrate.dayStartHour === dayStartHour) {
+				for (const sess of missing) {
+					this.pendingRehydrate.missing.set(sess.id, sess);
+				}
+				this.pendingRehydrate.getSession = getSession;
+			} else {
+				const missingMap = new Map<string, ChatListItem>();
+				for (const sess of missing) {
+					missingMap.set(sess.id, sess);
+				}
+				this.pendingRehydrate = {
+					missing: missingMap,
+					getSession,
+					dayStartHour,
+				};
+			}
 		}
 
 		return {
@@ -696,10 +719,30 @@ export class SessionTelemetryCache {
 			} finally {
 				if (this.hydratingPromise === promise) {
 					this.hydratingPromise = null;
+					const pending = this.pendingRehydrate;
+					this.pendingRehydrate = null;
+					if (pending && !this.disposed && !this.signal?.aborted) {
+						const targetDayStart = this.dayStartHour;
+						const remaining: ChatListItem[] = [];
+						for (const sess of pending.missing.values()) {
+							const cached = this.entries.get(sess.id);
+							if (
+								pending.dayStartHour !== targetDayStart ||
+								!cached ||
+								cached.updatedAt !== sess.updatedAt ||
+								cached.messageCount !== sess.messageCount
+							) {
+								remaining.push(sess);
+							}
+						}
+						if (remaining.length > 0) {
+							this.startBackgroundHydration(remaining, pending.getSession, targetDayStart);
+						}
+					}
 				}
 			}
 
-			if (updatedAny && !this.disposed && !this.signal?.aborted) {
+			if (updatedAny && !this.disposed && !this.signal?.aborted && this.dayStartHour === dayStartHour) {
 				this.dirty = true;
 				this.scheduleSave();
 				try {
@@ -714,15 +757,16 @@ export class SessionTelemetryCache {
 		this.hydratingPromise = promise;
 	}
 
-	/** Determinisztikus helper tesztekhez (megvárja az aktív single-flight háttér-hidratálást). */
+	/** Determinisztikus helper tesztekhez (megvárja az aktív single-flight háttér-hidratálást és esetleges láncolt rehidratálást). */
 	async waitForHydration(): Promise<void> {
-		if (this.hydratingPromise) {
+		while (this.hydratingPromise) {
 			await this.hydratingPromise;
 		}
 	}
 
 	dispose(): void {
 		this.disposed = true;
+		this.pendingRehydrate = null;
 		if (this.saveTimer !== null) {
 			clearTimeout(this.saveTimer);
 			this.saveTimer = null;

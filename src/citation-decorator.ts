@@ -207,11 +207,12 @@ export function registerCitationDecorator(
 	let popoverOpen = false;
 	let popoverSeq = 0;
 	let pendingRefresh = false;
+	let cacheEpoch = 0;
 
 	// Per-chat verification cache (key = `${chatId}\0${hash}`)
 	const statusCache = new Map<string, CachedCitationState>();
 	const unboundChats = new Set<string>();
-	const inFlightKeys = new Set<string>();
+	const inFlightKeys = new Map<string, number>();
 	const pendingQueue = new Map<string, { chatId: string; citation: ParsedSourceCitation }>();
 
 	// FE LRU caches for PDF blobs & rasterized page PNGs (max 12 pages)
@@ -236,12 +237,14 @@ export function registerCitationDecorator(
 		debounceTimer = null;
 		if (disposed || ctx.signal.aborted || pendingQueue.size === 0) return;
 
+		const batchEpoch = cacheEpoch;
+
 		// Group queued items by chatId
 		const byChat = new Map<string, Array<{ fullKey: string; citation: ParsedSourceCitation }>>();
 		for (const [fullKey, entry] of pendingQueue.entries()) {
 			pendingQueue.delete(fullKey);
-			if (inFlightKeys.has(fullKey) || unboundChats.has(entry.chatId)) continue;
-			inFlightKeys.add(fullKey);
+			if (inFlightKeys.get(fullKey) === batchEpoch || unboundChats.has(entry.chatId)) continue;
+			inFlightKeys.set(fullKey, batchEpoch);
 			let list = byChat.get(entry.chatId);
 			if (!list) {
 				list = [];
@@ -251,11 +254,17 @@ export function registerCitationDecorator(
 		}
 
 		let anyStatusChanged = false;
+		let discardedStale = false;
 
 		for (const [chatId, items] of byChat.entries()) {
 			try {
 				for (let offset = 0; offset < items.length; offset += MAX_VERIFY_CITATIONS_BATCH) {
-					if (disposed || ctx.signal.aborted || unboundChats.has(chatId)) break;
+					if (disposed || ctx.signal.aborted) break;
+					if (batchEpoch !== cacheEpoch) {
+						discardedStale = true;
+						break;
+					}
+					if (unboundChats.has(chatId)) break;
 					const chunk = items.slice(offset, offset + MAX_VERIFY_CITATIONS_BATCH);
 					try {
 						const resp = await ctx.call<VerifySourceCitationsResponse>("verify-source-citations", {
@@ -270,6 +279,10 @@ export function registerCitationDecorator(
 							})),
 						});
 						if (disposed || ctx.signal.aborted) break;
+						if (batchEpoch !== cacheEpoch) {
+							discardedStale = true;
+							break;
+						}
 
 						if (!resp || resp.boundCourseId === null) {
 							unboundChats.add(chatId);
@@ -296,6 +309,11 @@ export function registerCitationDecorator(
 							}
 						}
 					} catch {
+						if (disposed || ctx.signal.aborted) break;
+						if (batchEpoch !== cacheEpoch) {
+							discardedStale = true;
+							break;
+						}
 						// Negative/error cache per session -> prevents infinite RPC retry loops!
 						for (const it of chunk) {
 							const prevStatus = statusCache.get(it.fullKey)?.status;
@@ -311,12 +329,14 @@ export function registerCitationDecorator(
 				}
 			} finally {
 				for (const it of items) {
-					inFlightKeys.delete(it.fullKey);
+					if (inFlightKeys.get(it.fullKey) === batchEpoch) {
+						inFlightKeys.delete(it.fullKey);
+					}
 				}
 			}
 		}
 
-		if (anyStatusChanged) {
+		if (anyStatusChanged || discardedStale) {
 			requestDecoratorRefresh();
 		}
 	};
@@ -592,6 +612,7 @@ export function registerCitationDecorator(
 								if (signal.aborted) return;
 
 								// Re-verify citation immediately against fresh Vision cache
+								const verifyEpoch = cacheEpoch;
 								const verifiedResp = await ctx.call<VerifySourceCitationsResponse>(
 									"verify-source-citations",
 									{
@@ -615,9 +636,11 @@ export function registerCitationDecorator(
 								if (updated) {
 									const prevStatus = state.status;
 									state = { status: updated.status, citation: state.citation, result: updated };
-									statusCache.set(cacheKey(chatId, state.citation.hash), state);
-									if (prevStatus !== updated.status) {
-										requestDecoratorRefresh();
+									if (verifyEpoch === cacheEpoch) {
+										statusCache.set(cacheKey(chatId, state.citation.hash), state);
+										if (prevStatus !== updated.status) {
+											requestDecoratorRefresh();
+										}
 									}
 								}
 								visionMessage = "Vision-javítás elkészült és elmentve.";
@@ -684,10 +707,18 @@ export function registerCitationDecorator(
 				let status: CitationUiStatus;
 				if (cached) {
 					status = cached.status;
+					if (
+						status === "pending" &&
+						inFlightKeys.get(fullKey) !== cacheEpoch &&
+						!pendingQueue.has(fullKey)
+					) {
+						pendingQueue.set(fullKey, { chatId, citation: cit });
+						queuedAny = true;
+					}
 				} else {
 					status = "pending";
 					statusCache.set(fullKey, { status: "pending", citation: cit });
-					if (!inFlightKeys.has(fullKey) && !pendingQueue.has(fullKey)) {
+					if (inFlightKeys.get(fullKey) !== cacheEpoch && !pendingQueue.has(fullKey)) {
 						pendingQueue.set(fullKey, { chatId, citation: cit });
 						queuedAny = true;
 					}
@@ -774,11 +805,21 @@ export function registerCitationDecorator(
 	const unregisterDecorator = ctx.registerInlineDecorator(decorator);
 	const unsubscribeNotification = ctx.onNotification((event) => {
 		if (event.topic === "state-changed") {
-			// Sources or course bindings may have changed; clear unbound/cache safely
-			const hadEntries = statusCache.size > 0 || unboundChats.size > 0;
+			// Sources or course bindings may have changed; bump epoch & invalidate caches safely
+			cacheEpoch += 1;
+			const hadEntries =
+				statusCache.size > 0 ||
+				unboundChats.size > 0 ||
+				inFlightKeys.size > 0 ||
+				pendingQueue.size > 0;
 			statusCache.clear();
 			unboundChats.clear();
 			pdfBlobCache.clear();
+			pendingQueue.clear();
+			if (debounceTimer !== null) {
+				clearTimeout(debounceTimer);
+				debounceTimer = null;
+			}
 			if (hadEntries) {
 				requestDecoratorRefresh();
 			}
