@@ -17,7 +17,14 @@ import {
 	type TopicProgressProposal,
 	type TopicStatus,
 } from "./types.ts";
-import { TOPIC_STATUS_META, createEl, formatErrorMessage } from "./ui-helpers.ts";
+import {
+	TOPIC_STATUS_META,
+	createEl,
+	disposeWidgetHandles,
+	formatErrorMessage,
+	mountRichText,
+	type DisposableWidgetHandle,
+} from "./ui-helpers.ts";
 
 interface ProposalToolDetails {
 	confidenceScale?: number;
@@ -236,8 +243,11 @@ function mountProposeProgressCard(
 		parent.appendChild(metaRow);
 	};
 
+	const mdHandles: DisposableWidgetHandle[] = [];
+
 	const render = (): void => {
 		if (signal.aborted) return;
+		disposeWidgetHandles(mdHandles);
 		renderAbort?.abort();
 		renderAbort = new AbortController();
 		const rSignal = renderAbort.signal;
@@ -315,7 +325,9 @@ function mountProposeProgressCard(
 		appendMetaBadges(card, coldCheckOutcome, clampedReason, rSignal);
 
 		if (reasonText) {
-			card.appendChild(createEl("div", { className: "ep-proposal-reason", text: reasonText }));
+			const reasonEl = createEl("div", { className: "ep-proposal-reason ep-rich-text" });
+			mountRichText(reasonEl, reasonText, ctx.ui.mountMarkdown, mdHandles, rSignal);
+			card.appendChild(reasonEl);
 		}
 
 		if (cardError) {
@@ -581,9 +593,9 @@ function mountProposeProgressCard(
 			listEl.style.gap = "0.2rem";
 			for (const candidate of flashcardCandidates) {
 				const itemEl = createEl("div", {
-					className: "ep-muted",
-					text: `${candidate.front} → ${candidate.back}`,
+					className: "ep-muted ep-rich-text",
 				});
+				mountRichText(itemEl, `${candidate.front} → ${candidate.back}`, ctx.ui.mountMarkdown, mdHandles, rSignal);
 				listEl.appendChild(itemEl);
 			}
 			freezeSection.appendChild(listEl);
@@ -704,13 +716,12 @@ function mountProposeProgressCard(
 			practiceSection.style.borderTop = "1px solid var(--border)";
 
 			if (practiceFocus) {
-				practiceSection.appendChild(
-					createEl("div", {
-						className: "ep-small ep-muted",
-						text: `Gyakorlási fókusz: ${practiceFocus}`,
-						attrs: { "data-ep-practice-focus": "true" },
-					}),
-				);
+				const focusEl = createEl("div", {
+					className: "ep-small ep-muted ep-rich-text",
+					attrs: { "data-ep-practice-focus": "true" },
+				});
+				mountRichText(focusEl, `Gyakorlási fókusz: ${practiceFocus}`, ctx.ui.mountMarkdown, mdHandles, rSignal);
+				practiceSection.appendChild(focusEl);
 			}
 
 			const practiceRow = createEl("div", { className: "ep-proposal-actions" });
@@ -817,6 +828,7 @@ function mountProposeProgressCard(
 	};
 
 	const onAbort = () => {
+		disposeWidgetHandles(mdHandles);
 		renderAbort?.abort();
 		renderAbort = null;
 	};

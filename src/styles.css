@@ -6005,6 +6005,40 @@ button.ep-sp-reason {
 	flex-wrap: wrap;
 }
 
+/* --- Compact Markdown / LaTeX Widget Surfaces --- */
+
+.ep-rich-inline {
+	display: inline;
+	min-width: 0;
+}
+
+.ep-rich-inline > .ep-rich-text,
+.ep-rich-inline > .ep-rich-text > [data-plugin-ui-widget] {
+	display: inline;
+}
+
+.ep-rich-text [data-plugin-ui-widget] {
+	white-space: normal;
+	min-width: 0;
+}
+
+.ep-rich-text [data-plugin-ui-widget] p {
+	margin: 0.15em 0;
+}
+
+.ep-rich-text [data-plugin-ui-widget] p:first-child {
+	margin-top: 0;
+}
+
+.ep-rich-text [data-plugin-ui-widget] p:last-child {
+	margin-bottom: 0;
+}
+
+.ep-rich-inline > .ep-rich-text [data-plugin-ui-widget] p {
+	display: inline;
+	margin: 0;
+}
+
 /* --- Reduced Motion Neutralization --- */
 
 @media (prefers-reduced-motion: reduce) {

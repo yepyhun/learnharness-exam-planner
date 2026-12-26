@@ -313,6 +313,50 @@ export function formatErrorMessage(error: unknown): string {
 	return "Váratlan hiba történt.";
 }
 
+export const RICH_TEXT_RE = /[$`*_\\]|\\\[|\\\(/;
+
+export function hasRichTextSyntax(text: string): boolean {
+	return RICH_TEXT_RE.test(text);
+}
+
+export interface DisposableWidgetHandle {
+	dispose(): void;
+}
+
+export type MountMarkdownFn = PluginFrontendContext["ui"]["mountMarkdown"];
+
+export function disposeWidgetHandles(handles: DisposableWidgetHandle[]): void {
+	while (handles.length > 0) {
+		const handle = handles.pop();
+		try {
+			handle?.dispose();
+		} catch {
+			// Ignore cleanup errors during teardown/re-render.
+		}
+	}
+}
+
+export function mountRichText(
+	host: HTMLElement,
+	text: string,
+	mountMarkdown: MountMarkdownFn | undefined,
+	handles: DisposableWidgetHandle[],
+	signal: AbortSignal,
+): void {
+	if (text && typeof mountMarkdown === "function" && hasRichTextSyntax(text)) {
+		try {
+			const handle = mountMarkdown(host, { text }, { signal });
+			if (handle && typeof handle.dispose === "function") {
+				handles.push(handle);
+			}
+			return;
+		} catch {
+			// Fall back cleanly to plain text if markdown mount fails.
+		}
+	}
+	host.textContent = text;
+}
+
 export async function copyTextWithDialogFallback(
 	ctx: PluginFrontendContext,
 	title: string,

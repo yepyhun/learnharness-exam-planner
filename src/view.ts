@@ -99,12 +99,15 @@ import {
 	createBookmarkSvgElement,
 	createEl,
 	createSprintToggleButton,
+	disposeWidgetHandles,
 	formatDaysUntilExam,
 	formatErrorMessage,
 	formatShortHuDate,
 	formatSprintToggleTooltip,
+	mountRichText,
 	normalizeSearchText,
 	uint8ToBase64,
+	type DisposableWidgetHandle,
 } from "./ui-helpers.ts";
 
 export { base64ToUint8, uint8ToBase64 };
@@ -1123,6 +1126,7 @@ export function mountPlannerView(
 
 	let requestSeq = 0;
 	let renderAbort: AbortController | null = null;
+	const renderMdHandles: DisposableWidgetHandle[] = [];
 	let errorBannerAbort: AbortController | null = null;
 	const errorBannerHost = createEl("div", { className: "ep-banner-slot" });
 	const infoBannerHost = createEl("div", { className: "ep-banner-slot" });
@@ -4378,7 +4382,9 @@ export function mountPlannerView(
 		titleCol.appendChild(titleLine);
 		const notesMeta = formatTopicNotesPreview(topic.notes);
 		if (notesMeta.inlinePreview) {
-			titleCol.appendChild(createEl("div", { className: "ep-topic-notes-preview", text: notesMeta.inlinePreview }));
+			const previewEl = createEl("div", { className: "ep-topic-notes-preview ep-rich-text" });
+			mountRichText(previewEl, notesMeta.inlinePreview, ctx.ui.mountMarkdown, renderMdHandles, signal);
+			titleCol.appendChild(previewEl);
 		}
 		topRow.appendChild(titleCol);
 
@@ -4703,12 +4709,11 @@ export function mountPlannerView(
 				detailsBody.appendChild(clipsRow);
 			}
 			if (notesMeta.hiddenNotes) {
-				detailsBody.appendChild(
-					createEl("div", {
-						className: "ep-topic-notes-full ep-small",
-						text: notesMeta.hiddenNotes,
-					}),
-				);
+				const notesFullEl = createEl("div", {
+					className: "ep-topic-notes-full ep-small ep-rich-text",
+				});
+				mountRichText(notesFullEl, notesMeta.hiddenNotes, ctx.ui.mountMarkdown, renderMdHandles, signal);
+				detailsBody.appendChild(notesFullEl);
 			}
 
 			if (resolvedSessions.length > 0) {
@@ -5732,6 +5737,7 @@ export function mountPlannerView(
 		renderedSubTabKey = null;
 
 		// Per-render child AbortController: replaceChildren() előtt minden előző widget/listener megszakítása!
+		disposeWidgetHandles(renderMdHandles);
 		renderAbort?.abort();
 		renderAbort = new AbortController();
 		const signal = renderAbort.signal;
@@ -6149,6 +6155,7 @@ export function mountPlannerView(
 		clipBlobCache.revokeAll();
 		errorBannerAbort?.abort();
 		errorBannerAbort = null;
+		disposeWidgetHandles(renderMdHandles);
 		renderAbort?.abort();
 		renderAbort = null;
 		if (appEventDebounce) {

@@ -2,6 +2,7 @@ import type { PluginInference, PluginInferenceRequest } from "learnharness-plugi
 import {
 	DEFAULT_EXTRACTOR_TIMEOUT_MS,
 	MIN_RETRY_REMAINING_MS,
+	completeWithManagedFallback,
 	resolveExtractorModel,
 } from "./syllabus-extractor.ts";
 import {
@@ -259,15 +260,19 @@ export async function generateStrategyPlan(
 	): Promise<{ text: string }> => {
 		const scoped = createScopedSignal(deps.signal, remMs);
 		try {
-			const res = await deps.inference.complete({
-				model: resolved.model,
-				purpose: "user",
-				context: {
-					systemPrompt: SYSTEM_PROMPT,
-					messages,
+			const res = await completeWithManagedFallback(
+				deps.inference,
+				{
+					model: resolved.model,
+					purpose: "user",
+					context: {
+						systemPrompt: SYSTEM_PROMPT,
+						messages,
+					},
+					signal: scoped.signal,
 				},
-				signal: scoped.signal,
-			});
+				{ timeoutMs: remMs },
+			);
 			if (res.stopReason === "error") {
 				throw new Error(
 					res.errorMessage?.trim()

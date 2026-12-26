@@ -20,6 +20,7 @@ import {
 import {
 	DEFAULT_EXTRACTOR_TIMEOUT_MS,
 	MIN_RETRY_REMAINING_MS,
+	completeWithManagedFallback,
 	resolveExtractorModel,
 } from "./syllabus-extractor.ts";
 import {
@@ -1230,15 +1231,19 @@ export async function extractExamQuestions(
 		}, remMs);
 		if (typeof timer.unref === "function") timer.unref();
 		try {
-			const res = await deps.inference.complete({
-				model: resolved.model,
-				purpose: "user",
-				context: {
-					systemPrompt: QUESTION_EXTRACT_SYSTEM_PROMPT,
-					messages,
+			const res = await completeWithManagedFallback(
+				deps.inference,
+				{
+					model: resolved.model,
+					purpose: "user",
+					context: {
+						systemPrompt: QUESTION_EXTRACT_SYSTEM_PROMPT,
+						messages,
+					},
+					signal: controller.signal,
 				},
-				signal: controller.signal,
-			});
+				{ timeoutMs: remMs },
+			);
 			if (res.stopReason === "error") {
 				throw new Error(
 					res.errorMessage?.trim()

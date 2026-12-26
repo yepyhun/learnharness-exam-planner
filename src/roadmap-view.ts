@@ -22,8 +22,11 @@ import {
 	createSparkleSvg,
 	createSprintToggleButton,
 	createSvgEl,
+	disposeWidgetHandles,
 	formatDaysUntilExam,
 	formatShortHuDate,
+	mountRichText,
+	type DisposableWidgetHandle,
 } from "./ui-helpers.ts";
 
 export const EXAM_YIELD_BADGE_THRESHOLD = 1.15;
@@ -719,6 +722,7 @@ function renderStrategyPreviewCard(
 	refYear: number | undefined,
 	signal: AbortSignal,
 	callbacks: RoadmapViewCallbacks,
+	mdHandles: DisposableWidgetHandle[],
 ): HTMLElement {
 	const card = createEl("section", {
 		className: "ep-strategy-preview",
@@ -749,9 +753,13 @@ function renderStrategyPreviewCard(
 	// 2. Verdict (headline + todayAction)
 	const verdict = deriveStrategyVerdict(prev);
 	const verdictBox = createEl("div", { className: "ep-sp-verdict" });
-	verdictBox.appendChild(createEl("h3", { className: "ep-sp-headline", text: verdict.headline }));
+	const headlineEl = createEl("h3", { className: "ep-sp-headline ep-rich-text" });
+	mountRichText(headlineEl, verdict.headline, ctx.ui.mountMarkdown, mdHandles, signal);
+	verdictBox.appendChild(headlineEl);
 	if (verdict.todayAction) {
-		verdictBox.appendChild(createEl("p", { className: "ep-sp-today-action ep-muted", text: verdict.todayAction }));
+		const todayActionEl = createEl("div", { className: "ep-sp-today-action ep-muted ep-rich-text" });
+		mountRichText(todayActionEl, verdict.todayAction, ctx.ui.mountMarkdown, mdHandles, signal);
+		verdictBox.appendChild(todayActionEl);
 	}
 	card.appendChild(verdictBox);
 
@@ -848,14 +856,18 @@ function renderStrategyPreviewCard(
 		attrs: { id: explId },
 	});
 	explanationSection.hidden = true;
+	const summaryEl = createEl("div", { className: "ep-sp-expl-text ep-small ep-rich-text" });
+	mountRichText(summaryEl, prev.summaryHu, ctx.ui.mountMarkdown, mdHandles, signal);
 	explanationSection.append(
 		createEl("div", { className: "ep-sp-expl-label", text: "Helyzetkép" }),
-		createEl("p", { className: "ep-sp-expl-text ep-small", text: prev.summaryHu }),
+		summaryEl,
 	);
 	if (prev.triageAdvice) {
+		const triageEl = createEl("div", { className: "ep-sp-expl-text ep-small ep-rich-text" });
+		mountRichText(triageEl, prev.triageAdvice, ctx.ui.mountMarkdown, mdHandles, signal);
 		explanationSection.append(
 			createEl("div", { className: "ep-sp-expl-label", text: "Javasolt stratégia" }),
-			createEl("p", { className: "ep-sp-expl-text ep-small", text: prev.triageAdvice }),
+			triageEl,
 		);
 	}
 
@@ -1017,6 +1029,8 @@ export function renderRoadmapView(
 	callbacks: RoadmapViewCallbacks,
 ): HTMLElement {
 	const section = createEl("section", { className: "ep-section ep-roadmap-view" });
+	const mdHandles: DisposableWidgetHandle[] = [];
+	signal.addEventListener("abort", () => disposeWidgetHandles(mdHandles), { once: true });
 	const baseRoadmap = snap.adaptiveRoadmap;
 	const refYear = Number.parseInt((baseRoadmap.todayIso || snap.todayIso || "").slice(0, 4), 10) || undefined;
 
@@ -1232,19 +1246,19 @@ export function renderRoadmapView(
 	// 2. Active applied overlay strip (when applied & preview closed)
 	if (hasAppliedOverlay && !viewState.strategyPreview && baseRoadmap.appliedOverlay) {
 		const appliedBox = createEl("div", { className: "ep-strategy-applied-bar" });
-		appliedBox.appendChild(
-			createEl("div", {
-				className: "ep-small",
-				text: `Aktív AI súlyozás (${Object.keys(baseRoadmap.appliedOverlay.effortWeights).length} tétel): ${baseRoadmap.appliedOverlay.summaryHu}`,
-			}),
+		const appliedSummaryEl = createEl("div", { className: "ep-small ep-rich-text" });
+		mountRichText(
+			appliedSummaryEl,
+			`Aktív AI súlyozás (${Object.keys(baseRoadmap.appliedOverlay.effortWeights).length} tétel): ${baseRoadmap.appliedOverlay.summaryHu}`,
+			ctx.ui.mountMarkdown,
+			mdHandles,
+			signal,
 		);
+		appliedBox.appendChild(appliedSummaryEl);
 		if (baseRoadmap.appliedOverlay.triageAdvice) {
-			appliedBox.appendChild(
-				createEl("div", {
-					className: "ep-muted ep-small",
-					text: baseRoadmap.appliedOverlay.triageAdvice,
-				}),
-			);
+			const appliedTriageEl = createEl("div", { className: "ep-muted ep-small ep-rich-text" });
+			mountRichText(appliedTriageEl, baseRoadmap.appliedOverlay.triageAdvice, ctx.ui.mountMarkdown, mdHandles, signal);
+			appliedBox.appendChild(appliedTriageEl);
 		}
 		section.appendChild(appliedBox);
 	}
@@ -1259,6 +1273,7 @@ export function renderRoadmapView(
 				refYear,
 				signal,
 				callbacks,
+				mdHandles,
 			),
 		);
 	}

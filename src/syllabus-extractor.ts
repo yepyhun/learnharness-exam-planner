@@ -16,9 +16,39 @@ import {
 } from "./types.ts";
 
 export const CLAUDE_CODE_PROVIDER = "claude-code";
+export const ANTIGRAVITY_PROVIDER = "antigravity";
 export const DEFAULT_EXTRACTOR_TIMEOUT_MS = 90_000;
 export const MIN_RETRY_REMAINING_MS = 10_000;
 export const MAX_CHUNK_CHARS = 80_000;
+
+export type HostInferenceWithManaged = PluginInference & {
+	managedComplete?: PluginInference["complete"];
+};
+
+/**
+ * Routes Antigravity models through `inference.managedComplete(...)` (with ONLY `{ timeoutMs }`,
+ * never setting `options.reasoning`) and all other providers through `inference.complete(...)`.
+ * Matches the convention in `src/vision-page-cache.ts`.
+ */
+export function completeWithManagedFallback(
+	inference: PluginInference,
+	request: PluginInferenceRequest,
+	opts?: { timeoutMs?: number },
+): ReturnType<PluginInference["complete"]> {
+	const host = inference as HostInferenceWithManaged;
+	const isAntigravity = request.model?.provider === ANTIGRAVITY_PROVIDER;
+	if (isAntigravity && typeof host.managedComplete === "function") {
+		const managedRequest: PluginInferenceRequest =
+			opts?.timeoutMs !== undefined
+				? {
+						...request,
+						options: { timeoutMs: opts.timeoutMs } as unknown as PluginInferenceRequest["options"],
+					}
+				: request;
+		return host.managedComplete(managedRequest);
+	}
+	return inference.complete(request);
+}
 
 type ThinkingLevelValue = NonNullable<PluginModelSpec["thinkingLevel"]>;
 
@@ -444,24 +474,32 @@ export async function extractSyllabusTopics(
 			}
 
 			// purpose: "user", ZERO options.reasoning / thinkingBudgets, ZERO thinkingLevel csökkentés!
-			const firstResponse = await deps.inference.complete({
-				model: resolved.model,
-				context: buildExtractionContext(input.courseName, chunks[i]!, i, chunks.length, false),
-				purpose: "user",
-				signal: combinedSignal,
-			});
+			const firstResponse = await completeWithManagedFallback(
+				deps.inference,
+				{
+					model: resolved.model,
+					context: buildExtractionContext(input.courseName, chunks[i]!, i, chunks.length, false),
+					purpose: "user",
+					signal: combinedSignal,
+				},
+				{ timeoutMs: Math.max(1_000, deadline - Date.now()) },
+			);
 			assertTerminalSuccess(firstResponse);
 
 			let parsed = parseExtractedTopicsJson(readAssistantText(firstResponse));
 			if (!parsed) {
 				const remainingMs = deadline - Date.now();
 				if (remainingMs >= MIN_RETRY_REMAINING_MS && !combinedSignal.aborted) {
-					const retryResponse = await deps.inference.complete({
-						model: resolved.model,
-						context: buildExtractionContext(input.courseName, chunks[i]!, i, chunks.length, true),
-						purpose: "user",
-						signal: combinedSignal,
-					});
+					const retryResponse = await completeWithManagedFallback(
+						deps.inference,
+						{
+							model: resolved.model,
+							context: buildExtractionContext(input.courseName, chunks[i]!, i, chunks.length, true),
+							purpose: "user",
+							signal: combinedSignal,
+						},
+						{ timeoutMs: Math.max(1_000, remainingMs) },
+					);
 					assertTerminalSuccess(retryResponse);
 					parsed = parseExtractedTopicsJson(readAssistantText(retryResponse));
 				}

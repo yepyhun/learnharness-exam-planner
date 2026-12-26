@@ -17,7 +17,10 @@ import {
 	STATIC_SPARKLES_SVG,
 	copyTextWithDialogFallback,
 	createEl,
+	disposeWidgetHandles,
 	formatErrorMessage,
+	mountRichText,
+	type DisposableWidgetHandle,
 } from "./ui-helpers.ts";
 
 export interface QuestionBankTargetOption {
@@ -100,9 +103,11 @@ export function createQuestionBankController(
 	root.appendChild(innerHost);
 
 	let innerAbort: AbortController | null = null;
+	const innerMdHandles: DisposableWidgetHandle[] = [];
 	let disposed = false;
 
 	const cleanupInner = (): void => {
+		disposeWidgetHandles(innerMdHandles);
 		innerAbort?.abort();
 		innerAbort = null;
 	};
@@ -336,6 +341,7 @@ export function createQuestionBankController(
 
 	function renderInner(): void {
 		if (disposed || signal.aborted) return;
+		disposeWidgetHandles(innerMdHandles);
 		innerAbort?.abort();
 		innerAbort = new AbortController();
 		const s = innerAbort.signal;
@@ -536,13 +542,17 @@ export function createQuestionBankController(
 					{ signal: s },
 				);
 				const tLabel = cand.targetKey ? targetTitleByKey.get(cand.targetKey) ?? cand.targetKey : "Nincs tételhez kötve";
-				row.append(
-					cb,
+				const textWrap = createEl("span", { className: "ep-small ep-rich-inline" });
+				const qTextSpan = createEl("span", { className: "ep-rich-text" });
+				mountRichText(qTextSpan, cand.text, ctx.ui.mountMarkdown, innerMdHandles, s);
+				textWrap.append(
+					qTextSpan,
 					createEl("span", {
-						className: "ep-small",
-						text: `${cand.text} [${cand.questionType} · ${DIFFICULTY_LABEL[cand.difficulty]} · ${tLabel}]`,
+						className: "ep-muted",
+						text: ` [${cand.questionType} · ${DIFFICULTY_LABEL[cand.difficulty]} · ${tLabel}]`,
 					}),
 				);
+				row.append(cb, textWrap);
 				list.appendChild(row);
 			});
 			prevBox.appendChild(list);
@@ -708,7 +718,9 @@ export function createQuestionBankController(
 		for (const q of savedQuestions) {
 			const row = createEl("div", { className: "ep-compact-row" });
 			const info = createEl("div", { className: "ep-qbank-item-info" });
-			info.appendChild(createEl("div", { className: "ep-small", text: q.text }));
+			const qTextEl = createEl("div", { className: "ep-small ep-rich-text" });
+			mountRichText(qTextEl, q.text, ctx.ui.mountMarkdown, innerMdHandles, s);
+			info.appendChild(qTextEl);
 			const meta = createEl("div", { className: "ep-hero-row-meta" });
 			meta.append(
 				createEl("span", { className: "ep-reason-pill", text: q.questionType }),

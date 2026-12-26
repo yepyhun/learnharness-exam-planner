@@ -10,7 +10,7 @@ import {
 	type ParsedSourceCitation,
 	type VerifySourceCitationsResponse,
 } from "./pdf-verifier.ts";
-import { base64ToUint8, createEl } from "./ui-helpers.ts";
+import { base64ToUint8, createEl, disposeWidgetHandles, mountRichText, type DisposableWidgetHandle } from "./ui-helpers.ts";
 
 export { CITATION_KEY_PREFIX };
 
@@ -465,15 +465,17 @@ export function registerCitationDecorator(
 		let visionBusy = false;
 		let visionMessage: string | null = null;
 		let visionBtnHandle: PluginWidgetHandle<unknown> | null = null;
+		const popoverMdHandles: DisposableWidgetHandle[] = [];
 
-		const disposeVisionBtn = (): void => {
+		const disposePopoverWidgets = (): void => {
 			visionBtnHandle?.dispose();
 			visionBtnHandle = null;
+			disposeWidgetHandles(popoverMdHandles);
 		};
-		signal.addEventListener("abort", disposeVisionBtn, { once: true });
+		signal.addEventListener("abort", disposePopoverWidgets, { once: true });
 
 		const paint = (): void => {
-			disposeVisionBtn();
+			disposePopoverWidgets();
 			if (signal.aborted) return;
 			const meta = CITATION_STATUS_META[state.status] ?? CITATION_STATUS_META.error;
 			const res = state.result;
@@ -533,7 +535,9 @@ export function registerCitationDecorator(
 				);
 			}
 			if (res?.excerpt) {
-				root.appendChild(createEl("blockquote", { className: "ep-cite-popover-excerpt", text: res.excerpt }));
+				const excerptEl = createEl("blockquote", { className: "ep-cite-popover-excerpt ep-rich-text" });
+				mountRichText(excerptEl, res.excerpt, ctx.ui.mountMarkdown, popoverMdHandles, signal);
+				root.appendChild(excerptEl);
 			}
 
 			// Preview container — PDF sources ONLY, with explicit loading / ready / error states
@@ -684,7 +688,7 @@ export function registerCitationDecorator(
 				});
 		}
 
-		return disposeVisionBtn;
+		return disposePopoverWidgets;
 	};
 
 	const decorator: HostInlineDecorator = {
