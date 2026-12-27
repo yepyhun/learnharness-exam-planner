@@ -784,7 +784,7 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 						{ call: (op, inp) => h.call(op, inp), todayIso: "2026-06-02" },
 						{ bytes: badStyleZip, mode: "merge" },
 					),
-				/800/,
+				/1000/,
 			);
 
 			// bundle-import-abort azonnal törli a staging .part fájlt

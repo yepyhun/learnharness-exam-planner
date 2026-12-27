@@ -611,7 +611,7 @@ interface ValidateQuestionBankDetailedResult {
 function buildLegacyStyleProfileWarning(clampedContainers: readonly string[]): RecoveryWarning {
 	return {
 		corruptBackupFile: "",
-		reason: `Régi (v4.0.0) 801–1000 karakteres vizsgastílus-profil automatikusan ${MAX_STYLE_PROFILE_LEN} karakterre rövidítve (${clampedContainers.length} tantárgy).`,
+		reason: `Régi (v4.0.0) ${MAX_STYLE_PROFILE_LEN + 1}–${LEGACY_MAX_STYLE_PROFILE_LEN} karakteres vizsgastílus-profil automatikusan ${MAX_STYLE_PROFILE_LEN} karakterre rövidítve (${clampedContainers.length} tantárgy).`,
 		recoveredAt: new Date().toISOString(),
 	};
 }

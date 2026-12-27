@@ -152,24 +152,26 @@ function createHarness(dataDirectory: string) {
 	};
 }
 
-describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-destructive legacy clamp", () => {
-	it("MAX_STYLE_PROFILE_LEN === 800 és formatExamReferenceSamplesBlock nem vág 300-nál", () => {
-		assert.equal(MAX_STYLE_PROFILE_LEN, 800);
-		const longProfile = `${"A".repeat(740)}_PROFILE_END_755`;
-		assert.ok(longProfile.length > 700 && longProfile.length <= 800);
+describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 1000, 0 silent 300 truncation, <=1000 warning-free load", () => {
+	it("MAX_STYLE_PROFILE_LEN === 1000 és formatExamReferenceSamplesBlock nem vág 300-nál vagy 800-nál", () => {
+		assert.equal(MAX_STYLE_PROFILE_LEN, 1000);
+		const longProfile = `${"A".repeat(940)}_PROFILE_END_956`;
+		assert.ok(longProfile.length > 800 && longProfile.length <= 1000);
 
 		const block = formatExamReferenceSamplesBlock([], longProfile);
 		assert.ok(block !== null);
-		assert.ok(block.includes("_PROFILE_END_755"), "A teljes <=800 karakteres styleProfile bekerül a promptba!");
+		assert.ok(block.includes("_PROFILE_END_956"), "A teljes <=1000 karakteres styleProfile bekerül a promptba!");
 	});
 
-	it("QuestionBankStore.load() non-destruktívan 800-ra clampeli a 801..1000 legacy styleProfile-t (0 corrupt fájl), de >1000 továbbra is hiba", () => {
+	it("QuestionBankStore.load() figyelmeztetés és csonkolás nélkül betölti a 801..1000 karakteres styleProfile-t, de >1000 továbbra is hiba", () => {
 		const dir = makeTempDir();
 		const qbankPath = path.join(dir, "question-bank.json");
-		const legacyProfile = `${"S".repeat(790)}_LEGACY_CUT${"X".repeat(120)}`;
-		assert.ok(legacyProfile.length > 800 && legacyProfile.length <= 1000);
+		const profile836 = `${"S".repeat(820)}_PROFILE_TAIL_16`;
+		assert.equal(profile836.length, 836);
+		const profile1000 = `${"P".repeat(984)}_EXACT_1000_END!`;
+		assert.equal(profile1000.length, 1000);
 
-		const rawLegacy = JSON.stringify({
+		const rawValid = JSON.stringify({
 			version: 1,
 			revision: 3,
 			questions: [
@@ -184,24 +186,25 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 					createdAt: "2026-06-01T00:00:00.000Z",
 				},
 			],
-			styleProfileByContainer: { c1: legacyProfile },
+			styleProfileByContainer: { c1: profile836, c2: profile1000 },
 		});
-		fs.writeFileSync(qbankPath, rawLegacy, "utf8");
+		fs.writeFileSync(qbankPath, rawValid, "utf8");
 
 		const store = new QuestionBankStore(dir);
 		const loaded = store.load();
 		assert.equal(loaded.state.questions.length, 1);
-		assert.equal(loaded.state.styleProfileByContainer.c1?.length, 800);
-		assert.ok(loaded.recoveryWarning !== null, "Legacy clamp esetén recoveryWarning rögzüljön!");
+		assert.equal(loaded.state.styleProfileByContainer.c1, profile836);
+		assert.equal(loaded.state.styleProfileByContainer.c2, profile1000);
+		assert.equal(loaded.recoveryWarning, null, "801..1000 styleProfile esetén 0 recoveryWarning és 0 csonkolás!");
 
 		// 0 corrupt fájl és az eredeti fájl érintetlen
 		const files = fs.readdirSync(dir);
 		assert.equal(
 			files.some((f) => f.includes("corrupt")),
 			false,
-			"801..1000 legacy styleProfile NEM mozgathatja corrupt-ba a fájlt!",
+			"<=1000 styleProfile NEM mozgathatja corrupt-ba a fájlt!",
 		);
-		assert.equal(fs.readFileSync(qbankPath, "utf8"), rawLegacy);
+		assert.equal(fs.readFileSync(qbankPath, "utf8"), rawValid);
 
 		// > 1000 karakter továbbra is validációs hiba -> corrupt recovery
 		const dirOver = makeTempDir();
@@ -224,7 +227,7 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 		);
 	});
 
-	it("validateQuestionBankBackupPayload clampeli 801..1000-et, elutasítja >1000-et és nem-stringet", () => {
+	it("validateQuestionBankBackupPayload elfogadja a 801..1000-et csonkolás nélkül, elutasítja >1000-et és nem-stringet", () => {
 		const backup850 = JSON.stringify({
 			format: QUESTION_BANK_BACKUP_FORMAT,
 			version: 1,
@@ -232,7 +235,8 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 			styleProfileByContainer: { c1: "P".repeat(850) },
 		});
 		const parsed = validateQuestionBankBackupPayload(backup850);
-		assert.equal(parsed.styleProfileByContainer.c1?.length, 800);
+		assert.equal(parsed.styleProfileByContainer.c1?.length, 850);
+		assert.equal(parsed.recoveryWarning, null);
 
 		const backup1001 = JSON.stringify({
 			format: QUESTION_BANK_BACKUP_FORMAT,
@@ -240,7 +244,7 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 			questions: [],
 			styleProfileByContainer: { c1: "P".repeat(1001) },
 		});
-		assert.throws(() => validateQuestionBankBackupPayload(backup1001), /800|1000|profil/i);
+		assert.throws(() => validateQuestionBankBackupPayload(backup1001), /1000|profil/i);
 
 		const backupNum = JSON.stringify({
 			format: QUESTION_BANK_BACKUP_FORMAT,
@@ -251,7 +255,7 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 		assert.throws(() => validateQuestionBankBackupPayload(backupNum), /profil|string/i);
 	});
 
-	it("backend save-exam-questions 800-ra clampel és update-style-profile szerkeszt/validál", async () => {
+	it("backend save-exam-questions 1000-re clampel és update-style-profile szerkeszt/validál", async () => {
 		const dir = makeTempDir();
 		const h = createHarness(dir);
 		const dispose = activate(h.ctx);
@@ -267,11 +271,11 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 			await h.call("save-exam-questions", {
 				containerId: cid,
 				items: [{ text: "Mi a Huygens–Fresnel-elv?", targetKey: null, questionType: "definíció", difficulty: "easy" }],
-				styleProfile: "K".repeat(950),
+				styleProfile: "K".repeat(1150),
 				todayIso: "2026-06-01",
 			});
 			const qb1 = await h.call<GetQuestionBankResult>("get-question-bank", { containerId: cid });
-			assert.equal(qb1.styleProfile.length, 800, "save-exam-questions 800-nál vág, nem 1000-nél!");
+			assert.equal(qb1.styleProfile.length, 1000, "save-exam-questions 1000-nél vág!");
 
 			await h.call("update-style-profile", {
 				containerId: cid,
@@ -285,10 +289,10 @@ describe("Phase 1B.1: MAX_STYLE_PROFILE_LEN = 800, 0 silent 300 truncation, non-
 				() =>
 					h.call("update-style-profile", {
 						containerId: cid,
-						styleProfile: "Q".repeat(801),
+						styleProfile: "Q".repeat(1001),
 						todayIso: "2026-06-01",
 					}),
-				/800/i,
+				/1000/i,
 			);
 		} finally {
 			dispose?.();
