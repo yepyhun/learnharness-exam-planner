@@ -345,6 +345,7 @@ describe("v4.8.0 Teljes láncú E2E: clip-capture -> backend -> disk -> Flipbook
 			manifest,
 			directory: dataDir,
 			dataDirectory: dataDir,
+			storage: {} as never,
 			signal: backendAbort.signal,
 			cleanup: () => undefined,
 			learning: {
@@ -389,10 +390,14 @@ describe("v4.8.0 Teljes láncú E2E: clip-capture -> backend -> disk -> Flipbook
 			registerTools: (_t: PluginTools) => () => undefined,
 			registerQuestionType: () => () => undefined,
 			registerProblemType: () => () => undefined,
+			registerConcludeType: () => () => undefined,
 			handle(name, fn) {
 				handlers.set(name, fn);
 				return () => handlers.delete(name);
 			},
+			registerSessionKind: () => () => undefined,
+			registerRecordKind: () => () => undefined,
+			records: { extractNow: async () => ({ status: "nothing" }) } as never,
 			events: {
 				on: () => () => undefined,
 				emit: () => undefined,

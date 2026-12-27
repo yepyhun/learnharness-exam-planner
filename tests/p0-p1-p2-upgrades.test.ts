@@ -370,7 +370,7 @@ function createFullBackendHarness(opts: {
 		getTools: (agent: "teacher" | "practice" | "prober", chatId: string): ExecutableTool[] => {
 			const out: ExecutableTool[] = [];
 			for (const contrib of toolFactories) {
-				const built = contrib.create({ chatId, agent });
+				const built = contrib.create({ chatId, agent, sessionKindId: agent === "practice" ? "practice" : "teach" });
 				if (Array.isArray(built)) {
 					for (const t of built) out.push(t as unknown as ExecutableTool);
 				}

@@ -876,7 +876,7 @@ describe("lh-bp8 S5 & S6: Planner, Evidence badge & Agent Tools 1–10 kalibrác
 					updatedAt: "2026-06-05T10:00:00.000Z",
 				}),
 			},
-			{ chatId: "chat-1", agent: "teacher" },
+			{ chatId: "chat-1", agent: "teacher", sessionKindId: "teach" },
 		);
 
 		const getCtxTool = tools.find((t) => t.name === "exam_planner_get_context")!;

@@ -207,7 +207,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 
 			// Üres tervező -> 0 tool minden ágensnél
 			for (const agent of ["prober", "teacher", "practice"] as const) {
-				const emptyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent });
+				const emptyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent, sessionKindId: agent === "practice" ? "practice" : "teach" });
 				assert.deepEqual(emptyTools, []);
 			}
 
@@ -233,7 +233,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			const topicId = t.state.topics[0]!.id;
 
 			// Prober: csak read-only toolok (0 propose_progress!)
-			const proberTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "prober" });
+			const proberTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "prober", sessionKindId: "teach" });
 			assert.deepEqual(
 				proberTools.map((tool) => tool.name),
 				["exam_planner_get_context", "exam_planner_search_source", "exam_planner_read_section"],
@@ -241,7 +241,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			assert.match(proberTools[0]!.description, /Aktív kötés:.*Sajátértékek és spektráltétel/);
 
 			// Teacher & Practice: get_context + sample_questions + source tools + propose_progress (manuális kurzus mellett); Prober marad read-only!
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" });
 			assert.deepEqual(
 				teacherTools.map((tool) => tool.name),
 				[
@@ -252,7 +252,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 					"exam_planner_propose_progress",
 				],
 			);
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-unlinked", agent: "practice", sessionKindId: "practice" });
 			assert.deepEqual(
 				practiceTools.map((tool) => tool.name),
 				[
@@ -320,7 +320,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				autoStatusOnLaunch: false,
 			});
 
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" });
 			const proposeTool = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
 
 			const proposeRes = await proposeTool.execute(
@@ -410,7 +410,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 
 			// Szigorú bounded GC: >50 pending (külön chatId-kkal) -> max 50 pending marad; >100 closed -> max 100 closed marad
 			for (let i = 0; i < MAX_PENDING_PROPOSALS + 8; i += 1) {
-				const gcTools = h.toolFactories[0]!.create({ chatId: `chat-gc-${i}`, agent: "teacher" });
+				const gcTools = h.toolFactories[0]!.create({ chatId: `chat-gc-${i}`, agent: "teacher", sessionKindId: "teach" });
 				const gcPropose = gcTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
 				await gcPropose.execute(
 					`tc-gc-p-${i}`,
@@ -568,7 +568,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 			});
 
 			// 0 manuális kurzus mellett is regisztrálódnak a read-only toolok, de teacher-nél ÉS practice-nél sincs propose_progress!
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" });
 			assert.deepEqual(
 				teacherTools.map((t) => t.name),
 				[
@@ -579,7 +579,7 @@ describe("EARS-01 & EARS-02: Ágens kontextus-gating, prober/teacher/practice to
 				],
 				"Path-only esetben csak read-only toolok jelenhetnek meg (0 propose_progress)!",
 			);
-			const practicePathOnlyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "practice" });
+			const practicePathOnlyTools = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "practice", sessionKindId: "practice" });
 			assert.deepEqual(
 				practicePathOnlyTools.map((t) => t.name),
 				[
@@ -635,7 +635,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 				items: [{ targetKey, text: "Trace the kelplattice." }],
 			});
 			const sample = (agent: "teacher" | "practice") =>
-				h.toolFactories[0]!.create({ chatId: "chat-linked", agent })
+				h.toolFactories[0]!.create({ chatId: "chat-linked", agent, sessionKindId: agent === "practice" ? "practice" : "teach" })
 					.find((tool) => tool.name === "exam_planner_sample_questions")!
 					.execute("sample", { targetKey, count: 1 }, new AbortController().signal);
 			const first = await sample("practice");
@@ -697,7 +697,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 					containerId, items: [{ targetKey, text: "Trace the kelplattice." }],
 				});
 			}
-			const getContext = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" })
+			const getContext = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" })
 				.find((tool) => tool.name === "exam_planner_get_context")!;
 			const read = async (scope: "auto" | "linked" | "topic" | "course") => {
 				const result = await getContext.execute("context", { scope, courseId, topicId }, new AbortController().signal);
@@ -726,7 +726,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 				auto.linkedPathNodes[0].examFocus,
 			);
 
-			const fallbackTool = h.toolFactories[0]!.create({ chatId: "chat-fallback", agent: "teacher" })
+			const fallbackTool = h.toolFactories[0]!.create({ chatId: "chat-fallback", agent: "teacher", sessionKindId: "teach" })
 				.find((tool) => tool.name === "exam_planner_get_context")!;
 			assert.match(fallbackTool.description, /Aktív kötés:.*Pebblecrest/, "An attached fallback node is an active binding");
 			const fallbackResult = await fallbackTool.execute("context-fallback", { scope: "auto" }, new AbortController().signal);
@@ -800,7 +800,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 			});
 			const topicId = t.state.topics[0]!.id;
 
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-conf-10", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-conf-10", agent: "teacher", sessionKindId: "teach" });
 			const propose = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
 			const res = await propose.execute(
 				"tc-conf-9",
@@ -865,8 +865,8 @@ describe("lh-bc4 exam focus in native tools", () => {
 			});
 			const topicId = t.state.topics[0]!.id;
 
-			const boundTurn1 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
-			const boundTurn2 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher" });
+			const boundTurn1 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" });
+			const boundTurn2 = h.toolFactories[0]!.create({ chatId: "chat-linked", agent: "teacher", sessionKindId: "teach" });
 			const boundGetCtx1 = boundTurn1.find((tool) => tool.name === "exam_planner_get_context")!;
 			const boundGetCtx2 = boundTurn2.find((tool) => tool.name === "exam_planner_get_context")!;
 
@@ -877,7 +877,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 			assert.equal(boundGetCtx1.description, boundGetCtx2.description);
 
 			// Unbound chat has neither Aktív kötés nor the static parenthetical hint
-			const unbound = h.toolFactories[0]!.create({ chatId: "chat-unbound", agent: "teacher" });
+			const unbound = h.toolFactories[0]!.create({ chatId: "chat-unbound", agent: "teacher", sessionKindId: "teach" });
 			const unboundGetCtx = unbound.find((tool) => tool.name === "exam_planner_get_context")!;
 			assert.doesNotMatch(unboundGetCtx.description, /Aktív kötés:/);
 			assert.doesNotMatch(unboundGetCtx.description, /kihagyható/);
@@ -942,7 +942,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 			getSessionCalls = 0;
 
 			// 1. Tool creation (createExamPlannerTools -> getRoadmapContext) MUST NOT read chat sessions for momentum
-			const tools = h.toolFactories[0]!.create({ chatId: "chat-today-teach", agent: "teacher" });
+			const tools = h.toolFactories[0]!.create({ chatId: "chat-today-teach", agent: "teacher", sessionKindId: "teach" });
 			assert.equal(getSessionCalls, 0, "createExamPlannerTools must trigger 0 getSession calls");
 
 			// 2. Executing exam_planner_get_context MUST NOT read chat sessions for momentum
@@ -995,7 +995,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 				title: "Merev testek dinamikája",
 				todayIso: "2026-06-01",
 			});
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-v465", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "chat-v465", agent: "teacher", sessionKindId: "teach" });
 			const proposeTool = teacherTools.find((tool) => tool.name === "exam_planner_propose_progress")!;
 			assert.ok(proposeTool);
 			assert.doesNotMatch(proposeTool.description, /érdemi előrelépésnél/i);
@@ -1038,10 +1038,10 @@ describe("lh-bc4 exam focus in native tools", () => {
 			).state.topics.find((t) => t.id !== tA.id)!;
 
 			const chat1Propose = h.toolFactories[0]!
-				.create({ chatId: "chat-1", agent: "teacher" })
+				.create({ chatId: "chat-1", agent: "teacher", sessionKindId: "teach" })
 				.find((tool) => tool.name === "exam_planner_propose_progress")!;
 			const chat2Propose = h.toolFactories[0]!
-				.create({ chatId: "chat-2", agent: "teacher" })
+				.create({ chatId: "chat-2", agent: "teacher", sessionKindId: "teach" })
 				.find((tool) => tool.name === "exam_planner_propose_progress")!;
 
 			// Korábbi applied proposal ugyanezen (chat-1, tA) párra — érintetlen kell maradjon
@@ -1265,7 +1265,7 @@ describe("lh-bc4 exam focus in native tools", () => {
 				agent: "teacher" | "practice" | "prober",
 				params: Record<string, unknown>,
 			) => {
-				const tools = h.toolFactories[0]!.create({ chatId, agent });
+				const tools = h.toolFactories[0]!.create({ chatId, agent, sessionKindId: agent === "practice" ? "practice" : "teach" });
 				const tool = tools.find((item) => item.name === "exam_planner_get_context")!;
 				assert.ok(tool, `exam_planner_get_context missing for ${agent}`);
 				const res = await tool.execute("tc-pace", params, new AbortController().signal);

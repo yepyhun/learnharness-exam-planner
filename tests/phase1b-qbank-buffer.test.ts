@@ -520,14 +520,14 @@ describe("Phase 1B.3 & 1B.4: exam_planner_sample_questions tool és imageRef tra
 			});
 
 			// Prober nem kapja, practice és teacher igen
-			const proberTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "prober" });
+			const proberTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "prober", sessionKindId: "teach" });
 			assert.equal(proberTools.some((tl) => tl.name === "exam_planner_sample_questions"), false);
 
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "practice", sessionKindId: "practice" });
 			const sampleTool = practiceTools.find((tl) => tl.name === "exam_planner_sample_questions");
 			assert.ok(sampleTool, "practice ágens kapja az exam_planner_sample_questions eszközt");
 
-			const teacherTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "teacher" });
+			const teacherTools = h.toolFactories[0]!.create({ chatId: "c-1", agent: "teacher", sessionKindId: "teach" });
 			assert.ok(
 				teacherTools.some((tl) => tl.name === "exam_planner_sample_questions"),
 				"teacher ágens kapja az exam_planner_sample_questions eszközt",
@@ -954,7 +954,7 @@ describe("Phase 1B Reviewer Fixes: BLOCKER-1 UI button recovery, BLOCKER-2 proto
 			}
 
 			// 5. exam_planner_sample_questions count peremesetek (0, 7, 2.5) elutasítása
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "c-edge", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "c-edge", agent: "practice", sessionKindId: "practice" });
 			const sampleTool = practiceTools.find((tl) => tl.name === "exam_planner_sample_questions")!;
 			for (const badCount of [0, 7, 2.5]) {
 				await assert.rejects(

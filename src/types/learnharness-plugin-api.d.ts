@@ -328,7 +328,8 @@ declare module "learnharness-plugin-api" {
 
 	// ─── Public exports (1:1 with LearnHarness `dist/plugin-sdk/index.d.ts`) ──
 
-	export type ChatKind = "teach" | "practice";
+	export type PluginSessionKindId = `${string}:${string}`;
+	export type ChatKind = "teach" | "practice" | PluginSessionKindId;
 
 	export interface ChatRecord {
 		id: string;
@@ -356,6 +357,7 @@ declare module "learnharness-plugin-api" {
 		phase: Phase3;
 		pendingQuestion: boolean;
 		pendingProblem: boolean;
+		hasRecord?: false;
 		settings?: ChatSettings;
 		busy: boolean;
 		compacting: boolean;
@@ -534,20 +536,24 @@ declare module "learnharness-plugin-api" {
 		managedComplete?(request: PluginInferenceRequest): Promise<AssistantMessage>;
 	}
 
-	export type PluginAgentKind = "prober" | "teacher" | "practice";
+	export type PluginAgentKind = "prober" | "teacher" | "practice" | "free";
+	export type PluginSessionShape = "teaching" | "practice" | "free";
 
 	export interface PluginInstructions {
 		agents: PluginAgentKind[];
+		sessionKinds?: ChatKind[];
 		text: string;
 	}
 
 	export interface PluginToolContext {
 		readonly chatId: string;
 		readonly agent: PluginAgentKind;
+		readonly sessionKindId: ChatKind;
 	}
 
 	export interface PluginTools {
 		agents: PluginAgentKind[];
+		sessionKinds?: ChatKind[];
 		create(context: PluginToolContext): AgentTool<any>[];
 	}
 
@@ -592,10 +598,27 @@ declare module "learnharness-plugin-api" {
 		dispose(): Promise<void>;
 	}
 
+	export interface PluginWriteScope {
+		readJsonl(path: string, options?: { confirmDurable?: boolean }): readonly JsonValue[];
+		appendJsonl(path: string, rows: readonly JsonValue[]): void;
+		replaceJsonl(path: string, rows: readonly JsonValue[]): void;
+		readText(path: string): string | undefined;
+		replaceText(path: string, text: string): void;
+	}
+
+	export interface PluginStorage {
+		withWriteScope<T>(write: (scope: PluginWriteScope) => T, options?: { signal?: AbortSignal }): Promise<T>;
+	}
+
+	export interface PluginRecords {
+		extractNow(chatId: string): Promise<unknown>;
+	}
+
 	export interface PluginBackendContext {
 		readonly manifest: PluginManifest;
 		readonly directory: string;
 		readonly dataDirectory: string;
+		readonly storage: PluginStorage;
 		readonly signal: AbortSignal;
 		cleanup(dispose: PluginCleanup): void;
 		learning: PluginLearningData;
@@ -610,7 +633,11 @@ declare module "learnharness-plugin-api" {
 		registerTools(contribution: PluginTools): () => void;
 		registerQuestionType<Q extends TSchema, A extends TSchema>(definition: unknown): () => void;
 		registerProblemType<Q extends TSchema, S extends TSchema>(definition: unknown): () => void;
+		registerConcludeType<C extends TSchema>(definition: unknown): () => void;
 		handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>): () => void;
+		registerSessionKind(definition: unknown): () => void;
+		registerRecordKind(definition: unknown): () => void;
+		records: PluginRecords;
 		events: {
 			on(listener: (event: ServerEvent) => void): () => void;
 			emit(topic: string, data?: unknown): void;
@@ -623,6 +650,11 @@ declare module "learnharness-plugin-api" {
 
 	// ─── Frontend Views, Actions, UI & Shortcuts ─────────────────────────────
 
+	export interface PluginRecordView {
+		recordKind: string;
+		mount(container: HTMLElement, signal: AbortSignal): void | PluginCleanup | Promise<void | PluginCleanup>;
+	}
+
 	export interface PluginView {
 		id: string;
 		name: string;
@@ -630,13 +662,14 @@ declare module "learnharness-plugin-api" {
 	}
 
 	export interface PluginShortcutViewScope {
-		readonly sessions?: readonly ("teaching" | "practice")[];
+		readonly sessions?: readonly PluginSessionShape[];
 		readonly views?: readonly string[];
 	}
 
 	export interface PluginActionShortcut {
 		readonly scope: "app" | PluginShortcutViewScope;
 		readonly defaultBinding?: string;
+		readonly repeat?: boolean;
 	}
 
 	declare const pluginSurfaceTargetBrand: unique symbol;
@@ -646,7 +679,8 @@ declare module "learnharness-plugin-api" {
 
 	export interface PluginSessionViewContext {
 		readonly sessionId: string;
-		readonly kind: "teaching" | "practice";
+		readonly kind: PluginSessionShape;
+		readonly sessionKindId: ChatKind;
 		readonly title: string;
 		readonly messages: readonly LhMessage[];
 		readonly transcript: readonly unknown[];
@@ -654,7 +688,7 @@ declare module "learnharness-plugin-api" {
 		readonly reconciliation: "ready" | "syncing" | "failed";
 		readonly busy: boolean;
 		readonly compacting: boolean;
-		readonly phase: Phase3 | "practice";
+		readonly phase: Phase3 | "practice" | "free";
 		readonly contextTokens: number | null;
 		readonly queuedSteers: readonly { readonly id: string; readonly text: string }[];
 		readonly composer: { readonly text: string };
@@ -665,7 +699,8 @@ declare module "learnharness-plugin-api" {
 		| {
 				surface: "session";
 				sessionId: string;
-				kind: "teaching" | "practice";
+				kind: PluginSessionShape;
+				sessionKindId: ChatKind;
 				surfaceTarget: PluginSurfaceTarget;
 				readonly view: PluginSessionViewContext;
 		  }
@@ -675,7 +710,7 @@ declare module "learnharness-plugin-api" {
 	export type PluginSidePanelContext = (
 		| Extract<PluginPageActionContext, { surface: "session" | "plugin-view" }>
 		| { surface: "home" }
-		| { surface: "draft"; kind: "teaching" | "practice" }
+		| { surface: "draft"; kind: PluginSessionShape }
 	) & {
 		readonly surfaceTarget: PluginSurfaceTarget;
 		readonly signal: AbortSignal;
@@ -746,6 +781,7 @@ declare module "learnharness-plugin-api" {
 		name: string;
 		ariaLabel?: string;
 		icon?: string;
+		otherPluginSessions?: boolean;
 		visible?: (selection: PluginSelection) => boolean;
 		disabledLabel?: (selection: PluginSelection) => string | null;
 		run(selection: PluginSelection): void | Promise<void>;
@@ -792,7 +828,7 @@ declare module "learnharness-plugin-api" {
 	export interface PluginTopBarItem {
 		id: string;
 		label: string;
-		sessions?: ("teaching" | "practice")[];
+		sessions?: PluginSessionShape[];
 		views?: string[];
 		width: number;
 		mount(
@@ -807,8 +843,9 @@ declare module "learnharness-plugin-api" {
 				id: string;
 				actionId: string;
 				location: "top-bar";
-				sessions?: ("teaching" | "practice")[];
+				sessions?: PluginSessionShape[];
 				views?: string[];
+				sessionKindIds?: ChatKind[];
 				iconOnly?: boolean;
 		  };
 
@@ -1337,6 +1374,7 @@ declare module "learnharness-plugin-api" {
 		readonly signal: AbortSignal;
 		cleanup(dispose: PluginCleanup): void;
 		registerView(view: PluginView): () => void;
+		registerRecordView(view: PluginRecordView): () => void;
 		registerSidePanel(panel: PluginRegisteredSidePanel): PluginSidePanelRegistration;
 		registerPageWindow(window: PluginRegisteredPageWindow): PluginPageWindowRegistration;
 		registerAction(action: PluginAction): () => void;
@@ -1360,6 +1398,7 @@ declare module "learnharness-plugin-api" {
 		registerProblemRenderer(renderer: unknown): () => void;
 		registerInlineDecorator(decorator: PluginInlineDecorator): () => void;
 		refreshInlineDecorators(): void;
+		registerConcludeRenderer(renderer: unknown): () => void;
 		call<T = unknown>(operation: string, input?: unknown): Promise<T>;
 		readonly documents: {
 			toMarkdown(file: File, options?: { signal?: AbortSignal }): Promise<{ name: string; markdown: string; notices: string[] }>;

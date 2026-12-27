@@ -320,7 +320,7 @@ describe("lh-vd7 S1: Decoupled storage caps & non-destructive load/save/.bak", (
 				todayIso: "2026-06-01",
 			});
 			const shortTopicId = shortTopic.state.topics[1]!.id;
-			const tools = h.toolFactories[0]!.create({ chatId: "chat-1", agent: "teacher" });
+			const tools = h.toolFactories[0]!.create({ chatId: "chat-1", agent: "teacher", sessionKindId: "teach" });
 			const propose = tools.find((t) => t.name === "exam_planner_propose_progress")!;
 
 			const propOk = await propose.execute(
@@ -581,10 +581,10 @@ describe("lh-vd7 S3: exam_planner_get_context single vs multi-topic note scoping
 			const t2Id = t2Res.state.topics[1]!.id;
 
 			const getContextSingle = h.toolFactories[0]!
-				.create({ chatId: "chat-single", agent: "teacher" })
+				.create({ chatId: "chat-single", agent: "teacher", sessionKindId: "teach" })
 				.find((t) => t.name === "exam_planner_get_context")!;
 			const getContextMulti = h.toolFactories[0]!
-				.create({ chatId: "chat-multi", agent: "teacher" })
+				.create({ chatId: "chat-multi", agent: "teacher", sessionKindId: "teach" })
 				.find((t) => t.name === "exam_planner_get_context")!;
 
 			const parsePayload = (res: Awaited<ReturnType<NativeTool["execute"]>>) => {
@@ -940,7 +940,7 @@ describe("lh-vd7 S5: External-edit protection (real C-03 E2E, sha256, question-b
 			assert.equal(qbExport.count, 1);
 			assert.ok(qbExport.json.includes("q_ext_1"));
 
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-1", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-1", agent: "practice", sessionKindId: "practice" });
 			const sampleTool = practiceTools.find((t) => t.name === "exam_planner_sample_questions")!;
 			const sampleRes = await sampleTool.execute(
 				"tc-sample-ext",

@@ -101,6 +101,7 @@ function createBackendHarness(opts: {
 		manifest,
 		directory: dataDir,
 		dataDirectory: dataDir,
+		storage: {} as never,
 		signal: abortController.signal,
 		cleanup: () => undefined,
 		learning: {
@@ -154,10 +155,14 @@ function createBackendHarness(opts: {
 		registerTools: (_t: PluginTools) => () => undefined,
 		registerQuestionType: () => () => undefined,
 		registerProblemType: () => () => undefined,
+		registerConcludeType: () => () => undefined,
 		handle(name, fn) {
 			handlers.set(name, fn);
 			return () => handlers.delete(name);
 		},
+		registerSessionKind: () => () => undefined,
+		registerRecordKind: () => () => undefined,
+		records: { extractNow: async () => ({ status: "nothing" }) } as never,
 		events: {
 			on: () => () => undefined,
 			emit(topic, data) {

@@ -1581,7 +1581,7 @@ describe("v4.6.5 D1..D4 & EARS-03/04: resolveFreshAppliedProposalReason, 2 openR
 			const baseReason = "Maradék Practice fókusz: Ford-Fulkerson leállási feltétele irracionális kapacitásoknál — ";
 			const fullReason = `${baseReason}${"éáőúűöüó ".repeat(50)}`.slice(0, 485 - endMarker.length) + endMarker;
 			const proposeTool = h.toolFactories[0]!
-				.create({ chatId: "chat-teach-e2e", agent: "teacher" })
+				.create({ chatId: "chat-teach-e2e", agent: "teacher", sessionKindId: "teach" })
 				.find((t) => t.name === "exam_planner_propose_progress")!;
 			const propRes = await proposeTool.execute(
 				"tc-e2e-prop",

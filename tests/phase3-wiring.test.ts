@@ -438,7 +438,7 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 			// Mindhárom ágens (prober, practice, teacher) megkapja a 2 read-only forrás toolt
 			const validatePluginSchema = await loadHostValidatePluginSchema();
 			for (const agent of ["prober", "practice", "teacher"] as const) {
-				const tools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent });
+				const tools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent, sessionKindId: agent === "practice" ? "practice" : "teach" });
 				const searchTool = tools.find((t) => t.name === "exam_planner_search_source");
 				const readTool = tools.find((t) => t.name === "exam_planner_read_section");
 				assert.ok(searchTool, `${agent} kell kapjon exam_planner_search_source toolt`);
@@ -449,7 +449,7 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 				}
 			}
 
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent: "practice", sessionKindId: "practice" });
 			const getCtxTool = practiceTools.find((t) => t.name === "exam_planner_get_context")!;
 			const searchTool = practiceTools.find((t) => t.name === "exam_planner_search_source")!;
 			const readTool = practiceTools.find((t) => t.name === "exam_planner_read_section")!;
@@ -656,7 +656,7 @@ describe("Fázis 3 bekötés (v4.1): Kanonikus források, budget-elt ágens tool
 			assert.equal(qb.questions[0]!.imageRef, `${courseId}/carnot_pv.png`);
 			assert.equal(qb.styleProfile, "Számítási és grafikon-elemző vizsgakérdések.");
 
-			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent: "practice" });
+			const practiceTools = h.toolFactories[0]!.create({ chatId: "chat-chem-1", agent: "practice", sessionKindId: "practice" });
 			const sampleTool = practiceTools.find((t) => t.name === "exam_planner_sample_questions")!;
 			const sampled = await sampleTool.execute(
 				"tc-s1",

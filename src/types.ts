@@ -1,3 +1,5 @@
+import type { ChatKind } from "learnharness-plugin-api";
+
 export type TopicStatus = "not_started" | "in_progress" | "understood" | "needs_review";
 export type ConfidenceLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
 export type LegacyConfidenceLevel = 1 | 2 | 3 | 4 | 5;
@@ -692,7 +694,7 @@ export interface TodayFocusItem {
 export interface ResolvedSessionRef {
 	id: string;
 	title: string | null;
-	kind: "teach" | "practice" | null;
+	kind: ChatKind | null;
 	updatedAt: string | null;
 	missing: boolean;
 	messageCount: number;
@@ -773,7 +775,7 @@ export interface TopicEnrichment {
 export interface AvailableSessionSummary {
 	id: string;
 	title: string;
-	kind: "teach" | "practice";
+	kind: ChatKind;
 	updatedAt: string;
 }
 
