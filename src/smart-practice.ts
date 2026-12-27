@@ -1358,6 +1358,7 @@ export interface PrepareSmartLaunchInput extends BuildSmartDashboardInput {
 	styleProfileByContainer?: Readonly<Record<string, string>>;
 	referenceQuestions?: readonly ExamQuestionItem[];
 	containerStyleProfile?: string | null;
+	pdfFigureIndexBlock?: string | null;
 }
 
 function reasonHu(proj: PracticeTopicProjection): string {
@@ -1493,6 +1494,8 @@ export function prepareSmartPracticeLaunch(input: PrepareSmartLaunchInput): Prep
 		if (courseNotes) lines.push(`Tantárgyi irányelvek: ${courseNotes}`);
 		if (sourceAnchor) lines.push(`Forráshely: ${sourceAnchor}`);
 		if (topicSourceAnchors) lines.push(`Forráshelyek: ${topicSourceAnchors}`);
+		const cleanPdfFigureIndex = typeof input.pdfFigureIndexBlock === "string" ? input.pdfFigureIndexBlock.trim() : "";
+		if (cleanPdfFigureIndex) lines.push(cleanPdfFigureIndex);
 		if (progression) lines.push(`Haladási állapot: ${progression}`);
 		if (goalOrNotes) lines.push(`Cél / jegyzet: ${goalOrNotes}`);
 		const examFocus = getTargetExamFocus(

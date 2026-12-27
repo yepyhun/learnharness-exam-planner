@@ -92,6 +92,12 @@ import {
 } from "./smart-practice.ts";
 import type { PageQualityIssue } from "./pdf-quality.ts";
 import {
+	buildCompactPdfPreview,
+	formatCompactPdfFigureIndex,
+	type PdfFigureIndexSourceInput,
+	type PdfSourceCompactPreview,
+} from "./pdf-figure-index.ts";
+import {
 	MAX_VERIFY_CITATIONS_BATCH,
 	verifyCitationsAgainstCourse,
 	type CitationVerifyInputItem,
@@ -227,6 +233,7 @@ import {
 	type ResolvedSessionRef,
 	type RoadmapOverlayState,
 	type SaveStudyClipResult,
+	type SourceAnchor,
 	type StrategyPlanPreview,
 	type StudyClip,
 	type StudyClipBlock,
@@ -1429,6 +1436,70 @@ export function activate(ctx: PluginBackendContext): () => void {
 			});
 		});
 
+	const loadPdfFigureIndexInput = (
+		courseId: string,
+		source: CourseSourceRef,
+	): PdfFigureIndexSourceInput | null => {
+		if (source.kind !== "pdf") return null;
+		const pdfUri = buildPluginPdfSourceUri(source.relPath);
+		if (!pdfUri) return null;
+		let visionPages: PdfFigureIndexSourceInput["visionPages"] = null;
+		let sections: PdfFigureIndexSourceInput["sections"] = null;
+		let rawText: string | null = null;
+		try {
+			const visionCache = readVisionPageCache(sourceStore, courseId, source.id, source.sha256);
+			if (visionCache && Object.keys(visionCache.pages).length > 0) {
+				visionPages = visionCache.pages;
+			}
+		} catch {
+			// Best-effort: never break launch/context on corrupt or unreadable Vision cache
+		}
+		if (source.indexed) {
+			try {
+				const loaded = sourceStore.loadIndexedSource(courseId, source);
+				if (loaded) {
+					sections = loaded.index.sections;
+					rawText = loaded.rawText;
+				}
+			} catch {
+				// Best-effort: never break launch/context on missing or corrupt index
+			}
+		}
+		return {
+			sourceId: source.id,
+			title: source.title,
+			pdfUri,
+			...(source.totalPages !== undefined ? { totalPages: source.totalPages } : {}),
+			indexed: source.indexed,
+			visionPages,
+			sections,
+			rawText,
+		};
+	};
+
+	const collectCoursePdfFigureIndexInputs = (course: Course): PdfFigureIndexSourceInput[] => {
+		const pdfSources = (course.sources ?? []).filter((s) => s.kind === "pdf");
+		if (pdfSources.length === 0) return [];
+		const inputs: PdfFigureIndexSourceInput[] = [];
+		for (const source of pdfSources) {
+			const item = loadPdfFigureIndexInput(course.id, source);
+			if (item) inputs.push(item);
+		}
+		return inputs;
+	};
+
+	const getCoursePdfPreview = (
+		courseId: string,
+		source: CourseSourceRef,
+		options?: { topicKeywords?: string | readonly string[]; sourceAnchors?: readonly SourceAnchor[] },
+	): PdfSourceCompactPreview | undefined => {
+		const input = loadPdfFigureIndexInput(courseId, source);
+		if (!input) return undefined;
+		const preview = buildCompactPdfPreview(input, options);
+		if (!preview.figureIndex && !preview.tocPreview) return undefined;
+		return preview;
+	};
+
 	const unregisters: Array<() => void> = [];
 
 	// Inkrementális cache invalidáció és külső plugin-értesítések figyelése
@@ -1752,6 +1823,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 								...(pageQualityWarnings.length > 0 ? { pageQualityWarnings } : {}),
 							};
 						},
+						getCoursePdfPreview,
 						getRoadmapContext: (todayIsoArg) => {
 							store.syncFromDisk({ strictOnInvalid: false });
 							const state = store.getState();
@@ -2019,7 +2091,23 @@ export function activate(ctx: PluginBackendContext): () => void {
 				const recurringMistakes = collectTopicSavedMistakes(topicCtx).filter(
 					(m) => (m.recurrenceCount !== undefined && m.recurrenceCount >= 2) || m.reemergedAfterClean === true,
 				);
-				prompt = buildStudyPrompt(course, topic, metrics, examFocus, crossTopicOverlap, recurringMistakes);
+				const pdfFigureIndexBlock = formatCompactPdfFigureIndex(collectCoursePdfFigureIndexInputs(course), {
+					topicKeywords: [
+						topic.title,
+						topic.notes,
+						...(topic.sourceAnchors ?? []).map((a) => a.heading ?? a.note ?? ""),
+					],
+					sourceAnchors: topic.sourceAnchors,
+				});
+				prompt = buildStudyPrompt(
+					course,
+					topic,
+					metrics,
+					examFocus,
+					crossTopicOverlap,
+					recurringMistakes,
+					pdfFigureIndexBlock || null,
+				);
 			} else {
 				const topicCtx = dashboard.contextsByKey.get(targetKey);
 				const topicMistakes = collectTopicSavedMistakes(topicCtx);
@@ -2354,6 +2442,28 @@ export function activate(ctx: PluginBackendContext): () => void {
 				todayIso,
 				resolvePracticeSettings(state).dayStartHour,
 			);
+			let smartPdfFigureIndexBlock: string | null = null;
+			if (sessionKind === "teach") {
+				const focusTopic =
+					target.kind === "topic" ? state.topics.find((t) => t.id === target.topicId) : undefined;
+				const focusCourse =
+					target.kind === "topic"
+						? (focusTopic ? state.courses.find((c) => c.id === focusTopic.courseId) : undefined)
+						: state.courses.find((c) => c.linkedPathId === target.pathId);
+				if (focusCourse && (focusCourse.sources?.some((s) => s.kind === "pdf") ?? false)) {
+					const formatted = formatCompactPdfFigureIndex(collectCoursePdfFigureIndexInputs(focusCourse), {
+						topicKeywords: focusTopic
+							? [
+									focusTopic.title,
+									focusTopic.notes,
+									...(focusTopic.sourceAnchors ?? []).map((a) => a.heading ?? a.note ?? ""),
+								]
+							: undefined,
+						sourceAnchors: focusTopic?.sourceAnchors,
+					});
+					if (formatted) smartPdfFigureIndexBlock = formatted;
+				}
+			}
 			const launchResult = prepareSmartPracticeLaunch({
 				state,
 				todayIso,
@@ -2372,6 +2482,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				styleProfileByContainer: qBankState.styleProfileByContainer,
 				referenceQuestions: rotatedSamples,
 				containerStyleProfile,
+				pdfFigureIndexBlock: smartPdfFigureIndexBlock,
 			});
 
 			if (sessionKind === "practice" && rotatedSamples && rotatedSamples.length > 0) {

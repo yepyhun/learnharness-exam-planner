@@ -1,4 +1,20 @@
 import { getConfidenceEntry } from "./confidence.ts";
+export {
+	PDF_FIGURE_INDEX_CONTEXT_MAX_ENTRIES,
+	PDF_FIGURE_INDEX_PROMPT_MAX_CHARS,
+	buildCompactPdfPreview,
+	extractPdfFigureIndexEntries,
+	formatCompactPdfFigureIndex,
+	isAtlasOrFigurePdfTitle,
+	isGenericPdfHeading,
+	type FormatCompactPdfFigureIndexOptions,
+	type PdfFigureIndexEntry,
+	type PdfFigureIndexSectionInput,
+	type PdfFigureIndexSourceInput,
+	type PdfFigureIndexVisionFigureInput,
+	type PdfFigureIndexVisionPageInput,
+	type PdfSourceCompactPreview,
+} from "./pdf-figure-index.ts";
 import {
 	CROSS_TOPIC_OVERLAP_MAX_CHARS,
 	CROSS_TOPIC_OVERLAP_MAX_ITEMS,
@@ -1185,6 +1201,7 @@ export function buildStudyPrompt(
 	examFocus?: TopicExamFocusSummary | null,
 	crossTopicOverlap?: readonly CrossTopicOverlapItem[] | null,
 	recurringMistakes?: readonly SavedMistakeInput[] | null,
+	pdfFigureIndexBlock?: string | null,
 ): string {
 	const lines: string[] = [
 		`Vizsgafelkészülés — ${course.name}`,
@@ -1203,6 +1220,10 @@ export function buildStudyPrompt(
 	const sourceAnchors = formatCompactSourceAnchors(topic.sourceAnchors, course.sources);
 	if (sourceAnchors) {
 		lines.push(`Forráshelyek: ${sourceAnchors}`);
+	}
+	const cleanPdfFigureIndex = typeof pdfFigureIndexBlock === "string" ? pdfFigureIndexBlock.trim() : "";
+	if (cleanPdfFigureIndex) {
+		lines.push(cleanPdfFigureIndex);
 	}
 	const formattedNotes = formatTopicNotesWithDepthBudget(topic, course.learningDepth ?? "core", "teach");
 	if (formattedNotes.text) {

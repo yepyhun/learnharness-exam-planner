@@ -7,6 +7,10 @@ import type {
 	PluginTools,
 } from "learnharness-plugin-api";
 import { formatConfidenceRubricPromptLines, getConfidenceEntry, isConfidenceLevel } from "./confidence.ts";
+import {
+	PDF_FIGURE_INDEX_CONTEXT_MAX_ENTRIES,
+	type PdfSourceCompactPreview,
+} from "./pdf-figure-index.ts";
 import type { PageQualityIssue } from "./pdf-quality.ts";
 import {
 	buildCompactMistakesForContext,
@@ -272,6 +276,11 @@ export interface AgentToolDeps {
 	getTopicImages?: (targetKey: string, containerId: string) => readonly TopicImageSummary[] | undefined;
 	searchSource?: (req: SearchSourceRequest) => SearchSourceResult;
 	readSection?: (req: ReadSectionRequest) => ReadSectionResult;
+	getCoursePdfPreview?: (
+		courseId: string,
+		source: CourseSourceRef,
+		options?: { topicKeywords?: string | readonly string[]; sourceAnchors?: readonly SourceAnchor[] },
+	) => PdfSourceCompactPreview | undefined;
 	getTodayIso?: () => string;
 	getColdCheckProgress?: (chatId: string) => { concludedItems: number } | null;
 	getSyncedPaths?: (todayIso?: string) => readonly SyncedLearningPath[];
@@ -553,10 +562,27 @@ function buildPropositionLookup(learning: PluginBackendContext["learning"]) {
 	return { propMap, propIdsByChat };
 }
 
-function summarizeCourseSources(sources: readonly CourseSourceRef[] | undefined) {
+export interface SummarizeCourseSourcesOptions {
+	getPdfPreview?: (source: CourseSourceRef) => PdfSourceCompactPreview | undefined;
+}
+
+export function summarizeCourseSources(
+	sources: readonly CourseSourceRef[] | undefined,
+	options?: SummarizeCourseSourcesOptions,
+) {
 	if (!sources || sources.length === 0) return undefined;
 	return sources.map((s) => {
 		const pdfUri = s.kind === "pdf" ? buildPluginPdfSourceUri(s.relPath) : undefined;
+		const preview = pdfUri && options?.getPdfPreview ? options.getPdfPreview(s) : undefined;
+		const figureIndex =
+			preview?.figureIndex && preview.figureIndex.length > 0
+				? preview.figureIndex.slice(0, PDF_FIGURE_INDEX_CONTEXT_MAX_ENTRIES)
+				: undefined;
+		const remainingSlots = PDF_FIGURE_INDEX_CONTEXT_MAX_ENTRIES - (figureIndex?.length ?? 0);
+		const tocPreview =
+			remainingSlots > 0 && preview?.tocPreview && preview.tocPreview.length > 0
+				? preview.tocPreview.slice(0, remainingSlots)
+				: undefined;
 		return {
 			id: s.id,
 			title: s.title,
@@ -565,6 +591,8 @@ function summarizeCourseSources(sources: readonly CourseSourceRef[] | undefined)
 			...(pdfUri ? { pdfUri } : {}),
 			...(s.totalPages !== undefined ? { totalPages: s.totalPages } : {}),
 			...(s.sectionCount !== undefined ? { sectionCount: s.sectionCount } : {}),
+			...(figureIndex ? { figureIndex } : {}),
+			...(tocPreview ? { tocPreview } : {}),
 		};
 	});
 }
@@ -600,6 +628,7 @@ function buildDetailedTopicView(
 		courseNotes?: string;
 		learningDepth?: CourseLearningDepth;
 		learningPace?: CourseLearningPace;
+		getPdfPreview?: (source: CourseSourceRef) => PdfSourceCompactPreview | undefined;
 	},
 ) {
 	const linkedSessions = topic.linkedSessionIds.map((id) => {
@@ -631,7 +660,10 @@ function buildDetailedTopicView(
 		return { id: p.id, name: p.name, statement: p.statement };
 	});
 
-	const compactSources = summarizeCourseSources(courseSources);
+	const compactSources = summarizeCourseSources(
+		courseSources,
+		options?.getPdfPreview ? { getPdfPreview: options.getPdfPreview } : undefined,
+	);
 	const noteMode = options?.noteMode ?? "full";
 	const notesFields = includeNotes ? formatContextTopicNotes(topic.notes, noteMode) : {};
 	const courseNotes =
@@ -861,7 +893,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 			const exposeLearningPace = context.agent === "teacher" && !hasActiveMock && !hasActiveColdCheck;
 			const detailedTopic = (
 				topic: Topic,
-				viewOptions: { noteMode: "full" | "snippet"; includeCourseNotes: boolean; includeMistakes?: boolean },
+				viewOptions: {
+					noteMode: "full" | "snippet";
+					includeCourseNotes: boolean;
+					includeMistakes?: boolean;
+					includePdfPreview?: boolean;
+				},
 			) => {
 				const course = coursesById.get(topic.courseId);
 				const examFocus = getExamFocus?.("topic:" + topic.id, topic.courseId);
@@ -873,6 +910,18 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								SINGLE_TOPIC_MISTAKES_MAX_ENTRIES,
 							)
 						: [];
+				const topicPdfPreview =
+					viewOptions.includePdfPreview && course && deps.getCoursePdfPreview
+						? (source: CourseSourceRef) =>
+								deps.getCoursePdfPreview!(course.id, source, {
+									topicKeywords: [
+										topic.title,
+										topic.notes,
+										...(topic.sourceAnchors ?? []).map((a) => a.heading ?? a.note ?? ""),
+									],
+									sourceAnchors: topic.sourceAnchors,
+								})
+						: undefined;
 				return {
 					...buildDetailedTopicView(
 						{ ...topic, linkedSessionIds: [...sessionIdsForTopic(topic)] },
@@ -890,6 +939,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 							courseNotes: course?.courseNotes,
 							learningDepth: course?.learningDepth,
 							learningPace: exposeLearningPace ? course?.learningPace : undefined,
+							...(topicPdfPreview ? { getPdfPreview: topicPdfPreview } : {}),
 						},
 					),
 					...(examFocus ? { examFocus } : {}),
@@ -907,27 +957,34 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						: "today"
 					: requestedScope;
 
-			const courseOverview = state.courses.map((c) => {
-				const m = metricsByCourse[c.id]!;
-				const gps = gpsByContainer.get(c.id) ?? null;
-				const compactSources = summarizeCourseSources(c.sources);
-				return {
-					courseId: c.id,
-					name: c.name,
-					examDate: c.examDate,
-					daysUntilExam: m.daysUntilExam,
-					paceStatus: m.paceStatus,
-					understoodTopics: m.understoodTopics,
-					totalTopics: m.totalTopics,
-					dailyQuota: m.dailyQuota,
-					progressPct: m.progressPct,
-					questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
-					...(c.learningDepth ? { learningDepth: c.learningDepth } : {}),
-					...(exposeLearningPace && c.learningPace ? { learningPace: c.learningPace } : {}),
-					...(compactSources ? { sources: compactSources } : {}),
-					...(gps ? { gpsStatus: gps } : {}),
-				};
-			});
+			const buildCourseOverview = (includePdfPreview: boolean) =>
+				state.courses.map((c) => {
+					const m = metricsByCourse[c.id]!;
+					const gps = gpsByContainer.get(c.id) ?? null;
+					const compactSources = summarizeCourseSources(
+						c.sources,
+						includePdfPreview && deps.getCoursePdfPreview
+							? { getPdfPreview: (source) => deps.getCoursePdfPreview!(c.id, source) }
+							: undefined,
+					);
+					return {
+						courseId: c.id,
+						name: c.name,
+						examDate: c.examDate,
+						daysUntilExam: m.daysUntilExam,
+						paceStatus: m.paceStatus,
+						understoodTopics: m.understoodTopics,
+						totalTopics: m.totalTopics,
+						dailyQuota: m.dailyQuota,
+						progressPct: m.progressPct,
+						questionBankCount: courseQuestionCount(c.id, c.linkedPathId),
+						...(c.learningDepth ? { learningDepth: c.learningDepth } : {}),
+						...(exposeLearningPace && c.learningPace ? { learningPace: c.learningPace } : {}),
+						...(compactSources ? { sources: compactSources } : {}),
+						...(gps ? { gpsStatus: gps } : {}),
+					};
+				});
+			const courseOverview = buildCourseOverview(resolvedScope === "overview");
 
 			const learningPathsOverview = visiblePaths.map((sp) => {
 				const gps = gpsByContainer.get(sp.id) ?? null;
@@ -980,7 +1037,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				});
 				if (hasActiveMock && activeMockLink && activeMockCourse) {
 					const mockDetailedTopics = activeMockTopics.map((topic) => ({
-						...detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }),
+						...detailedTopic(topic, {
+							noteMode: "snippet",
+							includeCourseNotes: false,
+							includeMistakes: false,
+							includePdfPreview: false,
+						}),
 						targetKey: "topic:" + topic.id,
 					}));
 					const mockMistakes = buildCompactMistakesForContext(
@@ -991,7 +1053,20 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
 					);
 					const mockMetrics = metricsByCourse[activeMockCourse.id];
-					const compactSources = summarizeCourseSources(activeMockCourse.sources);
+					const mockKeywords = activeMockTopics.map((t) => t.title);
+					const mockAnchors = activeMockTopics.flatMap((t) => t.sourceAnchors ?? []);
+					const compactSources = summarizeCourseSources(
+						activeMockCourse.sources,
+						deps.getCoursePdfPreview
+							? {
+									getPdfPreview: (source) =>
+										deps.getCoursePdfPreview!(activeMockCourse.id, source, {
+											topicKeywords: mockKeywords,
+											sourceAnchors: mockAnchors,
+										}),
+								}
+							: undefined,
+					);
 					payload = {
 						scope: "linked",
 						todayIso,
@@ -1032,6 +1107,7 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 						noteMode: "full",
 						includeCourseNotes: true,
 						includeMistakes: true,
+						includePdfPreview: true,
 					});
 					payload = {
 						scope: "linked",
@@ -1055,7 +1131,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				} else {
 					const linkedNoteMode = currentLinked.length === 1 ? "full" : "snippet";
 					const detailed = currentLinked.map((topic) =>
-						detailedTopic(topic, { noteMode: linkedNoteMode, includeCourseNotes: true, includeMistakes: true }),
+						detailedTopic(topic, {
+							noteMode: linkedNoteMode,
+							includeCourseNotes: true,
+							includeMistakes: true,
+							includePdfPreview: currentLinked.length <= 3,
+						}),
 					);
 					payload = {
 						scope: "linked",
@@ -1189,14 +1270,29 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 								: true,
 						)
 						.sort((a, b) => a.order - b.order)
-						.map((topic) => detailedTopic(topic, { noteMode: "snippet", includeCourseNotes: false, includeMistakes: false }));
+						.map((topic) =>
+							detailedTopic(topic, {
+								noteMode: "snippet",
+								includeCourseNotes: false,
+								includeMistakes: false,
+								includePdfPreview: false,
+							}),
+						);
 					const {
 						courseNotes: targetCourseNotes,
 						learningPace: targetLearningPace,
 						sources: targetCourseSources,
 						...targetCourseRest
 					} = targetCourse;
-					const compactCourseSources = summarizeCourseSources(targetCourseSources);
+					const compactCourseSources = summarizeCourseSources(
+						targetCourseSources,
+						deps.getCoursePdfPreview
+							? {
+									getPdfPreview: (source) =>
+										deps.getCoursePdfPreview!(targetCourse.id, source, q ? { topicKeywords: q } : undefined),
+								}
+							: undefined,
+					);
 					const courseMistakes = buildCompactMistakesForContext(
 						roadmap?.getCourseMistakes?.(targetCourse.id, { mistakeWindow: "active_14d" }) ?? [],
 						COURSE_MOCK_MISTAKES_MAX_ENTRIES,
@@ -1232,7 +1328,12 @@ export function createExamPlannerTools(deps: AgentToolDeps, context: PluginToolC
 				}
 				const topicNoteMode = matched.length === 1 ? "full" : "snippet";
 				const detailed = matched.map((topic) =>
-					detailedTopic(topic, { noteMode: topicNoteMode, includeCourseNotes: true, includeMistakes: true }),
+					detailedTopic(topic, {
+						noteMode: topicNoteMode,
+						includeCourseNotes: true,
+						includeMistakes: true,
+						includePdfPreview: matched.length <= 3,
+					}),
 				);
 				payload = {
 					scope: "topic",
